@@ -264,7 +264,7 @@ fn extract_epson_mn<S: ByteSource + ?Sized>(
     Ok(out)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn unpack_10_in_16_block(b: &[u8; 16]) -> [u16; 10] {
     [
         (u16::from(b[0]) << 4) | u16::from(b[1] >> 4),

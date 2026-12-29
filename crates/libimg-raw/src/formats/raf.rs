@@ -2095,9 +2095,12 @@ fn decode_fuji_xtrans_macro<C: FujiSampleCoder>(
     decode_fuji_xtrans_pass((g, b), p5, lw, br, (&mut even[2], &mut odd[2]), emit)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const FUJI_Q_BIAS: i32 = 0x114;
+#[cfg(not(target_arch = "wasm32"))]
 const FUJI_Q_LUT_LEN: usize = (FUJI_Q_BIAS as usize) * 2 + 1;
 
+#[cfg(not(target_arch = "wasm32"))]
 const fn build_fuji_q_lut(mul: i8) -> [i8; FUJI_Q_LUT_LEN] {
     let mut lut = [0i8; FUJI_Q_LUT_LEN];
     let mut i = 0usize;
@@ -2111,9 +2114,12 @@ const fn build_fuji_q_lut(mul: i8) -> [i8; FUJI_Q_LUT_LEN] {
     lut
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static FUJI_Q1_LUT: [i8; FUJI_Q_LUT_LEN] = build_fuji_q_lut(1);
+#[cfg(not(target_arch = "wasm32"))]
 static FUJI_Q9_LUT: [i8; FUJI_Q_LUT_LEN] = build_fuji_q_lut(9);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_grad_lossless(d1: i32, d2: i32) -> i32 {
     let i1 = (d1 + FUJI_Q_BIAS).clamp(0, (FUJI_Q_LUT_LEN - 1) as i32) as usize;
@@ -2121,6 +2127,7 @@ fn fuji_grad_lossless(d1: i32, d2: i32) -> i32 {
     i32::from(FUJI_Q9_LUT[i1]) + i32::from(FUJI_Q1_LUT[i2])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct FujiFastGrad {
     sum: u32,
@@ -2132,12 +2139,14 @@ struct FujiFastGrad {
 /// Separate `ks` table (indexed directly by `(grad + 40) & 127`, avoiding `abs` on the critical
 /// path) from `(sum, ck, step, count)`, storing `ks` only when `k` actually changes (~1–2% of
 /// pixels) to break store-to-load dependencies across consecutive samples in the same context.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct FujiFastGradTable {
     ks: [u8; 128],
     stats: [FujiFastGrad; 64],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn fuji_compute_k(sum: u32, count: u32, raw_bits: u32) -> u32 {
     let mut k = count
@@ -2150,6 +2159,7 @@ fn fuji_compute_k(sum: u32, count: u32, raw_bits: u32) -> u32 {
     k
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fuji_init_fast_grads_with_sum<const RB: u32>(init_sum: u32) -> FujiFastGradTable {
     let k = fuji_compute_k(init_sum, 1, RB);
     let step = 1u32 << k;
@@ -2164,11 +2174,13 @@ fn fuji_init_fast_grads_with_sum<const RB: u32>(init_sum: u32) -> FujiFastGradTa
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fuji_init_fast_grads<const RB: u32>() -> FujiFastGradTable {
     let range = 1u32 << RB;
     fuji_init_fast_grads_with_sum::<RB>(((range + 32) >> 6).max(2))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
 enum FujiFastErr {
     Truncated(usize),
@@ -2176,6 +2188,7 @@ enum FujiFastErr {
     Range(u32, u32),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FujiFastErr {
     #[cold]
     fn into_img_err(self) -> ImgError {
@@ -2202,6 +2215,7 @@ impl FujiFastErr {
 /// While `pos + 8 <= data.len()`, the bottom `64 - bits_left` bits of `buf` may hold the matching
 /// prefix of `data[pos]` (so `buf |= word >> bits_left` is idempotent with zero masking) and
 /// `bits_left` stays in `0..=63`. Tail reads and `finish()` mask the unused low bits back to zero.
+#[cfg(not(target_arch = "wasm32"))]
 struct FujiFastBits<'a> {
     data: &'a [u8],
     pos: usize,
@@ -2209,6 +2223,7 @@ struct FujiFastBits<'a> {
     bits_left: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<'a> FujiFastBits<'a> {
     #[inline]
     fn new(data: &'a [u8]) -> Self {
@@ -2468,6 +2483,7 @@ impl<'a> FujiFastBits<'a> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 fn fuji_adjust_k<const RB: u32>(sum: u32, count: u32, mut k: u32) -> u32 {
@@ -2480,6 +2496,7 @@ fn fuji_adjust_k<const RB: u32>(sum: u32, count: u32, mut k: u32) -> u32 {
     k
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_update_fast_grad<const RB: u32>(
     grads: &mut FujiFastGradTable,
@@ -2517,6 +2534,7 @@ fn fuji_update_fast_grad<const RB: u32>(
     diff
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_decode_sample_grad_fast<const RB: u32>(
     br: &mut FujiFastBits<'_>,
@@ -2530,6 +2548,7 @@ fn fuji_decode_sample_grad_fast<const RB: u32>(
     Ok(((interp + diff) & ((1i32 << RB) - 1)) as u16)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_decode_sample_fast<const RB: u32>(
     br: &mut FujiFastBits<'_>,
@@ -2542,6 +2561,7 @@ fn fuji_decode_sample_fast<const RB: u32>(
     fuji_decode_sample_grad_fast::<RB>(br, grads, grad, interp)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 trait FujiFastCoder<const RB: u32> {
     fn decode_fast(
         &mut self,
@@ -2552,6 +2572,7 @@ trait FujiFastCoder<const RB: u32> {
     ) -> Result<u16, FujiFastErr>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<const RB: u32> FujiFastCoder<RB> for FujiFastGradTable {
     #[inline(always)]
     fn decode_fast(
@@ -2621,6 +2642,7 @@ impl<const RB: u32> FujiFastCoder<RB> for FujiFastLossyCoder<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_interp_even_vals(ra: i32, rb: i32, rd: i32, rc: i32) -> i32 {
     let ga = (ra - rb).abs();
@@ -2631,6 +2653,7 @@ fn fuji_interp_even_vals(ra: i32, rb: i32, rd: i32, rc: i32) -> i32 {
     (2 * rb + ra + rd + rc - drop) >> 2
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_even_fast_c<const RB: u32, const DECODE: bool, C: FujiFastCoder<RB>>(
     l2: &[u16],
@@ -2655,6 +2678,7 @@ fn fuji_even_fast_c<const RB: u32, const DECODE: bool, C: FujiFastCoder<RB>>(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_even_fast<const RB: u32, const DECODE: bool>(
     l2: &[u16],
@@ -2667,6 +2691,7 @@ fn fuji_even_fast<const RB: u32, const DECODE: bool>(
     fuji_even_fast_c::<RB, DECODE, _>(l2, l1, l0, pos, br, grads)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_odd_fast_c<const RB: u32, C: FujiFastCoder<RB>>(
     l1: &[u16],
@@ -2690,6 +2715,7 @@ fn fuji_odd_fast_c<const RB: u32, C: FujiFastCoder<RB>>(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_odd_fast<const RB: u32>(
     l1: &[u16],
@@ -2701,6 +2727,7 @@ fn fuji_odd_fast<const RB: u32>(
     fuji_odd_fast_c::<RB, _>(l1, l0, pos, br, grads)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fuji_even_mode_fast<const RB: u32, const MODE: u8, const ODD_I: bool, C: FujiFastCoder<RB>>(
     l2: &[u16],
@@ -2718,6 +2745,7 @@ fn fuji_even_mode_fast<const RB: u32, const MODE: u8, const ODD_I: bool, C: Fuji
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn emit_fuji_xtrans_plane_span(
     l0: &[u16],
@@ -2792,6 +2820,7 @@ fn emit_fuji_xtrans_plane_span(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn emit_fuji_xtrans_plane(
     l0: &[u16],
@@ -2846,6 +2875,7 @@ fn emit_fuji_xtrans_plane(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_fuji_xtrans_pass_fast<const RB: u32, const MA: u8, const MB: u8, C: FujiFastCoder<RB>>(
     planes: (&mut FujiLineRing, &mut FujiLineRing),
     passes: (FujiPlanePass, FujiPlanePass),
@@ -2905,6 +2935,7 @@ fn decode_fuji_xtrans_pass_fast<const RB: u32, const MA: u8, const MB: u8, C: Fu
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn decode_fuji_xtrans_macro_fast<const RB: u32, C: FujiFastCoder<RB>>(
     planes: (&mut FujiLineRing, &mut FujiLineRing, &mut FujiLineRing),
@@ -2971,6 +3002,7 @@ fn decode_fuji_xtrans_macro_fast<const RB: u32, C: FujiFastCoder<RB>>(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_fuji_xtrans_lossless_fast<const RB: u32>(
     src: &[u8],
     spec: FujiBlockDecodeSpec<'_>,
@@ -3100,6 +3132,7 @@ fn decode_fuji_xtrans_lossy_fast<const RB: u32>(
     Ok(br.finish())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_fuji_bayer_lossless_fast<const RB: u32>(
     src: &[u8],
     spec: FujiBlockDecodeSpec<'_>,
@@ -3196,6 +3229,7 @@ fn decode_fuji_block_into(
     let bs = spec.block_size;
     let full_x = spec.local_x0 == 0 && spec.local_x1 == bs;
 
+    #[cfg(not(target_arch = "wasm32"))]
     let fast_state = match spec.q_table {
         None => {
             if spec.base_cfa == CfaPattern::XTrans6x6 {
@@ -3227,7 +3261,6 @@ fn decode_fuji_block_into(
                 None
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         Some(qt) if spec.base_cfa == CfaPattern::XTrans6x6 => {
             let lw = bs / 3;
             if lw >= 4 && (lw & 1) == 0 {
@@ -3246,6 +3279,7 @@ fn decode_fuji_block_into(
         }
         Some(_) => None,
     };
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some((pos, buf, bits_left)) = fast_state {
         br.set_state(pos, buf, bits_left);
         if stop_lines == spec.total_lines && !br.remaining_all_zero(FUJI_MAX_TRAILING_PAD_BYTES) {

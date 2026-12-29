@@ -969,7 +969,7 @@ fn parse_v8_plan<S: ByteSource + ?Sized>(
     Ok(Rw2V8Plan { huff, tiles })
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn read_rotated_packet(sections: &[u8], base_sec: u64, logical_off: u64) -> u128 {
     let sec_idx = ((logical_off >> 14) - base_sec) as usize;
     let sec = &sections[sec_idx * RW2_SECTION_BYTES..(sec_idx + 1) * RW2_SECTION_BYTES];
@@ -1040,7 +1040,7 @@ fn read_rotated_packet(sections: &[u8], base_sec: u64, logical_off: u64) -> u128
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_v4_block(w: u128, out: &mut [u16; 14]) {
     let mut pos = 128u32;
     let mut pred = [0i32; 2];
@@ -1075,21 +1075,21 @@ fn decode_v4_block(w: u128, out: &mut [u16; 14]) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_v5_12_block(w: u128, out: &mut [u16; 10]) {
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = ((w >> (12 * i)) & 0xFFF) as u16;
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_lsb14_9_block(w: u128, out: &mut [u16; 9]) {
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = ((w >> (14 * i)) & 0x3FFF) as u16;
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_v6_block(w: u128, out: &mut [u16; 11]) {
     let mut pred = [((w >> 114) & 0x3FFF) as i32, ((w >> 100) & 0x3FFF) as i32];
     out[0] = (pred[0] - RW2_V6_SAMPLE_PEDESTAL).clamp(0, 0x3FFF) as u16;
@@ -1113,7 +1113,7 @@ fn decode_v6_block(w: u128, out: &mut [u16; 11]) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_packet_row<F: Fn(usize) -> u128>(
     kind: Rw2PacketKind,
     sx0: usize,
@@ -1178,7 +1178,7 @@ fn decode_packet_row<F: Fn(usize) -> u128>(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn unpack_lsb14_9_blocks(src: &[u8], dst: &mut [u16], simd: bool) {
     #[cfg(feature = "simd")]
     if simd {
@@ -1193,7 +1193,7 @@ fn unpack_lsb14_9_blocks(src: &[u8], dst: &mut [u16], simd: bool) {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_lsb14_9_row_slice(row_slice: &[u8], sx0: usize, sx1: usize, simd: bool, dst: &mut [u16]) {
     let b0 = sx0 / 9;
     let b1 = sx1.div_ceil(9);
@@ -1226,7 +1226,7 @@ fn decode_lsb14_9_row_slice(row_slice: &[u8], sx0: usize, sx1: usize, simd: bool
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_lsb14_9_row_rotated(
     sections: &[u8],
     base_sec: u64,
@@ -1292,7 +1292,7 @@ fn decode_lsb14_9_row_rotated(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_rotated_row(
     kind: Rw2PacketKind,
     sections: &[u8],
@@ -1315,7 +1315,7 @@ fn decode_rotated_row(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_linear_row(
     kind: Rw2PacketKind,
     row_slice: &[u8],
@@ -1634,7 +1634,7 @@ impl<'a> RevByteBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) {
         if self.pos + 8 <= self.data.len() {
             let d = &self.data[self.pos..self.pos + 8];
@@ -1656,7 +1656,7 @@ impl<'a> RevByteBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode_diff(&mut self, huff: &Rw2V8Huff, base_offset: u64) -> ImgResult<i32> {
         if self.bits_left < 32 {
             self.refill();

@@ -222,21 +222,21 @@ fn bf_r16_x<const L: usize>(buf: &mut [[i16; L]], a: usize, b: usize, angle: i32
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn transpose8x8_i16(m: &[[i16; 8]; 8]) -> [[i16; 8]; 8] {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn zip1(a: [i16; 8], b: [i16; 8]) -> ([i16; 8], [i16; 8]) {
         (
             [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]],
             [a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]],
         )
     }
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn zip2(a: [i16; 8], b: [i16; 8]) -> ([i16; 8], [i16; 8]) {
         (
             [a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]],
             [a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7]],
         )
     }
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn zip4(a: [i16; 8], b: [i16; 8]) -> ([i16; 8], [i16; 8]) {
         (
             [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]],

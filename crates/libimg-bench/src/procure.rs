@@ -335,12 +335,136 @@ pub struct CorpusProcureReport {
     pub verified_assets: Vec<ProcuredAssetStatus>,
 }
 
+/// Optional environment variable pointing to a persistent local corpus cache
+/// directory checked (and populated on fresh verified URL fetches) before
+/// downloading pinned remote assets such as CC0 RAWs.
+pub const CORPUS_DIR_ENV: &str = "LIBIMG_CORPUS_DIR";
+
+/// Default gitignored persistent corpus directory checked (read-only) when
+/// present alongside [`CORPUS_DIR_ENV`].
+pub const DEFAULT_PERSISTENT_CORPUS_DIR: &str = "data/corpus";
+
+fn env_persistent_corpus_dir() -> Option<PathBuf> {
+    std::env::var_os(CORPUS_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Return optional persistent local corpus cache directories in lookup order:
+/// `LIBIMG_CORPUS_DIR` (when set and non-empty), followed by the gitignored
+/// `data/corpus` directory when it exists on disk.
+pub fn persistent_corpus_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(env_dir) = env_persistent_corpus_dir() {
+        dirs.push(env_dir);
+    }
+    let default_dir = PathBuf::from(DEFAULT_PERSISTENT_CORPUS_DIR);
+    if default_dir.is_dir() && !dirs.iter().any(|d| d == &default_dir) {
+        dirs.push(default_dir);
+    }
+    dirs
+}
+
+/// Locate a pinned corpus asset inside `dirs`, checking `sha256/<sha256>`,
+/// `<rel_path>`, and flat `<file_name>` in each directory and returning the
+/// first regular file whose exact `byte_len` and SHA-256 match `entry`.
+pub fn find_verified_corpus_asset(entry: &CorpusAssetEntry, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if validate_sha256_hex(&entry.sha256, "corpus.sha256").is_err()
+        || validate_rel_path(&entry.rel_path, "corpus.rel_path").is_err()
+    {
+        return None;
+    }
+    let file_name = Path::new(&entry.rel_path).file_name();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut candidates = vec![
+            dir.join("sha256").join(&entry.sha256),
+            dir.join(&entry.rel_path),
+        ];
+        if let Some(name) = file_name {
+            let flat = dir.join(name);
+            if flat != candidates[1] {
+                candidates.push(flat);
+            }
+        }
+        for cand in candidates {
+            if cand.is_file() && verify_file_sha256(&cand, &entry.sha256, entry.byte_len).is_ok() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn read_verified_bytes(path: &Path, entry: &CorpusAssetEntry) -> Result<Vec<u8>> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("reading cached corpus asset {}", path.display()))?;
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let actual_sha = sha256_bytes(&bytes);
+    if actual_sha != entry.sha256 || actual_len != entry.byte_len {
+        bail!(
+            "SHA-256 or byte_len mismatch for asset '{}': expected sha={} len={}, got sha={} len={}",
+            entry.asset_id,
+            entry.sha256,
+            entry.byte_len,
+            actual_sha,
+            actual_len
+        );
+    }
+    Ok(bytes)
+}
+
+fn mirror_verified_to_persistent_dir(pdir: &Path, entry: &CorpusAssetEntry, bytes: &[u8]) {
+    let p_cas = pdir.join("sha256").join(&entry.sha256);
+    let p_mat = pdir.join(&entry.rel_path);
+    for dest in [&p_cas, &p_mat] {
+        if dest.is_file() && verify_file_sha256(dest, &entry.sha256, entry.byte_len).is_ok() {
+            continue;
+        }
+        if let Err(err) = write_atomic(dest, bytes) {
+            eprintln!(
+                "warning: could not persist corpus asset '{}' to {}: {err}",
+                entry.asset_id,
+                dest.display()
+            );
+        }
+    }
+}
+
 pub fn procure_corpus(
     manifest_path: &Path,
     cache_dir: &Path,
     slice: SliceFilter,
     only_ids: &[String],
     emit_inputs_jsonl: Option<&Path>,
+) -> Result<CorpusProcureReport> {
+    let fallback_dirs = persistent_corpus_dirs();
+    let persist_dir = env_persistent_corpus_dir();
+    procure_corpus_with_persistent_cache(
+        manifest_path,
+        cache_dir,
+        slice,
+        only_ids,
+        emit_inputs_jsonl,
+        &fallback_dirs,
+        persist_dir.as_deref(),
+    )
+}
+
+/// Same as [`procure_corpus`], with explicit persistent local cache lookup
+/// directories for [`AssetSource::Url`] entries (checked and SHA-256-verified
+/// before hitting the network) and an optional directory where newly fetched
+/// verified URL assets are atomically mirrored.
+pub fn procure_corpus_with_persistent_cache(
+    manifest_path: &Path,
+    cache_dir: &Path,
+    slice: SliceFilter,
+    only_ids: &[String],
+    emit_inputs_jsonl: Option<&Path>,
+    fallback_dirs: &[PathBuf],
+    persist_fetched_dir: Option<&Path>,
 ) -> Result<CorpusProcureReport> {
     let raw = fs::read_to_string(manifest_path)
         .with_context(|| format!("reading corpus manifest {}", manifest_path.display()))?;
@@ -370,6 +494,18 @@ pub fn procure_corpus(
         {
             ensure_materialized_copy(&cas_path, &mat_path, &entry.sha256, entry.byte_len)?;
             "cached_verified".to_string()
+        } else if matches!(entry.source, AssetSource::Url { .. })
+            && let Some(hit) = (mat_path.is_file()
+                && verify_file_sha256(&mat_path, &entry.sha256, entry.byte_len).is_ok())
+            .then(|| mat_path.clone())
+            .or_else(|| find_verified_corpus_asset(entry, fallback_dirs))
+        {
+            let bytes = read_verified_bytes(&hit, entry)?;
+            write_atomic(&cas_path, &bytes)?;
+            if hit != mat_path {
+                write_atomic(&mat_path, &bytes)?;
+            }
+            "cached_verified".to_string()
         } else {
             let bytes = obtain_asset_bytes(entry)?;
             let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -386,6 +522,12 @@ pub fn procure_corpus(
             }
             write_atomic(&cas_path, &bytes)?;
             write_atomic(&mat_path, &bytes)?;
+            if matches!(entry.source, AssetSource::Url { .. })
+                && let Some(pdir) = persist_fetched_dir
+                && pdir != cache_dir
+            {
+                mirror_verified_to_persistent_dir(pdir, entry, &bytes);
+            }
             match entry.source {
                 AssetSource::Generate { .. } => "generated_verified".to_string(),
                 AssetSource::Local { .. } => "copied_verified".to_string(),
@@ -2420,5 +2562,155 @@ generator = { type = "adversarial_bomb", bomb_class = "b2_extreme_aspect_overflo
                 hex::encode(Sha256::digest(&bytes))
             );
         }
+    }
+
+    #[test]
+    fn persistent_corpus_cache_resolves_verifies_and_mirrors_url_assets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let payload = b"II*\x00synthetic-pinned-cc0-raw-bytes-v1";
+        let sha = sha256_bytes(payload);
+        let len = payload.len() as u64;
+        let rel = "real/pinned_sample.dng";
+        let write_manifest = |name: &str, url: &str| -> PathBuf {
+            let p = tmp.path().join(name);
+            let toml = format!(
+                r#"schema_version = "{CORPUS_SCHEMA_VERSION_V1}"
+[[assets]]
+asset_id = "real_pinned_dng"
+slice = "full"
+rel_path = "{rel}"
+sha256 = "{sha}"
+byte_len = {len}
+license = "CC0-1.0"
+size_class = "S0"
+format_family = "dng"
+format_variant = "bayer_12bit"
+bitstream_tier = "A"
+width = 8
+height = 8
+[assets.source]
+kind = "url"
+url = "{url}"
+"#
+            );
+            fs::write(&p, toml).expect("write manifest");
+            p
+        };
+
+        let dead_url = format!("file://{}", tmp.path().join("does_not_exist.dng").display());
+        let dead_manifest = write_manifest("dead.toml", &dead_url);
+
+        // 1. All 3 layouts (CAS sha256/<sha>, <rel_path>, flat <file_name>) hit offline.
+        for (tag, sub) in [
+            ("cas", PathBuf::from("sha256").join(&sha)),
+            ("rel", PathBuf::from(rel)),
+            ("flat", PathBuf::from("pinned_sample.dng")),
+        ] {
+            let pdir = tmp.path().join(format!("persist_{tag}"));
+            let target = pdir.join(sub);
+            fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+            fs::write(&target, payload).expect("write cached");
+            let cache = tmp.path().join(format!("cache_{tag}"));
+            let rep = procure_corpus_with_persistent_cache(
+                &dead_manifest,
+                &cache,
+                SliceFilter::All,
+                &[],
+                None,
+                &[pdir],
+                None,
+            )
+            .expect("offline cache hit");
+            assert_eq!(rep.verified_assets.len(), 1);
+            assert_eq!(rep.verified_assets[0].status, "cached_verified");
+            assert_eq!(
+                fs::read(cache.join("sha256").join(&sha)).expect("cas"),
+                payload
+            );
+            assert_eq!(fs::read(cache.join(rel)).expect("mat"), payload);
+        }
+
+        // 2. Corrupt persistent entry (same len, bad sha) is rejected and fails
+        //    hard when URL is unreachable, or falls through to a valid second dir.
+        let corrupt = tmp.path().join("persist_corrupt");
+        fs::create_dir_all(corrupt.join("real")).expect("mkdir");
+        let mut bad = payload.to_vec();
+        bad[0] ^= 0xFF;
+        fs::write(corrupt.join(rel), &bad).expect("write corrupt");
+        let err = procure_corpus_with_persistent_cache(
+            &dead_manifest,
+            &tmp.path().join("cache_corrupt_only"),
+            SliceFilter::All,
+            &[],
+            None,
+            std::slice::from_ref(&corrupt),
+            None,
+        );
+        assert!(
+            err.is_err(),
+            "corrupt persistent cache must never be accepted"
+        );
+
+        let rep_fb = procure_corpus_with_persistent_cache(
+            &dead_manifest,
+            &tmp.path().join("cache_corrupt_then_ok"),
+            SliceFilter::All,
+            &[],
+            None,
+            &[corrupt, tmp.path().join("persist_rel")],
+            None,
+        )
+        .expect("fall through to valid persistent dir");
+        assert_eq!(rep_fb.verified_assets[0].status, "cached_verified");
+
+        // 3. Fresh verified URL fetch mirrors into persist_fetched_dir so a
+        //    subsequent run succeeds after both origin and cache_dir vanish.
+        let origin = tmp.path().join("origin.dng");
+        fs::write(&origin, payload).expect("write origin");
+        let live_manifest = write_manifest("live.toml", &format!("file://{}", origin.display()));
+        let mirror = tmp.path().join("persist_mirror");
+        let cache1 = tmp.path().join("cache_live1");
+        let rep1 = procure_corpus_with_persistent_cache(
+            &live_manifest,
+            &cache1,
+            SliceFilter::All,
+            &[],
+            None,
+            std::slice::from_ref(&mirror),
+            Some(&mirror),
+        )
+        .expect("initial fetch");
+        assert_eq!(rep1.verified_assets[0].status, "fetched_verified");
+        assert_eq!(
+            fs::read(mirror.join("sha256").join(&sha)).expect("mcas"),
+            payload
+        );
+        assert_eq!(fs::read(mirror.join(rel)).expect("mrel"), payload);
+
+        fs::remove_file(&origin).expect("remove origin");
+        fs::remove_dir_all(&cache1).expect("remove cache1");
+        let rep2 = procure_corpus_with_persistent_cache(
+            &live_manifest,
+            &tmp.path().join("cache_live2"),
+            SliceFilter::All,
+            &[],
+            None,
+            std::slice::from_ref(&mirror),
+            Some(&mirror),
+        )
+        .expect("offline replay from mirror");
+        assert_eq!(rep2.verified_assets[0].status, "cached_verified");
+
+        // 4. Path traversal and malformed SHA-256 are rejected by lookup.
+        let raw = fs::read_to_string(&dead_manifest).expect("read");
+        let mut entry = CorpusManifest::from_toml_str(&raw)
+            .expect("parse")
+            .assets
+            .remove(0);
+        entry.rel_path = "../escape.dng".to_string();
+        assert!(find_verified_corpus_asset(&entry, std::slice::from_ref(&mirror)).is_none());
+        entry.rel_path = rel.to_string();
+        entry.sha256 = "not-a-sha".to_string();
+        assert!(find_verified_corpus_asset(&entry, std::slice::from_ref(&mirror)).is_none());
     }
 }

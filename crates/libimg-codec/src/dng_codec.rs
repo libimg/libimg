@@ -22,7 +22,7 @@ pub(crate) fn decode_dng_preflighted(
         ));
     }
     let (mut spec, caps, data) =
-        libimg_raw::decode_and_develop_dng(src, None, budget, simd_enabled)?;
+        libimg_raw::decode_and_develop_dng_default(src, budget, simd_enabled)?;
     attach_dng_exif(src, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
 }

@@ -3082,7 +3082,7 @@ impl TileDec<'_, '_> {
                     nz: &mut self.sc.nz32,
                     coeffs16: &mut self.sc.tx.coeffs16,
                 },
-                SCAN_2D_BY_TX[usize::from(tx_sz)],
+                scan_2d_for_tx(usize::from(tx_sz)),
                 libimg_simd::Av1Coeffs2dParams {
                     dc_q: dc_q as u16,
                     ac_q: ac_q as u16,
@@ -3170,7 +3170,7 @@ impl TileDec<'_, '_> {
         let pw = self.buf.planes.packed_pw;
         let stride = self.buf.planes.y_stride;
         let off_y = sy * stride + sx;
-        let scan = SCAN_2D_BY_TX[usize::from(tx_sz)];
+        let scan = scan_2d_for_tx(usize::from(tx_sz));
 
         let read_ctx = |sl: &[u8], i: usize| -> u32 {
             if IS16 {
@@ -4231,7 +4231,7 @@ impl TileDec<'_, '_> {
                         nz: &mut self.sc.nz32,
                         coeffs16: &mut self.sc.tx.coeffs16,
                     },
-                    SCAN_2D_BY_TX[txi],
+                    scan_2d_for_tx(txi),
                     libimg_simd::Av1Coeffs2dParams {
                         dc_q: dc_q as u16,
                         ac_q: ac_q as u16,
@@ -4387,7 +4387,7 @@ impl TileDec<'_, '_> {
 
         if eob > 1 {
             if tx_class == TX_CLASS_2D {
-                let packed_pre = &SCAN_2D_BY_TX[txi][..eob - 1];
+                let packed_pre = &scan_2d_for_tx(txi)[..eob - 1];
                 nz_cnt = if sd.cdf_update_enabled() {
                     decode_coeffs_2d_rest::<true>(sd, base_cdfs, br_cdfs, levels, nz, packed_pre)
                 } else {
@@ -4674,6 +4674,35 @@ const SIG_MAG_LUT: [u8; 16] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 /// - bits `10..21`: `lp = (row << 6) | col` (`0..=2015`, so `(lp & 0x7FF) + 128 < 36 * 64`)
 /// - bits `21..26`: `COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)]` (`0..=21`)
 /// - bits `26..30`: `br_base` (`7` if `row < 2 && col < 2`, else `14`)
+const fn pack_scan_2d_entry(
+    scan: &[u16],
+    i: usize,
+    bwl: usize,
+    mask: usize,
+    offs: &[[u8; 5]; 5],
+) -> u32 {
+    let pos = scan[i] as usize;
+    let row = (pos >> bwl) & 31;
+    let col = (pos & mask) & 31;
+    let lp = (row << 6) | col;
+    let r4 = if row < 4 { row } else { 4 };
+    let c4 = if col < 4 { col } else { 4 };
+    let bo = offs[r4][c4] as u32;
+    assert!(bo < 32);
+    let br = if row < 2 && col < 2 { 7u32 } else { 14u32 };
+    let diag_end = if i + 1 < scan.len() {
+        let npos = scan[i + 1] as usize;
+        let nd = ((npos >> bwl) & 31) + ((npos & mask) & 31);
+        let d = row + col;
+        assert!(nd == d || nd == d + 1);
+        if nd != d { 1u32 << 30 } else { 0 }
+    } else {
+        0
+    };
+    (pos as u32) | ((lp as u32) << 10) | (bo << 21) | (br << 26) | diag_end
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 const fn pack_scan_2d<const N: usize>(scan: &[u16; N], tx_sz: u8) -> [u32; N] {
     let txi = tx_sz as usize;
     let adj = t::ADJUSTED_TX_SIZE[txi] as usize;
@@ -4683,45 +4712,43 @@ const fn pack_scan_2d<const N: usize>(scan: &[u16; N], tx_sz: u8) -> [u32; N] {
     let mut out = [0u32; N];
     let mut i = 0;
     while i < N {
-        let pos = scan[i] as usize;
-        let row = (pos >> bwl) & 31;
-        let col = (pos & mask) & 31;
-        let lp = (row << 6) | col;
-        let r4 = if row < 4 { row } else { 4 };
-        let c4 = if col < 4 { col } else { 4 };
-        let bo = offs[r4][c4] as u32;
-        assert!(bo < 32);
-        let br = if row < 2 && col < 2 { 7u32 } else { 14u32 };
-        let diag_end = if i + 1 < N {
-            let npos = scan[i + 1] as usize;
-            let nd = ((npos >> bwl) & 31) + ((npos & mask) & 31);
-            let d = row + col;
-            assert!(nd == d || nd == d + 1);
-            if nd != d { 1u32 << 30 } else { 0 }
-        } else {
-            0
-        };
-        out[i] = (pos as u32) | ((lp as u32) << 10) | (bo << 21) | (br << 26) | diag_end;
+        out[i] = pack_scan_2d_entry(scan, i, bwl, mask, offs);
         i += 1;
     }
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_4X4: [u32; 16] = pack_scan_2d(&t::DEFAULT_SCAN_4X4, TX_4X4);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_8X8: [u32; 64] = pack_scan_2d(&t::DEFAULT_SCAN_8X8, TX_8X8);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_16X16: [u32; 256] = pack_scan_2d(&t::DEFAULT_SCAN_16X16, TX_16X16);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_32X32: [u32; 1024] = pack_scan_2d(&t::DEFAULT_SCAN_32X32, TX_32X32);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_4X8: [u32; 32] = pack_scan_2d(&t::DEFAULT_SCAN_4X8, TX_4X8);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_8X4: [u32; 32] = pack_scan_2d(&t::DEFAULT_SCAN_8X4, TX_8X4);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_8X16: [u32; 128] = pack_scan_2d(&t::DEFAULT_SCAN_8X16, TX_8X16);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_16X8: [u32; 128] = pack_scan_2d(&t::DEFAULT_SCAN_16X8, TX_16X8);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_16X32: [u32; 512] = pack_scan_2d(&t::DEFAULT_SCAN_16X32, TX_16X32);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_32X16: [u32; 512] = pack_scan_2d(&t::DEFAULT_SCAN_32X16, TX_32X16);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_32X64: [u32; 1024] = pack_scan_2d(&t::DEFAULT_SCAN_32X32, super::tx::TX_32X64);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_64X32: [u32; 1024] = pack_scan_2d(&t::DEFAULT_SCAN_32X32, super::tx::TX_64X32);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_4X16: [u32; 64] = pack_scan_2d(&t::DEFAULT_SCAN_4X16, TX_4X16);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_16X4: [u32; 64] = pack_scan_2d(&t::DEFAULT_SCAN_16X4, TX_16X4);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_8X32: [u32; 256] = pack_scan_2d(&t::DEFAULT_SCAN_8X32, TX_8X32);
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_32X8: [u32; 256] = pack_scan_2d(&t::DEFAULT_SCAN_32X8, TX_32X8);
 
 // `TX_64X64`, `TX_16X64`, and `TX_64X16` share both scan and `COEFF_BASE_CTX_OFFSET` with
@@ -4743,6 +4770,7 @@ const _: () = {
         p += 1;
     }
 };
+#[cfg(not(target_arch = "wasm32"))]
 static SCAN_2D_BY_TX: [&[u32]; 19] = [
     &SCAN_2D_4X4,
     &SCAN_2D_8X8,
@@ -4764,6 +4792,68 @@ static SCAN_2D_BY_TX: [&[u32]; 19] = [
     &SCAN_2D_16X32,
     &SCAN_2D_32X16,
 ];
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn scan_2d_for_tx(txi: usize) -> &'static [u32] {
+    SCAN_2D_BY_TX[txi]
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn scan_2d_for_tx_lazy(txi: usize) -> &'static [u32] {
+    use std::sync::OnceLock;
+    const SPECS: [(&[u16], u8); 16] = [
+        (&t::DEFAULT_SCAN_4X4, TX_4X4),
+        (&t::DEFAULT_SCAN_8X8, TX_8X8),
+        (&t::DEFAULT_SCAN_16X16, TX_16X16),
+        (&t::DEFAULT_SCAN_32X32, TX_32X32),
+        (&t::DEFAULT_SCAN_4X8, TX_4X8),
+        (&t::DEFAULT_SCAN_8X4, TX_8X4),
+        (&t::DEFAULT_SCAN_8X16, TX_8X16),
+        (&t::DEFAULT_SCAN_16X8, TX_16X8),
+        (&t::DEFAULT_SCAN_16X32, TX_16X32),
+        (&t::DEFAULT_SCAN_32X16, TX_32X16),
+        (&t::DEFAULT_SCAN_32X32, super::tx::TX_32X64),
+        (&t::DEFAULT_SCAN_32X32, super::tx::TX_64X32),
+        (&t::DEFAULT_SCAN_4X16, TX_4X16),
+        (&t::DEFAULT_SCAN_16X4, TX_16X4),
+        (&t::DEFAULT_SCAN_8X32, TX_8X32),
+        (&t::DEFAULT_SCAN_32X8, TX_32X8),
+    ];
+    const TX_TO_SLOT: [u8; 19] = [
+        0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 8, 9,
+    ];
+    static TABLES: OnceLock<[Box<[u32]>; 16]> = OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        core::array::from_fn(|slot| {
+            let (scan, tx_sz) = SPECS[slot];
+            let ti = tx_sz as usize;
+            let adj = t::ADJUSTED_TX_SIZE[ti] as usize;
+            let bwl = t::TX_WIDTH_LOG2[adj] as usize;
+            let mask = (1usize << bwl) - 1;
+            let offs = &t::COEFF_BASE_CTX_OFFSET[ti];
+            (0..scan.len())
+                .map(|i| pack_scan_2d_entry(scan, i, bwl, mask, offs))
+                .collect::<Vec<u32>>()
+                .into_boxed_slice()
+        })
+    });
+    &tables[usize::from(TX_TO_SLOT[txi])]
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn scan_2d_for_tx(txi: usize) -> &'static [u32] {
+    scan_2d_for_tx_lazy(txi)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn scan_2d_lazy_matches_static_tables() {
+    for (txi, &expected) in SCAN_2D_BY_TX.iter().enumerate() {
+        assert_eq!(scan_2d_for_tx_lazy(txi), expected, "txi={txi}");
+    }
+}
 
 /// Decode `coeff_br` extension passing `(dif, range, cnt)` as scalars and returning
 /// `(dif, range | (cnt_u16 << 16) | (add << 32))` as a 2-register `ScalarPair` so

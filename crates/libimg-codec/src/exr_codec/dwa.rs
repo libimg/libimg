@@ -431,7 +431,7 @@ fn un_rle_ac_fast_map(win: &[u16; 63], raw: &mut [u16; 64], map: &[u8; 64]) -> (
     (k, last_nz)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn un_rle_ac_fast(win: &[u16; 63], raw: &mut [u16; 64]) -> (usize, usize) {
     un_rle_ac_fast_map(win, raw, &ZIGZAG_TO_RASTER)
 }

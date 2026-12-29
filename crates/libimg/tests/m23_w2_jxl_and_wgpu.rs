@@ -38,6 +38,43 @@ fn softproof_program_export_version_dedup_and_budget() {
     assert_eq!(prog.proof_black_point_y(), tf.proof_black_point_y());
     assert_eq!(prog.options(), SoftProofOptions::default());
 
+    // Explicit deduplication check: each active RgbMatrix stage (0, 1, 2, 4)
+    // stores 3 curve descriptor offsets at `stage + 14..17` (count at `+26`),
+    // and each curve descriptor stores `[kind, fb_kind, data_off, len, ...]`.
+    // Shared R/G/B TRCs must reuse the same curve payload (and descriptor for
+    // uniform LUTs), keeping the exported stream strictly smaller than the
+    // un-deduplicated sum of referenced curve tables.
+    let words = prog.words();
+    let mut undedup_curve_words = 0usize;
+    let mut unique_payloads = std::collections::BTreeSet::new();
+    for &si in &[0usize, 1, 2, 4] {
+        let so = prog.stage_offsets()[si] as usize;
+        assert_eq!(words[so + 26], 3, "stage {si} curve count");
+        let [cr, cg, cb] = [words[so + 14], words[so + 15], words[so + 16]];
+        assert_ne!(cr, 0, "stage {si} expected non-identity sRGB TRC");
+        let (dr, lr) = (words[cr as usize + 2], words[cr as usize + 3] as usize);
+        let (dg, lg) = (words[cg as usize + 2], words[cg as usize + 3] as usize);
+        let (db, lb) = (words[cb as usize + 2], words[cb as usize + 3] as usize);
+        assert_eq!((dr, lr), (dg, lg), "stage {si} R/G TRC payload dedup");
+        assert_eq!((dr, lr), (db, lb), "stage {si} R/B TRC payload dedup");
+        if words[cr as usize] == 1 {
+            assert_eq!((cr, cg), (cg, cb), "stage {si} uniform TRC desc dedup");
+        }
+        assert!(lr > 0, "stage {si} curve table non-empty");
+        unique_payloads.insert((dr, lr));
+        undedup_curve_words += lr * 3;
+    }
+    assert!(
+        unique_payloads.len() <= 4,
+        "expected <= 4 unique TRC payloads across 12 channel refs, got {}",
+        unique_payloads.len()
+    );
+    assert!(
+        words.len() < undedup_curve_words,
+        "expected deduplicated program ({} words) < un-deduplicated curve tables ({undedup_curve_words} words)",
+        words.len()
+    );
+
     // Exact-byte budget succeeds; 1 byte below fails closed with BudgetExceeded.
     let mut exact = budget.clone();
     exact.max_live_bytes = prog.byte_len() as u64;
@@ -483,6 +520,16 @@ LUT_3D_SIZE 2\n\
         assert!(tiled.plan.tile_count > 1);
         assert_rgba_bit_eq(&tiled.pixels, &full.pixels, "cube_lut tiled");
         assert_eq!(tiled.telemetry.transfer.vram_live_bytes, 0);
+        // CubeLut table is uploaded once and reused across all tiles (halo == 0,
+        // so pixel H2D equals exact frame bytes; per-tile overhead is uniform-only).
+        let px_bytes = u64::from(w) * u64::from(h) * 16;
+        let lut_bytes = lut5.table_bytes() as u64;
+        assert!(
+            tiled.telemetry.transfer.h2d_bytes < px_bytes + lut_bytes * 2,
+            "expected single CubeLut upload across {} tiles, got h2d={} (px={px_bytes}, lut={lut_bytes})",
+            tiled.plan.tile_count,
+            tiled.telemetry.transfer.h2d_bytes
+        );
 
         // 5. Validation & budget errors.
         for bad_s in [-0.1, 1.01, f32::NAN, f32::INFINITY] {
@@ -1265,6 +1312,73 @@ LUT_3D_SIZE 2\n\
         .unwrap();
         let mut sp_p = GpuSoftProofParams::from_transform(&tf, &budget).unwrap();
         sp_p.overlay = Some([1.0, 0.0, 0.5, 0.4]);
+
+        // Single-op Sharpen skips the unused `pong` slot (pass 0 uses scratch.a):
+        // estimated peak holds in + ping + scratch.a + small weights/uniforms (< 4x frame).
+        let mut single_sh = GpuGraph::new();
+        single_sh.sharpen(out_sh);
+        let sh_plan = gpu
+            .plan_graph(cw, ch, GpuImageFormat::RgbaF32, &single_sh, &budget)
+            .unwrap();
+        let frame_b = u64::from(cw) * u64::from(ch) * 16;
+        assert_eq!(sh_plan.kernel_steps, 2);
+        assert!(
+            sh_plan.estimated_peak_bytes < frame_b * 4,
+            "single-op Sharpen should omit pong slot: peak={} vs 4*frame={}",
+            sh_plan.estimated_peak_bytes,
+            frame_b * 4
+        );
+        let sh_tplan = gpu
+            .plan_tiled_graph_rgba(
+                cw,
+                ch,
+                &single_sh,
+                GpuTileConfig {
+                    max_tile_edge: Some(64),
+                    ..GpuTileConfig::default()
+                },
+                &budget,
+            )
+            .unwrap();
+        let pad_b = u64::from(sh_tplan.max_padded_w) * u64::from(sh_tplan.max_padded_h) * 16;
+        let inner_b = u64::from(sh_tplan.inner_tile_w) * u64::from(sh_tplan.inner_tile_h) * 16;
+        assert!(
+            sh_tplan.estimated_peak_vram_bytes < pad_b * 4 + inner_b,
+            "tiled single-op Sharpen should omit pong slot: peak={} vs 4*pad+rb={}",
+            sh_tplan.estimated_peak_vram_bytes,
+            pad_b * 4 + inner_b
+        );
+
+        // Multi-tile CubeLut + SoftProof graph uploads both immutable buffers once.
+        let mut lut_sp = GpuGraph::new();
+        let lut_b = lut.table_bytes() as u64;
+        let sp_b = sp_p.program.byte_len() as u64;
+        lut_sp
+            .cube_lut(GpuCubeLutParams::new(
+                lut.clone(),
+                LutApplyOptions::default(),
+            ))
+            .soft_proof(sp_p.clone());
+        let lut_sp_tiled = gpu
+            .run_graph_rgba_f32_tiled(
+                (cw, ch),
+                &chain_src,
+                &lut_sp,
+                GpuTileConfig {
+                    max_tile_edge: Some(32),
+                    ..GpuTileConfig::default()
+                },
+                &budget,
+            )
+            .unwrap();
+        assert!(lut_sp_tiled.plan.tile_count >= 12);
+        assert_eq!(lut_sp_tiled.telemetry.transfer.vram_live_bytes, 0);
+        assert!(
+            lut_sp_tiled.telemetry.transfer.h2d_bytes < frame_b + (lut_b + sp_b) * 2,
+            "expected single CubeLut+SoftProof upload across {} tiles, got h2d={} (frame={frame_b}, lut={lut_b}, sp={sp_b})",
+            lut_sp_tiled.plan.tile_count,
+            lut_sp_tiled.telemetry.transfer.h2d_bytes
+        );
 
         let mut chain = GpuGraph::new();
         chain

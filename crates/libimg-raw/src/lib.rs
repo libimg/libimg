@@ -33,17 +33,19 @@ pub use dcp::{
 pub use demosaic::{
     DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer,
     demosaic_bayer_with_simd, demosaic_cfa, demosaic_xtrans, demosaic_xtrans_with_bands,
-    develop_raw, develop_raw_pixels, develop_raw_pixels_with_simd, develop_raw_with_simd,
-    normalize_mosaic_f32, normalize_mosaic_rect_f32_into,
+    develop_raw, develop_raw_default, develop_raw_default_with_simd, develop_raw_pixels,
+    develop_raw_pixels_with_simd, develop_raw_with_simd, normalize_mosaic_f32,
+    normalize_mosaic_rect_f32_into,
 };
 pub use dng::{
     DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,
     DngLinearBuffer, DngLinearSamples, DngMetadata, DngPayload, DngSampleFormat, DngWriteOptions,
-    MAX_MASKED_AREAS, decode_and_develop_dng, decode_dng, decode_dng_any, decode_dng_any_source,
-    decode_dng_any_source_with_bands, decode_dng_any_source_with_simd, decode_dng_any_with_simd,
-    decode_dng_roi_source, decode_dng_source, decode_dng_source_with_bands,
-    decode_dng_source_with_simd, decode_dng_with_simd, encode_dng, encode_dng_payload,
-    encode_dng_simple, encode_dng_with_budget, looks_like_dng, preflight_dng_source,
+    MAX_MASKED_AREAS, decode_and_develop_dng, decode_and_develop_dng_default, decode_dng,
+    decode_dng_any, decode_dng_any_source, decode_dng_any_source_with_bands,
+    decode_dng_any_source_with_simd, decode_dng_any_with_simd, decode_dng_roi_source,
+    decode_dng_source, decode_dng_source_with_bands, decode_dng_source_with_simd,
+    decode_dng_with_simd, encode_dng, encode_dng_payload, encode_dng_simple,
+    encode_dng_with_budget, looks_like_dng, preflight_dng_source,
 };
 pub use dng_opcodes::{
     DngOpcode, DngOpcodeLists, GainMapOpcode, MAX_GAIN_MAP_ENTRIES, MAX_MAP_POLY_DEGREE,

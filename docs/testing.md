@@ -175,7 +175,10 @@ Each format family is isolated in its own feature-gated integration test binary:
   OOG overlay, mask & per-pixel `ΔE*ab`), and `var<workgroup>`-tiled separable
   `sharpen` (`OutputLuma`, `UnsharpMask`, `Clarity`, `r <= 20` shared-memory
   and `r > 20` direct fallback, `tile_edge < halo`, chained `RgbaF32` and
-  `BayerF32` tiled graphs)
+  `BayerF32` tiled graphs); M23 W2's JXL VarDCT unit, integration, and SIMD
+  parity tests live in `crates/libimg-codec/src/jxl_codec/vardct.rs`,
+  `crates/libimg/tests/m21_jxl_vardct_and_codecs.rs`, and
+  `crates/libimg-simd/tests/simd_parity.rs`
 
 ### `crates/libimg-bench/tests/`
 

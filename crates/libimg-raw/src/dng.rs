@@ -1899,6 +1899,35 @@ pub fn decode_and_develop_dng(
     budget: &ResourceBudget,
     simd_enabled: bool,
 ) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
+    decode_and_develop_dng_inner::<true>(src, params, budget, simd_enabled)
+}
+
+/// Decode and develop a DNG using [`DevelopParams::from_dng_metadata`] defaults
+/// (no explicit SmartRAW/DCP/LCP/tone-map overrides), allowing `wasm32` LTO to
+/// drop unreachable demosaic and SmartRAW stages while staying bit-exact with
+/// `decode_and_develop_dng(src, None, budget, simd_enabled)`.
+#[doc(hidden)]
+pub fn decode_and_develop_dng_default(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        decode_and_develop_dng_inner::<false>(src, None, budget, simd_enabled)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decode_and_develop_dng_inner::<true>(src, None, budget, simd_enabled)
+    }
+}
+
+fn decode_and_develop_dng_inner<const FULL: bool>(
+    src: &[u8],
+    params: Option<&DevelopParams>,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
     budget.validate()?;
     let source = libimg_io::SliceSource::new(src);
     let metered = MeteredSource::with_budget(RefByteSource(&source), budget.clone());
@@ -1907,11 +1936,11 @@ pub fn decode_and_develop_dng(
 
     let owned_params;
     let params = match params {
-        Some(p) => {
+        Some(p) if FULL => {
             p.validate()?;
             p
         }
-        None => {
+        _ => {
             owned_params = DevelopParams::from_dng_metadata(&plan.metadata, None)?;
             &owned_params
         }
@@ -2154,7 +2183,7 @@ pub fn decode_and_develop_dng(
                 capabilities,
                 samples: DngLinearSamples::F32(raw_f32),
             };
-            return develop_linear_with_opcodes(linear, &dev_params, extras, budget);
+            return develop_linear_with_opcodes::<FULL>(linear, &dev_params, extras, budget);
         }
         let mosaic = DngFloatMosaic {
             width: fw,
@@ -2164,7 +2193,7 @@ pub fn decode_and_develop_dng(
             capabilities,
             samples: raw_f32,
         };
-        return develop_cfa_f32_with_opcodes(mosaic, &dev_params, extras, budget);
+        return develop_cfa_f32_with_opcodes::<FULL>(mosaic, &dev_params, extras, budget);
     }
 
     let mut raw_samples =
@@ -2220,11 +2249,11 @@ pub fn decode_and_develop_dng(
             capabilities,
             samples: DngLinearSamples::U16(raw_samples),
         };
-        return develop_linear_with_opcodes(linear, &dev_params, extras, budget);
+        return develop_linear_with_opcodes::<FULL>(linear, &dev_params, extras, budget);
     }
     let dng = finalize_dng_image(plan, dev_pattern, bit_depth, raw_samples)?;
     let extras = dng_develop_extras(&dng.metadata, simd_enabled);
-    develop_raw_with_opcodes(&dng.mosaic, &dev_params, extras, budget)
+    develop_raw_with_opcodes::<FULL>(&dng.mosaic, &dev_params, extras, budget)
 }
 
 fn dng_develop_extras(meta: &DngMetadata, simd_enabled: bool) -> DngDevelopExtras<'_> {

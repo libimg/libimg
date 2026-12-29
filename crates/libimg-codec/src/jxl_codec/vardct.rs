@@ -765,7 +765,7 @@ const ZD_KC2: [u8; 64] = {
     t
 };
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn zero_density_ctx(nzeros_left: usize, k: usize, log2_nb: u8, prev: usize) -> usize {
     let nz_s = ((nzeros_left - 1) >> log2_nb).min(63);
     let k_s = (k >> log2_nb).min(63);
@@ -794,7 +794,7 @@ impl QuantBiasLut {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn adjust(&self, c: usize, q: i32) -> f32 {
         let idx = q.wrapping_add(16) as u32;
         if idx <= 32 {
@@ -2944,6 +2944,36 @@ struct LfParCtx<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn split_lf_worker_budget(
+    budget: &ResourceBudget,
+    per_worker_live: u64,
+    init_total: u64,
+    count: usize,
+) -> ResourceBudget {
+    let mut wb = budget.clone();
+    wb.max_live_bytes = per_worker_live.min(budget.max_live_bytes);
+    // Split remaining cumulative budget across the `count` concurrent workers so
+    // `init_total + sum(delta_total_i) <= budget.max_total_bytes` even before
+    // `merge_aux_budget` runs; tight asymmetric splits retry sequentially.
+    let rem_total = budget.max_total_bytes.saturating_sub(init_total);
+    let share = rem_total / (count.max(1) as u64);
+    wb.max_total_bytes = init_total.saturating_add(share).min(budget.max_total_bytes);
+    wb
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn narrow_hf_worker_budget(wb: &ResourceBudget, lf_ch: &[Channel], dt0: u64) -> ResourceBudget {
+    let lf_bytes: u64 = lf_ch
+        .iter()
+        .map(|c| (c.data.capacity() as u64).saturating_mul(4))
+        .fold(0u64, u64::saturating_add);
+    let mut wb_hf = wb.clone();
+    wb_hf.max_live_bytes = wb.max_live_bytes.saturating_sub(lf_bytes);
+    wb_hf.max_total_bytes = wb.max_total_bytes.saturating_sub(dt0);
+    wb_hf
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_lf_groups_parallel(
     lctx: &LfParCtx<'_>,
     mod_state: &mut ModularFrameState<'_>,
@@ -2951,8 +2981,6 @@ fn decode_lf_groups_parallel(
 ) -> ImgResult<()> {
     let fh = lctx.fh;
     let (bw, bh) = (meta.bw, meta.bh);
-    let mut wb = lctx.budget.clone();
-    wb.max_live_bytes = lctx.per_worker_live.min(lctx.budget.max_live_bytes);
     let mut tokens = vec![0.0f32; lctx.workers];
     let mut lg_base = 0usize;
     while lg_base < fh.num_lf_groups {
@@ -2963,6 +2991,12 @@ fn decode_lf_groups_parallel(
             lg_base += 1;
             continue;
         }
+        let wb = split_lf_worker_budget(
+            lctx.budget,
+            lctx.per_worker_live,
+            mod_state.total_alloc_bytes(),
+            count,
+        );
         let slots: Vec<Mutex<Option<LfGroupRaw>>> = (0..count).map(|_| Mutex::new(None)).collect();
         let ms_ref = &*mod_state;
         let mut bands: Vec<&mut [f32]> = tokens[..count]
@@ -2992,12 +3026,7 @@ fn decode_lf_groups_parallel(
             let (lf_ch, dt0, dp0) =
                 ms_ref.decode_aux_substream_shared(&mut br, (1 + lg) as i32, lf_subs, &wb)?;
             let lf_off = br.byte_offset() as u64;
-            let lf_bytes: u64 = lf_ch
-                .iter()
-                .map(|c| (c.data.capacity() as u64).saturating_mul(4))
-                .sum();
-            let mut wb_hf = wb.clone();
-            wb_hf.max_live_bytes = wb.max_live_bytes.saturating_sub(lf_bytes);
+            let wb_hf = narrow_hf_worker_budget(&wb, &lf_ch, dt0);
             let nb_blocks = read_hf_meta_nb_blocks(&mut br, lg_bw * lg_bh)?;
             let ltw = lg_bw.div_ceil(8);
             let lth = lg_bh.div_ceil(8);
@@ -4343,5 +4372,213 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decode_lf_groups_parallel_caps_worker_max_total_bytes_and_retries() {
+        use std::sync::Mutex as StdMutex;
+
+        // 1. Pure budget-split & HF-narrowing invariants (incl. saturation).
+        let base = ResourceBudget {
+            max_live_bytes: 10_000,
+            max_total_bytes: 1_000,
+            ..ResourceBudget::default()
+        };
+        let wb = split_lf_worker_budget(&base, 2_500, 200, 4);
+        assert_eq!(wb.max_live_bytes, 2_500);
+        assert_eq!(wb.max_total_bytes, 400); // 200 + (1000 - 200) / 4
+        let over = split_lf_worker_budget(&base, 20_000, 1_500, 2);
+        assert_eq!(over.max_live_bytes, 10_000);
+        assert_eq!(over.max_total_bytes, 1_000);
+        let mut ch = Channel::meta(8, 1, 0, 0);
+        ch.data = Vec::with_capacity(16);
+        let wb_hf = narrow_hf_worker_budget(&wb, &[ch], 150);
+        assert_eq!(wb_hf.max_live_bytes, 2_500 - 64);
+        assert_eq!(wb_hf.max_total_bytes, 250);
+        let wb_sat = narrow_hf_worker_budget(&wb, &[], u64::MAX);
+        assert_eq!(wb_sat.max_total_bytes, 0);
+
+        // 2. Real 2-LFGroup asymmetric VarDCT codestream (2056x8 flat RGB8,
+        //    lg0 = 256x1 blocks, lg1 = 1x1 block; generated with cjxl 0.11.2 -d 1.0 -e 3).
+        const LF2_HEX: &str = "ff0a38800ed000130801caf1490361121ae4400d0440000440000440000440005c40008000671328010050a132cab8c1cbb99e2f3f74584cdbb8ced056db16020000000000000000000000000000000000000000000000000000000000008824912081814310c424b063620cce89c16a26c6e061a6e402004ab711a2c06303d0bf4812a1144c028789311813c765a3c0808f1200000000000000008824512c58486295acac72842591244229247194808a0301e300200150043f0b00450f40be99ed2ae635707b0e94040912dedf001c00006a";
+        let jxl: Vec<u8> = (0..LF2_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&LF2_HEX[i..i + 2], 16).expect("hex"))
+            .collect();
+        let wide = ResourceBudget {
+            max_decompressed_ratio: 10_000,
+            ..ResourceBudget::default()
+        };
+        let mut br = BitReader::new(&jxl);
+        let hdr = super::super::header::read_codestream_header(&mut br, jxl.len() as u64, &wide)
+            .expect("hdr");
+        let fh = super::super::header::read_frame_header(&mut br, &hdr, &wide).expect("fh");
+        assert!(fh.is_vardct && fh.num_lf_groups == 2);
+        let sections = super::super::header::read_toc(&mut br, &fh, &wide).expect("toc");
+        let bw = (hdr.width as usize).div_ceil(8);
+        let bh = (hdr.height as usize).div_ceil(8);
+
+        fn setup_lf<'a>(
+            sec0: &[u8],
+            hdr: &super::super::header::CodestreamHeader,
+            fh: &FrameHeader,
+            jxl_len: u64,
+            wide: &ResourceBudget,
+            b: &'a ResourceBudget,
+        ) -> (LfGlobalParams, ModularFrameState<'a>, VarDctMeta) {
+            let bw = (hdr.width as usize).div_ceil(8);
+            let bh = (hdr.height as usize).div_ceil(8);
+            let mut sbr = BitReader::new(sec0);
+            let lf_dequant = read_lf_dequant(&mut sbr).expect("lf_dequant");
+            let gs = sbr
+                .read_u32([(1, 11), (2049, 11), (4097, 12), (8193, 16)])
+                .expect("gs");
+            let qlf = sbr
+                .read_u32([(16, 0), (1, 5), (1, 8), (1, 16)])
+                .expect("qlf");
+            let inv_gs = 65_536.0 / (gs as f32);
+            let inv_qlf = inv_gs / (qlf as f32);
+            let hbc = HfBlockCtx::read(&mut sbr, wide).expect("hbc");
+            let corr = LfChannelCorrelation::read(&mut sbr).expect("corr");
+            let mut ms = ModularFrameState::read_global(&mut sbr, hdr, fh, 0, jxl_len, b)
+                .expect("mod_state");
+            // Seed a non-zero prior cumulative allocation above small transient
+            // entropy-table `check_alloc_bytes` calls so `total_alloc_bytes` is
+            // the exact binding constraint (and non-zero `init_total` is exercised).
+            ms.merge_aux_budget(65_536, 0).expect("seed prior total");
+            let params = LfGlobalParams {
+                inv_global_scale: inv_gs,
+                lf_factor: [
+                    lf_dequant[0] * inv_qlf,
+                    lf_dequant[1] * inv_qlf,
+                    lf_dequant[2] * inv_qlf,
+                ],
+                hbc,
+                corr,
+            };
+            let meta = VarDctMeta::alloc(bw, bh, params.hbc.num_lf_ctxs > 1, wide).expect("meta");
+            (params, ms, meta)
+        }
+
+        // Measure exact cumulative deltas for lg0 (LF + HF) and lg1.
+        let (params_m, mut ms_m, mut meta_m) =
+            setup_lf(sections[0], &hdr, &fh, jxl.len() as u64, &wide, &wide);
+        let init_total = ms_m.total_alloc_bytes();
+        let (_, _, lg0_bw, lg0_bh) = lf_group_rect(&fh, 0, bw, bh);
+        let mut br0 = BitReader::new(sections[1]);
+        let _ = br0.read_bits(2).expect("ep");
+        let (_, lg0_dt0, _) = ms_m
+            .decode_aux_substream_shared(
+                &mut br0,
+                1,
+                vec![
+                    Channel::meta(lg0_bw, lg0_bh, 0, 0),
+                    Channel::meta(lg0_bw, lg0_bh, 0, 0),
+                    Channel::meta(lg0_bw, lg0_bh, 0, 0),
+                ],
+                &wide,
+            )
+            .expect("lg0 lf");
+        let mut br0_seq = BitReader::new(sections[1]);
+        decode_lf_group(&mut br0_seq, &fh, 0, &params_m, &mut ms_m, &mut meta_m).expect("lg0");
+        let lg0_total = ms_m.total_alloc_bytes() - init_total;
+        let mut br1_seq = BitReader::new(sections[2]);
+        decode_lf_group(&mut br1_seq, &fh, 1, &params_m, &mut ms_m, &mut meta_m).expect("lg1");
+        let both_total = ms_m.total_alloc_bytes() - init_total;
+        let lg1_total = both_total - lg0_total;
+        assert!(
+            lg0_dt0 > 0 && lg0_total > lg0_dt0,
+            "lg0 must charge LF and HF"
+        );
+        assert!(lg0_total > lg1_total, "lg0 (256x1) must exceed lg1 (1x1)");
+
+        use libimg_core::BudgetKind;
+        let run_par = |max_total: u64| -> (ImgResult<()>, Vec<Option<(BudgetKind, u64)>>) {
+            let b = ResourceBudget {
+                max_total_bytes: max_total,
+                ..wide.clone()
+            };
+            let (params, mut ms, mut meta) =
+                setup_lf(sections[0], &hdr, &fh, jxl.len() as u64, &wide, &b);
+            let seen: StdMutex<Vec<Option<(BudgetKind, u64)>>> = StdMutex::new(Vec::new());
+            let exec = |bands: &mut [&mut [f32]],
+                        f: &(dyn Fn(usize, &mut [f32]) -> ImgResult<()> + Send + Sync + '_)| {
+                let mut first_err = None;
+                for (i, band) in bands.iter_mut().enumerate() {
+                    match f(i, band) {
+                        Ok(()) => seen.lock().expect("lock").push(None),
+                        Err(e) => {
+                            let tag = match &e {
+                                ImgError::BudgetExceeded { kind, limit, .. } => {
+                                    Some((*kind, *limit))
+                                }
+                                _ => None,
+                            };
+                            seen.lock().expect("lock").push(tag);
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            };
+            let lctx = LfParCtx {
+                fh: &fh,
+                sections: &sections,
+                params: &params,
+                budget: &b,
+                workers: 2,
+                per_worker_live: 16 * 1024 * 1024,
+                exec: &exec,
+            };
+            let res = decode_lf_groups_parallel(&lctx, &mut ms, &mut meta);
+            (res, seen.into_inner().expect("lock"))
+        };
+
+        // (a) Exact unsplit budget: lg0 exceeds `both_total / 2`, so the parallel
+        //     worker rejects at the split cap (or `split - lg0_dt0` in HF), then
+        //     sequential retry succeeds under the full budget.
+        let exact_cap = init_total + both_total;
+        let split_cap = init_total + both_total / 2;
+        let (res_exact, seen_exact) = run_par(exact_cap);
+        assert!(
+            res_exact.is_ok(),
+            "sequential retry must succeed: {res_exact:?}"
+        );
+        let (kind0, lim0) = seen_exact[0].expect("lg0 must hit split worker cap");
+        assert_eq!(kind0, BudgetKind::TotalBytes);
+        assert!(
+            lim0 == split_cap || lim0 == split_cap - lg0_dt0,
+            "unexpected worker limit {lim0} (split={split_cap}, dt0={lg0_dt0})"
+        );
+
+        // (b) Specifically verify HF substream subtracts `dt0`: give each worker
+        //     `lg0_dt0 + 1` (enough for LF, strictly less than `lg0_total`).
+        let hf_share = lg0_dt0 + (lg0_total - lg0_dt0) / 2;
+        let hf_cap = init_total + hf_share * 2;
+        let (_res_hf, seen_hf) = run_par(hf_cap);
+        assert_eq!(
+            seen_hf[0],
+            Some((BudgetKind::TotalBytes, init_total + hf_share - lg0_dt0)),
+            "HF substream must enforce wb.max_total_bytes - dt0"
+        );
+
+        // (c) Budget strictly below `lg0 + lg1` (even if >= lg0): worker hits
+        //     split cap AND sequential retry fails closed with TotalBytes.
+        let tight_cap = init_total + both_total - 1;
+        let (res_tight, seen_tight) = run_par(tight_cap);
+        assert!(matches!(
+            res_tight,
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::TotalBytes,
+                ..
+            })
+        ));
+        assert!(seen_tight[0].is_some(), "worker must reject before merge");
     }
 }

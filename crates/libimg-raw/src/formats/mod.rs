@@ -1943,7 +1943,7 @@ impl<'a> MsbBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn refill(&mut self) {
         if self.bits_left <= 56 {
             if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
@@ -1962,7 +1962,7 @@ impl<'a> MsbBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn peek_buf(&mut self, min_bits: u32) -> (u64, u32) {
         if self.bits_left < min_bits {
             self.refill();
@@ -1970,14 +1970,14 @@ impl<'a> MsbBitReader<'a> {
         (self.buf, self.bits_left)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn consume(&mut self, n: u32) {
         debug_assert!(n <= self.bits_left && n < 64);
         self.buf <<= n;
         self.bits_left -= n;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_bit(&mut self) -> ImgResult<u8> {
         if self.bits_left == 0 {
             self.refill();
@@ -1991,7 +1991,7 @@ impl<'a> MsbBitReader<'a> {
         Ok(bit)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_bits(&mut self, count: u8) -> ImgResult<u32> {
         if count == 0 {
             return Ok(0);
@@ -2015,7 +2015,7 @@ impl<'a> MsbBitReader<'a> {
     /// Count consecutive `0` bits and consume the terminating `1` bit, rejecting runs strictly
     /// longer than `max_zeros` (requires `max_zeros <= 56`, matching `refill()`'s 57-bit floor)
     /// or premature EOF.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_unary_zeros(&mut self, max_zeros: u32) -> ImgResult<u32> {
         debug_assert!(max_zeros <= 56);
         let mut zeros = self.buf.leading_zeros();
@@ -2032,17 +2032,17 @@ impl<'a> MsbBitReader<'a> {
         Err(self.err_unary(max_zeros))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn data(&self) -> &'a [u8] {
         self.data
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn state(&self) -> (usize, u64, u32) {
         (self.pos, self.buf, self.bits_left)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn set_state(&mut self, pos: usize, buf: u64, bits_left: u32) {
         debug_assert!(pos <= self.data.len() && bits_left <= 64);
         self.pos = pos;
@@ -4424,7 +4424,7 @@ impl PrefixHuff12 {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn decode_diff(&self, br: &mut MsbBitReader<'_>, label: &str) -> ImgResult<i32> {
         let (buf, left) = br.peek_buf(27);
         let entry = self.lut[(buf >> 52) as usize];

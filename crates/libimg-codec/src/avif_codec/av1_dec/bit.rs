@@ -418,7 +418,7 @@ impl<'a> SymbolDecoder<'a> {
 
     /// Export range-decoder state and payload slice for `libimg_simd::av1_decode_coeffs_2d`.
     #[cfg(feature = "simd")]
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn export_msac(&self) -> (libimg_simd::Av1MsacState, &'a [u8]) {
         (
             libimg_simd::Av1MsacState {
@@ -434,7 +434,7 @@ impl<'a> SymbolDecoder<'a> {
 
     /// Restore range-decoder state after `libimg_simd::av1_decode_coeffs_2d`.
     #[cfg(feature = "simd")]
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn import_msac(&mut self, st: libimg_simd::Av1MsacState) {
         self.dif = st.dif;
         self.range = st.range;
@@ -840,34 +840,68 @@ const fn pack_cdf4(c: [u16; 5]) -> PackedCdf4 {
     f0 | (f1 << 20) | (f2 << 40) | ((c[4] as u64) << 58)
 }
 
-const fn pack_coeff_cdf4<const N: usize>(
-    src: &[[[[[u16; 5]; N]; 2]; 5]; 4],
-) -> [[[[PackedCdf4; N]; 2]; 5]; 4] {
-    let mut out = [[[[0u64; N]; 2]; 5]; 4];
-    let mut q = 0;
-    while q < 4 {
-        let mut tx = 0;
-        while tx < 5 {
-            let mut pt = 0;
-            while pt < 2 {
-                let mut i = 0;
-                while i < N {
-                    out[q][tx][pt][i] = pack_cdf4(src[q][tx][pt][i]);
-                    i += 1;
-                }
-                pt += 1;
+const fn pack_coeff_cdf4_q<const N: usize>(
+    src: &[[[[u16; 5]; N]; 2]; 5],
+) -> [[[PackedCdf4; N]; 2]; 5] {
+    let mut out = [[[0u64; N]; 2]; 5];
+    let mut tx = 0;
+    while tx < 5 {
+        let mut pt = 0;
+        while pt < 2 {
+            let mut i = 0;
+            while i < N {
+                out[tx][pt][i] = pack_cdf4(src[tx][pt][i]);
+                i += 1;
             }
-            tx += 1;
+            pt += 1;
         }
-        q += 1;
+        tx += 1;
     }
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const fn pack_coeff_cdf4<const N: usize>(
+    src: &[[[[[u16; 5]; N]; 2]; 5]; 4],
+) -> [[[[PackedCdf4; N]; 2]; 5]; 4] {
+    [
+        pack_coeff_cdf4_q(&src[0]),
+        pack_coeff_cdf4_q(&src[1]),
+        pack_coeff_cdf4_q(&src[2]),
+        pack_coeff_cdf4_q(&src[3]),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 static PACKED_COEFF_BASE_CDF: [[[[PackedCdf4; 42]; 2]; 5]; 4] =
     pack_coeff_cdf4(&t::DEFAULT_COEFF_BASE_CDF);
+#[cfg(not(target_arch = "wasm32"))]
 static PACKED_COEFF_BR_CDF: [[[[PackedCdf4; 21]; 2]; 5]; 4] =
     pack_coeff_cdf4(&t::DEFAULT_COEFF_BR_CDF);
+
+#[inline]
+fn packed_coeff_base_cdf(q: usize) -> [[[PackedCdf4; 42]; 2]; 5] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        PACKED_COEFF_BASE_CDF[q]
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        pack_coeff_cdf4_q(&t::DEFAULT_COEFF_BASE_CDF[q])
+    }
+}
+
+#[inline]
+fn packed_coeff_br_cdf(q: usize) -> [[[PackedCdf4; 21]; 2]; 5] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        PACKED_COEFF_BR_CDF[q]
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        pack_coeff_cdf4_q(&t::DEFAULT_COEFF_BR_CDF[q])
+    }
+}
 
 trait ResetCdfCount {
     fn reset_count(&mut self);
@@ -1101,8 +1135,8 @@ impl CdfContext {
             eob_extra: t::DEFAULT_EOB_EXTRA_CDF[q],
             dc_sign: t::DEFAULT_DC_SIGN_CDF[q],
             coeff_base_eob: t::DEFAULT_COEFF_BASE_EOB_CDF[q],
-            coeff_base: PACKED_COEFF_BASE_CDF[q],
-            coeff_br: PACKED_COEFF_BR_CDF[q],
+            coeff_base: packed_coeff_base_cdf(q),
+            coeff_br: packed_coeff_br_cdf(q),
         }
     }
 

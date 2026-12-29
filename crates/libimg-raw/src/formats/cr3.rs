@@ -1715,19 +1715,19 @@ fn parse_mdat_headers(
     Ok(tiles)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crx_pk_u64(k: u32, u: u64) -> u32 {
     let dec = u32::from(u < ((1u64 << k) >> 1));
     let q = u >> k;
     (k - dec + u32::from(q > 2) + u32::from(q > 5)).min(15)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crx_zz(u: u32) -> i32 {
     ((u >> 1) as i32) ^ (-((u & 1) as i32))
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crx_med(a: i32, b: i32, c: i32) -> i32 {
     let lo = a.min(b);
     let hi = a.max(b);
@@ -1745,7 +1745,7 @@ fn crx_read_gr_slow(br: &mut MsbBitReader<'_>, k: u32, esc: u32, esc_bits: u8) -
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crx_read_gr(br: &mut MsbBitReader<'_>, k: u32, esc: u32, esc_bits: u8) -> ImgResult<u32> {
     let (buf, left) = br.peek_buf(32);
     let z = buf.leading_zeros();
@@ -1761,7 +1761,7 @@ fn crx_read_gr(br: &mut MsbBitReader<'_>, k: u32, esc: u32, esc_bits: u8) -> Img
     crx_read_gr_slow(br, k, esc, esc_bits)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crx_refill_56_safe(data: &[u8], pos: &mut usize, buf: &mut u64, bl: &mut u32) {
     let c = &data[*pos..*pos + 8];
     let word = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
@@ -1776,7 +1776,7 @@ fn crx_err_run_overflow() -> ImgError {
     ImgError::malformed("CRX run-length exceeds subband row width", None)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn crx_read_run(
     br: &mut MsbBitReader<'_>,
     x: usize,

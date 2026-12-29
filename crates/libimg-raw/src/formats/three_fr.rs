@@ -381,7 +381,7 @@ impl<'a> Le32MsbReader<'a> {
         ImgError::malformed("truncated 3FR Ss=8 bitstream", Some(self.pos as u64))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) {
         if self.bits_left <= 32
             && let Some(chunk) = self.data.get(self.pos..self.pos + 4)
@@ -393,7 +393,7 @@ impl<'a> Le32MsbReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bit(&mut self) -> ImgResult<u8> {
         if self.bits_left == 0 {
             self.refill();
@@ -407,7 +407,7 @@ impl<'a> Le32MsbReader<'a> {
         Ok(b)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode_sym(&mut self, scan: &Ss8Scan) -> ImgResult<u8> {
         if self.bits_left < 12 {
             self.refill();
@@ -425,7 +425,7 @@ impl<'a> Le32MsbReader<'a> {
         scan.table.decode_with(|| self.read_bit())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_diff(&mut self, k: u8) -> ImgResult<i32> {
         if k == 0 {
             return Ok(0);

@@ -871,9 +871,15 @@ impl<'a> ProgramWriter<'a> {
             ));
         }
         self.budget.check_alloc_bytes(next_bytes)?;
-        self.words.try_reserve(extra_words).map_err(|_| {
-            ImgError::budget_exceeded(BudgetKind::LiveBytes, self.cap_bytes, next_bytes)
-        })?;
+        if next > self.words.capacity() {
+            let max_bytes = self.cap_bytes.min(self.budget.max_total_bytes);
+            let max_words = usize::try_from(max_bytes / 4).unwrap_or(usize::MAX);
+            let doubled = self.words.capacity().saturating_mul(2).max(next);
+            let target = doubled.min(max_words).max(next);
+            self.words.try_reserve_exact(target - cur).map_err(|_| {
+                ImgError::budget_exceeded(BudgetKind::LiveBytes, self.cap_bytes, next_bytes)
+            })?;
+        }
         u32::try_from(cur)
             .map_err(|_| ImgError::overflow("softproof_program_offset", Some(cur as u64), None))
     }
@@ -1019,5 +1025,66 @@ mod tests {
         }
         assert!(BpcMap::from_black_y(0.0, 0.05).is_some());
         assert!(BpcMap::from_black_y(0.02, 0.02).is_none());
+    }
+
+    #[test]
+    fn program_writer_reserve_caps_backing_capacity_at_budget() {
+        use super::{ProgramWriter, SoftProofOptions, SoftProofTransform};
+        use crate::icc::ColorProfile;
+        use libimg_core::{ImgError, ResourceBudget};
+
+        // Non-multiple-of-4 cap (10 words = 40 B, +3 trailing bytes): crossing
+        // cap_bytes / 2 must never double backing capacity past cap_bytes / 4.
+        let small = ResourceBudget {
+            max_live_bytes: 43,
+            ..ResourceBudget::default()
+        };
+        let mut w = ProgramWriter::new(&small).expect("init writer");
+        assert!(w.words.capacity() <= 10);
+        for chunk in [1usize, 2, 2, 2, 2] {
+            w.reserve(chunk).expect("reserve within cap");
+            assert!(
+                w.words.capacity() <= 10,
+                "capacity {} exceeded cap_bytes / 4 = 10",
+                w.words.capacity()
+            );
+            for _ in 0..chunk {
+                w.push(0xDEAD_BEEF);
+            }
+        }
+        assert_eq!(w.words.len(), 10);
+        assert_eq!(w.words.capacity(), 10);
+        assert!(matches!(w.reserve(1), Err(ImgError::BudgetExceeded { .. })));
+
+        // Also respect max_total_bytes when tighter than max_live_bytes.
+        let total_tight = ResourceBudget {
+            max_live_bytes: 1024,
+            max_total_bytes: 28, // 7 words
+            ..ResourceBudget::default()
+        };
+        let mut wt = ProgramWriter::new(&total_tight).expect("init writer");
+        wt.reserve(4).expect("reserve 4");
+        assert!(wt.words.capacity() <= 7);
+        wt.extend_slice(&[1, 2, 3, 4]);
+        wt.reserve(2).expect("reserve 2");
+        assert_eq!(wt.words.capacity(), 7);
+        assert!(matches!(
+            wt.reserve(3),
+            Err(ImgError::BudgetExceeded { .. })
+        ));
+
+        // Full SoftProofTransform::export_program under exact byte budget keeps
+        // Vec::capacity() * 4 <= prog.byte_len().
+        let budget = ResourceBudget::default();
+        let p3 = ColorProfile::display_p3();
+        let srgb = ColorProfile::srgb();
+        let tf = SoftProofTransform::new(&p3, &srgb, &srgb, SoftProofOptions::default(), &budget)
+            .expect("compile softproof");
+        let full = tf.export_program(&budget).expect("export full");
+        let mut exact = budget;
+        exact.max_live_bytes = full.byte_len() as u64;
+        let capped = tf.export_program(&exact).expect("export exact");
+        assert_eq!(capped, full);
+        assert_eq!(capped.words.capacity() * 4, full.byte_len());
     }
 }

@@ -385,22 +385,32 @@ impl SotaCtx {
             .with_context(|| format!("asset '{asset_id}' missing from corpus manifest"))?;
         let rel = self.cache_dir.join(&entry.rel_path);
         let cas = self.cache_dir.join("sha256").join(&entry.sha256);
-        let path = if rel.is_file() { rel } else { cas };
+        let path = if rel.is_file() {
+            rel
+        } else if cas.is_file() {
+            cas
+        } else {
+            let fallback = crate::procure::persistent_corpus_dirs();
+            crate::procure::find_verified_corpus_asset(&entry, &fallback).unwrap_or(cas)
+        };
         if self.allow_missing && !path.is_file() {
             self.skipped_missing_assets += 1;
             return Ok(None);
         }
         let bytes = fs::read(&path).with_context(|| {
             format!(
-                "reading asset '{asset_id}' at {} (run `libimg-bench procure --slice all`)",
-                path.display()
+                "reading asset '{asset_id}' at {} (run `libimg-bench procure --slice all` or set `{}`)",
+                path.display(),
+                crate::procure::CORPUS_DIR_ENV
             )
         })?;
+        let got_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let got = sha256_hex(&bytes);
-        if got != entry.sha256 {
+        if got != entry.sha256 || got_len != entry.byte_len {
             bail!(
-                "asset '{asset_id}' sha256 mismatch: expected {}, got {got}",
-                entry.sha256
+                "asset '{asset_id}' sha256/byte_len mismatch: expected {} ({} B), got {got} ({got_len} B)",
+                entry.sha256,
+                entry.byte_len
             );
         }
         Ok(Some((entry, bytes)))
@@ -2352,6 +2362,10 @@ fn run_color_science(ctx: &mut SotaCtx, export_dir: Option<&Path>) -> Result<()>
 
     // 4g. Mudroom Part-2 pure-image primitives (Cull, LookProfile, SoftProof, Sharpen)
     run_mudroom_primitives(ctx, &budget, w, r)?;
+
+    // 4h. M23 multi-camera RAW ingest & stateless pure-image Mudroom pipeline batch
+    //     (placed in `color_science` so the 37-RAW `raw` matrix & fallback stay intact).
+    run_m23_raw_ingest_and_pipeline(ctx, &budget, w, r)?;
     Ok(())
 }
 
@@ -2916,6 +2930,245 @@ fn run_wgpu_tiled_synthetic(
         ));
         ctx.push_row(r_gpu)?;
     }
+
+    // M23 W2 GPU WGSL compute rows (cube_lut, icc_softproof, sharpen).
+    // Keep `vram_cap_bytes: None` so the 51.1 MP capped-VRAM scoreboard fallback
+    // (`wgHasCap` in `app.js`) remains intact when real RAWs are absent.
+    let side = 512u32;
+    let rgba_src = make_synth_p3_softproof_fixture(side);
+    let rgba_bytes = u64::from(side) * u64::from(side) * 16;
+    let cpu_eng = EngineMeta {
+        id: "libimg-cpu-1t",
+        label: "libimg CPU 1T (ref)",
+        version: LIBIMG_VERSION,
+        is_libimg: false,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let gpu_eng = EngineMeta {
+        id: "libimg-wgpu-tiled",
+        label: "libimg wgpu 2D-Tiled",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::WgpuCompute,
+        threads: 1,
+    };
+    let untiled_cfg = libimg::GpuTileConfig {
+        max_tile_edge: Some(side),
+        ..libimg::GpuTileConfig::default()
+    };
+    let tiled_cfg = libimg::GpuTileConfig {
+        max_tile_edge: Some(128),
+        ..libimg::GpuTileConfig::default()
+    };
+    let adapter_tag = format!(
+        "{adapter_name} ({}); unified_memory={}",
+        backend.adapter_info().backend,
+        backend.adapter_info().unified_memory
+    );
+    let push_wgpu_pair = |ctx: &mut SotaCtx,
+                          inp: &InputMeta<'_>,
+                          st_cpu: SampleStats,
+                          st_gpu: SampleStats,
+                          plan: &libimg::GpuTilePlan,
+                          tel: &libimg::GpuStageTelemetry,
+                          errs: (f64, f64, f64, String)|
+     -> Result<()> {
+        ctx.push_row(ctx.base_row(inp, &cpu_eng, Some(st_cpu), SotaParityStatus::Reference))?;
+        let mut r_gpu = ctx.base_row(inp, &gpu_eng, Some(st_gpu), SotaParityStatus::WithinTol);
+        r_gpu.peak_vram_bytes = Some(tel.transfer.vram_peak_bytes);
+        r_gpu.h2d_bytes = Some(tel.transfer.h2d_bytes);
+        r_gpu.d2h_bytes = Some(tel.transfer.d2h_bytes);
+        r_gpu.tile_count = u32::try_from(plan.tile_count).ok();
+        r_gpu.tile_inner_px = Some(plan.inner_tile_w);
+        r_gpu.tile_halo_px = Some(plan.halo);
+        r_gpu.seam_max_err = Some(errs.0);
+        r_gpu.max_abs_err = Some(errs.1);
+        r_gpu.rmse = Some(errs.2);
+        r_gpu.notes = Some(errs.3);
+        ctx.push_row(r_gpu)
+    };
+
+    // (a) 17^3 3D .cube LUT (tetrahedral, sRGB, strength=0.85).
+    let lut17 = make_synth_warm_cube_lut(17, budget)?;
+    let lut_opts = libimg::LutApplyOptions {
+        interpolation: libimg::ClutInterpolation::Tetrahedral,
+        color_space: libimg::LutColorSpace::Srgb,
+        strength: 0.85,
+    };
+    let mut lut_graph = libimg::wgpu::GpuGraph::new();
+    lut_graph.cube_lut(libimg::GpuCubeLutParams::new(lut17.clone(), lut_opts));
+    let lut_untiled = backend.run_graph_rgba_f32_tiled(
+        (side, side),
+        &rgba_src,
+        &lut_graph,
+        untiled_cfg,
+        budget,
+    )?;
+    let (st_lut_cpu, lut_cpu) = time_op(w.min(1), r, 0, || {
+        let mut buf = rgba_src.clone();
+        lut17.apply_rgba_f32_with_options(&mut buf, lut_opts)?;
+        Ok(buf)
+    })?;
+    let (st_lut_gpu, lut_tiled) = time_op(w.min(1), r, 0, || {
+        Ok(backend.run_graph_rgba_f32_tiled(
+            (side, side),
+            &rgba_src,
+            &lut_graph,
+            tiled_cfg,
+            budget,
+        )?)
+    })?;
+    let (lut_seam, _) = diff_rgba_f32(&lut_tiled.pixels, &lut_untiled.pixels);
+    let (lut_max, lut_rmse) = diff_rgba_f32(&lut_tiled.pixels, &lut_cpu);
+    push_wgpu_pair(
+        ctx,
+        &InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id: "synth_cube_lut",
+            input_id: "synth_rgba_f32_512x512",
+            format_family: "rgba_f32",
+            format_variant: "cube_3d_17_tetra_srgb",
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        st_lut_cpu,
+        st_lut_gpu,
+        &lut_tiled.plan,
+        &lut_tiled.telemetry,
+        (
+            lut_seam,
+            lut_max,
+            lut_rmse,
+            format!("{adapter_tag}; 17^3 tetrahedral sRGB strength=0.85 (hoisted upload)"),
+        ),
+    )?;
+
+    // (b) Exact ICC v2/v4 soft-proof (Display P3 -> sRGB -> Display P3, BPC + OOG).
+    let p3 = libimg::ops::ColorProfile::display_p3();
+    let srgb = libimg::ops::ColorProfile::srgb();
+    let sp_tf = libimg::SoftProofTransform::new(
+        &p3,
+        &srgb,
+        &p3,
+        libimg::SoftProofOptions::default(),
+        budget,
+    )?;
+    let sp_params = libimg::GpuSoftProofParams::from_transform(&sp_tf, budget)?;
+    let sp_untiled = backend.soft_proof_rgba_f32_tiled(
+        (side, side),
+        &rgba_src,
+        &sp_params,
+        untiled_cfg,
+        budget,
+    )?;
+    let (st_sp_cpu, (sp_cpu, sp_rep)) = time_op(w.min(1), r, 0, || {
+        let mut dst = vec![[0.0f32; 4]; rgba_src.len()];
+        let rep = sp_tf.apply_rgba_f32(&rgba_src, &mut dst, false, budget)?;
+        Ok((dst, rep))
+    })?;
+    let (st_sp_gpu, sp_tiled) = time_op(w.min(1), r, 0, || {
+        Ok(backend.soft_proof_rgba_f32_tiled(
+            (side, side),
+            &rgba_src,
+            &sp_params,
+            tiled_cfg,
+            budget,
+        )?)
+    })?;
+    let (sp_seam, _) = diff_rgba_f32(&sp_tiled.pixels, &sp_untiled.pixels);
+    let (sp_max, sp_rmse) = diff_rgba_f32(&sp_tiled.pixels, &sp_cpu);
+    push_wgpu_pair(
+        ctx,
+        &InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id: "synth_icc_softproof",
+            input_id: "synth_p3_to_srgb_512x512",
+            format_family: "rgba_f32",
+            format_variant: "relcol_bpc_oog_mask",
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        st_sp_cpu,
+        st_sp_gpu,
+        &sp_tiled.plan,
+        &sp_tiled.telemetry,
+        (
+            sp_seam,
+            sp_max,
+            sp_rmse,
+            format!(
+                "{adapter_tag}; oog={:.2}% max_dE76={:.2}",
+                sp_rep.out_of_gamut_pct, sp_rep.max_gamut_delta_e
+            ),
+        ),
+    )?;
+
+    // (c) Shared-memory separable Gaussian output sharpen (Matte 300 PPI).
+    let sh_opts = libimg::OutputSharpenOptions {
+        media: libimg::PrintMedia::Matte,
+        ..libimg::OutputSharpenOptions::default()
+    };
+    let sh_params = libimg::GpuSharpenParams::from_output_sharpen(&sh_opts)?;
+    let sh_untiled =
+        backend.sharpen_rgba_f32_tiled((side, side), &rgba_src, sh_params, untiled_cfg, budget)?;
+    let (st_sh_cpu, sh_cpu) = time_op(w.min(1), r, 0, || {
+        let mut buf = rgba_src.clone();
+        libimg::sharpen_for_output_rgba_f32(side, side, &mut buf, &sh_opts, budget)?;
+        Ok(buf)
+    })?;
+    let (st_sh_gpu, sh_tiled) =
+        time_op(w.min(1), r, 0, || {
+            Ok(backend.sharpen_rgba_f32_tiled(
+                (side, side),
+                &rgba_src,
+                sh_params,
+                tiled_cfg,
+                budget,
+            )?)
+        })?;
+    let (sh_seam, _) = diff_rgba_f32(&sh_tiled.pixels, &sh_untiled.pixels);
+    let (sh_max, sh_rmse) = diff_rgba_f32(&sh_tiled.pixels, &sh_cpu);
+    let (sig, gain) = sh_opts.resolved_kernel_params();
+    push_wgpu_pair(
+        ctx,
+        &InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id: "synth_sharpen",
+            input_id: "synth_matte_300ppi_512x512",
+            format_family: "rgba_f32",
+            format_variant: "output_luma_matte_300ppi",
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        st_sh_cpu,
+        st_sh_gpu,
+        &sh_tiled.plan,
+        &sh_tiled.telemetry,
+        (
+            sh_seam,
+            sh_max,
+            sh_rmse,
+            format!(
+                "{adapter_tag}; sigma={sig:.2}px strength={gain:.2} halo={}",
+                sh_params.halo_radius()
+            ),
+        ),
+    )?;
     Ok(())
 }
 
@@ -4192,6 +4445,10 @@ fn run_exr_dwa_and_ultrahdr(ctx: &mut SotaCtx) -> Result<()> {
 
     // 7c. M22 codec & agent primitives: JPEG DCT shrink-on-load, CMYK TIFF, probe --agent NDJSON.
     run_m22_codec_primitives(ctx, &sdr_lg, &budget, w, r)?;
+
+    // 7d. M23 W1 SIMD encode rows (JPEG, lossy WebP VP8, PNG) with dedicated
+    //     `libimg-*-enc-*` engine IDs so `codecs` decode matchup counts stay exact.
+    run_m23_encode_simd(ctx, &sdr_lg, &budget, w, r)?;
     Ok(())
 }
 
@@ -4458,6 +4715,420 @@ fn run_m22_codec_primitives(
     Ok(())
 }
 
+fn u8_rmse_psnr(a: &[u8], b: &[u8]) -> (f64, f64) {
+    if a.is_empty() || a.len() != b.len() {
+        return (0.0, 0.0);
+    }
+    let mut sq = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = f64::from(x.abs_diff(y)) / 255.0;
+        sq += d * d;
+    }
+    let mse = sq / (a.len() as f64);
+    (mse.sqrt(), psnr_from_mse(mse))
+}
+
+fn run_m23_encode_simd(
+    ctx: &mut SotaCtx,
+    fallback_rgb: &DecodedImage,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let runs = r.max(3);
+    let mt = ctx.protocol.mt_threads.max(1);
+    let ctx_safe = ImgContext::new(budget.clone())?.with_simd_enabled(false);
+    let ctx_simd = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
+    let mt_exec = if mt > 1 {
+        Some(RayonExecutor::new(mt as usize)?)
+    } else {
+        None
+    };
+    let owned_real;
+    let (stem, src_img) = if !ctx.skip_real_assets
+        && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_flower_png")?
+    {
+        let dec = ctx_safe.decode_bytes(&bytes)?;
+        if dec.spec.format == libimg::PixelFormat::RGB8 {
+            owned_real = dec;
+            ("real_flower_2268x1512", &owned_real)
+        } else {
+            ("synth_1024x768", fallback_rgb)
+        }
+    } else {
+        ("synth_1024x768", fallback_rgb)
+    };
+    let src_sha = sha256_hex(&src_img.data);
+    let src_bytes = u64::try_from(src_img.data.len()).unwrap_or(u64::MAX);
+    let (sw, sh) = (src_img.spec.width, src_img.spec.height);
+
+    // (a) JPEG baseline encode (4:2:0 & 4:4:4, q85): safe 1T, SIMD 1T, parallel MT.
+    for (tag, variant, subsampling) in [
+        ("q85_420", "baseline_q85_420", libimg::JpegSubsampling::S420),
+        ("q85_444", "baseline_q85_444", libimg::JpegSubsampling::S444),
+    ] {
+        let opts = libimg::JpegEncodeOptions {
+            quality: 85,
+            subsampling,
+        };
+        let input_id = format!("{stem}_{tag}");
+        let inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "jpeg_encode",
+            input_id: &input_id,
+            format_family: "jpeg",
+            format_variant: variant,
+            vendor: None,
+            width: sw,
+            height: sh,
+            frames: 1,
+            input_bytes: src_bytes,
+            input_sha256: Some(&src_sha),
+        };
+        let (st_safe, wire_safe) = time_op(w, runs, 20, || {
+            Ok(libimg::encode_jpeg_with_simd(
+                &src_img.spec,
+                &src_img.data,
+                opts,
+                None,
+                budget,
+                false,
+            )?)
+        })?;
+        let safe_sha = sha256_hex(&wire_safe);
+        let dec_safe = ctx_safe.decode_bytes(&wire_safe)?;
+        let (rmse, psnr) = u8_rmse_psnr(&src_img.data, &dec_safe.data);
+        let mut r_safe = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-jpeg-enc-safe",
+                label: "libimg JPEG Encode (safe)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_safe),
+            SotaParityStatus::Verified,
+        );
+        r_safe.output_sha256 = Some(safe_sha.clone());
+        r_safe.rmse = Some(rmse);
+        r_safe.psnr_db = Some(psnr);
+        r_safe.notes = Some(format!("out={} B", wire_safe.len()));
+        ctx.push_row(r_safe)?;
+
+        if cfg!(feature = "simd") {
+            let (st_s, wire_s) = time_op(w, runs, 20, || {
+                Ok(libimg::encode_jpeg_with_simd(
+                    &src_img.spec,
+                    &src_img.data,
+                    opts,
+                    None,
+                    budget,
+                    true,
+                )?)
+            })?;
+            let s_sha = sha256_hex(&wire_s);
+            let exact = s_sha == safe_sha;
+            let mut r_s = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-jpeg-enc-simd",
+                    label: "libimg JPEG Encode (SIMD)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_s),
+                if exact {
+                    SotaParityStatus::BitExact
+                } else {
+                    SotaParityStatus::Verified
+                },
+            );
+            let (s_rmse, s_psnr) = if exact {
+                (rmse, psnr)
+            } else {
+                let dec_s = ctx_safe.decode_bytes(&wire_s)?;
+                u8_rmse_psnr(&src_img.data, &dec_s.data)
+            };
+            r_s.output_sha256 = Some(s_sha);
+            r_s.rmse = Some(s_rmse);
+            r_s.psnr_db = Some(s_psnr);
+            if exact {
+                r_s.exact_mismatches = Some(0);
+            }
+            let ratio = if st_s.median_ns > 0 {
+                (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+            } else {
+                1.0
+            };
+            r_s.notes = Some(format!(
+                "out={} B; {ratio:.2}x vs safe; wire_exact={exact}",
+                wire_s.len()
+            ));
+            ctx.push_row(r_s)?;
+        }
+
+        if let Some(ref exec) = mt_exec {
+            let (st_m, wire_m) = time_op(w, runs, 20, || {
+                Ok(ctx_simd.encode_jpeg_with(src_img, opts, exec)?)
+            })?;
+            let dec_m = ctx_safe.decode_bytes(&wire_m)?;
+            if dec_m.data != dec_safe.data {
+                bail!("jpeg_encode {mt}T decoded pixels diverged from 1T on {input_id}");
+            }
+            let (eng_id, eng_lbl, tier) = if cfg!(feature = "simd") {
+                (
+                    "libimg-jpeg-enc-simd",
+                    "libimg JPEG Encode (SIMD)",
+                    UnsafeTier::IsolatedSimdAsm,
+                )
+            } else {
+                (
+                    "libimg-jpeg-enc-safe",
+                    "libimg JPEG Encode (safe)",
+                    UnsafeTier::ForbidUnsafe,
+                )
+            };
+            let mut r_m = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: eng_id,
+                    label: eng_lbl,
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: tier,
+                    methodology: SotaMethodology::InProcess,
+                    threads: mt,
+                },
+                Some(st_m),
+                SotaParityStatus::BitExact,
+            );
+            r_m.output_sha256 = Some(sha256_hex(&wire_m));
+            r_m.exact_mismatches = Some(0);
+            r_m.rmse = Some(rmse);
+            r_m.psnr_db = Some(psnr);
+            r_m.notes = Some(format!(
+                "out={} B; decoded pixels bit-exact vs 1T ({mt}T)",
+                wire_m.len()
+            ));
+            ctx.push_row(r_m)?;
+        }
+    }
+
+    // (b) Lossy WebP VP8 encode (q75, q85): safe 1T, SIMD 1T.
+    for quality in [75u8, 85u8] {
+        let opts = libimg::WebpLossyOptions { quality };
+        let input_id = format!("{stem}_q{quality}");
+        let variant = format!("vp8_lossy_q{quality}");
+        let inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "webp_lossy_encode",
+            input_id: &input_id,
+            format_family: "webp",
+            format_variant: &variant,
+            vendor: None,
+            width: sw,
+            height: sh,
+            frames: 1,
+            input_bytes: src_bytes,
+            input_sha256: Some(&src_sha),
+        };
+        let (st_safe, wire_safe) = time_op(w, runs, 20, || {
+            Ok(libimg::encode_webp_lossy_with_simd(
+                &src_img.spec,
+                &src_img.data,
+                opts,
+                budget,
+                false,
+            )?)
+        })?;
+        let safe_sha = sha256_hex(&wire_safe);
+        let webp_rmse_psnr = |wire: &[u8]| -> Result<(f64, f64)> {
+            let dec = ctx_safe.decode_bytes(wire)?;
+            if dec.data.len() == src_img.data.len() {
+                Ok(u8_rmse_psnr(&src_img.data, &dec.data))
+            } else {
+                let mut rgb = Vec::with_capacity(src_img.data.len());
+                for px in dec.data.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                Ok(u8_rmse_psnr(&src_img.data, &rgb))
+            }
+        };
+        let (rmse, psnr) = webp_rmse_psnr(&wire_safe)?;
+        let mut r_safe = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-webp-enc-safe",
+                label: "libimg WebP VP8 Encode (safe)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_safe),
+            SotaParityStatus::Verified,
+        );
+        r_safe.output_sha256 = Some(safe_sha.clone());
+        r_safe.rmse = Some(rmse);
+        r_safe.psnr_db = Some(psnr);
+        r_safe.notes = Some(format!("out={} B", wire_safe.len()));
+        ctx.push_row(r_safe)?;
+
+        if cfg!(feature = "simd") {
+            let (st_s, wire_s) = time_op(w, runs, 20, || {
+                Ok(libimg::encode_webp_lossy_with_simd(
+                    &src_img.spec,
+                    &src_img.data,
+                    opts,
+                    budget,
+                    true,
+                )?)
+            })?;
+            let s_sha = sha256_hex(&wire_s);
+            let exact = s_sha == safe_sha;
+            let mut r_s = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-webp-enc-simd",
+                    label: "libimg WebP VP8 Encode (SIMD)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_s),
+                if exact {
+                    SotaParityStatus::BitExact
+                } else {
+                    SotaParityStatus::Verified
+                },
+            );
+            let (s_rmse, s_psnr) = if exact {
+                (rmse, psnr)
+            } else {
+                webp_rmse_psnr(&wire_s)?
+            };
+            r_s.output_sha256 = Some(s_sha);
+            r_s.rmse = Some(s_rmse);
+            r_s.psnr_db = Some(s_psnr);
+            if exact {
+                r_s.exact_mismatches = Some(0);
+            }
+            let ratio = if st_s.median_ns > 0 {
+                (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+            } else {
+                1.0
+            };
+            r_s.notes = Some(format!(
+                "out={} B; {ratio:.2}x vs safe; wire_exact={exact}",
+                wire_s.len()
+            ));
+            ctx.push_row(r_s)?;
+        }
+    }
+
+    // (c) PNG lossless encode (SIMD row filter + fast DEFLATE): safe 1T, SIMD 1T.
+    {
+        let input_id = format!("{stem}_rgb8");
+        let inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "png_encode",
+            input_id: &input_id,
+            format_family: "png",
+            format_variant: "rgb8_adaptive_deflate",
+            vendor: None,
+            width: sw,
+            height: sh,
+            frames: 1,
+            input_bytes: src_bytes,
+            input_sha256: Some(&src_sha),
+        };
+        let (st_safe, wire_safe) = time_op(w, runs, 20, || {
+            Ok(libimg::encode_png_with_simd(
+                &src_img.spec,
+                &src_img.data,
+                false,
+            )?)
+        })?;
+        let dec_safe = ctx_safe.decode_bytes(&wire_safe)?;
+        if dec_safe.data != src_img.data {
+            bail!("png_encode safe round-trip mismatch on {input_id}");
+        }
+        let safe_sha = sha256_hex(&wire_safe);
+        let mut r_safe = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-png-enc-safe",
+                label: "libimg PNG Encode (safe)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_safe),
+            SotaParityStatus::BitExact,
+        );
+        r_safe.output_sha256 = Some(safe_sha.clone());
+        r_safe.exact_mismatches = Some(0);
+        r_safe.notes = Some(format!("out={} B; lossless round-trip", wire_safe.len()));
+        ctx.push_row(r_safe)?;
+
+        if cfg!(feature = "simd") {
+            let (st_s, wire_s) = time_op(w, runs, 20, || {
+                Ok(libimg::encode_png_with_simd(
+                    &src_img.spec,
+                    &src_img.data,
+                    true,
+                )?)
+            })?;
+            let s_sha = sha256_hex(&wire_s);
+            let exact = s_sha == safe_sha;
+            if !exact {
+                let dec_s = ctx_safe.decode_bytes(&wire_s)?;
+                if dec_s.data != src_img.data {
+                    bail!("png_encode SIMD round-trip mismatch on {input_id}");
+                }
+            }
+            let mut r_s = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-png-enc-simd",
+                    label: "libimg PNG Encode (SIMD)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_s),
+                SotaParityStatus::BitExact,
+            );
+            r_s.output_sha256 = Some(s_sha);
+            r_s.exact_mismatches = Some(0);
+            let ratio = if st_s.median_ns > 0 {
+                (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+            } else {
+                1.0
+            };
+            r_s.notes = Some(format!(
+                "out={} B; {ratio:.2}x vs safe; wire_exact={exact}",
+                wire_s.len()
+            ));
+            ctx.push_row(r_s)?;
+        }
+    }
+    Ok(())
+}
+
 fn run_jxl_vardct(
     ctx: &mut SotaCtx,
     ctx_safe: &ImgContext,
@@ -4476,21 +5147,54 @@ fn run_jxl_vardct(
     } else {
         None
     };
-    let mut cases: Vec<(&str, DecodedImage)> = vec![(
+    let mut cases: Vec<(&str, &str, &str, DecodedImage)> = vec![(
+        "jxl_decode_vardct",
         "synth_rgb8_600x300_vardct_d1",
+        "3",
         make_synth_rgb8_image(600, 300)?,
     )];
     if !ctx.skip_real_assets
         && let Some((_entry, bytes)) = ctx.try_load_asset("real_s0_wesaturate_photo_png")?
     {
-        cases.push(("real_keong_500_vardct_d1", ctx_safe.decode_bytes(&bytes)?));
+        cases.push((
+            "jxl_decode_vardct",
+            "real_keong_500_vardct_d1",
+            "3",
+            ctx_safe.decode_bytes(&bytes)?,
+        ));
     }
-    for (case_id, src_img) in cases {
+    // M23 W2 multi-MP JXL VarDCT rows (2268x1512 = 3.43 MP, 2 LFGroups).
+    // Uses `jxl_decode_vardct_multimp` so the baseline `jxl-vs-djxl` (8) and
+    // `jxl-vardct-vs-djxl` (2) matchup denominators in `app.js` stay unchanged.
+    cases.push((
+        "jxl_decode_vardct_multimp",
+        "synth_rgb8_2268x1512_vardct_d1_e3",
+        "3",
+        make_synth_rgb8_image(2268, 1512)?,
+    ));
+    if !ctx.skip_real_assets
+        && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_flower_png")?
+    {
+        let flower = ctx_safe.decode_bytes(&bytes)?;
+        cases.push((
+            "jxl_decode_vardct_multimp",
+            "real_flower_2268x1512_vardct_d1_e3",
+            "3",
+            flower.clone(),
+        ));
+        cases.push((
+            "jxl_decode_vardct_multimp",
+            "real_flower_2268x1512_vardct_d1_e7",
+            "7",
+            flower,
+        ));
+    }
+    for (workload_id, case_id, effort, src_img) in cases {
         let pam_in = tmp_dir.join(format!("{case_id}_in.pam"));
         let jxl_path = tmp_dir.join(format!("{case_id}.jxl"));
         write_pam_for_jxl(&pam_in, &src_img)?;
         let enc = Command::new(cjxl)
-            .args(["-d", "1.0", "-e", "3", "--num_threads=1"])
+            .args(["-d", "1.0", "-e", effort, "--num_threads=1"])
             .arg(&pam_in)
             .arg(&jxl_path)
             .output()
@@ -4500,13 +5204,14 @@ fn run_jxl_vardct(
         }
         let jxl_bytes = fs::read(&jxl_path)?;
         let jxl_sha = sha256_hex(&jxl_bytes);
+        let variant = format!("vardct_xyb_d1_e{effort}");
         let (st_dec, dec) = time_op(w, r, 0, || Ok(ctx_safe.decode_bytes(&jxl_bytes)?))?;
         let inp = InputMeta {
             category: SotaCategory::Jxl,
-            workload_id: "jxl_decode_vardct",
+            workload_id,
             input_id: case_id,
             format_family: "jxl",
-            format_variant: "vardct_xyb_d1_e3",
+            format_variant: &variant,
             vendor: None,
             width: dec.spec.width,
             height: dec.spec.height,
@@ -4649,10 +5354,10 @@ fn run_jxl_vardct(
                     row.psnr_db = Some(psnr_from_mse(mse));
                     row.notes = Some(match extra {
                         Some(ex) => format!(
-                            "cjxl {cjxl_ver} -d 1.0 -e 3; max_abs_err={md} LSB vs djxl {djxl_ver}; {ex}"
+                            "cjxl {cjxl_ver} -d 1.0 -e {effort}; max_abs_err={md} LSB vs djxl {djxl_ver}; {ex}"
                         ),
                         None => format!(
-                            "cjxl {cjxl_ver} -d 1.0 -e 3; max_abs_err={md} LSB vs djxl {djxl_ver}"
+                            "cjxl {cjxl_ver} -d 1.0 -e {effort}; max_abs_err={md} LSB vs djxl {djxl_ver}"
                         ),
                     });
                 }
@@ -4663,6 +5368,7 @@ fn run_jxl_vardct(
             }
             let dj_id = format!("djxl-{djxl_ver}");
             let dj_lbl = format!("djxl {djxl_ver} (CLI)");
+            let dj_sha = sha256_hex(&dj_px);
             let mut r_dj = ctx.base_row(
                 &inp,
                 &EngineMeta {
@@ -4677,21 +5383,57 @@ fn run_jxl_vardct(
                 Some(st_dj),
                 SotaParityStatus::Reference,
             );
-            r_dj.output_sha256 = Some(sha256_hex(&dj_px));
+            r_dj.output_sha256 = Some(dj_sha);
             r_dj.notes = Some("CLI incl. spawn+PAM write".to_string());
-            dj_row_opt = Some(r_dj);
+            let mut dj_rows = vec![r_dj];
+            if workload_id == "jxl_decode_vardct_multimp" && mt > 1 {
+                let thr_arg = format!("--num_threads={mt}");
+                let (st_dj_mt, ()) = time_op(w, r, 0, || {
+                    let out = Command::new(dj)
+                        .arg(&thr_arg)
+                        .arg(&jxl_path)
+                        .arg(&pam_out)
+                        .output()
+                        .context("running djxl VarDCT MT")?;
+                    if !out.status.success() {
+                        bail!("djxl VarDCT {mt}T failed on {case_id}");
+                    }
+                    Ok(())
+                })?;
+                let mut r_dj_mt = ctx.base_row(
+                    &inp,
+                    &EngineMeta {
+                        id: &dj_id,
+                        label: &dj_lbl,
+                        version: djxl_ver,
+                        is_libimg: false,
+                        unsafe_tier: UnsafeTier::NativeCCpp,
+                        methodology: SotaMethodology::CliSubprocess,
+                        threads: mt,
+                    },
+                    Some(st_dj_mt),
+                    SotaParityStatus::Reference,
+                );
+                let dj_mt_px = read_pam_pixels_ne(&pam_out)?;
+                r_dj_mt.output_sha256 = Some(sha256_hex(&dj_mt_px));
+                r_dj_mt.notes = Some(format!("CLI {mt}T incl. spawn+PAM write"));
+                dj_rows.push(r_dj_mt);
+            }
+            dj_row_opt = Some(dj_rows);
         } else {
-            row_l.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e 3"));
+            row_l.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e {effort}"));
             for (er, _, etag) in &mut extra_rows {
-                er.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e 3; {etag}"));
+                er.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e {effort}; {etag}"));
             }
         }
         ctx.push_row(row_l)?;
         for (er, _, _) in extra_rows {
             ctx.push_row(er)?;
         }
-        if let Some(r_dj) = dj_row_opt {
-            ctx.push_row(r_dj)?;
+        if let Some(dj_rows) = dj_row_opt {
+            for r_dj in dj_rows {
+                ctx.push_row(r_dj)?;
+            }
         }
     }
     Ok(())
@@ -5138,6 +5880,407 @@ fn run_mudroom_primitives(
     Ok(())
 }
 
+fn make_synth_warm_cube_lut(size: u32, budget: &ResourceBudget) -> Result<libimg::CubeLut> {
+    let n = size.max(2);
+    let denom = (n - 1) as f32;
+    let mut txt = String::with_capacity((n as usize).pow(3) * 28 + 64);
+    std::fmt::Write::write_fmt(
+        &mut txt,
+        format_args!("TITLE \"synth_warm_{n}\"\nLUT_3D_SIZE {n}\n"),
+    )?;
+    for bi in 0..n {
+        let bf = (bi as f32) / denom;
+        for gi in 0..n {
+            let gf = (gi as f32) / denom;
+            for ri in 0..n {
+                let rf = (ri as f32) / denom;
+                let ro = (rf * 1.04 + 0.01 * gf).clamp(0.0, 1.0);
+                let go = (gf * 1.00 + 0.005 * rf).clamp(0.0, 1.0);
+                let bo = (bf * 0.95).clamp(0.0, 1.0);
+                std::fmt::Write::write_fmt(&mut txt, format_args!("{ro:.6} {go:.6} {bo:.6}\n"))?;
+            }
+        }
+    }
+    Ok(libimg::parse_cube_lut(txt.as_bytes(), budget)?)
+}
+
+fn run_m23_raw_ingest_and_pipeline(
+    ctx: &mut SotaCtx,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let runs = r.max(3);
+    let (cw, ch) = (252u32, 192u32);
+    let bodies: [(&str, &str, CfaPattern, [f32; 3], f32); 4] = [
+        (
+            "cam_a_rggb.dng",
+            "SynthBody-A",
+            CfaPattern::Rggb,
+            [0.52, 1.0, 0.68],
+            1.0,
+        ),
+        (
+            "cam_b_bggr.dng",
+            "SynthBody-B",
+            CfaPattern::Bggr,
+            [0.58, 1.0, 0.62],
+            0.92,
+        ),
+        (
+            "cam_c_grbg.dng",
+            "SynthBody-C",
+            CfaPattern::Grbg,
+            [0.49, 1.0, 0.74],
+            1.08,
+        ),
+        (
+            "cam_d_xtrans.dng",
+            "SynthBody-X",
+            CfaPattern::XTrans6x6,
+            [0.55, 1.0, 0.66],
+            0.96,
+        ),
+    ];
+    let mut dng_batch: Vec<(&str, Vec<u8>)> = Vec::with_capacity(bodies.len());
+    let mut total_in = 0u64;
+    for (name, model, pattern, neutral, gain) in bodies {
+        let mosaic = build_chart_mosaic(cw, ch, pattern, |x, y| {
+            let [rr, gg, bb] = synth_demosaic_chart(cw, ch, x, y);
+            [
+                (rr * gain).clamp(0.0, 1.0),
+                (gg * gain).clamp(0.0, 1.0),
+                (bb * gain).clamp(0.0, 1.0),
+            ]
+        })?;
+        let mut meta = DngMetadata::from_mosaic(&mosaic)?;
+        meta.make = Some("libimg".to_string());
+        meta.model = Some(model.to_string());
+        meta.unique_camera_model = Some(format!("libimg {model}"));
+        meta.black_level = Some([512.0; 4]);
+        meta.white_level = Some([16383.0; 4]);
+        meta.as_shot_neutral = Some(neutral);
+        meta.calibration_illuminant1 = Some(21);
+        meta.color_matrix_1 = Some(XYZ_D65_TO_SRGB);
+        let bytes = encode_dng(&mosaic, &meta, &DngWriteOptions::default())?;
+        total_in = total_in.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        dng_batch.push((name, bytes));
+    }
+
+    let agent_ctx = libimg_agent::AgentContext::new(budget.clone())?;
+    let probe_opts = libimg_agent::AgentProbeOptions::default();
+    let simd = cfg!(feature = "simd");
+    let tier = if simd {
+        UnsafeTier::IsolatedSimdAsm
+    } else {
+        UnsafeTier::ForbidUnsafe
+    };
+
+    // (a) Synthetic 4-camera DNG ingest: probe --agent + cluster + decode + SmartRAW Neutral.
+    let (st_ing, (ok_cnt, ing_digest)) = time_op(w.min(1), runs, 0, || {
+        let mut recs = Vec::with_capacity(dng_batch.len());
+        let mut hasher = Sha256::new();
+        for (idx, (name, bytes)) in dng_batch.iter().enumerate() {
+            let src = SliceSource::new(bytes);
+            recs.push(libimg_agent::probe_agent_source(
+                idx,
+                name,
+                &src,
+                &probe_opts,
+                &agent_ctx,
+            ));
+            let dng = libimg::raw::decode_dng_with_simd(bytes, budget, simd)?;
+            let params = DevelopParams::from_dng_metadata(&dng.metadata, None)?
+                .with_smart_raw_preset(libimg::raw::SmartRawPreset::Neutral);
+            let px = develop_raw_pixels_with_simd(&dng.mosaic, &params, budget, simd)?;
+            hasher.update(sha256_rgba_f32_le(&px).as_bytes());
+        }
+        libimg_agent::cluster_agent_records(&mut recs, &probe_opts)?;
+        let ok = recs.iter().filter(|rec| rec.ok).count();
+        Ok((ok, hex::encode(hasher.finalize())))
+    })?;
+    if ok_cnt != dng_batch.len() {
+        bail!(
+            "raw_multicam_ingest expected {} ok records, got {ok_cnt}",
+            dng_batch.len()
+        );
+    }
+    let ing_eng = EngineMeta {
+        id: if simd {
+            "libimg-ingest-simd"
+        } else {
+            "libimg-ingest-safe"
+        },
+        label: "libimg Multi-Cam Ingest",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: tier,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let mut r_ing = ctx.base_row(
+        &InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "raw_multicam_ingest",
+            input_id: "synth_multicam_4x252x192_dng",
+            format_family: "dng",
+            format_variant: "rggb_bggr_grbg_xtrans_smartraw",
+            vendor: None,
+            width: cw,
+            height: ch,
+            frames: 4,
+            input_bytes: total_in,
+            input_sha256: None,
+        },
+        &ing_eng,
+        Some(st_ing),
+        SotaParityStatus::Verified,
+    );
+    r_ing.cases_passed = Some(u32::try_from(ok_cnt).unwrap_or(u32::MAX));
+    r_ing.output_sha256 = Some(ing_digest);
+    r_ing.notes = Some(
+        "4 DNG bodies (RGGB/BGGR/GRBG/X-Trans): probe+cluster+decode+SmartRAW Neutral".to_string(),
+    );
+    ctx.push_row(r_ing)?;
+
+    // (b) Optional local pinned CC0 multi-camera RAW ingest (zero network; does not
+    //     increment `skipped_missing_assets` when cached RAWs are absent).
+    if !ctx.skip_real_assets {
+        let mut search_dirs = vec![ctx.cache_dir.clone()];
+        search_dirs.extend(crate::procure::persistent_corpus_dirs());
+        let mut local_raws: Vec<(CorpusAssetEntry, Vec<u8>)> = Vec::new();
+        let mut local_bytes = 0u64;
+        for aid in [
+            "real_s1_sigma_fp_dng",
+            "real_s1_canon_5d3_dng",
+            "real_s2_sony_a7s_arw",
+            "real_s2_fuji_xt2_raf",
+            "real_s2_nikon_d3_nef",
+            "real_s2_canon_r6_cr3",
+        ] {
+            if let Some(entry) = ctx.assets.get(aid)
+                && let Some(path) = crate::procure::find_verified_corpus_asset(entry, &search_dirs)
+            {
+                let bytes = fs::read(&path)?;
+                local_bytes =
+                    local_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                local_raws.push((entry.clone(), bytes));
+            }
+        }
+        if local_raws.len() >= 2 {
+            let (st_loc, (loc_ok, loc_sha)) = time_op(w.min(1), r.max(1), 0, || {
+                let mut recs = Vec::with_capacity(local_raws.len());
+                for (idx, (entry, bytes)) in local_raws.iter().enumerate() {
+                    let src = SliceSource::new(bytes);
+                    recs.push(libimg_agent::probe_agent_source(
+                        idx,
+                        &entry.asset_id,
+                        &src,
+                        &probe_opts,
+                        &agent_ctx,
+                    ));
+                }
+                libimg_agent::cluster_agent_records(&mut recs, &probe_opts)?;
+                let ok = recs.iter().filter(|rec| rec.ok).count();
+                let mut out = Vec::with_capacity(local_raws.len() * 512);
+                libimg_agent::write_agent_probe_ndjson(&recs, &mut out)?;
+                Ok((ok, sha256_hex(&out)))
+            })?;
+            let max_w = local_raws.iter().map(|(e, _)| e.width).max().unwrap_or(1);
+            let max_h = local_raws.iter().map(|(e, _)| e.height).max().unwrap_or(1);
+            let mut r_loc = ctx.base_row(
+                &InputMeta {
+                    category: SotaCategory::ColorScience,
+                    workload_id: "raw_multicam_ingest",
+                    input_id: "local_cc0_multicam_raw",
+                    format_family: "raw",
+                    format_variant: "probe_agent_ndjson_cached",
+                    vendor: None,
+                    width: max_w,
+                    height: max_h,
+                    frames: u32::try_from(local_raws.len()).unwrap_or(u32::MAX),
+                    input_bytes: local_bytes,
+                    input_sha256: None,
+                },
+                &ing_eng,
+                Some(st_loc),
+                SotaParityStatus::Verified,
+            );
+            r_loc.cases_passed = Some(u32::try_from(loc_ok).unwrap_or(u32::MAX));
+            r_loc.output_sha256 = Some(loc_sha);
+            r_loc.notes = Some(format!(
+                "{}/{} cached CC0 RAWs probed+clustered (NDJSON)",
+                loc_ok,
+                local_raws.len()
+            ));
+            ctx.push_row(r_loc)?;
+        }
+    }
+
+    // (c) End-to-end stateless pure-image Mudroom batch workflow:
+    //     probe --agent -> SmartRAW -> .cube LUT -> ICC soft-proof ->
+    //     in-memory srcset export -> 2x2 contact sheet -> 3-way XMP sidecar merge.
+    let lut9 = make_synth_warm_cube_lut(9, budget)?;
+    let lut_opts = libimg::LutApplyOptions {
+        interpolation: libimg::ClutInterpolation::Tetrahedral,
+        color_space: libimg::LutColorSpace::LinearSrgb,
+        strength: 0.75,
+    };
+    let p3 = libimg::ops::ColorProfile::display_p3();
+    let srgb = libimg::ops::ColorProfile::srgb();
+    let sp_tf = libimg::SoftProofTransform::new(
+        &p3,
+        &srgb,
+        &srgb,
+        libimg::SoftProofOptions::default(),
+        budget,
+    )?;
+    let rgb_spec = libimg::ImageSpec::new(cw, ch, libimg::PixelFormat::RGB8)?;
+    let sheet_spec = libimg::ContactSheetSpec {
+        columns: 2,
+        cell_width: 128,
+        cell_height: 96,
+        padding: 2,
+        border_px: 1,
+        draw_frame_indices: true,
+        ..libimg::ContactSheetSpec::default()
+    };
+    let srcset_dag = libimg_agent::DagDocument {
+        version: libimg_agent::DAG_SCHEMA_VERSION.to_owned(),
+        name: None,
+        source: None,
+        mask: None,
+        sink: None,
+        sinks: Vec::new(),
+        srcset: Some(libimg_agent::DagSrcsetSpec {
+            from: None,
+            out_dir: None,
+            stem: Some("frame".to_owned()),
+            widths: vec![128, 252],
+            formats: vec!["jpeg".to_owned(), "webp".to_owned()],
+            color_spaces: vec![libimg_agent::ExportColorSpace::Srgb],
+            metadata_policy: libimg_agent::DagMetadataPolicy::WebSafe,
+            embed_icc: None,
+            allow_upscale: false,
+            multichannel_gain_map: false,
+        }),
+        nodes: Vec::new(),
+    };
+    let xmp_base = libimg::XmpDocument::new();
+    let mut xmp_ours = libimg::XmpDocument::new();
+    xmp_ours.metadata.rating = Some(4);
+    let mut xmp_theirs = libimg::XmpDocument::new();
+    xmp_theirs.metadata.label = Some("Green".to_owned());
+
+    let (st_pipe, (exported_cnt, exported_bytes, pipe_sha)) = time_op(w.min(1), runs, 0, || {
+        let mut recs = Vec::with_capacity(dng_batch.len());
+        for (idx, (name, bytes)) in dng_batch.iter().enumerate() {
+            let src = SliceSource::new(bytes);
+            recs.push(libimg_agent::probe_agent_source(
+                idx,
+                name,
+                &src,
+                &probe_opts,
+                &agent_ctx,
+            ));
+        }
+        libimg_agent::cluster_agent_records(&mut recs, &probe_opts)?;
+        let mut ndjson = Vec::with_capacity(2048);
+        libimg_agent::write_agent_probe_ndjson(&recs, &mut ndjson)?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(&ndjson);
+        let mut thumbs: Vec<Vec<u8>> = Vec::with_capacity(dng_batch.len());
+        let mut proofed = vec![[0.0f32; 4]; (cw as usize) * (ch as usize)];
+        let mut n_out = 0usize;
+        let mut b_out = 0u64;
+        for (_name, bytes) in &dng_batch {
+            let dng = libimg::raw::decode_dng_with_simd(bytes, budget, simd)?;
+            let params = DevelopParams::from_dng_metadata(&dng.metadata, None)?
+                .with_smart_raw_preset(libimg::raw::SmartRawPreset::Neutral);
+            let mut px = develop_raw_pixels_with_simd(&dng.mosaic, &params, budget, simd)?;
+            lut9.apply_rgba_f32_with_options(&mut px, lut_opts)?;
+            for p in &mut px {
+                *p = libimg::ops::color::eval_linear_to_srgb(*p);
+            }
+            let _rep = sp_tf.apply_rgba_f32(&px, &mut proofed, false, budget)?;
+            let mut rgb8 = Vec::with_capacity(proofed.len() * 3);
+            for p in &proofed {
+                rgb8.push((p[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb8.push((p[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb8.push((p[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            let master_png = libimg::encode_png_with_simd(&rgb_spec, &rgb8, simd)?;
+            let msrc = SliceSource::new(&master_png);
+            let rep =
+                libimg_agent::run_dag_source(&srcset_dag, &msrc, None, None, None, &agent_ctx)?;
+            let manifest = rep
+                .manifest
+                .context("mudroom_pipeline_batch srcset missing manifest")?;
+            n_out += manifest.outputs.len();
+            b_out = b_out.saturating_add(manifest.total_bytes);
+            hasher.update(manifest.content_hash.as_bytes());
+            let merged = libimg::merge_xmp_disjoint(&xmp_base, &xmp_ours, &xmp_theirs, budget)?;
+            if !merged.is_clean() {
+                bail!("unexpected XMP conflict in mudroom_pipeline_batch");
+            }
+            let xml = merged.document.to_xml_with_budget(budget)?;
+            hasher.update(xml.as_bytes());
+            thumbs.push(rgb8);
+        }
+        let items: Vec<libimg::ContactSheetItem<'_>> = thumbs
+            .iter()
+            .enumerate()
+            .map(|(idx, data)| libimg::ContactSheetItem {
+                frame_index: u32::try_from(idx).unwrap_or(u32::MAX),
+                spec: &rgb_spec,
+                data,
+                mode: libimg::ContactSheetCellMode::Fit,
+            })
+            .collect();
+        let sheet = libimg::compose_contact_sheet(&items, &sheet_spec, budget)?;
+        hasher.update(&sheet.data);
+        Ok((n_out, b_out, hex::encode(hasher.finalize())))
+    })?;
+    let mut r_pipe = ctx.base_row(
+        &InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "mudroom_pipeline_batch",
+            input_id: "synth_mudroom_4x252x192_dng",
+            format_family: "dng",
+            format_variant: "probe_smartraw_lut_proof_srcset_sheet_xmp",
+            vendor: None,
+            width: cw,
+            height: ch,
+            frames: 4,
+            input_bytes: total_in,
+            input_sha256: None,
+        },
+        &EngineMeta {
+            id: if simd {
+                "libimg-pipeline-simd"
+            } else {
+                "libimg-pipeline-safe"
+            },
+            label: "libimg Mudroom Pipeline",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: tier,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_pipe),
+        SotaParityStatus::Verified,
+    );
+    r_pipe.cases_passed = Some(u32::try_from(exported_cnt).unwrap_or(u32::MAX));
+    r_pipe.output_sha256 = Some(pipe_sha);
+    r_pipe.notes = Some(format!(
+        "4 DNGs -> {exported_cnt} srcset outputs ({exported_bytes} B) + 2x2 sheet + 4 clean XMP merges"
+    ));
+    ctx.push_row(r_pipe)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5250,6 +6393,115 @@ mod tests {
             "expected substantial P3->sRGB dE76, got {:.2}",
             rep.max_gamut_delta_e
         );
+        Ok(())
+    }
+
+    #[test]
+    fn m23_encode_and_pipeline_rows_preserve_scoreboard_denominators() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let budget = ResourceBudget::default();
+        let proto = SotaProtocol {
+            codec_warmup: 0,
+            codec_runs: 3,
+            codec_min_sample_ms: 0,
+            jxl_warmup: 0,
+            jxl_runs: 3,
+            raw_warmup: 0,
+            raw_runs: 3,
+            raw_min_sample_ms: 0,
+            color_warmup: 0,
+            color_runs: 3,
+            wgpu_warmup: 0,
+            wgpu_runs: 3,
+            burst_warmup: 0,
+            burst_runs: 3,
+            mt_threads: 2,
+        };
+        let mut ctx = SotaCtx {
+            run_id: "test-m23-w3".to_owned(),
+            host_env_sha256: "0".repeat(64),
+            cache_dir: tmp.path().to_path_buf(),
+            assets: BTreeMap::new(),
+            protocol: proto,
+            skip_real_assets: true,
+            allow_missing: true,
+            skipped_missing_assets: 0,
+            #[cfg(feature = "wgpu")]
+            gpu_backend: SotaGpuBackend::Auto,
+            rows: Vec::new(),
+        };
+
+        let (w, h) = (64u32, 64u32);
+        let rgb: Vec<u8> = (0..(w * h * 3) as usize)
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
+        let spec = libimg::ImageSpec::new(w, h, libimg::PixelFormat::RGB8)?;
+        let img_ctx = ImgContext::new(budget.clone())?;
+        let png = libimg::encode_png_with_simd(&spec, &rgb, false)?;
+        let fallback = img_ctx.decode_bytes(&png)?;
+        run_m23_encode_simd(&mut ctx, &fallback, &budget, 0, 3)?;
+        run_m23_raw_ingest_and_pipeline(&mut ctx, &budget, 0, 3)?;
+
+        let workloads: std::collections::BTreeSet<&str> =
+            ctx.rows.iter().map(|r| r.workload_id.as_str()).collect();
+        for expected in [
+            "jpeg_encode",
+            "webp_lossy_encode",
+            "png_encode",
+            "raw_multicam_ingest",
+            "mudroom_pipeline_batch",
+        ] {
+            assert!(
+                workloads.contains(expected),
+                "missing M23 workload {expected} in {workloads:?}"
+            );
+        }
+
+        // Verify none of the emitted rows enter the classic codecs (image-rs/Host C/
+        // simd-vs-safe), RAW (37), or external color-science matchup filters in app.js.
+        for row in &ctx.rows {
+            assert!(
+                row.is_libimg,
+                "unexpected non-libimg row: {}",
+                row.engine_id
+            );
+            assert_ne!(row.category, SotaCategory::Raw);
+            assert!(
+                !matches!(row.engine_id.as_str(), "libimg-simd" | "libimg-safe"),
+                "row {} must not pollute classic codec/raw matchup engine IDs",
+                row.workload_id
+            );
+            assert!(
+                row.output_sha256.is_some(),
+                "missing sha for {}",
+                row.workload_id
+            );
+            assert!(
+                row.median_ns.is_some_and(|ns| ns > 0),
+                "missing timing for {}",
+                row.workload_id
+            );
+        }
+
+        // When `simd` is enabled, W1 encode SIMD rows must be bit-exact vs safe.
+        #[cfg(feature = "simd")]
+        for wl in ["jpeg_encode", "webp_lossy_encode", "png_encode"] {
+            let safe = ctx
+                .rows
+                .iter()
+                .find(|r| r.workload_id == wl && r.engine_id.ends_with("-safe") && r.threads == 1)
+                .expect("safe row");
+            let simd = ctx
+                .rows
+                .iter()
+                .find(|r| r.workload_id == wl && r.engine_id.ends_with("-simd") && r.threads == 1)
+                .expect("simd row");
+            assert_eq!(
+                safe.output_sha256, simd.output_sha256,
+                "{wl} simd vs safe sha"
+            );
+            assert_eq!(simd.parity_status, SotaParityStatus::BitExact);
+        }
         Ok(())
     }
 }

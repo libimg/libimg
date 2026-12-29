@@ -715,7 +715,7 @@ fn parse_legacy_olymp_makernote<S: ByteSource + ?Sized>(
     Ok(out)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn orf_predict(left: i32, up: i32, nw: i32) -> i32 {
     // For valid 12/14-bit samples (`0..=16383`), `|dl_s * du_s| <= 16383^2 < i32::MAX`, so
     // `dl_s * du_s < 0` is equivalent to `(left < nw && nw < up) || (up < nw && nw < left)`.
@@ -731,7 +731,7 @@ fn orf_predict(left: i32, up: i32, nw: i32) -> i32 {
     core::hint::select_unpredictable(dl_s.wrapping_mul(du_s) < 0, p_bet, p_out)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn orf_next_nb(mag: u32, c2: usize) -> u32 {
     let ns = core::hint::select_unpredictable(c2 < 3, 2u32, 0u32);
     // `mag | 3` matches `mag.leading_zeros()` for `mag >= 2` and forces `bit_len = 2` for
@@ -740,7 +740,7 @@ fn orf_next_nb(mag: u32, c2: usize) -> u32 {
     (bit_len - ns).clamp(2 + ns, 16)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn decode_orf_delta(
     br: &mut MsbBitReader<'_>,
     c0: &mut u32,
@@ -856,7 +856,7 @@ struct OrfFastBits<'a> {
 }
 
 impl OrfFastBits<'_> {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) {
         let chunk = &self.data[self.pos..self.pos + 8];
         let word = u64::from_be_bytes([
@@ -897,7 +897,7 @@ impl OrfFastBits<'_> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode_delta(&mut self, nb: &mut u32, c1: &mut i32, c2: &mut usize) -> i32 {
         let k = *nb;
         let buf = self.buf;

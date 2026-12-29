@@ -3414,10 +3414,10 @@ function computeSotaMatchups(rows) {
     (r) => r.is_libimg && r.engine_id === "libimg-jxl-simd" && r.threads === 1 && r.workload_id === "jxl_decode_vardct"
   );
   const djxlLossless = jxlRows.filter(
-    (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id !== "jxl_decode_vardct"
+    (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id === "jxl_decode_lossless" && r.threads === 1
   );
   const djxlVardct = jxlRows.filter(
-    (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id === "jxl_decode_vardct"
+    (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id === "jxl_decode_vardct" && r.threads === 1
   );
   const cjxlRows = jxlRows.filter((r) => !r.is_libimg && r.engine_id.startsWith("cjxl"));
   push(buildMatchup(
@@ -3848,7 +3848,7 @@ function buildScoreboardCards(rows, matchups, payload = null) {
     footLTitle: wgFb
       ? `Active run ${activeRunId} recorded ${wgRows.length} synthetic wgpu pipelines; 51.1 MP capped VRAM shown from preserved ${wgFb.runId} (${wgFb.sha8}).`
       : null,
-    footR: "29 WGSL →",
+    footR: "32 WGSL →",
   });
 
   // 6. Burst HDR

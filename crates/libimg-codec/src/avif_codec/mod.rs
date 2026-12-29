@@ -1820,7 +1820,7 @@ impl Yuv8Luts {
         // `u == 3`, and all 27 G boundary (u, v) pairs satisfy
         // `((g_hi + 1) & 0xFF) < 2` (recomputed with exact Q23 below, falling
         // back to f32 only for `u == 3` or `(u, v) == (78, 178)`).
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn mulhi(a: i16, b: i16) -> i16 {
             ((i32::from(a) * i32::from(b)) >> 16) as i16
         }

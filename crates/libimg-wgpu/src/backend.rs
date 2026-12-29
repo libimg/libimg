@@ -6705,6 +6705,7 @@ impl GpuGraph {
                     budget.check_alloc_bytes(lut_bytes)?;
                     scratch.max_aux_storage = scratch.max_aux_storage.max(lut_bytes);
                     add_aux(&mut aux_bytes, lut_bytes)?;
+                    add_aux(&mut scratch.shared_aux, lut_bytes)?;
                     add_aux(
                         &mut aux_bytes,
                         chunk_uniform_bytes_2d(
@@ -6725,6 +6726,8 @@ impl GpuGraph {
                     scratch.max_aux_storage = scratch.max_aux_storage.max(prog_bytes);
                     add_aux(&mut aux_bytes, prog_bytes)?;
                     add_aux(&mut aux_bytes, COPY_ALIGN)?;
+                    add_aux(&mut scratch.shared_aux, prog_bytes)?;
+                    add_aux(&mut scratch.shared_aux, COPY_ALIGN)?;
                     add_aux(
                         &mut aux_bytes,
                         chunk_uniform_bytes_2d(
@@ -6792,11 +6795,12 @@ impl GpuGraph {
         add_aux(&mut aux_bytes, scratch.total_bytes()?)?;
 
         let output_bytes = cur_fmt.checked_bytes(u64::from(cur_w) * u64::from(cur_h))?;
-        let scratch_slots = if kernel_steps <= 1 { 1u64 } else { 2u64 };
-        let slot_bytes = if kernel_steps <= 1 {
-            output_bytes
-        } else {
+        let needs_pong = graph_needs_pong(&self.ops, kernel_steps);
+        let scratch_slots = if needs_pong { 2u64 } else { 1u64 };
+        let slot_bytes = if needs_pong {
             max_stage_bytes
+        } else {
+            output_bytes
         };
         let min_peak = in_bytes
             .checked_add(
@@ -6900,13 +6904,13 @@ enum PreparedGraphOp {
     },
     #[cfg(not(target_arch = "wasm32"))]
     CubeLut {
-        lut: TrackedGpuBuffer,
+        lut: Arc<TrackedGpuBuffer>,
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
     #[cfg(not(target_arch = "wasm32"))]
     SoftProof {
-        program: TrackedGpuBuffer,
-        diag_dummy: TrackedGpuBuffer,
+        program: Arc<TrackedGpuBuffer>,
+        diag_dummy: Arc<TrackedGpuBuffer>,
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
     Sharpen {
@@ -7467,7 +7471,7 @@ impl WgpuBackend {
             ));
         }
 
-        let single_step = plan.kernel_steps == 1;
+        let single_step = !graph_needs_pong(&graph.ops, plan.kernel_steps);
         let slot_bytes = if single_step {
             plan.output_bytes
         } else {
@@ -8627,9 +8631,25 @@ impl WgpuBackend {
         tctx: TileExecCtx,
         budget: &ResourceBudget,
     ) -> ImgResult<Vec<PreparedGraphOp>> {
+        self.prepare_graph_ops_slice_cached(ledger, dims, ops, tctx, budget, None)
+    }
+
+    fn prepare_graph_ops_slice_cached(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        ops: &[GpuGraphOp],
+        tctx: TileExecCtx,
+        budget: &ResourceBudget,
+        mut cache: Option<&mut CachedOpBuffers>,
+    ) -> ImgResult<Vec<PreparedGraphOp>> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = &mut cache;
         let (mut cur_w, mut cur_h) = dims;
         let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
+        for (op_idx, op) in ops.iter().enumerate() {
+            #[cfg(target_arch = "wasm32")]
+            let _ = op_idx;
             match op {
                 GpuGraphOp::OpChain(params) => {
                     let chunks = self.dispatch_2d_chunks_for_wg(cur_w, cur_h, self.pointwise_wg);
@@ -8847,8 +8867,18 @@ impl WgpuBackend {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 GpuGraphOp::CubeLut(params) => {
+                    let cached = cache.as_deref().and_then(|c| {
+                        c.cube_luts
+                            .iter()
+                            .find(|(i, _)| *i == op_idx)
+                            .map(|(_, b)| Arc::clone(b))
+                    });
+                    let was_cached = cached.is_some();
                     let (lut, chunk_uniforms) =
-                        self.prepare_cube_lut(ledger, (cur_w, cur_h), params, budget)?;
+                        self.prepare_cube_lut(ledger, (cur_w, cur_h), params, cached, budget)?;
+                    if !was_cached && let Some(c) = cache.as_deref_mut() {
+                        c.cube_luts.push((op_idx, Arc::clone(&lut)));
+                    }
                     out.push(PreparedGraphOp::CubeLut {
                         lut,
                         chunk_uniforms,
@@ -8856,8 +8886,19 @@ impl WgpuBackend {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 GpuGraphOp::SoftProof(params) => {
+                    let cached = cache.as_deref().and_then(|c| {
+                        c.soft_proofs
+                            .iter()
+                            .find(|(i, _, _)| *i == op_idx)
+                            .map(|(_, p, d)| (Arc::clone(p), Arc::clone(d)))
+                    });
+                    let was_cached = cached.is_some();
                     let (program, diag_dummy, chunk_uniforms) =
-                        self.prepare_soft_proof(ledger, (cur_w, cur_h), params, budget)?;
+                        self.prepare_soft_proof(ledger, (cur_w, cur_h), params, cached, budget)?;
+                    if !was_cached && let Some(c) = cache.as_deref_mut() {
+                        c.soft_proofs
+                            .push((op_idx, Arc::clone(&program), Arc::clone(&diag_dummy)));
+                    }
                     out.push(PreparedGraphOp::SoftProof {
                         program,
                         diag_dummy,
@@ -10429,6 +10470,28 @@ struct GraphScratchSpec {
     ca: u64,
     max_aux_storage: u64,
     per_exec_aux: u64,
+    /// Subset of `per_exec_aux` (immutable `CubeLut` tables and `SoftProof`
+    /// programs/dummy diag buffers) uploaded once and reused across tiles in
+    /// the final tiled execution pass.
+    shared_aux: u64,
+}
+
+/// Tile-invariant `CubeLut` and `SoftProof` GPU buffers cached by op index
+/// across the final pass of a 2D-tiled graph execution.
+#[derive(Default)]
+struct CachedOpBuffers {
+    #[cfg(not(target_arch = "wasm32"))]
+    cube_luts: Vec<(usize, Arc<TrackedGpuBuffer>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    soft_proofs: Vec<(usize, Arc<TrackedGpuBuffer>, Arc<TrackedGpuBuffer>)>,
+}
+
+/// Return `true` when executing `ops` requires a second (`pong`) ping-pong
+/// stage slot. A single-op `Sharpen` runs 2 logical passes (`kernel_steps == 2`)
+/// but stages pass 0 in `scratch.a` and writes pass 1 directly into `ping`.
+#[inline]
+fn graph_needs_pong(ops: &[GpuGraphOp], kernel_steps: usize) -> bool {
+    kernel_steps > 1 && !matches!(ops, [GpuGraphOp::Sharpen(_)])
 }
 
 impl GraphScratchSpec {
@@ -11801,7 +11864,7 @@ impl WgpuBackend {
                 .checked_bytes(u64::from(pw) * u64::from(ph))?
                 .max(COPY_ALIGN),
         )?;
-        let has_pong = tp.kernel_steps > 1;
+        let has_pong = graph_needs_pong(&graph.ops, tp.kernel_steps);
         let slot_bytes = if has_pong {
             tp.max_stage_bytes
         } else {
@@ -11894,10 +11957,16 @@ impl WgpuBackend {
             ));
         }
 
-        let n_passes = 1u64 + u64::from(use_guided_pre) + u64::from(use_ca_pre);
+        let pre_passes = u64::from(use_guided_pre) + u64::from(use_ca_pre);
+        let final_per_tile_aux = per_tile_aux.saturating_sub(scratch.shared_aux);
+        let final_aux = final_per_tile_aux
+            .checked_mul(tile_count)
+            .and_then(|v| v.checked_add(scratch.shared_aux))
+            .ok_or_else(|| ImgError::overflow("gpu_tile_final_aux", None, None))?;
         let all_tile_aux = per_tile_aux
             .checked_mul(tile_count)
-            .and_then(|v| v.checked_mul(n_passes))
+            .and_then(|v| v.checked_mul(pre_passes))
+            .and_then(|v| v.checked_add(final_aux))
             .ok_or_else(|| ImgError::overflow("gpu_tile_total_aux", None, None))?;
         let total_vram = persistent
             .checked_add(pyr_even)
@@ -12601,6 +12670,7 @@ impl WgpuBackend {
 
         // Final pass: execute full graph per padded tile and read back only the inner rect.
         let is_multi = !plan.is_single_tile();
+        let mut shared_aux = CachedOpBuffers::default();
         for ty in 0..plan.tiles_y {
             for tx in 0..plan.tiles_x {
                 let (inner, pad) = tile_rects(&plan, tx, ty);
@@ -12626,12 +12696,13 @@ impl WgpuBackend {
                     global_guided: global_guided_dims,
                     auto_ca_override,
                 };
-                let prepared = self.prepare_graph_ops_slice(
+                let prepared = self.prepare_graph_ops_slice_cached(
                     &ledger,
                     (pad.width, pad.height),
                     &graph.ops,
                     tctx,
                     &gpu_budget,
+                    Some(&mut shared_aux),
                 )?;
                 t_upload += t_up.elapsed();
 
@@ -12713,6 +12784,7 @@ impl WgpuBackend {
             }
         }
 
+        drop(shared_aux);
         drop(global_guided_buf);
         drop(rb_buf);
         drop(scratch_bufs);
@@ -13356,16 +13428,20 @@ impl WgpuBackend {
         ledger: &Arc<GpuVramLedger>,
         dims: (u32, u32),
         params: &GpuCubeLutParams,
+        cached: Option<Arc<TrackedGpuBuffer>>,
         budget: &ResourceBudget,
-    ) -> ImgResult<(TrackedGpuBuffer, ChunkUniforms)> {
+    ) -> ImgResult<(Arc<TrackedGpuBuffer>, ChunkUniforms)> {
         params.validate()?;
-        let lut_buf = self.upload_storage_bytes(
-            ledger,
-            "libimg-graph-cube-lut",
-            bytemuck::cast_slice(params.lut.entries()),
-            wgpu::BufferUsages::empty(),
-            budget,
-        )?;
+        let lut_buf = match cached {
+            Some(buf) => buf,
+            None => Arc::new(self.upload_storage_bytes(
+                ledger,
+                "libimg-graph-cube-lut",
+                bytemuck::cast_slice(params.lut.entries()),
+                wgpu::BufferUsages::empty(),
+                budget,
+            )?),
+        };
         let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
         let chunk_uniforms = self.upload_chunk_uniforms(
             ledger,
@@ -13383,24 +13459,31 @@ impl WgpuBackend {
         ledger: &Arc<GpuVramLedger>,
         dims: (u32, u32),
         params: &GpuSoftProofParams,
+        cached: Option<(Arc<TrackedGpuBuffer>, Arc<TrackedGpuBuffer>)>,
         budget: &ResourceBudget,
-    ) -> ImgResult<(TrackedGpuBuffer, TrackedGpuBuffer, ChunkUniforms)> {
+    ) -> ImgResult<(Arc<TrackedGpuBuffer>, Arc<TrackedGpuBuffer>, ChunkUniforms)> {
         params.validate()?;
-        let prog_buf = self.upload_storage_bytes(
-            ledger,
-            "libimg-graph-softproof-prog",
-            bytemuck::cast_slice(params.program.words()),
-            wgpu::BufferUsages::empty(),
-            budget,
-        )?;
-        let diag_dummy = self.alloc_buffer(
-            ledger,
-            "libimg-graph-softproof-diag-dummy",
-            COPY_ALIGN,
-            wgpu::BufferUsages::STORAGE,
-            BufAllocOpts::STORAGE,
-            budget,
-        )?;
+        let (prog_buf, diag_dummy) = match cached {
+            Some(pair) => pair,
+            None => {
+                let prog = Arc::new(self.upload_storage_bytes(
+                    ledger,
+                    "libimg-graph-softproof-prog",
+                    bytemuck::cast_slice(params.program.words()),
+                    wgpu::BufferUsages::empty(),
+                    budget,
+                )?);
+                let diag = Arc::new(self.alloc_buffer(
+                    ledger,
+                    "libimg-graph-softproof-diag-dummy",
+                    COPY_ALIGN,
+                    wgpu::BufferUsages::STORAGE,
+                    BufAllocOpts::STORAGE,
+                    budget,
+                )?);
+                (prog, diag)
+            }
+        };
         let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
         let chunk_uniforms = self.upload_chunk_uniforms(
             ledger,
@@ -13868,46 +13951,43 @@ impl WgpuBackend {
 
                 let t_rb = Instant::now();
                 let rgba_len = tpx * 16;
-                self.map_read_with(
-                    &ledger,
-                    &rb_buf.buffer,
-                    total_rb,
-                    total_rb as usize,
-                    |raw| {
-                        let (px_raw, diag_raw) = raw.split_at(rgba_len);
-                        let row_b = tw * 16;
-                        for ry in 0..th {
-                            let dy = ty0 + ry;
-                            let dst_row = &mut pixels[dy * w0 + tx0..dy * w0 + tx0 + tw];
-                            bytemuck::cast_slice_mut(dst_row)
-                                .copy_from_slice(&px_raw[ry * row_b..(ry + 1) * row_b]);
-                        }
-                        let (words, _) = diag_raw.as_chunks::<4>();
-                        for ry in 0..th {
-                            let row_base = (ty0 + ry) * w0 + tx0;
-                            let src_w = &words[ry * tw..(ry + 1) * tw];
-                            for (rx, &wb) in src_w.iter().enumerate() {
-                                let word = u32::from_ne_bytes(wb);
-                                let oog = (word & 0x8000_0000) != 0;
-                                let raw_de = f32::from_bits(word & 0x7fff_ffff);
-                                let de = if raw_de.is_finite() { raw_de } else { 0.0 };
-                                max_de = max_de.max(de);
-                                sum_de += f64::from(de);
-                                let gi = row_base + rx;
-                                if oog {
-                                    oog_count += 1;
-                                    if let Some(slot) = mask.get_mut(gi) {
-                                        *slot = 255;
-                                    }
-                                }
-                                if let Some(slot) = delta_e.get_mut(gi) {
-                                    *slot = de;
+                let total_rb_usize = usize::try_from(total_rb).map_err(|_| {
+                    ImgError::overflow("gpu_softproof_readback_usize", Some(total_rb), None)
+                })?;
+                self.map_read_with(&ledger, &rb_buf.buffer, total_rb, total_rb_usize, |raw| {
+                    let (px_raw, diag_raw) = raw.split_at(rgba_len);
+                    let row_b = tw * 16;
+                    for ry in 0..th {
+                        let dy = ty0 + ry;
+                        let dst_row = &mut pixels[dy * w0 + tx0..dy * w0 + tx0 + tw];
+                        bytemuck::cast_slice_mut(dst_row)
+                            .copy_from_slice(&px_raw[ry * row_b..(ry + 1) * row_b]);
+                    }
+                    let (words, _) = diag_raw.as_chunks::<4>();
+                    for ry in 0..th {
+                        let row_base = (ty0 + ry) * w0 + tx0;
+                        let src_w = &words[ry * tw..(ry + 1) * tw];
+                        for (rx, &wb) in src_w.iter().enumerate() {
+                            let word = u32::from_ne_bytes(wb);
+                            let oog = (word & 0x8000_0000) != 0;
+                            let raw_de = f32::from_bits(word & 0x7fff_ffff);
+                            let de = if raw_de.is_finite() { raw_de } else { 0.0 };
+                            max_de = max_de.max(de);
+                            sum_de += f64::from(de);
+                            let gi = row_base + rx;
+                            if oog {
+                                oog_count += 1;
+                                if let Some(slot) = mask.get_mut(gi) {
+                                    *slot = 255;
                                 }
                             }
+                            if let Some(slot) = delta_e.get_mut(gi) {
+                                *slot = de;
+                            }
                         }
-                        Ok(())
-                    },
-                )?;
+                    }
+                    Ok(())
+                })?;
                 t_readback += t_rb.elapsed();
             }
         }

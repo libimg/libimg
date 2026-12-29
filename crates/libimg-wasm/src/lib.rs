@@ -1568,7 +1568,7 @@ fn develop_dng_to_rgba8_with_budget(
         let fallback = parse_optional_profile(profile_toml)?;
         let dng = libimg_raw::decode_dng(bytes, budget)?;
         let params = DevelopParams::from_dng_metadata(&dng.metadata, fallback.as_ref())?;
-        let (spec, caps, data) = libimg_raw::develop_raw(&dng.mosaic, &params, budget)?;
+        let (spec, caps, data) = libimg_raw::develop_raw_default(&dng.mosaic, &params, budget)?;
         drop(dng);
         let decoded = DecodedImage::new(spec, caps, data)?;
         WasmDecodedRgba8::from_decoded(CodecFormat::Dng.id(), decoded, budget)

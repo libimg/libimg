@@ -7808,10 +7808,9 @@ pub(crate) mod jxl_kernels {
                     }
                     continue;
                 }
-                let inv_b = num_border / sig;
-                let inv_i = if y_border { inv_b } else { num_base / sig };
-                let inv_lo = vld1q_f32([inv_b, inv_i, inv_i, inv_i].as_ptr());
-                let inv_hi = vld1q_f32([inv_i, inv_i, inv_i, inv_b].as_ptr());
+                let vsig = vdupq_n_f32(sig);
+                let inv_lo = vdivq_f32(num_lo, vsig);
+                let inv_hi = vdivq_f32(num_hi, vsig);
                 for (off, inv_s) in [(0usize, inv_lo), (4usize, inv_hi)] {
                     let xh = x0 + off;
                     let ci = row + xh;

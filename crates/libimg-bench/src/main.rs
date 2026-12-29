@@ -120,7 +120,9 @@ struct ProcureArgs {
     /// Corpus slice filter (`all`, `ci_fast`, `full`, `adversarial`, `synthetic_and_bombs`)
     #[arg(long, default_value = "synthetic_and_bombs")]
     slice: String,
-    /// Local CAS & materialized corpus cache directory
+    /// Local CAS & materialized corpus cache directory (URL assets also check
+    /// `LIBIMG_CORPUS_DIR` and gitignored `data/corpus/` before fetching, and
+    /// mirror newly fetched verified assets into `LIBIMG_CORPUS_DIR` when set)
     #[arg(long, default_value = "data/corpus_cache")]
     cache_dir: PathBuf,
     /// Restrict procurement to specific asset IDs

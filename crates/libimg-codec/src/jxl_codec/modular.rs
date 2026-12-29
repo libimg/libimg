@@ -2242,4 +2242,10 @@ impl ModularFrameState<'_> {
     pub(super) fn base_live_bytes(&self) -> u64 {
         self.acct.base_live_bytes
     }
+
+    /// Current cumulative allocated bytes tracked by the frame's Modular budget.
+    #[inline]
+    pub(super) fn total_alloc_bytes(&self) -> u64 {
+        self.acct.total_alloc_bytes
+    }
 }
