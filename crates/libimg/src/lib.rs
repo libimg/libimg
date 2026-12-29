@@ -1300,3 +1300,25 @@ pub use libimg_ops::{
     apply_look_profile_rgba_f32, compose_contact_sheet, parse_cube_lut,
     solve_look_profile_with_lut,
 };
+
+// M22 Wave 2 re-exports (appended at EOF to preserve wasm32 line numbers).
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_codec::{
+    ContainerMetadata, ExifGps, ExifSummary, MetadataProbeOptions, XmpSummary, parse_exif_summary,
+    parse_xmp_summary, probe_container_metadata, probe_container_metadata_bytes,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_core::{
+    ColorLabelEntry, ColorLabelMap, KeywordBridgeReport, KeywordDelimiter, KeywordDiagnostic,
+    KeywordDiagnosticKind, KeywordEscapeMode, MAX_URGENCY, XmpConflictKind, XmpFieldValue,
+    XmpMergeConflict, XmpMergeResult, convert_hierarchical_keyword, convert_hierarchical_keywords,
+    join_hierarchical_keyword, merge_xmp_disjoint, split_hierarchical_keyword,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_io::{
+    DEFAULT_MAX_ZIP_ENTRIES, EipEntryRole, MAX_ZIP_CD_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_NAME_BYTES,
+    ZipArchiveIndex, ZipCompression, ZipEntrySpan, ZipInspectOptions, inspect_zip_bytes,
+    inspect_zip_source, inspect_zip_source_with_options,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{IccSummary, inspect_icc_profile};

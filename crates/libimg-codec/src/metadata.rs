@@ -1482,11 +1482,75 @@ fn update_gcontainer_gain_map_length(
     new_len: usize,
     budget: &ResourceBudget,
 ) -> ImgResult<Option<Vec<u8>>> {
+    /// Maximum active `(depth, prefix, is_item_ns)` bindings tracked on the
+    /// stack without heap allocation (`MAX_XMP_DEPTH` is 64).
+    const MAX_ITEM_NS_BINDINGS: usize = 64;
+
+    fn is_item_prefix(bindings: &[(usize, &str, bool)], pfx: &str) -> bool {
+        bindings
+            .iter()
+            .rev()
+            .find(|&&(_, p, _)| p == pfx)
+            .is_some_and(|&(_, _, is_item)| is_item)
+    }
+
+    enum AttrStep<'a> {
+        Attr(&'a str, &'a str, usize, usize),
+        End { self_closing: bool },
+        Malformed,
+    }
+
+    fn next_xml_attr<'a>(src: &'a str, bytes: &[u8], i: &mut usize) -> AttrStep<'a> {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+        if *i >= bytes.len() || bytes[*i] == b'>' {
+            *i = (*i + 1).min(bytes.len());
+            return AttrStep::End {
+                self_closing: false,
+            };
+        }
+        if bytes[*i] == b'/' {
+            *i = (*i + 2).min(bytes.len());
+            return AttrStep::End { self_closing: true };
+        }
+        let ns = *i;
+        while *i < bytes.len()
+            && !matches!(bytes[*i], b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        {
+            *i += 1;
+        }
+        let name = &src[ns..*i];
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+        if bytes.get(*i) != Some(&b'=') {
+            return AttrStep::Malformed;
+        }
+        *i += 1;
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+        let Some(&q @ (b'"' | b'\'')) = bytes.get(*i) else {
+            return AttrStep::Malformed;
+        };
+        let vs = *i + 1;
+        let Some(vrel) = bytes[vs..].iter().position(|&b| b == q) else {
+            return AttrStep::Malformed;
+        };
+        let ve = vs + vrel;
+        *i = ve + 1;
+        AttrStep::Attr(name, &src[vs..ve], vs, ve)
+    }
+
     let Ok(src) = std::str::from_utf8(xmp) else {
         return Ok(None);
     };
     let bytes = src.as_bytes();
-    let mut item_pfx: Option<&str> = None;
+    let mut bindings: [(usize, &str, bool); MAX_ITEM_NS_BINDINGS] =
+        [(0, "", false); MAX_ITEM_NS_BINDINGS];
+    let mut bind_len = 0usize;
+    let mut depth = 0usize;
     let mut target: Option<(usize, usize)> = None;
     let mut pos = 0usize;
     while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') {
@@ -1513,6 +1577,12 @@ fn update_gcontainer_gain_map_length(
             continue;
         }
         if matches!(bytes.get(lt + 1), Some(b'/' | b'!') | None) {
+            if bytes.get(lt + 1) == Some(&b'/') && depth > 0 {
+                while bind_len > 0 && bindings[bind_len - 1].0 == depth {
+                    bind_len -= 1;
+                }
+                depth -= 1;
+            }
             let Some(end) = bytes[lt + 1..].iter().position(|&b| b == b'>') else {
                 break;
             };
@@ -1524,77 +1594,76 @@ fn update_gcontainer_gain_map_length(
         while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
             i += 1;
         }
-        let mut local_item_pfx = item_pfx;
+        let attrs_start = i;
+        let elem_depth = depth.saturating_add(1);
+        let saved_bind_len = bind_len;
         let mut self_closing = false;
-        let mut sem_gain_map: Option<&str> = None;
-        let mut len_attr: Option<(&str, usize, usize)> = None;
-        while i < bytes.len() {
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                i += 1;
-            }
-            if i >= bytes.len() || bytes[i] == b'>' {
-                i = (i + 1).min(bytes.len());
-                break;
-            }
-            if bytes[i] == b'/' {
-                self_closing = true;
-                i = (i + 2).min(bytes.len());
-                break;
-            }
-            let ns = i;
-            while i < bytes.len()
-                && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
-            {
-                i += 1;
-            }
-            let name = &src[ns..i];
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                i += 1;
-            }
-            if bytes.get(i) != Some(&b'=') {
-                break;
-            }
-            i += 1;
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                i += 1;
-            }
-            let Some(&q @ (b'"' | b'\'')) = bytes.get(i) else {
-                break;
-            };
-            let vs = i + 1;
-            let Some(vrel) = bytes[vs..].iter().position(|&b| b == q) else {
-                return Ok(None);
-            };
-            let ve = vs + vrel;
-            let val = &src[vs..ve];
-            i = ve + 1;
-
-            if let Some(pfx) = name.strip_prefix("xmlns:") {
-                if val == GCONTAINER_ITEM_NS {
-                    local_item_pfx = Some(pfx);
+        let mut malformed_tag = false;
+        // Pass 1: record local `xmlns:*` bindings (and shadows of active item
+        // prefixes) so attribute order cannot hide or override `Item:*`.
+        loop {
+            match next_xml_attr(src, bytes, &mut i) {
+                AttrStep::Attr(name, val, _, _) => {
+                    if let Some(pfx) = name.strip_prefix("xmlns:") {
+                        let is_item = val == GCONTAINER_ITEM_NS;
+                        if is_item || is_item_prefix(&bindings[..bind_len], pfx) {
+                            if bind_len >= MAX_ITEM_NS_BINDINGS {
+                                return Ok(None);
+                            }
+                            bindings[bind_len] = (elem_depth, pfx, is_item);
+                            bind_len += 1;
+                        }
+                    }
                 }
-            } else if let Some((pfx, local)) = name.split_once(':') {
-                if local == "Semantic" && val == "GainMap" {
-                    sem_gain_map = Some(pfx);
-                } else if local == "Length"
-                    && !val.is_empty()
-                    && val.bytes().all(|b| b.is_ascii_digit())
+                AttrStep::End { self_closing: sc } => {
+                    self_closing = sc;
+                    break;
+                }
+                AttrStep::Malformed => {
+                    malformed_tag = true;
+                    break;
+                }
+            }
+        }
+        let tag_end = i;
+        if malformed_tag {
+            return Ok(None);
+        }
+        // Pass 2: match `Semantic="GainMap"` and `Length` strictly against
+        // prefixes currently bound to `GCONTAINER_ITEM_NS` so a trailing
+        // `other:Length` or `other:Semantic` never overwrites the real span.
+        if bind_len > 0 {
+            let active = &bindings[..bind_len];
+            let mut j = attrs_start;
+            let mut has_gain_map_sem = false;
+            let mut len_attr: Option<(usize, usize)> = None;
+            while let AttrStep::Attr(name, val, vs, ve) = next_xml_attr(src, bytes, &mut j) {
+                if let Some((pfx, local)) = name.split_once(':')
+                    && pfx != "xmlns"
+                    && is_item_prefix(active, pfx)
                 {
-                    len_attr = Some((pfx, vs, ve));
+                    if local == "Semantic" && val == "GainMap" {
+                        has_gain_map_sem = true;
+                    } else if local == "Length"
+                        && len_attr.is_none()
+                        && !val.is_empty()
+                        && val.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        len_attr = Some((vs, ve));
+                    }
                 }
             }
+            if has_gain_map_sem && let Some(span) = len_attr {
+                target = Some(span);
+                break;
+            }
         }
-        if !self_closing {
-            item_pfx = local_item_pfx;
+        if self_closing {
+            bind_len = saved_bind_len;
+        } else {
+            depth = elem_depth;
         }
-        if let (Some(ip), Some(sp), Some((lp, vs, ve))) = (local_item_pfx, sem_gain_map, len_attr)
-            && ip == sp
-            && ip == lp
-        {
-            target = Some((vs, ve));
-            break;
-        }
-        pos = i.max(lt + 1);
+        pos = tag_end.max(lt + 1);
     }
 
     let Some((vs, ve)) = target else {

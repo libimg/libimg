@@ -737,6 +737,8 @@ impl<'a> Arbitrary<'a> for FuzzDag {
                 mask,
                 sink,
                 nodes,
+                sinks: Vec::new(),
+                srcset: None,
             },
             with_input_bytes,
         })
@@ -905,8 +907,38 @@ fn scrub_mcp_paths(val: &mut Value, sandbox: &McpSandbox, in_sink: bool) -> bool
                         let p = sandbox.pick_input(v.as_str().map_or(0, |s| s.len() as u8));
                         *v = Value::String(p.to_string_lossy().into_owned());
                     }
+                    "extra_paths" => {
+                        if let Some(items) = v.as_array_mut() {
+                            items.truncate(4);
+                            for item in items.iter_mut() {
+                                if let Some(s) = item.as_str() {
+                                    let p = sandbox.pick_input(s.len() as u8);
+                                    *item = Value::String(p.to_string_lossy().into_owned());
+                                } else {
+                                    *item = Value::Null;
+                                }
+                            }
+                        } else {
+                            *v = Value::Null;
+                        }
+                    }
+                    "out_dir" => {
+                        *v = Value::Null;
+                    }
                     "format" if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("avif")) => {
                         *v = Value::String("qoi".to_owned());
+                    }
+                    "formats" => {
+                        if let Some(items) = v.as_array_mut() {
+                            for item in items.iter_mut() {
+                                if item
+                                    .as_str()
+                                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("avif"))
+                                {
+                                    *item = Value::String("qoi".to_owned());
+                                }
+                            }
+                        }
                     }
                     "dag" => {
                         // `DagDocument`, `DagSourceSpec`, and `DagSinkSpec` accept positional
@@ -934,6 +966,24 @@ fn scrub_mcp_paths(val: &mut Value, sandbox: &McpSandbox, in_sink: bool) -> bool
                                     sink.format = Some("qoi".to_owned());
                                 }
                             }
+                            for sink in &mut doc.sinks {
+                                sink.path = None;
+                                if sink
+                                    .format
+                                    .as_deref()
+                                    .is_some_and(|f| f.eq_ignore_ascii_case("avif"))
+                                {
+                                    sink.format = Some("qoi".to_owned());
+                                }
+                            }
+                            if let Some(ref mut ss) = doc.srcset {
+                                ss.out_dir = None;
+                                for fmt in &mut ss.formats {
+                                    if fmt.trim().eq_ignore_ascii_case("avif") {
+                                        *fmt = "qoi".to_owned();
+                                    }
+                                }
+                            }
                             let Ok(scrubbed) = serde_json::to_value(doc) else {
                                 return false;
                             };
@@ -951,11 +1001,24 @@ fn scrub_mcp_paths(val: &mut Value, sandbox: &McpSandbox, in_sink: bool) -> bool
                             return false;
                         }
                     }
-                    "sink" => {
+                    "sink" | "srcset" => {
                         if v.is_array() {
                             *v = Value::Null;
                         } else if !scrub_mcp_paths(v, sandbox, true) {
                             return false;
+                        }
+                    }
+                    "sinks" => {
+                        if let Some(items) = v.as_array_mut() {
+                            for item in items.iter_mut() {
+                                if item.is_array() {
+                                    *item = Value::Null;
+                                } else if !scrub_mcp_paths(item, sandbox, true) {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            *v = Value::Null;
                         }
                     }
                     _ => {

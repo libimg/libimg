@@ -838,3 +838,10 @@ pub use metadata::{
     encode_format_with_policy_and_xmp, encode_slice_with_policy, scrub_exif,
     scrub_exif_with_report, scrub_gain_map,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod probe_meta;
+#[cfg(not(target_arch = "wasm32"))]
+pub use probe_meta::{
+    ContainerMetadata, ExifGps, ExifSummary, MetadataProbeOptions, XmpSummary, parse_exif_summary,
+    parse_xmp_summary, probe_container_metadata, probe_container_metadata_bytes,
+};

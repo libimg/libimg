@@ -85,12 +85,19 @@ pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
         serde_json::to_value(schema_for!(DagDocument)).unwrap_or_else(|_| json!({}));
     let mut error_schema =
         serde_json::to_value(schema_for!(AgentError)).unwrap_or_else(|_| json!({}));
+    let mut agent_probe_schema = serde_json::to_value(schema_for!(crate::probe::AgentProbeRecord))
+        .unwrap_or_else(|_| json!({}));
+    let mut export_manifest_schema =
+        serde_json::to_value(schema_for!(crate::export::ExportManifest))
+            .unwrap_or_else(|_| json!({}));
 
     for sub in [
         &mut ops_schema,
         &mut codecs_schema,
         &mut dag_schema,
         &mut error_schema,
+        &mut agent_probe_schema,
+        &mut export_manifest_schema,
     ] {
         hoist_defs_and_strip_schema(sub, &mut root_defs);
     }
@@ -104,6 +111,8 @@ pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
             "codecs": codecs_schema,
             "dag": dag_schema,
             "error": error_schema,
+            "agent_probe": agent_probe_schema,
+            "export_manifest": export_manifest_schema,
         },
         "required": ["ops", "codecs", "dag", "error"],
         "additionalProperties": false

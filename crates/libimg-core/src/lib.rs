@@ -125,3 +125,15 @@ mod compact_sort_tests {
 pub mod metadata;
 #[cfg(not(target_arch = "wasm32"))]
 pub use metadata::{MetadataPolicy, scrub_xmp, scrub_xmp_preserving_gain_map};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sidecar;
+#[cfg(not(target_arch = "wasm32"))]
+pub use sidecar::{
+    ColorLabelEntry, ColorLabelMap, KeywordBridgeReport, KeywordDelimiter, KeywordDiagnostic,
+    KeywordDiagnosticKind, KeywordEscapeMode, MAX_URGENCY, convert_hierarchical_keyword,
+    convert_hierarchical_keywords, join_hierarchical_keyword, split_hierarchical_keyword,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use xmp::{
+    XmpConflictKind, XmpFieldValue, XmpMergeConflict, XmpMergeResult, merge_xmp_disjoint,
+};

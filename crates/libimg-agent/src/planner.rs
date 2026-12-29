@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AgentContext;
 use crate::dag::{DagDocument, DagMaskSpec, ParsedDagOp, ValidatedDag};
 use crate::error::{AgentError, AgentResult, remediation_for_budget_kind};
+use crate::export::{PlannedExportOutput, resolve_export_branches};
 use crate::probe::{DetailedProbe, ProbeReport, StreamingTrap, probe_source_detailed};
 
 /// Cap on mask tile allocations inside `dry_run()` (`4096` tiles = `16 MiB` U8 mask max)
@@ -98,6 +99,8 @@ pub struct DryRunPlan {
     pub chosen_backend: String,
     pub streaming_traps: Vec<StreamingTrap>,
     pub verdict: BudgetVerdict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_outputs: Vec<PlannedExportOutput>,
 }
 
 /// Zero-pixel planner entry point for a [`DagDocument`] and optional source file path.
@@ -113,7 +116,7 @@ pub fn dry_run_path(
                 false,
             )
         })?;
-        return dry_run(dag, Some(&source), ctx);
+        return dry_run_inner(dag, Some(&source), Some(path), ctx);
     }
     if let Some(src_spec) = &dag.source
         && let Some(ref p) = src_spec.path
@@ -124,9 +127,9 @@ pub fn dry_run_path(
                 false,
             )
         })?;
-        return dry_run(dag, Some(&source), ctx);
+        return dry_run_inner(dag, Some(&source), Some(Path::new(p)), ctx);
     }
-    dry_run(dag, None, ctx)
+    dry_run_inner(dag, None, None, ctx)
 }
 
 /// Zero-pixel planner entry point for a [`DagDocument`] and optional in-memory bytes.
@@ -151,6 +154,15 @@ pub fn dry_run(
     source: Option<&dyn ByteSource>,
     ctx: &AgentContext,
 ) -> AgentResult<DryRunPlan> {
+    dry_run_inner(dag, source, None, ctx)
+}
+
+pub(crate) fn dry_run_inner(
+    dag: &DagDocument,
+    source: Option<&dyn ByteSource>,
+    input_path_override: Option<&Path>,
+    ctx: &AgentContext,
+) -> AgentResult<DryRunPlan> {
     let budget = ctx.budget();
     budget.validate().map_err(AgentError::from)?;
 
@@ -170,7 +182,7 @@ pub fn dry_run(
         input_probe,
     } = resolve_input_model(dag, probed.as_ref())?;
 
-    let stage_summary = compute_stage_summary(&input_spec, &validated, dag)?;
+    let stage_summary = compute_stage_summary(&input_spec, &validated, dag, input_path_override)?;
     let output_spec = stage_summary.output_spec.clone();
 
     let compiled_dag = validated.ir_dag.compile(budget).map_err(AgentError::from)?;
@@ -236,6 +248,7 @@ pub fn dry_run(
         active_tile_fraction,
         chosen_backend,
         streaming_traps,
+        export_outputs: stage_summary.export_outputs,
         verdict,
     })
 }
@@ -340,12 +353,14 @@ struct StageSummary {
     peak_stage_live_bytes: u64,
     total_stage_alloc_bytes: u64,
     overflowed: bool,
+    export_outputs: Vec<PlannedExportOutput>,
 }
 
 fn compute_stage_summary(
     input_spec: &ImageSpec,
     validated: &ValidatedDag,
     dag: &DagDocument,
+    input_path_override: Option<&Path>,
 ) -> AgentResult<StageSummary> {
     let bpp = u64::try_from(input_spec.format.bytes_per_pixel().unwrap_or(4)).unwrap_or(4);
     let mut node_dims: BTreeMap<String, (u32, u32, u64)> = BTreeMap::new();
@@ -365,6 +380,9 @@ fn compute_stage_summary(
                 source_uses += 1;
             }
         }
+    }
+    if validated.export_branches.iter().any(|b| b.from == "source") {
+        source_uses += 1;
     }
 
     let mut peak_w = input_spec.width;
@@ -562,6 +580,98 @@ fn compute_stage_summary(
             u64::MAX
         });
 
+    let mut export_outputs = Vec::new();
+    if !validated.export_branches.is_empty() {
+        let dims_only: BTreeMap<String, (u32, u32)> = node_dims
+            .iter()
+            .map(|(k, &(w, h, _))| (k.clone(), (w, h)))
+            .collect();
+        let src_path = input_path_override.or_else(|| {
+            dag.source
+                .as_ref()
+                .and_then(|s| s.path.as_deref())
+                .map(Path::new)
+        });
+        let sink_path = dag
+            .sink
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .map(Path::new);
+        let resolved =
+            resolve_export_branches(&validated.export_branches, &dims_only, src_path, sink_path)?;
+        let backend = CpuBackend::new_safe();
+        let mut last_resize_key: Option<(String, u32, u32)> = None;
+        for b in resolved {
+            let &(sw, sh, _) = node_dims.get(&b.from).ok_or_else(|| {
+                AgentError::internal(format!("missing planned dims for `{}`", b.from))
+            })?;
+            let dst_px = u64::from(b.width)
+                .checked_mul(u64::from(b.height))
+                .unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+            peak_w = peak_w.max(b.width);
+            peak_h = peak_h.max(b.height);
+            peak_px = peak_px.max(dst_px);
+            let dst_raster = dst_px.checked_mul(4).unwrap_or_else(|| {
+                overflowed = true;
+                u64::MAX
+            });
+            let dst_f32 = dst_px.checked_mul(16).unwrap_or_else(|| {
+                overflowed = true;
+                u64::MAX
+            });
+            let src_f32 = u64::from(sw)
+                .saturating_mul(u64::from(sh))
+                .checked_mul(16)
+                .unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+            let key = (b.from.clone(), b.width, b.height);
+            let branch_live = if (sw, sh) != (b.width, b.height) {
+                let sp = libimg_ops::SpatialOp::Lanczos3Resize {
+                    dst_width: b.width,
+                    dst_height: b.height,
+                    border: libimg_ops::BorderMode::Clamp,
+                };
+                let scratch = backend
+                    .spatial_op_scratch_bytes(sw, sh, &sp, 1)
+                    .unwrap_or_else(|_| {
+                        overflowed = true;
+                        u64::MAX
+                    });
+                src_f32.saturating_add(dst_f32).saturating_add(scratch)
+            } else {
+                dst_f32.saturating_add(dst_raster)
+            };
+            peak_stage_live_bytes = peak_stage_live_bytes.max(branch_live);
+            let alloc_add = if last_resize_key.as_ref() != Some(&key) {
+                last_resize_key = Some(key);
+                dst_f32.saturating_add(dst_raster)
+            } else {
+                dst_raster
+            };
+            total_stage_alloc_bytes = total_stage_alloc_bytes
+                .checked_add(alloc_add)
+                .unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+            export_outputs.push(PlannedExportOutput {
+                id: b.id,
+                from: b.from,
+                path: b.path.map(|p| p.display().to_string()),
+                format: b.format.id().to_owned(),
+                width: b.width,
+                height: b.height,
+                color_space: b.color_space.as_str().to_owned(),
+                metadata_policy: b.metadata_policy.as_str().to_owned(),
+            });
+        }
+    }
+
     Ok(StageSummary {
         output_spec,
         peak_width: peak_w,
@@ -570,6 +680,7 @@ fn compute_stage_summary(
         peak_stage_live_bytes,
         total_stage_alloc_bytes,
         overflowed,
+        export_outputs,
     })
 }
 

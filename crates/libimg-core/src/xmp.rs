@@ -828,7 +828,7 @@ fn is_name_char(c: char) -> bool {
         || matches!(c as u32, 0xB7 | 0x0300..=0x036F | 0x203F..=0x2040)
 }
 
-fn validate_xml_text(s: &str, field: &str) -> ImgResult<()> {
+pub(crate) fn validate_xml_text(s: &str, field: &str) -> ImgResult<()> {
     if let Some((_, ch)) = s.char_indices().find(|&(_, c)| !is_xml_char(c)) {
         return Err(ImgError::malformed(
             format!(
@@ -2643,31 +2643,41 @@ pub(crate) fn scrub_xmp_packet(
                 }
             }
         }
-    } else if !root_is_rdf {
-        let root_ns = base_ns.extend(&root);
-        for a in &root.attrs {
-            if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
-                let (uri, local) = resolve_attr_ns(&a.qname, &root_ns);
-                if !matches!(uri, Some(NS_RDF | NS_XML)) && is_xmp_sensitive(uri, local, mode) {
-                    removals.push(a.remove_range.clone());
+    } else {
+        if !root_is_rdf {
+            let root_ns = base_ns.extend(&root);
+            for a in &root.attrs {
+                if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
+                    let (uri, local) = resolve_attr_ns(&a.qname, &root_ns);
+                    if !matches!(uri, Some(NS_RDF | NS_XML)) && is_xmp_sensitive(uri, local, mode) {
+                        removals.push(a.remove_range.clone());
+                    }
+                }
+            }
+            for ch in &root.children {
+                if ch.full_range != rdf_elem.full_range {
+                    let cns = root_ns.extend(ch);
+                    let (uri, local) = resolve_elem_ns(&ch.qname, &cns);
+                    if !matches!(uri, Some(NS_RDF | NS_XML)) && is_xmp_sensitive(uri, local, mode) {
+                        removals.push(ch.full_range.clone());
+                    } else {
+                        scrub_nested_subtree(
+                            ch,
+                            &root_ns,
+                            NestedNs::Any,
+                            mode,
+                            &mut removals,
+                            &mut used_prefixes,
+                        );
+                    }
                 }
             }
         }
-        for ch in &root.children {
-            if ch.full_range != rdf_elem.full_range {
-                let cns = root_ns.extend(ch);
-                let (uri, local) = resolve_elem_ns(&ch.qname, &cns);
+        for a in &rdf_elem.attrs {
+            if a.qname != "xmlns" && !a.qname.starts_with("xmlns:") {
+                let (uri, local) = resolve_attr_ns(&a.qname, &rdf_ns);
                 if !matches!(uri, Some(NS_RDF | NS_XML)) && is_xmp_sensitive(uri, local, mode) {
-                    removals.push(ch.full_range.clone());
-                } else {
-                    scrub_nested_subtree(
-                        ch,
-                        &root_ns,
-                        NestedNs::Any,
-                        mode,
-                        &mut removals,
-                        &mut used_prefixes,
-                    );
+                    removals.push(a.remove_range.clone());
                 }
             }
         }
@@ -2818,6 +2828,1108 @@ pub(crate) fn scrub_xmp_packet(
     }
     out.extend_from_slice(&bytes[cursor..]);
     Ok(Some(out))
+}
+
+/// Snapshot of a single XMP property value recorded in an [`XmpMergeConflict`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum XmpFieldValue {
+    /// Property is absent (or an empty list for mapped `rdf:Seq`/`rdf:Bag` fields).
+    Absent,
+    /// Scalar attribute or `rdf:Alt` (`x-default`) string value.
+    Scalar(String),
+    /// Ordered list of mapped `rdf:Seq` / `rdf:Bag` items.
+    List(Vec<String>),
+    /// Verbatim XML fragment(s) for an unmapped foreign element or multi-node property.
+    RawXml(String),
+}
+
+/// Classification of a true 3-way same-field collision in [`merge_xmp_disjoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XmpConflictKind {
+    /// Both `ours` and `theirs` modified a field present in `base` to different values.
+    BothModified,
+    /// Both `ours` and `theirs` added a field absent in `base` with different values.
+    BothAdded,
+    /// `ours` modified a field present in `base` while `theirs` removed it.
+    OursModifiedTheirsDeleted,
+    /// `ours` removed a field present in `base` while `theirs` modified it.
+    OursDeletedTheirsModified,
+}
+
+/// Explicit diagnostic for a conflicting same-field edit in [`merge_xmp_disjoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmpMergeConflict {
+    /// Human-readable field label (e.g. `"xmp:Rating"`, `"crs:Exposure2012"`,
+    /// or `"{uri}local"` / `"prefix:local"` for foreign properties).
+    pub field: String,
+    /// Resolved XML namespace URI (empty string when unnamespaced).
+    pub namespace: String,
+    /// XML local name (or `"*"` for non-`rdf:Description` children of `rdf:RDF`).
+    pub local_name: String,
+    /// Conflict classification.
+    pub kind: XmpConflictKind,
+    /// `true` when this property is outside [`XmpMetadata`] / [`CrsSettings`].
+    pub is_foreign: bool,
+    /// Value in `base` (retained in [`XmpMergeResult::document`] without clobbering).
+    pub base: XmpFieldValue,
+    /// Value in `ours`.
+    pub ours: XmpFieldValue,
+    /// Value in `theirs`.
+    pub theirs: XmpFieldValue,
+}
+
+/// Outcome of [`merge_xmp_disjoint`].
+///
+/// All disjoint (and identically convergent) edits from `ours` and `theirs` are
+/// applied to [`Self::document`]. For every conflicting field, [`Self::document`]
+/// retains the `base` value so neither side silently clobbers the other; callers
+/// must check [`Self::is_clean`] before persisting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XmpMergeResult {
+    /// Merged XMP document with foreign namespaces preserved verbatim.
+    pub document: XmpDocument,
+    /// True same-field conflicts in deterministic order.
+    pub conflicts: Vec<XmpMergeConflict>,
+    /// Labels of fields cleanly updated from `ours` and/or `theirs` relative to `base`.
+    pub merged_fields: Vec<String>,
+}
+
+impl XmpMergeResult {
+    /// Returns `true` when zero conflicts were detected.
+    #[inline]
+    pub fn is_clean(&self) -> bool {
+        self.conflicts.is_empty()
+    }
+
+    /// Returns `true` when one or more conflicts require caller resolution.
+    #[inline]
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+}
+
+fn encoded_to_field_value(enc: &EncodedField) -> XmpFieldValue {
+    match enc {
+        EncodedField::Absent => XmpFieldValue::Absent,
+        EncodedField::Scalar(s) => XmpFieldValue::Scalar(s.clone()),
+        EncodedField::List(v) => XmpFieldValue::List(v.clone()),
+    }
+}
+
+fn classify_conflict(
+    base_present: bool,
+    ours_present: bool,
+    theirs_present: bool,
+) -> XmpConflictKind {
+    match (base_present, ours_present, theirs_present) {
+        (false, _, _) => XmpConflictKind::BothAdded,
+        (true, true, false) => XmpConflictKind::OursModifiedTheirsDeleted,
+        (true, false, true) => XmpConflictKind::OursDeletedTheirsModified,
+        (true, _, _) => XmpConflictKind::BothModified,
+    }
+}
+
+fn copy_mapped_field(
+    key: FieldKey,
+    src_m: &XmpMetadata,
+    src_c: &CrsSettings,
+    dst_m: &mut XmpMetadata,
+    dst_c: &mut CrsSettings,
+) {
+    match key {
+        FieldKey::Rating => dst_m.rating = src_m.rating,
+        FieldKey::Label => dst_m.label = src_m.label.clone(),
+        FieldKey::CreateDate => dst_m.create_date = src_m.create_date.clone(),
+        FieldKey::ModifyDate => dst_m.modify_date = src_m.modify_date.clone(),
+        FieldKey::CreatorTool => dst_m.creator_tool = src_m.creator_tool.clone(),
+        FieldKey::Title => dst_m.title = src_m.title.clone(),
+        FieldKey::Description => dst_m.description = src_m.description.clone(),
+        FieldKey::Rights => dst_m.rights = src_m.rights.clone(),
+        FieldKey::Creators => dst_m.creators = src_m.creators.clone(),
+        FieldKey::Keywords => dst_m.keywords = src_m.keywords.clone(),
+        FieldKey::HierarchicalKeywords => {
+            dst_m.hierarchical_keywords = src_m.hierarchical_keywords.clone();
+        }
+        FieldKey::Marked => dst_m.marked = src_m.marked,
+        FieldKey::Urgency => dst_m.urgency = src_m.urgency,
+        FieldKey::Headline => dst_m.headline = src_m.headline.clone(),
+        FieldKey::Credit => dst_m.credit = src_m.credit.clone(),
+        FieldKey::Source => dst_m.source = src_m.source.clone(),
+        FieldKey::City => dst_m.city = src_m.city.clone(),
+        FieldKey::State => dst_m.state = src_m.state.clone(),
+        FieldKey::Country => dst_m.country = src_m.country.clone(),
+        FieldKey::Location => dst_m.location = src_m.location.clone(),
+        FieldKey::CountryCode => dst_m.country_code = src_m.country_code.clone(),
+        FieldKey::IntellectualGenre => dst_m.intellectual_genre = src_m.intellectual_genre.clone(),
+        FieldKey::Orientation => dst_m.orientation = src_m.orientation,
+        FieldKey::DateTimeOriginal => dst_m.date_time_original = src_m.date_time_original.clone(),
+        FieldKey::CrsWhiteBalance => dst_c.white_balance = src_c.white_balance.clone(),
+        FieldKey::CrsTemperature => dst_c.temperature = src_c.temperature,
+        FieldKey::CrsTint => dst_c.tint = src_c.tint,
+        FieldKey::CrsExposure2012 => dst_c.exposure_2012 = src_c.exposure_2012,
+        FieldKey::CrsContrast2012 => dst_c.contrast_2012 = src_c.contrast_2012,
+        FieldKey::CrsHighlights2012 => dst_c.highlights_2012 = src_c.highlights_2012,
+        FieldKey::CrsShadows2012 => dst_c.shadows_2012 = src_c.shadows_2012,
+        FieldKey::CrsWhites2012 => dst_c.whites_2012 = src_c.whites_2012,
+        FieldKey::CrsBlacks2012 => dst_c.blacks_2012 = src_c.blacks_2012,
+        FieldKey::CrsClarity2012 => dst_c.clarity_2012 = src_c.clarity_2012,
+        FieldKey::CrsVibrance => dst_c.vibrance = src_c.vibrance,
+        FieldKey::CrsSaturation => dst_c.saturation = src_c.saturation,
+        FieldKey::CrsLuminanceSmoothing => dst_c.luminance_smoothing = src_c.luminance_smoothing,
+        FieldKey::CrsLuminanceNrDetail => {
+            dst_c.luminance_noise_reduction_detail = src_c.luminance_noise_reduction_detail;
+        }
+        FieldKey::CrsColorNr => dst_c.color_noise_reduction = src_c.color_noise_reduction,
+        FieldKey::CrsAutoLateralCa => dst_c.auto_lateral_ca = src_c.auto_lateral_ca,
+        FieldKey::CrsDefringePurple => {
+            dst_c.defringe_purple_amount = src_c.defringe_purple_amount;
+        }
+        FieldKey::CrsHasCrop => dst_c.has_crop = src_c.has_crop,
+        FieldKey::CrsCropTop => dst_c.crop_top = src_c.crop_top,
+        FieldKey::CrsCropLeft => dst_c.crop_left = src_c.crop_left,
+        FieldKey::CrsCropBottom => dst_c.crop_bottom = src_c.crop_bottom,
+        FieldKey::CrsCropRight => dst_c.crop_right = src_c.crop_right,
+        FieldKey::CrsCropAngle => dst_c.crop_angle = src_c.crop_angle,
+        FieldKey::CrsHasSettings => dst_c.has_settings = src_c.has_settings,
+        FieldKey::CrsToneCurvePv2012 => dst_c.tone_curve_pv2012 = src_c.tone_curve_pv2012.clone(),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ForeignKey {
+    ns: String,
+    local: String,
+}
+
+enum ForeignKind<'a> {
+    Attr { value: &'a str },
+    Elem { src: &'a str, elem: &'a XmlElem },
+}
+
+struct ForeignItem<'a> {
+    qname: &'a str,
+    /// Verbatim XML slice (`qname="val"` for attrs, `<tag ...>...</tag>` for elems).
+    raw: &'a str,
+    remove_range: Range<usize>,
+    /// Inherited `prefix -> uri` bindings referenced by this item (not declared
+    /// locally within it; excludes `"xml"`). `""` represents default `xmlns`.
+    required_ns: BTreeMap<String, String>,
+    kind: ForeignKind<'a>,
+}
+
+struct ForeignSnapshot<'a> {
+    props: BTreeMap<ForeignKey, Vec<ForeignItem<'a>>>,
+    extra_rdf_children: Vec<ForeignItem<'a>>,
+    primary_desc: Option<AnchorElem>,
+    primary_attr_qnames: BTreeSet<String>,
+    rdf_anchor: Option<AnchorElem>,
+    rdf_prefix: String,
+}
+
+impl ForeignSnapshot<'_> {
+    fn empty() -> Self {
+        Self {
+            props: BTreeMap::new(),
+            extra_rdf_children: Vec::new(),
+            primary_desc: None,
+            primary_attr_qnames: BTreeSet::new(),
+            rdf_anchor: None,
+            rdf_prefix: "rdf".to_owned(),
+        }
+    }
+}
+
+fn parse_full_xml_root(src: &str, budget: &ResourceBudget) -> ImgResult<XmlElem> {
+    let max_depth = budget.max_recursion_depth.min(MAX_XMP_DEPTH);
+    let mut parser = XmlParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
+        max_depth,
+        nodes: 0,
+        entity_refs: 0,
+        comments: None,
+        retain_all_children: true,
+    };
+    parser.parse_document()
+}
+
+fn collect_required_ns<'a>(
+    elem: &'a XmlElem,
+    outer_ns: &NsScope<'_>,
+    locally_declared: &BTreeSet<&'a str>,
+    required: &mut BTreeMap<String, String>,
+) {
+    let mut added_local: Option<BTreeSet<&'a str>> = None;
+    for a in &elem.attrs {
+        if let Some(pfx) = a.qname.strip_prefix("xmlns:") {
+            if !pfx.is_empty() {
+                added_local
+                    .get_or_insert_with(|| locally_declared.clone())
+                    .insert(pfx);
+            }
+        } else if a.qname == "xmlns" {
+            added_local
+                .get_or_insert_with(|| locally_declared.clone())
+                .insert("");
+        }
+    }
+    let declared = added_local.as_ref().unwrap_or(locally_declared);
+
+    if let Some((pfx_opt, _)) = split_qname(&elem.qname) {
+        let pfx = pfx_opt.unwrap_or("");
+        if pfx != "xml" && !declared.contains(pfx) {
+            if let Some(uri) = outer_ns.get(pfx) {
+                required
+                    .entry(pfx.to_owned())
+                    .or_insert_with(|| uri.to_owned());
+            } else if pfx.is_empty() {
+                // Record empty default namespace so an unprefixed element does
+                // not silently inherit a non-empty default `xmlns` from `base`.
+                required.entry(String::new()).or_default();
+            }
+        }
+    }
+    for a in &elem.attrs {
+        if a.qname == "xmlns" || a.qname.starts_with("xmlns:") {
+            continue;
+        }
+        if let Some((Some(pfx), _)) = split_qname(&a.qname)
+            && pfx != "xml"
+            && !declared.contains(pfx)
+            && let Some(uri) = outer_ns.get(pfx)
+        {
+            required
+                .entry(pfx.to_owned())
+                .or_insert_with(|| uri.to_owned());
+        }
+    }
+    for ch in &elem.children {
+        collect_required_ns(ch, outer_ns, declared, required);
+    }
+}
+
+fn foreign_key_for(qname: &str, uri: Option<&str>, local: &str) -> ForeignKey {
+    match uri {
+        Some(u) if !u.is_empty() => ForeignKey {
+            ns: u.to_owned(),
+            local: local.to_owned(),
+        },
+        _ => ForeignKey {
+            ns: String::new(),
+            local: qname.to_owned(),
+        },
+    }
+}
+
+fn extract_foreign_snapshot<'a>(src: &'a str, root: &'a XmlElem) -> ImgResult<ForeignSnapshot<'a>> {
+    let base_ns = NsScope::root();
+    let Some((rdf_elem, rdf_ns_map)) = find_rdf_root(root, &base_ns) else {
+        return Err(ImgError::malformed(
+            "XMP packet missing rdf:RDF element",
+            None,
+        ));
+    };
+    let rdf_prefix = split_qname(&rdf_elem.qname)
+        .and_then(|(p, _)| p)
+        .unwrap_or("rdf")
+        .to_owned();
+    let rdf_anchor = make_anchor(rdf_elem, rdf_ns_map);
+    let rdf_ns = NsScope::from_owned(&rdf_anchor.ns_in_scope);
+    let rdf_floor = rdf_elem
+        .inner_range
+        .as_ref()
+        .map_or(rdf_elem.full_range.start, |r| r.start);
+
+    let mut snap = ForeignSnapshot {
+        props: BTreeMap::new(),
+        extra_rdf_children: Vec::new(),
+        primary_desc: None,
+        primary_attr_qnames: BTreeSet::new(),
+        rdf_anchor: Some(rdf_anchor.clone()),
+        rdf_prefix,
+    };
+    let empty_declared = BTreeSet::new();
+    let mut prev_rdf_end = rdf_floor;
+
+    for child in &rdf_elem.children {
+        let desc_ns = rdf_ns.extend(child);
+        if !is_ns_elem(&child.qname, &desc_ns, NS_RDF, "Description") {
+            let mut required_ns = BTreeMap::new();
+            collect_required_ns(child, &rdf_ns, &empty_declared, &mut required_ns);
+            snap.extra_rdf_children.push(ForeignItem {
+                qname: &child.qname,
+                raw: &src[child.full_range.clone()],
+                remove_range: element_remove_range(src, &child.full_range, prev_rdf_end),
+                required_ns,
+                kind: ForeignKind::Elem { src, elem: child },
+            });
+            prev_rdf_end = child.full_range.end;
+            continue;
+        }
+        prev_rdf_end = child.full_range.end;
+
+        if snap.primary_desc.is_none() {
+            snap.primary_desc = Some(make_anchor(child, desc_ns.to_owned_map()));
+            for a in &child.attrs {
+                snap.primary_attr_qnames.insert(a.qname.clone());
+            }
+        }
+
+        for a in &child.attrs {
+            if a.qname == "xmlns" || a.qname.starts_with("xmlns:") {
+                continue;
+            }
+            let (uri, local) = resolve_attr_ns(&a.qname, &desc_ns);
+            if uri == Some(NS_RDF) && local == "about" {
+                continue;
+            }
+            if uri
+                .and_then(|u| FieldKey::from_ns_local(u, local))
+                .is_some()
+            {
+                continue;
+            }
+            let mut required_ns = BTreeMap::new();
+            if let Some((Some(pfx), _)) = split_qname(&a.qname)
+                && pfx != "xml"
+                && let Some(u) = desc_ns.get(pfx)
+            {
+                required_ns.insert(pfx.to_owned(), u.to_owned());
+            }
+            let raw = src[a.remove_range.clone()].trim_start_matches([' ', '\t', '\r', '\n']);
+            let key = foreign_key_for(&a.qname, uri, local);
+            snap.props.entry(key).or_default().push(ForeignItem {
+                qname: &a.qname,
+                raw,
+                remove_range: a.remove_range.clone(),
+                required_ns,
+                kind: ForeignKind::Attr { value: &a.value },
+            });
+        }
+
+        let mut prev_end = child
+            .inner_range
+            .as_ref()
+            .map_or(child.full_range.start, |r| r.start);
+        for prop in &child.children {
+            let pns = desc_ns.extend(prop);
+            let (uri, local) = resolve_elem_ns(&prop.qname, &pns);
+            if uri
+                .and_then(|u| FieldKey::from_ns_local(u, local))
+                .is_some()
+            {
+                prev_end = prop.full_range.end;
+                continue;
+            }
+            let mut required_ns = BTreeMap::new();
+            collect_required_ns(prop, &desc_ns, &empty_declared, &mut required_ns);
+            let key = foreign_key_for(&prop.qname, uri, local);
+            snap.props.entry(key).or_default().push(ForeignItem {
+                qname: &prop.qname,
+                raw: &src[prop.full_range.clone()],
+                remove_range: element_remove_range(src, &prop.full_range, prev_end),
+                required_ns,
+                kind: ForeignKind::Elem { src, elem: prop },
+            });
+            prev_end = prop.full_range.end;
+        }
+    }
+
+    Ok(snap)
+}
+
+fn xml_elems_ns_eq(
+    a_src: &str,
+    a: &XmlElem,
+    a_parent_ns: &NsScope<'_>,
+    b_src: &str,
+    b: &XmlElem,
+    b_parent_ns: &NsScope<'_>,
+) -> bool {
+    let a_ns = a_parent_ns.extend(a);
+    let b_ns = b_parent_ns.extend(b);
+    let (au, al) = resolve_elem_ns(&a.qname, &a_ns);
+    let (bu, bl) = resolve_elem_ns(&b.qname, &b_ns);
+    if foreign_key_for(&a.qname, au, al) != foreign_key_for(&b.qname, bu, bl) {
+        return false;
+    }
+
+    let collect_attrs = |elem: &XmlElem, ns: &NsScope<'_>| {
+        let mut out: Vec<(ForeignKey, String)> = Vec::new();
+        for attr in &elem.attrs {
+            if attr.qname == "xmlns" || attr.qname.starts_with("xmlns:") {
+                continue;
+            }
+            let (u, l) = resolve_attr_ns(&attr.qname, ns);
+            out.push((foreign_key_for(&attr.qname, u, l), attr.value.clone()));
+        }
+        out.sort();
+        out
+    };
+    if collect_attrs(a, &a_ns) != collect_attrs(b, &b_ns) {
+        return false;
+    }
+    if a.children.len() != b.children.len() {
+        return false;
+    }
+    match (&a.inner_range, &b.inner_range) {
+        (None, None) => true,
+        (None, Some(r)) => r.is_empty(),
+        (Some(r), None) => r.is_empty(),
+        (Some(ar), Some(br)) => {
+            let mut ac = ar.start;
+            let mut bc = br.start;
+            for (ach, bch) in a.children.iter().zip(b.children.iter()) {
+                if a_src[ac..ach.full_range.start] != b_src[bc..bch.full_range.start] {
+                    return false;
+                }
+                if !xml_elems_ns_eq(a_src, ach, &a_ns, b_src, bch, &b_ns) {
+                    return false;
+                }
+                ac = ach.full_range.end;
+                bc = bch.full_range.end;
+            }
+            a_src[ac..ar.end] == b_src[bc..br.end]
+        }
+    }
+}
+
+fn foreign_item_eq(a: &ForeignItem<'_>, b: &ForeignItem<'_>) -> bool {
+    match (&a.kind, &b.kind) {
+        (ForeignKind::Attr { value: av }, ForeignKind::Attr { value: bv }) => av == bv,
+        (
+            ForeignKind::Elem {
+                src: a_src,
+                elem: ae,
+            },
+            ForeignKind::Elem {
+                src: b_src,
+                elem: be,
+            },
+        ) => {
+            if a.raw == b.raw && a.required_ns == b.required_ns {
+                return true;
+            }
+            let xml_root = NsScope::root();
+            let a_root = NsScope {
+                parent: Some(&xml_root),
+                base: Some(&a.required_ns),
+                local: BTreeMap::new(),
+            };
+            let b_root = NsScope {
+                parent: Some(&xml_root),
+                base: Some(&b.required_ns),
+                local: BTreeMap::new(),
+            };
+            xml_elems_ns_eq(a_src, ae, &a_root, b_src, be, &b_root)
+        }
+        _ => false,
+    }
+}
+
+fn foreign_list_eq(a: &[ForeignItem<'_>], b: &[ForeignItem<'_>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| foreign_item_eq(x, y))
+}
+
+fn foreign_list_to_value(items: &[ForeignItem<'_>]) -> XmpFieldValue {
+    match items {
+        [] => XmpFieldValue::Absent,
+        [single] => match single.kind {
+            ForeignKind::Attr { value } => XmpFieldValue::Scalar(value.to_owned()),
+            ForeignKind::Elem { .. } => XmpFieldValue::RawXml(single.raw.to_owned()),
+        },
+        many => {
+            let mut joined = String::new();
+            for (i, item) in many.iter().enumerate() {
+                if i > 0 {
+                    joined.push('\n');
+                }
+                joined.push_str(item.raw);
+            }
+            XmpFieldValue::RawXml(joined)
+        }
+    }
+}
+
+fn write_xmlns_decl(pfx: &str, uri: &str, out: &mut String) {
+    if pfx.is_empty() {
+        out.push_str(" xmlns=\"");
+    } else {
+        let _ = write!(out, " xmlns:{pfx}=\"");
+    }
+    escape_xml_attr(uri, b'"', out);
+    out.push('"');
+}
+
+fn xmlns_decl_len(pfx: &str, uri: &str) -> u64 {
+    let fixed = if pfx.is_empty() { 9 } else { 10 + pfx.len() };
+    (fixed as u64).saturating_add(escaped_xml_attr_len(uri, b'"'))
+}
+
+fn render_scoped_description(
+    item: &ForeignItem<'_>,
+    rdf_anchor: &AnchorElem,
+    rdf_prefix: &str,
+    out: &mut String,
+) {
+    let rdf_ok = item.required_ns.get(rdf_prefix).is_none_or(|u| u == NS_RDF)
+        && rdf_anchor
+            .ns_in_scope
+            .get(rdf_prefix)
+            .is_some_and(|u| u == NS_RDF);
+    let (rp, need_rdf_decl) = if rdf_ok {
+        (rdf_prefix.to_owned(), false)
+    } else {
+        let mut idx = 1u32;
+        loop {
+            let cand = format!("rdf{idx}");
+            if !item.required_ns.contains_key(&cand) {
+                break (cand, true);
+            }
+            idx = idx.saturating_add(1);
+        }
+    };
+
+    let _ = write!(out, "\n  <{rp}:Description {rp}:about=\"\"");
+    if need_rdf_decl {
+        write_xmlns_decl(&rp, NS_RDF, out);
+    }
+    for (pfx, uri) in &item.required_ns {
+        let inherited = rdf_anchor.ns_in_scope.get(pfx).map(String::as_str);
+        if pfx.is_empty() {
+            if inherited.unwrap_or("") != uri.as_str() {
+                write_xmlns_decl("", uri, out);
+            }
+        } else if inherited != Some(uri.as_str()) {
+            write_xmlns_decl(pfx, uri, out);
+        }
+    }
+    match item.kind {
+        ForeignKind::Attr { .. } => {
+            out.push(' ');
+            out.push_str(item.raw);
+            out.push_str("/>");
+        }
+        ForeignKind::Elem { .. } => {
+            out.push_str(">\n   ");
+            out.push_str(item.raw);
+            let _ = write!(out, "\n  </{rp}:Description>");
+        }
+    }
+}
+
+fn render_extra_rdf_child(item: &ForeignItem<'_>, rdf_anchor: &AnchorElem, out: &mut String) {
+    let ForeignKind::Elem { src, elem } = item.kind else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for (pfx, uri) in &item.required_ns {
+        let inherited = rdf_anchor.ns_in_scope.get(pfx).map(String::as_str);
+        let differs = if pfx.is_empty() {
+            inherited.unwrap_or("") != uri.as_str()
+        } else {
+            inherited != Some(uri.as_str())
+        };
+        if differs {
+            missing.push((pfx.as_str(), uri.as_str()));
+        }
+    }
+    out.push_str("\n  ");
+    if missing.is_empty() {
+        out.push_str(item.raw);
+    } else {
+        out.push_str(&src[elem.full_range.start..elem.attr_insert_pos]);
+        for (pfx, uri) in missing {
+            write_xmlns_decl(pfx, uri, out);
+        }
+        out.push_str(&src[elem.attr_insert_pos..elem.full_range.end]);
+    }
+}
+
+fn splice_foreign_edits(
+    base_src: &str,
+    base_snap: &ForeignSnapshot<'_>,
+    removals: &[Range<usize>],
+    removed_primary_attrs: &BTreeSet<&str>,
+    insertions: &[&ForeignItem<'_>],
+    extra_insertions: &[&ForeignItem<'_>],
+    budget: &ResourceBudget,
+) -> ImgResult<String> {
+    let Some(ref rdf_anchor) = base_snap.rdf_anchor else {
+        return Err(ImgError::malformed(
+            "XMP packet missing rdf:RDF element",
+            None,
+        ));
+    };
+
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut next_order = 0usize;
+    let mut push_edit = |range: Range<usize>, replacement: String| {
+        edits.push(Edit {
+            range,
+            order: next_order,
+            replacement,
+        });
+        next_order += 1;
+    };
+    for r in removals {
+        push_edit(r.clone(), String::new());
+    }
+
+    let mut added_bytes = 0u64;
+    let mut primary_ns = base_snap
+        .primary_desc
+        .as_ref()
+        .map_or_else(BTreeMap::new, |d| d.ns_in_scope.clone());
+    let expand_attr_key = |qname: &str, ns: &BTreeMap<String, String>| -> ForeignKey {
+        match split_qname(qname) {
+            Some((Some("xml"), local)) => foreign_key_for(qname, Some(NS_XML), local),
+            Some((Some(pfx), local)) => {
+                foreign_key_for(qname, ns.get(pfx).map(String::as_str), local)
+            }
+            _ => foreign_key_for(qname, None, qname),
+        }
+    };
+    let mut used_primary_attrs = base_snap.primary_attr_qnames.clone();
+    for q in removed_primary_attrs {
+        used_primary_attrs.remove(*q);
+    }
+    let mut used_primary_attr_keys: BTreeSet<ForeignKey> = used_primary_attrs
+        .iter()
+        .map(|q| expand_attr_key(q, &primary_ns))
+        .collect();
+    let mut added_ns: Vec<(String, String)> = Vec::new();
+    let mut new_attrs = String::new();
+    let mut new_children = String::new();
+    let mut sibling_blocks = String::new();
+
+    for item in insertions {
+        let mut est = (item.raw.len() as u64).saturating_add(128);
+        for (pfx, uri) in &item.required_ns {
+            est = est.saturating_add(xmlns_decl_len(pfx, uri));
+        }
+        added_bytes = added_bytes.saturating_add(est);
+        check_xmp_output_bytes(budget, added_bytes)?;
+
+        let mut fits_primary = base_snap.primary_desc.is_some();
+        if fits_primary {
+            for (pfx, uri) in &item.required_ns {
+                if pfx.is_empty() {
+                    // Never change the primary Description's default namespace,
+                    // which could rebind existing unprefixed sibling elements.
+                    if primary_ns.get("").map_or("", String::as_str) != uri.as_str() {
+                        fits_primary = false;
+                        break;
+                    }
+                } else if let Some(existing) = primary_ns.get(pfx)
+                    && existing != uri
+                {
+                    fits_primary = false;
+                    break;
+                }
+            }
+            if matches!(item.kind, ForeignKind::Attr { .. }) {
+                let expanded = expand_attr_key(item.qname, &item.required_ns);
+                if used_primary_attrs.contains(item.qname)
+                    || used_primary_attr_keys.contains(&expanded)
+                {
+                    fits_primary = false;
+                }
+            }
+        }
+
+        if fits_primary {
+            for (pfx, uri) in &item.required_ns {
+                if !pfx.is_empty() && !primary_ns.contains_key(pfx) {
+                    primary_ns.insert(pfx.clone(), uri.clone());
+                    added_ns.push((pfx.clone(), uri.clone()));
+                }
+            }
+            match item.kind {
+                ForeignKind::Attr { .. } => {
+                    used_primary_attrs.insert(item.qname.to_owned());
+                    used_primary_attr_keys.insert(expand_attr_key(item.qname, &item.required_ns));
+                    new_attrs.push_str("\n   ");
+                    new_attrs.push_str(item.raw);
+                }
+                ForeignKind::Elem { .. } => {
+                    new_children.push_str("\n   ");
+                    new_children.push_str(item.raw);
+                }
+            }
+        } else {
+            render_scoped_description(item, rdf_anchor, &base_snap.rdf_prefix, &mut sibling_blocks);
+        }
+    }
+
+    for item in extra_insertions {
+        let mut est = (item.raw.len() as u64).saturating_add(16);
+        for (pfx, uri) in &item.required_ns {
+            est = est.saturating_add(xmlns_decl_len(pfx, uri));
+        }
+        added_bytes = added_bytes.saturating_add(est);
+        check_xmp_output_bytes(budget, added_bytes)?;
+        render_extra_rdf_child(item, rdf_anchor, &mut sibling_blocks);
+    }
+
+    if let Some(ref desc) = base_snap.primary_desc {
+        let mut attr_blob = String::new();
+        for (p, uri) in added_ns {
+            attr_blob.push_str("\n   ");
+            write_xmlns_decl(&p, &uri, &mut attr_blob);
+        }
+        attr_blob.push_str(&new_attrs);
+        if !attr_blob.is_empty() || !new_children.is_empty() {
+            if let Some(ref sc) = desc.self_close_range {
+                let mut repl = attr_blob;
+                if new_children.is_empty() {
+                    repl.push_str("/>");
+                } else {
+                    repl.push('>');
+                    repl.push_str(&new_children);
+                    let _ = write!(repl, "\n  </{}>", desc.qname);
+                }
+                push_edit(sc.clone(), repl);
+            } else {
+                if !attr_blob.is_empty() {
+                    push_edit(desc.attr_insert_pos..desc.attr_insert_pos, attr_blob);
+                }
+                if !new_children.is_empty()
+                    && let Some(close_pos) = desc.close_tag_start
+                {
+                    new_children.push('\n');
+                    push_edit(close_pos..close_pos, new_children);
+                }
+            }
+        }
+    }
+
+    if !sibling_blocks.is_empty() {
+        if let Some(ref sc) = rdf_anchor.self_close_range {
+            push_edit(
+                sc.clone(),
+                format!(">{sibling_blocks}\n </{}>", rdf_anchor.qname),
+            );
+        } else if let Some(close_pos) = rdf_anchor.close_tag_start {
+            sibling_blocks.push('\n');
+            push_edit(close_pos..close_pos, sibling_blocks);
+        }
+    }
+
+    edits.sort_by_key(|e| (e.range.start, e.range.end, e.order));
+    let mut removed = 0u64;
+    let mut inserted = 0u64;
+    for edit in &edits {
+        removed = removed.saturating_add((edit.range.end - edit.range.start) as u64);
+        inserted = inserted.saturating_add(edit.replacement.len() as u64);
+    }
+    let final_len = (base_src.len() as u64)
+        .saturating_sub(removed)
+        .saturating_add(inserted);
+    check_xmp_output_bytes(budget, final_len)?;
+    let final_usize = usize::try_from(final_len)
+        .map_err(|_| ImgError::overflow("xmp_merge_out_len", Some(final_len), None))?;
+    let mut out = String::new();
+    out.try_reserve_exact(final_usize).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, final_len)
+    })?;
+    let mut cursor = 0usize;
+    for edit in edits {
+        if edit.range.start < cursor || edit.range.end > base_src.len() {
+            return Err(ImgError::malformed(
+                "overlapping XMP foreign-property splice ranges",
+                Some(edit.range.start as u64),
+            ));
+        }
+        out.push_str(&base_src[cursor..edit.range.start]);
+        out.push_str(&edit.replacement);
+        cursor = edit.range.end;
+    }
+    out.push_str(&base_src[cursor..]);
+    Ok(out)
+}
+
+/// Perform a deterministic 3-way disjoint merge of `(base, ours, theirs)` XMP
+/// documents under `budget`.
+///
+/// - **Mapped fields** (all [`XmpMetadata`] and [`CrsSettings`] fields,
+///   including `xmp:Rating`, `xmp:Label`, `dc:*`, `lr:hierarchicalSubject`,
+///   `photoshop:*`, `Iptc4xmpCore:*`, and `crs:*`) merge automatically when
+///   only one side changed or both sides converged to the same encoded value.
+///   (`rdf:Alt` fields compare their mapped `x-default` value while preserving
+///   `base`'s sibling language entries on update.)
+/// - **Foreign (unmapped) properties** are keyed by resolved
+///   `(namespace_uri, local_name)` across all `rdf:Description` elements so
+///   prefix aliases of the same namespace are compared as the same property.
+///   Untouched and winning foreign attributes/subtrees are preserved
+///   byte-for-byte verbatim; when two sides bind the same prefix to different
+///   URIs (or use a different default `xmlns`), the spliced property is placed
+///   in a scoped sibling `<rdf:Description>` inside `rdf:RDF` without rewriting
+///   prefixes.
+/// - **Conflicts:** When both `ours` and `theirs` diverge from `base` on the
+///   same field (and from each other), `base`'s value is kept in
+///   [`XmpMergeResult::document`] and an explicit [`XmpMergeConflict`] is
+///   recorded so neither side is silently clobbered.
+pub fn merge_xmp_disjoint(
+    base: &XmpDocument,
+    ours: &XmpDocument,
+    theirs: &XmpDocument,
+    budget: &ResourceBudget,
+) -> ImgResult<XmpMergeResult> {
+    budget.validate()?;
+    base.metadata.validate()?;
+    base.crs.validate()?;
+    ours.metadata.validate()?;
+    ours.crs.validate()?;
+    theirs.metadata.validate()?;
+    theirs.crs.validate()?;
+
+    let src_len = |d: &XmpDocument| {
+        d.original
+            .as_ref()
+            .map_or(0u64, |o| o.source.len() as u64)
+            .saturating_add(raw_field_bytes(&d.metadata, &d.crs))
+    };
+    let combined = src_len(base)
+        .saturating_add(src_len(ours))
+        .saturating_add(src_len(theirs));
+    budget.check_alloc_bytes(combined)?;
+
+    let mut merged_meta = base.metadata.clone();
+    let mut merged_crs = base.crs.clone();
+    let mut conflicts = Vec::new();
+    let mut merged_fields = Vec::new();
+
+    for &key in ALL_FIELDS {
+        let b = encode_field(key, &base.metadata, &base.crs);
+        let o = encode_field(key, &ours.metadata, &ours.crs);
+        let t = encode_field(key, &theirs.metadata, &theirs.crs);
+        if o == b && t == b {
+            continue;
+        }
+        let (ns, pref, local, _) = key.spec();
+        let label = format!("{pref}:{local}");
+        if t == b || o == t {
+            copy_mapped_field(
+                key,
+                &ours.metadata,
+                &ours.crs,
+                &mut merged_meta,
+                &mut merged_crs,
+            );
+            merged_fields.push(label);
+        } else if o == b {
+            copy_mapped_field(
+                key,
+                &theirs.metadata,
+                &theirs.crs,
+                &mut merged_meta,
+                &mut merged_crs,
+            );
+            merged_fields.push(label);
+        } else {
+            let kind = classify_conflict(
+                b != EncodedField::Absent,
+                o != EncodedField::Absent,
+                t != EncodedField::Absent,
+            );
+            conflicts.push(XmpMergeConflict {
+                field: label,
+                namespace: ns.to_owned(),
+                local_name: local.to_owned(),
+                kind,
+                is_foreign: false,
+                base: encoded_to_field_value(&b),
+                ours: encoded_to_field_value(&o),
+                theirs: encoded_to_field_value(&t),
+            });
+        }
+    }
+
+    let base_src_opt = base.original.as_ref().map(|o| o.source.as_str());
+    let ours_src_opt = ours.original.as_ref().map(|o| o.source.as_str());
+    let theirs_src_opt = theirs.original.as_ref().map(|o| o.source.as_str());
+
+    let any_foreign_diff_possible = base_src_opt != ours_src_opt || base_src_opt != theirs_src_opt;
+    let mut document = if !any_foreign_diff_possible {
+        base.clone()
+    } else {
+        let base_root = base_src_opt
+            .map(|s| parse_full_xml_root(s, budget))
+            .transpose()?;
+        let ours_root = ours_src_opt
+            .map(|s| parse_full_xml_root(s, budget))
+            .transpose()?;
+        let theirs_root = theirs_src_opt
+            .map(|s| parse_full_xml_root(s, budget))
+            .transpose()?;
+
+        let base_snap = match (base_src_opt, base_root.as_ref()) {
+            (Some(s), Some(r)) => extract_foreign_snapshot(s, r)?,
+            _ => ForeignSnapshot::empty(),
+        };
+        let ours_snap = match (ours_src_opt, ours_root.as_ref()) {
+            (Some(s), Some(r)) => extract_foreign_snapshot(s, r)?,
+            _ => ForeignSnapshot::empty(),
+        };
+        let theirs_snap = match (theirs_src_opt, theirs_root.as_ref()) {
+            (Some(s), Some(r)) => extract_foreign_snapshot(s, r)?,
+            _ => ForeignSnapshot::empty(),
+        };
+
+        let mut all_keys: BTreeSet<&ForeignKey> = BTreeSet::new();
+        all_keys.extend(base_snap.props.keys());
+        all_keys.extend(ours_snap.props.keys());
+        all_keys.extend(theirs_snap.props.keys());
+
+        let mut removals: Vec<Range<usize>> = Vec::new();
+        let mut removed_primary_attrs: BTreeSet<&str> = BTreeSet::new();
+        let mut insertions: Vec<&ForeignItem<'_>> = Vec::new();
+        let mut extra_insertions: Vec<&ForeignItem<'_>> = Vec::new();
+        let primary_attr_end = base_snap
+            .primary_desc
+            .as_ref()
+            .map_or(0usize, |d| d.attr_insert_pos);
+
+        fn record_base_removals<'a>(
+            items: &[ForeignItem<'a>],
+            primary_attr_end: usize,
+            rems: &mut Vec<Range<usize>>,
+            rem_attrs: &mut BTreeSet<&'a str>,
+        ) {
+            for it in items {
+                rems.push(it.remove_range.clone());
+                if matches!(it.kind, ForeignKind::Attr { .. })
+                    && it.remove_range.end <= primary_attr_end
+                {
+                    rem_attrs.insert(it.qname);
+                }
+            }
+        }
+
+        for key in all_keys {
+            let b = base_snap.props.get(key).map_or(&[][..], Vec::as_slice);
+            let o = ours_snap.props.get(key).map_or(&[][..], Vec::as_slice);
+            let t = theirs_snap.props.get(key).map_or(&[][..], Vec::as_slice);
+            let o_eq_b = foreign_list_eq(o, b);
+            let t_eq_b = foreign_list_eq(t, b);
+            if o_eq_b && t_eq_b {
+                continue;
+            }
+            let label = b
+                .first()
+                .or_else(|| o.first())
+                .or_else(|| t.first())
+                .map_or_else(|| key.local.clone(), |it| it.qname.to_owned());
+            if t_eq_b || foreign_list_eq(o, t) {
+                record_base_removals(
+                    b,
+                    primary_attr_end,
+                    &mut removals,
+                    &mut removed_primary_attrs,
+                );
+                insertions.extend(o.iter());
+                merged_fields.push(label);
+            } else if o_eq_b {
+                record_base_removals(
+                    b,
+                    primary_attr_end,
+                    &mut removals,
+                    &mut removed_primary_attrs,
+                );
+                insertions.extend(t.iter());
+                merged_fields.push(label);
+            } else {
+                conflicts.push(XmpMergeConflict {
+                    field: label,
+                    namespace: key.ns.clone(),
+                    local_name: key.local.clone(),
+                    kind: classify_conflict(!b.is_empty(), !o.is_empty(), !t.is_empty()),
+                    is_foreign: true,
+                    base: foreign_list_to_value(b),
+                    ours: foreign_list_to_value(o),
+                    theirs: foreign_list_to_value(t),
+                });
+            }
+        }
+
+        // 3-way merge any non-`rdf:Description` direct children of `rdf:RDF`.
+        let eb = base_snap.extra_rdf_children.as_slice();
+        let eo = ours_snap.extra_rdf_children.as_slice();
+        let et = theirs_snap.extra_rdf_children.as_slice();
+        let eo_eq_eb = foreign_list_eq(eo, eb);
+        let et_eq_eb = foreign_list_eq(et, eb);
+        if !(eo_eq_eb && et_eq_eb) {
+            if et_eq_eb || foreign_list_eq(eo, et) {
+                for it in eb {
+                    removals.push(it.remove_range.clone());
+                }
+                extra_insertions.extend(eo.iter());
+                merged_fields.push("rdf:RDF/*".to_owned());
+            } else if eo_eq_eb {
+                for it in eb {
+                    removals.push(it.remove_range.clone());
+                }
+                extra_insertions.extend(et.iter());
+                merged_fields.push("rdf:RDF/*".to_owned());
+            } else {
+                conflicts.push(XmpMergeConflict {
+                    field: "rdf:RDF/*".to_owned(),
+                    namespace: NS_RDF.to_owned(),
+                    local_name: "*".to_owned(),
+                    kind: classify_conflict(!eb.is_empty(), !eo.is_empty(), !et.is_empty()),
+                    is_foreign: true,
+                    base: foreign_list_to_value(eb),
+                    ours: foreign_list_to_value(eo),
+                    theirs: foreign_list_to_value(et),
+                });
+            }
+        }
+
+        if removals.is_empty() && insertions.is_empty() && extra_insertions.is_empty() {
+            base.clone()
+        } else if let Some(base_src) = base_src_opt {
+            let spliced = splice_foreign_edits(
+                base_src,
+                &base_snap,
+                &removals,
+                &removed_primary_attrs,
+                &insertions,
+                &extra_insertions,
+                budget,
+            )?;
+            XmpDocument::parse(spliced.as_bytes(), budget)?
+        } else {
+            let fresh_src = base.to_xml_with_budget(budget)?;
+            let fresh_root = parse_full_xml_root(&fresh_src, budget)?;
+            let fresh_snap = extract_foreign_snapshot(&fresh_src, &fresh_root)?;
+            let empty_attrs = BTreeSet::new();
+            let spliced = splice_foreign_edits(
+                &fresh_src,
+                &fresh_snap,
+                &[],
+                &empty_attrs,
+                &insertions,
+                &extra_insertions,
+                budget,
+            )?;
+            XmpDocument::parse(spliced.as_bytes(), budget)?
+        }
+    };
+
+    document.metadata = merged_meta;
+    document.crs = merged_crs;
+    // Ensure the resulting serialized packet fits within `budget`.
+    let _ = document.to_xml_with_budget(budget)?;
+
+    Ok(XmpMergeResult {
+        document,
+        conflicts,
+        merged_fields,
+    })
 }
 
 #[cfg(test)]

@@ -328,3 +328,17 @@ pub(crate) fn decode_jxl_preflighted(
 
     Ok(DecodedImage::new(spec, capabilities, out)?.with_gain_map(gain_map))
 }
+
+/// Parse only the JXL codestream header (stopping before the first frame) to
+/// extract `ColorInfo` (including any codestream-embedded ICC profile or CICP).
+/// Appended at EOF so `wasm32` line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_codestream_color(
+    prefix: &[u8],
+    total_compressed_bytes: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<libimg_core::ColorInfo> {
+    let mut br = BitReader::new(prefix);
+    let hdr = read_codestream_header(&mut br, total_compressed_bytes, budget)?;
+    Ok(hdr.color)
+}

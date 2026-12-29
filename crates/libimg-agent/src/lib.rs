@@ -6,6 +6,7 @@ pub mod config;
 pub mod dag;
 pub mod diff;
 pub mod error;
+pub mod export;
 pub mod mcp;
 pub mod planner;
 pub mod probe;
@@ -21,17 +22,28 @@ pub use dag::{
 };
 pub use diff::{DiffReport, diff_images, diff_images_with_budget, diff_paths};
 pub use error::{AgentError, AgentResult, remediation_for_budget_kind};
+pub use export::{
+    DagExportSink, DagMetadataPolicy, DagSrcsetSpec, EXPORT_MANIFEST_SCHEMA_VERSION,
+    ExportColorSpace, ExportManifest, ExportManifestEntry, MAX_EXPORT_BRANCHES,
+    PlannedExportOutput,
+};
 pub use mcp::{MAX_MCP_REQUEST_BYTES, MAX_MCP_RESPONSE_BYTES, run_mcp_stdio};
 pub use planner::{
     BudgetVerdict, DryRunPlan, FusedStageSummary, FusionPlan, HaloPlan, dry_run, dry_run_bytes,
     dry_run_path,
 };
 pub use probe::{
-    ProbeCapabilities, ProbeReport, StreamingTrap, probe_bytes, probe_path, probe_source,
+    AGENT_PROBE_SCHEMA_VERSION, AgentCullSummary, AgentProbeOptions, AgentProbeRecord,
+    DEFAULT_BRACKET_MIN_EV_SPAN, DEFAULT_BURST_MAX_GAP_S, DEFAULT_BURST_MAX_HAMMING,
+    DEFAULT_CULL_TARGET_EDGE, DEFAULT_MAX_CULL_DECODE_PIXELS, ProbeCapabilities, ProbeCicp,
+    ProbeExif, ProbeGps, ProbeHdrgm, ProbeIcc, ProbeOptions, ProbePreviewSpan, ProbeReport,
+    ProbeXmp, StreamingTrap, cluster_agent_records, probe_agent_paths, probe_agent_source,
+    probe_bytes, probe_bytes_with_options, probe_path, probe_path_with_options, probe_source,
+    probe_source_with_options, stream_agent_probe_paths, write_agent_probe_ndjson,
 };
 pub use runner::{
     ConvertReport, MAX_PREVIEW_EDGE, MAX_PREVIEW_INLINE_BYTES, PreviewReport, RunReport,
-    convert_path, preview_path, run_dag_path,
+    convert_path, export_srcset_path, preview_path, run_dag_path, run_dag_source,
 };
 pub use schema::{
     CodecDescriptorSummary, DRAFT_2020_12_SCHEMA_URI, OpDescriptorSummary, OpsCatalogReport,

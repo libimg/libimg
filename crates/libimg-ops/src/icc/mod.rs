@@ -1611,3 +1611,7 @@ pub use softproof::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use transform::tetra_weights_3d;
+#[cfg(not(target_arch = "wasm32"))]
+mod inspect;
+#[cfg(not(target_arch = "wasm32"))]
+pub use inspect::{IccSummary, inspect_icc_profile};

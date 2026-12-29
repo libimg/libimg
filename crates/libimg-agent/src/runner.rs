@@ -10,7 +10,7 @@ use libimg_core::{
     ResourceBudget, SampleType,
 };
 use libimg_hal::{CpuBackend, ExecutionStats};
-use libimg_io::{FileSource, IoSnapshot};
+use libimg_io::{ByteSource, FileSource, IoSnapshot};
 use libimg_ir::{
     AlphaPrecision, ImageViewF32, ImageViewF32Mut, Mask, OpChain, convolve, gaussian_blur, unsharp,
 };
@@ -20,9 +20,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::AgentContext;
-use crate::dag::{DagDocument, DagMaskSpec, ParsedDagOp, ValidatedDagNode};
+use crate::dag::{DAG_SCHEMA_VERSION, DagDocument, DagMaskSpec, ParsedDagOp, ValidatedDagNode};
 use crate::error::{AgentError, AgentResult};
-use crate::planner::{BudgetVerdict, dry_run_path};
+use crate::export::{
+    DagSrcsetSpec, ExportManifest, ExportRunInput, SourceExportMeta, execute_export_branches,
+    resolve_export_branches,
+};
+use crate::planner::{BudgetVerdict, dry_run_inner, dry_run_path};
 
 /// Strict upper bound on inline base64 preview payload size (`64 KiB` raw encoded bytes).
 pub const MAX_PREVIEW_INLINE_BYTES: usize = 64 * 1024;
@@ -50,6 +54,9 @@ pub struct RunReport {
     pub tiles_empty_skipped: usize,
     pub pixels_evaluated: u64,
     pub elapsed_ms: u64,
+    /// Deterministic multi-branch export manifest when `dag.sinks` or `dag.srcset` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ExportManifest>,
 }
 
 /// Execution telemetry report returned by `libimg convert`.
@@ -124,11 +131,89 @@ pub fn run_dag_path(
             false,
         )
     })?;
-    let (decoded_img, io_snapshot) = ctx.img().decode_source(&source).map_err(AgentError::from)?;
+    run_dag_with_plan(
+        dag,
+        &source,
+        Some(&resolved_input),
+        output_path,
+        output_format,
+        plan,
+        (started, ctx),
+    )
+}
+
+/// Validate via zero-pixel [`crate::dry_run`], decode `source` once, execute a
+/// `libimg.dag@v1` pipeline (including multi-branch `sinks`/`srcset` fan-out),
+/// and encode/write outputs under `ResourceBudget`.
+pub fn run_dag_source(
+    dag: &DagDocument,
+    source: &dyn ByteSource,
+    input_label: Option<&Path>,
+    output_path: Option<&Path>,
+    output_format: Option<&str>,
+    ctx: &AgentContext,
+) -> AgentResult<RunReport> {
+    let started = Instant::now();
+    let plan = dry_run_inner(dag, Some(source), input_label, ctx)?;
+    if let BudgetVerdict::Fail { violations, .. } = &plan.verdict {
+        return Err(violations.first().cloned().unwrap_or_else(|| {
+            AgentError::invalid_input("DAG failed ResourceBudget preflight", None)
+        }));
+    }
+    check_wall_timeout(started, ctx.budget())?;
+    run_dag_with_plan(
+        dag,
+        source,
+        input_label,
+        output_path,
+        output_format,
+        plan,
+        (started, ctx),
+    )
+}
+
+/// Convenience wrapper running a single-decode responsive `srcset` export from
+/// `input_path` and returning its deterministic [`ExportManifest`].
+pub fn export_srcset_path(
+    input_path: &Path,
+    srcset: DagSrcsetSpec,
+    ctx: &AgentContext,
+) -> AgentResult<ExportManifest> {
+    let dag = DagDocument {
+        version: DAG_SCHEMA_VERSION.to_owned(),
+        name: None,
+        source: None,
+        mask: None,
+        sink: None,
+        sinks: Vec::new(),
+        srcset: Some(srcset),
+        nodes: Vec::new(),
+    };
+    let report = run_dag_path(&dag, Some(input_path), None, None, ctx)?;
+    report
+        .manifest
+        .ok_or_else(|| AgentError::internal("srcset export produced no manifest"))
+}
+
+fn run_dag_with_plan<S: ByteSource + ?Sized>(
+    dag: &DagDocument,
+    source: &S,
+    input_label: Option<&Path>,
+    output_path: Option<&Path>,
+    output_format: Option<&str>,
+    plan: crate::planner::DryRunPlan,
+    (started, ctx): (Instant, &AgentContext),
+) -> AgentResult<RunReport> {
+    let (decoded_img, io_snapshot) = ctx.img().decode_source(source).map_err(AgentError::from)?;
     check_wall_timeout(started, ctx.budget())?;
     check_decoded_against_budget(&decoded_img, ctx.budget())?;
 
     let decoded_input_spec = decoded_img.spec.clone();
+    let source_meta = SourceExportMeta {
+        exif: decoded_img.spec.exif.clone(),
+        orientation: decoded_img.spec.orientation,
+        gain_map: decoded_img.gain_map.clone(),
+    };
     let validated = dag.validate(ctx)?;
     let mask_spec = dag.mask.as_ref().unwrap_or(&DagMaskSpec::Full);
     // `dag.mask` is defined in `input_spec` pixel coordinates (matching `planner.rs`);
@@ -141,15 +226,19 @@ pub fn run_dag_path(
 
     let mut total_stats = ExecutionStats::default();
     let nodes = &validated.ordered_nodes;
-    let current_img = if nodes.is_empty() {
-        decoded_img
+    let source_tapped = validated.export_branches.iter().any(|b| b.from == "source");
+    let (mut retained_images, primary_key) = if nodes.is_empty() {
+        let mut map = BTreeMap::new();
+        map.insert("source".to_owned(), decoded_img);
+        (map, "source".to_owned())
     } else {
         let mut source_opt = Some(decoded_img);
         let mut source_uses = nodes
             .iter()
             .flat_map(|n| n.inputs.iter())
             .filter(|id| id.as_str() == "source")
-            .count();
+            .count()
+            + usize::from(source_tapped);
         let mut remaining_uses: BTreeMap<String, usize> =
             nodes.iter().map(|n| (n.id.clone(), n.out_degree)).collect();
         let mut node_outputs: BTreeMap<String, DecodedImage> = BTreeMap::new();
@@ -425,10 +514,11 @@ pub fn run_dag_path(
             node_outputs.insert(node.id.clone(), next_img);
         }
 
+        if source_tapped && let Some(src_img) = source_opt.take() {
+            node_outputs.insert("source".to_owned(), src_img);
+        }
         let sink_key = last_id.ok_or_else(|| AgentError::internal("DAG produced no output"))?;
-        node_outputs
-            .remove(&sink_key)
-            .ok_or_else(|| AgentError::internal("DAG sink output missing"))?
+        (node_outputs, sink_key)
     };
 
     check_wall_timeout(started, ctx.budget())?;
@@ -438,6 +528,80 @@ pub fn run_dag_path(
             .as_ref()
             .and_then(|s| s.path.as_deref().map(Path::new).map(Path::to_path_buf))
     });
+    let has_exports = !validated.export_branches.is_empty();
+    let emit_primary =
+        !has_exports || output_path.is_some() || output_format.is_some() || dag.sink.is_some();
+    if emit_primary && has_exports && validated.terminal_count > 1 {
+        return Err(AgentError::schema_invalid(
+            "cannot specify `--output`/`--out-format` or `sink` on a DAG with multiple terminal nodes",
+            None,
+            Some("Configure destination paths/formats directly inside `sinks`.".to_owned()),
+        ));
+    }
+
+    let export_outcome = if has_exports {
+        let dims_map: BTreeMap<String, (u32, u32)> = retained_images
+            .iter()
+            .map(|(k, img)| (k.clone(), (img.spec.width, img.spec.height)))
+            .collect();
+        let resolved_branches = resolve_export_branches(
+            &validated.export_branches,
+            &dims_map,
+            input_label,
+            if emit_primary {
+                resolved_output_path.as_deref()
+            } else {
+                None
+            },
+        )?;
+        Some(execute_export_branches(
+            ExportRunInput {
+                content_hash: &plan.content_hash,
+                input_path: input_label,
+                input_width: decoded_input_spec.width,
+                input_height: decoded_input_spec.height,
+                branches: &resolved_branches,
+                images: &retained_images,
+                source_meta: &source_meta,
+                started,
+            },
+            ctx,
+        )?)
+    } else {
+        None
+    };
+
+    if !emit_primary {
+        let (manifest, first_spec) = export_outcome
+            .ok_or_else(|| AgentError::internal("export branches produced no manifest"))?;
+        let first = manifest
+            .outputs
+            .first()
+            .ok_or_else(|| AgentError::internal("export manifest is empty"))?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok(RunReport {
+            content_hash: plan.content_hash,
+            input_spec: decoded_input_spec,
+            output_spec: first_spec,
+            output_format: first.format.clone(),
+            output_path: first.path.clone(),
+            output_bytes: first.bytes,
+            output_sha256: first.sha256.clone(),
+            io_snapshot,
+            fused_stages: plan.fusion_plan.fused_stage_count,
+            tiles_full: total_stats.tiles_full,
+            tiles_partial_binary: total_stats.tiles_partial_binary,
+            tiles_partial_alpha: total_stats.tiles_partial_alpha,
+            tiles_empty_skipped: total_stats.tiles_empty_skipped,
+            pixels_evaluated: total_stats.pixels_evaluated,
+            elapsed_ms,
+            manifest: Some(manifest),
+        });
+    }
+
+    let current_img = retained_images
+        .remove(&primary_key)
+        .ok_or_else(|| AgentError::internal("DAG sink output missing"))?;
     let target_fmt = resolve_output_format(
         output_format,
         dag.sink.as_ref().and_then(|s| s.format.as_deref()),
@@ -476,6 +640,7 @@ pub fn run_dag_path(
         tiles_empty_skipped: total_stats.tiles_empty_skipped,
         pixels_evaluated: total_stats.pixels_evaluated,
         elapsed_ms,
+        manifest: export_outcome.map(|(m, _)| m),
     })
 }
 
@@ -614,7 +779,7 @@ pub fn preview_path(
     })
 }
 
-fn check_wall_timeout(started: Instant, budget: &ResourceBudget) -> AgentResult<()> {
+pub(crate) fn check_wall_timeout(started: Instant, budget: &ResourceBudget) -> AgentResult<()> {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if elapsed_ms > budget.max_wall_ms {
         return Err(AgentError::timeout(budget.max_wall_ms, elapsed_ms));
@@ -685,7 +850,7 @@ fn accumulate_stats(dst: &mut ExecutionStats, src: &ExecutionStats) {
     dst.pixels_evaluated = dst.pixels_evaluated.saturating_add(src.pixels_evaluated);
 }
 
-fn resolve_output_format(
+pub(crate) fn resolve_output_format(
     explicit: Option<&str>,
     sink_fmt: Option<&str>,
     path: Option<&Path>,
@@ -713,7 +878,7 @@ fn resolve_output_format(
     Ok(default_fmt)
 }
 
-fn adapt_for_encode(
+pub(crate) fn adapt_for_encode(
     img: &DecodedImage,
     target: CodecFormat,
     budget: &ResourceBudget,
@@ -855,7 +1020,7 @@ fn resize_decoded(
         .map_err(AgentError::from)
 }
 
-fn sha256_bytes(bytes: &[u8]) -> String {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())

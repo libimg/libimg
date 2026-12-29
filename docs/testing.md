@@ -144,6 +144,19 @@ Each format family is isolated in its own feature-gated integration test binary:
   encode paired with `SoftProofTransform` (optional `LIBIMG_TEST_DUMP_DIR`
   black-box dump), `MetadataPolicy` redaction across JPEG/PNG/WebP/AVIF/JXL/TIFF
   (incl. gain-map scrubbing), and M21 W4 deferred-nit regressions
+- `m22_w2_sidecar_zip_probe.rs` — 3-way disjoint XMP merge
+  (`merge_xmp_disjoint`, verbatim foreign namespaces, multi-prefix URI
+  resolution & prefix collisions, all 4 `XmpConflictKind`s), hierarchical
+  keyword `|` ↔ `/` bridge & `ColorLabelMap`, bounded ZIP/ZIP64/`.eip` span
+  inspector (zero-payload-read sparse 50 MiB proof, traversal/symlink/reparse/
+  ratio/size/Fifield-overlap bomb rejection), zero-pixel
+  `probe_container_metadata` across JPEG/PNG/WebP/AVIF/JXL/TIFF +
+  `inspect_icc_profile`, and M22 W1 R2 P3 regressions (paired with
+  `crates/libimg-agent/tests/m22_w2_probe_and_export.rs` covering 45 MP DNG
+  zero-mosaic-read `probe --agent` NDJSON, burst/bracket clustering,
+  `LIBIMG_AGENT=1`, MCP `probe`, single-decode multi-branch `srcset` & UltraHDR
+  exports, `MetadataPolicy` redaction, deterministic JSON/NDJSON manifests, and
+  optional `LIBIMG_TEST_W2_DUMP_DIR` black-box dump)
 
 ### `crates/libimg-bench/tests/`
 

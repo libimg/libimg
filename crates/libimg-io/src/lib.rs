@@ -29,3 +29,13 @@ pub use tee::{
     PrefixedReader, SinkFailure, TeeErrorPolicy, TeeFanout, TeeOptions, TeeReport, VecSink,
     WriterSink,
 };
+
+// Appended at EOF so `wasm32` panic-location line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod zip;
+#[cfg(not(target_arch = "wasm32"))]
+pub use zip::{
+    DEFAULT_MAX_ZIP_ENTRIES, EipEntryRole, MAX_ZIP_CD_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_NAME_BYTES,
+    ZipArchiveIndex, ZipCompression, ZipEntrySpan, ZipInspectOptions, inspect_zip_bytes,
+    inspect_zip_source, inspect_zip_source_with_options,
+};

@@ -48,6 +48,8 @@ pub(super) fn build_agent_dag_doc(nodes: &[DagNodeSpec]) -> libimg_agent::DagDoc
         source: None,
         nodes: dag_nodes,
         sink: None,
+        sinks: Vec::new(),
+        srcset: None,
         mask: None,
     }
 }

@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::AgentContext;
 use crate::error::{AgentError, AgentResult};
+use crate::export::{DagExportSink, DagSrcsetSpec, ValidatedExportBranch, validate_export_specs};
 
 /// Canonical DAG document version.
 pub const DAG_SCHEMA_VERSION: &str = "libimg.dag@v1";
@@ -316,6 +317,13 @@ pub struct DagDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<DagSinkSpec>,
     pub nodes: Vec<DagNodeSpec>,
+    /// Optional explicit multi-branch export sinks (single-decode fan-out).
+    /// Placed after `nodes` to preserve 6-element positional serde compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sinks: Vec<DagExportSink>,
+    /// Optional declarative responsive `srcset` pyramid export (single-decode fan-out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srcset: Option<DagSrcsetSpec>,
 }
 
 impl DagDocument {
@@ -565,23 +573,77 @@ impl DagDocument {
                 out_degree[dep_idx] += 1;
             }
         }
-        if self.nodes.len() > 1 {
-            let sinks: Vec<&str> = self
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| out_degree[i] == 0)
-                .map(|(_, n)| n.id.as_str())
-                .collect();
-            if sinks.len() > 1 {
+        let terminal_nodes: Vec<&str> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| out_degree[i] == 0)
+            .map(|(_, n)| n.id.as_str())
+            .collect();
+        let terminal_count = terminal_nodes.len();
+        let default_terminal = (terminal_count == 1).then(|| terminal_nodes[0]);
+        let export_branches = validate_export_specs(
+            &self.sinks,
+            self.srcset.as_ref(),
+            &id_to_idx,
+            default_terminal,
+            !self.nodes.is_empty(),
+        )?;
+        if export_branches.is_empty() {
+            if self.nodes.len() > 1 && terminal_nodes.len() > 1 {
                 return Err(AgentError::schema_invalid(
                     format!(
                         "DAG has multiple disconnected sink nodes ({}); expected a single terminal output",
-                        sinks.join(", ")
+                        terminal_nodes.join(", ")
                     ),
-                    Some(sinks[0].to_owned()),
+                    Some(terminal_nodes[0].to_owned()),
                     Some("Wire all branches into a single downstream binary node or remove unused sink nodes.".to_owned()),
                 ));
+            }
+        } else {
+            if terminal_nodes.len() > 1 {
+                if self.sink.is_some() {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "DAG `sink` is ambiguous with multiple terminal nodes ({}); use `sinks` with explicit `from`",
+                            terminal_nodes.join(", ")
+                        ),
+                        Some(terminal_nodes[0].to_owned()),
+                        Some(
+                            "Remove top-level `sink` and list every output branch in `sinks`."
+                                .to_owned(),
+                        ),
+                    ));
+                }
+                let tapped: BTreeSet<&str> =
+                    export_branches.iter().map(|b| b.from.as_str()).collect();
+                let dangling: Vec<&str> = terminal_nodes
+                    .iter()
+                    .copied()
+                    .filter(|id| !tapped.contains(id))
+                    .collect();
+                if !dangling.is_empty() {
+                    return Err(AgentError::schema_invalid(
+                        format!(
+                            "DAG has disconnected terminal node(s) not referenced by `sinks`/`srcset` ({})",
+                            dangling.join(", ")
+                        ),
+                        Some(dangling[0].to_owned()),
+                        Some(
+                            "Reference every terminal branch in `sinks` or remove unused nodes."
+                                .to_owned(),
+                        ),
+                    ));
+                }
+            }
+            // Count each export-tapped node as an extra consumer so point-op
+            // fusion stops at tapped intermediates and runner/planner retain them.
+            let tapped_unique: BTreeSet<&str> =
+                export_branches.iter().map(|b| b.from.as_str()).collect();
+            for id in tapped_unique {
+                if let Some(&idx) = id_to_idx.get(id) {
+                    out_degree[idx] += 1;
+                }
             }
         }
 
@@ -643,6 +705,8 @@ impl DagDocument {
             content_hash,
             ordered_nodes: parsed_nodes,
             ir_dag,
+            export_branches,
+            terminal_count,
         })
     }
 }
@@ -683,6 +747,8 @@ pub struct ValidatedDag {
     pub content_hash: String,
     pub ordered_nodes: Vec<ValidatedDagNode>,
     pub ir_dag: DagGraph,
+    pub(crate) export_branches: Vec<ValidatedExportBranch>,
+    pub(crate) terminal_count: usize,
 }
 
 fn build_ir_dag(nodes: &[ValidatedDagNode]) -> DagGraph {

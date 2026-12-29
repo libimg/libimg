@@ -102,8 +102,38 @@ fn scrub_paths(val: &mut Value, sb: &Sandbox, in_sink: bool) -> bool {
                     "input" | "left" | "right" if v.is_string() => {
                         *v = Value::String(sb.sample_a.to_string_lossy().into_owned());
                     }
+                    "extra_paths" => {
+                        if let Some(items) = v.as_array_mut() {
+                            items.truncate(4);
+                            for item in items.iter_mut() {
+                                if item.is_string() {
+                                    *item =
+                                        Value::String(sb.sample_a.to_string_lossy().into_owned());
+                                } else {
+                                    *item = Value::Null;
+                                }
+                            }
+                        } else {
+                            *v = Value::Null;
+                        }
+                    }
+                    "out_dir" => {
+                        *v = Value::Null;
+                    }
                     "format" if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("avif")) => {
                         *v = Value::String("qoi".to_owned());
+                    }
+                    "formats" => {
+                        if let Some(items) = v.as_array_mut() {
+                            for item in items.iter_mut() {
+                                if item
+                                    .as_str()
+                                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("avif"))
+                                {
+                                    *item = Value::String("qoi".to_owned());
+                                }
+                            }
+                        }
                     }
                     "dag" => {
                         // `DagDocument`, `DagSourceSpec`, and `DagSinkSpec` accept positional
@@ -127,6 +157,24 @@ fn scrub_paths(val: &mut Value, sb: &Sandbox, in_sink: bool) -> bool {
                                     sink.format = Some("qoi".to_owned());
                                 }
                             }
+                            for sink in &mut doc.sinks {
+                                sink.path = None;
+                                if sink
+                                    .format
+                                    .as_deref()
+                                    .is_some_and(|f| f.eq_ignore_ascii_case("avif"))
+                                {
+                                    sink.format = Some("qoi".to_owned());
+                                }
+                            }
+                            if let Some(ref mut ss) = doc.srcset {
+                                ss.out_dir = None;
+                                for fmt in &mut ss.formats {
+                                    if fmt.trim().eq_ignore_ascii_case("avif") {
+                                        *fmt = "qoi".to_owned();
+                                    }
+                                }
+                            }
                             let Ok(scrubbed) = serde_json::to_value(doc) else {
                                 return false;
                             };
@@ -144,11 +192,24 @@ fn scrub_paths(val: &mut Value, sb: &Sandbox, in_sink: bool) -> bool {
                             return false;
                         }
                     }
-                    "sink" => {
+                    "sink" | "srcset" => {
                         if v.is_array() {
                             *v = Value::Null;
                         } else if !scrub_paths(v, sb, true) {
                             return false;
+                        }
+                    }
+                    "sinks" => {
+                        if let Some(items) = v.as_array_mut() {
+                            for item in items.iter_mut() {
+                                if item.is_array() {
+                                    *item = Value::Null;
+                                } else if !scrub_paths(item, sb, true) {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            *v = Value::Null;
                         }
                     }
                     _ => {
@@ -597,6 +658,29 @@ fn mcp_sandbox_blocks_serde_parser_differentials_and_tracks_tool_list() {
     assert_eq!(r5.len(), 1);
     assert!(!out_dag_seq.exists(), "c5 wrote outside sandbox");
     assert_eq!(std::fs::read(&sb.out_ppm).unwrap().len(), TINY_PPM_A.len());
+
+    // c5b: positional-array `sinks`, `srcset.out_dir`, and `probe.extra_paths`
+    // must never read or write outside the sandbox.
+    let out_multi_sink = out_dag_seq.with_file_name("multi_sink.ppm");
+    let out_srcset_dir = out_dag_seq.with_file_name("srcset_escape");
+    let c5b = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"run","arguments":{{"input":"a.ppm","dag":["{DAG_SCHEMA_VERSION}",null,null,null,null,[],[["s0","source","{}","pnm"]],["source","{}","hero",[4],["pnm"]]]}}}}}}"#,
+        out_multi_sink.display(),
+        out_srcset_dir.display()
+    );
+    let r5b = run_raw_mcp_sandboxed(&ctx, c5b.as_bytes(), &sb);
+    assert_eq!(r5b.len(), 1);
+    assert!(!out_multi_sink.exists(), "c5b sinks wrote outside sandbox");
+    assert!(!out_srcset_dir.exists(), "c5b srcset wrote outside sandbox");
+    let c5c = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"probe","arguments":{{"path":"a.ppm","extra_paths":["{in_s}"],"agent":true}}}}}}"#
+    );
+    let r5c = run_raw_mcp_sandboxed(&ctx, c5c.as_bytes(), &sb);
+    assert_eq!(r5c.len(), 1);
+    assert!(
+        !r5c[0].to_string().contains(in_s),
+        "c5c leaked outside path"
+    );
 
     // c6: positional-array `DagSourceSpec` + `DagSinkSpec` must neither read the
     // 1x1 (14-byte) outside sentinel nor create `out_src_seq.ppm`; output in the

@@ -622,6 +622,8 @@ pub use contact_sheet::{
     compose_contact_sheet,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use icc::{IccSummary, inspect_icc_profile};
+#[cfg(not(target_arch = "wasm32"))]
 pub use lut::{
     CubeLut, CubeLutKind, LutApplyOptions, LutColorSpace, MAX_CUBE_1D_SIZE, MAX_CUBE_3D_SIZE,
     MAX_CUBE_LINE_BYTES, MAX_CUBE_LUT_BYTES, MAX_CUBE_TITLE_BYTES, MIN_CUBE_LUT_SIZE,

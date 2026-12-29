@@ -1,5 +1,5 @@
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use libimg_core::BudgetKind;
 use schemars::JsonSchema;
@@ -11,7 +11,7 @@ use crate::dag::{DagDocument, MAX_DAG_FILE_BYTES};
 use crate::diff::diff_paths;
 use crate::error::{AgentError, AgentResult};
 use crate::planner::dry_run_path;
-use crate::probe::probe_path;
+use crate::probe::{AgentProbeOptions, ProbeOptions, probe_agent_paths, probe_path_with_options};
 use crate::runner::{MAX_PREVIEW_INLINE_BYTES, convert_path, preview_path, run_dag_path};
 use crate::schema::{build_ops_catalog, build_registry_json_schema};
 
@@ -76,6 +76,22 @@ impl BudgetArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ProbeToolArgs {
     path: String,
+    #[serde(default)]
+    extra_paths: Vec<String>,
+    #[serde(default)]
+    exif: bool,
+    #[serde(default)]
+    icc: bool,
+    #[serde(default)]
+    xmp: bool,
+    #[serde(default)]
+    previews: bool,
+    #[serde(default)]
+    agent: bool,
+    #[serde(default)]
+    no_cull: bool,
+    #[serde(default)]
+    no_cluster: bool,
     #[serde(flatten)]
     budget: BudgetArgs,
 }
@@ -332,10 +348,60 @@ fn handle_tools_call(ctx: &AgentContext, id: Value, params: Option<Value>) -> Va
 fn dispatch_tool(ctx: &AgentContext, name: &str, args: Value) -> AgentResult<Value> {
     match name {
         "probe" => {
+            const MAX_MCP_PROBE_PATHS: usize = 512;
             let parsed: ProbeToolArgs = parse_args("probe", args)?;
+            let total_paths = 1usize.saturating_add(parsed.extra_paths.len());
+            if total_paths > MAX_MCP_PROBE_PATHS {
+                return Err(AgentError::budget_exceeded(
+                    BudgetKind::Frames,
+                    MAX_MCP_PROBE_PATHS as u64,
+                    total_paths as u64,
+                    None,
+                    format!(
+                        "MCP probe accepts at most {MAX_MCP_PROBE_PATHS} paths per call, got {total_paths}"
+                    ),
+                ));
+            }
             let call_ctx = parsed.budget.clamp_into(ctx)?;
-            let report = probe_path(Path::new(&parsed.path), &call_ctx)?;
-            to_value("probe", report)
+            if parsed.agent {
+                let mut paths = Vec::with_capacity(1 + parsed.extra_paths.len());
+                paths.push(PathBuf::from(&parsed.path));
+                paths.extend(parsed.extra_paths.iter().map(PathBuf::from));
+                let opts = AgentProbeOptions {
+                    include_icc: parsed.icc,
+                    include_xmp: parsed.xmp,
+                    compute_cull: !parsed.no_cull,
+                    cluster: !parsed.no_cluster,
+                    ..AgentProbeOptions::default()
+                };
+                let records = probe_agent_paths(&paths, &opts, &call_ctx)?;
+                to_value("probe", records)
+            } else {
+                let opts = ProbeOptions {
+                    exif: parsed.exif,
+                    icc: parsed.icc,
+                    xmp: parsed.xmp,
+                    previews: parsed.previews,
+                };
+                if parsed.extra_paths.is_empty() {
+                    let report = probe_path_with_options(Path::new(&parsed.path), opts, &call_ctx)?;
+                    to_value("probe", report)
+                } else {
+                    let mut paths = Vec::with_capacity(1 + parsed.extra_paths.len());
+                    paths.push(PathBuf::from(&parsed.path));
+                    paths.extend(parsed.extra_paths.iter().map(PathBuf::from));
+                    paths.sort_by(|a, b| {
+                        a.to_string_lossy()
+                            .cmp(&b.to_string_lossy())
+                            .then_with(|| a.cmp(b))
+                    });
+                    let mut reports = Vec::with_capacity(paths.len());
+                    for p in &paths {
+                        reports.push(probe_path_with_options(p, opts, &call_ctx)?);
+                    }
+                    to_value("probe", reports)
+                }
+            }
         }
         "ops" => {
             let parsed: OpsToolArgs = parse_args("ops", args)?;
