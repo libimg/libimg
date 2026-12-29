@@ -17182,20 +17182,41 @@ impl WgpuBackend {
     /// `Arc<CubeLut>` and `Arc<SoftProofProgram>` payloads via `Arc::ptr_eq`
     /// so warm calls avoid scanning non-`Eq` `f32` LUT slices.
     fn workspace_graphs_eq(a: &GpuGraph, b: &GpuGraph) -> bool {
-        if a.ops.len() != b.ops.len() {
+        let (GpuGraph { ops: a_ops }, GpuGraph { ops: b_ops }) = (a, b);
+        if a_ops.len() != b_ops.len() {
             return false;
         }
-        a.ops.iter().zip(&b.ops).all(|pair| match pair {
+        a_ops.iter().zip(b_ops).all(|pair| match pair {
             #[cfg(not(target_arch = "wasm32"))]
             (GpuGraphOp::CubeLut(x), GpuGraphOp::CubeLut(y)) => {
-                x.options == y.options && (Arc::ptr_eq(&x.lut, &y.lut) || x.lut == y.lut)
+                let GpuCubeLutParams {
+                    lut: x_lut,
+                    options: x_options,
+                } = x.as_ref();
+                let GpuCubeLutParams {
+                    lut: y_lut,
+                    options: y_options,
+                } = y.as_ref();
+                x_options == y_options && (Arc::ptr_eq(x_lut, y_lut) || x_lut == y_lut)
             }
             #[cfg(not(target_arch = "wasm32"))]
             (GpuGraphOp::SoftProof(x), GpuGraphOp::SoftProof(y)) => {
-                x.premultiplied == y.premultiplied
-                    && x.overlay == y.overlay
-                    && x.emit_delta_e == y.emit_delta_e
-                    && (Arc::ptr_eq(&x.program, &y.program) || x.program == y.program)
+                let GpuSoftProofParams {
+                    program: x_program,
+                    premultiplied: x_premultiplied,
+                    overlay: x_overlay,
+                    emit_delta_e: x_emit_delta_e,
+                } = x.as_ref();
+                let GpuSoftProofParams {
+                    program: y_program,
+                    premultiplied: y_premultiplied,
+                    overlay: y_overlay,
+                    emit_delta_e: y_emit_delta_e,
+                } = y.as_ref();
+                x_premultiplied == y_premultiplied
+                    && x_overlay == y_overlay
+                    && x_emit_delta_e == y_emit_delta_e
+                    && (Arc::ptr_eq(x_program, y_program) || x_program == y_program)
             }
             (x, y) => x == y,
         })

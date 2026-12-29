@@ -1596,9 +1596,9 @@ fn scatter_direct_alpha(
 }
 
 /// Decompress a `DWAA` or `DWAB` block. Returns `Ok(true)` when an unclipped
-/// 3-channel RGB CSC block was emitted directly into `out` (native-endian
-/// `RGBA_F32`), or `Ok(false)` after populating `block_buf[..clip.expected_len]`
-/// with little-endian scanline-interleaved bytes for the caller to blit.
+/// 3-channel RGB (or 4-channel RGBA on non-`wasm32`) CSC block was emitted
+/// directly into `out` (native-endian `RGBA_F32`), or `Ok(false)` after filling
+/// `block_buf[..clip.expected_len]` with LE scanline-interleaved bytes to blit.
 pub(super) fn decompress_dwa(
     src: &[u8],
     channels: &[ExrChannel<'_>],

@@ -296,6 +296,7 @@ fn avif_10_and_12bit_ffmpeg_cdef_lr_qm_safe_eq_simd_when_present() {
 
     let has_ffmpeg = Command::new("ffmpeg")
         .arg("-version")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -304,14 +305,8 @@ fn avif_10_and_12bit_ffmpeg_cdef_lr_qm_safe_eq_simd_when_present() {
         return;
     }
 
-    let tmp = std::env::temp_dir().join(format!(
-        "libimg_m24_w3_av1_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let tmp = tmp_dir.path();
 
     let budget = ResourceBudget::default();
     let ctx_safe = ImgContext::new(budget.clone())
@@ -340,7 +335,7 @@ fn avif_10_and_12bit_ffmpeg_cdef_lr_qm_safe_eq_simd_when_present() {
         let avif_path = tmp.join(format!("out_{idx}.avif"));
         std::fs::write(&png_path, encode_png(&spec, &rgb).unwrap()).unwrap();
         let ok = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(&png_path)
             .args([
                 "-c:v",
@@ -357,6 +352,7 @@ fn avif_10_and_12bit_ffmpeg_cdef_lr_qm_safe_eq_simd_when_present() {
                 pix_fmt,
             ])
             .arg(&avif_path)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -374,5 +370,4 @@ fn avif_10_and_12bit_ffmpeg_cdef_lr_qm_safe_eq_simd_when_present() {
             "AVIF ffmpeg {w}x{h} {pix_fmt} safe!=simd"
         );
     }
-    let _ = std::fs::remove_dir_all(&tmp);
 }

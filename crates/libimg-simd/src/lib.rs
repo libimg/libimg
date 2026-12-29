@@ -2188,25 +2188,29 @@ pub fn exr_dwa_idct_csc_lut_rgba_8x8(
     dst: &mut [u8],
     dst_stride: usize,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("f16c")
-        {
-            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
-            unsafe {
-                x86_64::codec_kernels::exr_dwa_idct_csc_lut_rgba_8x8_avx2(
-                    raw, is_dc, lut, dst, dst_stride,
-                )
-            };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON runtime availability checked immediately above.
-            unsafe { aarch64::exr_dwa_idct_csc_lut_rgba_8x8(raw, is_dc, lut, dst, dst_stride) };
+        #[cfg(target_arch = "x86_64")]
+        let has_simd = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c");
+        #[cfg(target_arch = "aarch64")]
+        let has_simd = std::arch::is_aarch64_feature_detected!("neon");
+        if has_simd {
+            let mut raw_t = [[0u16; 64]; 3];
+            let mut last_nz = [0u8; 3];
+            for c in 0..3 {
+                if is_dc[c] {
+                    raw_t[c][0] = raw[c][0];
+                } else {
+                    last_nz[c] = 63;
+                    for row in 0..8 {
+                        for col in 0..8 {
+                            raw_t[c][col * 8 + row] = raw[c][row * 8 + col];
+                        }
+                    }
+                }
+            }
+            exr_dwa_idct_csc_lut_rgba_8x8_t(&raw_t, last_nz, lut, dst, dst_stride);
             return;
         }
     }

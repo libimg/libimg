@@ -5418,7 +5418,7 @@ fn try_encode_avif_ffmpeg(
     pix_fmt: &str,
 ) -> Option<Vec<u8>> {
     let status = std::process::Command::new(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(png_path)
         .args([
             "-c:v",
@@ -5433,6 +5433,7 @@ fn try_encode_avif_ffmpeg(
             pix_fmt,
         ])
         .arg(out_path)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -5623,8 +5624,13 @@ fn run_m24_codec_simd(
             } else {
                 1.0
             };
+            let s_vs_sof0_pct = if exact {
+                vs_sof0_pct
+            } else {
+                ((wire_s.len() as f64) - (sof0.len() as f64)) * 100.0 / (sof0.len().max(1) as f64)
+            };
             r_s.notes = Some(format!(
-                "out={} B ({vs_sof0_pct:+.2}% vs SOF0); {ratio:.2}x vs safe; wire_exact={exact}",
+                "out={} B ({s_vs_sof0_pct:+.2}% vs SOF0); {ratio:.2}x vs safe; wire_exact={exact}",
                 wire_s.len()
             ));
             ctx.push_row(r_s)?;
@@ -5885,7 +5891,14 @@ fn run_m24_codec_simd(
                 r_s.output_sha256 = Some(s_sha);
                 r_s.exact_mismatches = Some(mismatches);
                 r_s.max_abs_err = Some(max_err);
-                if let Some((rmse, psnr)) = ref_metrics {
+                let s_ref_metrics = if exact {
+                    ref_metrics
+                } else if has_ref {
+                    Some(rgba_f32_rgb_rmse_psnr(&exr_src.data, &dec_s.data, exr_peak))
+                } else {
+                    None
+                };
+                if let Some((rmse, psnr)) = s_ref_metrics {
                     r_s.rmse = Some(rmse);
                     r_s.psnr_db = Some(psnr);
                 }

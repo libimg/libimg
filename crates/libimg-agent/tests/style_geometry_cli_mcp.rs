@@ -873,6 +873,15 @@ fn cli_geometry_subcommand_dag_parity_and_schema_contract() {
     for bad_params in [
         json!({ "profile": prof_json.to_str().unwrap() }),
         json!({ "mode": "scene_adaptive" }),
+        json!({ "ev": null }),
+        json!({ "wb_temp": null }),
+        json!({ "wb_tint": null }),
+        json!({ "vignette": null }),
+        json!({ "halation": null }),
+        json!({ "clarity": null }),
+        json!({ "sharpen": null }),
+        json!({ "grain": null }),
+        json!({ "grain_seed": null }),
         {
             let mut with_lut = prof_val.clone();
             with_lut["color_grade"]["residual_lut"] = json!({
@@ -881,6 +890,12 @@ fn cli_geometry_subcommand_dag_parity_and_schema_contract() {
                 "strength": 1.0
             });
             json!({ "profile": with_lut })
+        },
+        {
+            let mut with_path_only = prof_val.clone();
+            with_path_only["color_grade"]["residual_lut"] = Value::Null;
+            with_path_only["residual_lut_path"] = json!("look.cube");
+            json!({ "profile": with_path_only })
         },
     ] {
         let resp = mcp_call(
@@ -926,6 +941,35 @@ fn cli_geometry_subcommand_dag_parity_and_schema_contract() {
     assert_eq!(
         geom_keys,
         GeometrySpec::FIELD_NAMES.iter().copied().collect()
+    );
+    let aspect_schema = bundle
+        .pointer("/properties/ops/properties/geometry/properties/aspect")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert!(
+        !aspect_schema.contains_key("default"),
+        "geometry.aspect must not advertise an invalid empty default: {aspect_schema:?}"
+    );
+    let empty_aspect = mcp_call(
+        &ctx,
+        "plan",
+        json!({
+            "dag": {
+                "version": DAG_SCHEMA_VERSION,
+                "source": { "width": 32, "height": 32 },
+                "nodes": [{ "id": "g", "op": "geometry", "params": { "aspect": "" } }]
+            }
+        }),
+    );
+    assert_eq!(empty_aspect["result"]["isError"], true);
+    let p95_desc = bundle
+        .pointer("/properties/style_fit/properties/p95_de2000/description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        p95_desc.contains("worst-pair"),
+        "expected worst-pair p95 doc in schema, got {p95_desc:?}"
     );
 
     let style_keys: BTreeSet<&str> = bundle
@@ -997,6 +1041,45 @@ fn cli_fail_closed_invalid_flags_singular_geometry_and_budgets() {
         assert_cli_err(&run_cli(&args), &format!("apply-style {extra:?}"));
         assert!(!bad_out.exists(), "output created for invalid {extra:?}");
     }
+
+    // A valid registered `--camera-profile` fails closed on decoded inputs (matching `--dcp`),
+    // while succeeding on RAW/DNG inputs.
+    let cam_cfg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs/cameras/dng_generic_bayer.toml");
+    let cam_dec = run_cli(&[
+        "--config",
+        cam_cfg.to_str().unwrap(),
+        "apply-style",
+        src_s,
+        "--camera-profile",
+        "dng_generic_bayer",
+        "-o",
+        out_s,
+    ]);
+    assert_cli_err(&cam_dec, "apply-style --camera-profile on decoded PNG");
+    let cam_err: Value = serde_json::from_slice(&cam_dec.stderr).unwrap();
+    assert_eq!(cam_err["code"], "INVALID_INPUT", "{cam_err}");
+    assert!(
+        cam_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("RAW/DNG")),
+        "expected RAW/DNG message, got {cam_err}"
+    );
+    assert!(!bad_out.exists());
+    let cam_raw_out = dir.path().join("cam_raw_ok.png");
+    assert_cli_ok(
+        &run_cli(&[
+            "--config",
+            cam_cfg.to_str().unwrap(),
+            "apply-style",
+            r1.to_str().unwrap(),
+            "--camera-profile",
+            "dng_generic_bayer",
+            "-o",
+            cam_raw_out.to_str().unwrap(),
+        ]),
+        "apply-style --camera-profile on DNG",
+    );
 
     // Singular homography & horizon-crossing keystone on `geometry`.
     for extra in [
@@ -1171,6 +1254,41 @@ fn path_safety_and_untrusted_profile_boundaries() {
         assert_eq!(err["code"], "INVALID_INPUT", "hint {hint:?}: {err}");
         assert!(!out_img.exists());
     }
+
+    // `residual_lut_path` without `color_grade.residual_lut` must not auto-load
+    // an unreferenced/undigested `.cube` (even when confined inside `prof_dir`),
+    // while an explicit `--cube` still succeeds.
+    let mut unref_prof = base_prof.clone();
+    unref_prof["color_grade"]["residual_lut"] = Value::Null;
+    unref_prof["residual_lut_path"] = Value::String("look.cube".to_owned());
+    let unref_path = prof_dir.join("unref.json");
+    std::fs::write(&unref_path, serde_json::to_string(&unref_prof).unwrap()).unwrap();
+    let out_unref = run_cli(&[
+        "apply-style",
+        t1.to_str().unwrap(),
+        "--profile",
+        unref_path.to_str().unwrap(),
+        "-o",
+        out_img.to_str().unwrap(),
+    ]);
+    assert_cli_err(&out_unref, "unreferenced residual_lut_path auto-load");
+    let unref_err: Value = serde_json::from_slice(&out_unref.stderr).unwrap();
+    assert_eq!(unref_err["code"], "INVALID_INPUT", "{unref_err}");
+    assert!(!out_img.exists());
+    let explicit_out = dir.path().join("unref_explicit_ok.png");
+    assert_cli_ok(
+        &run_cli(&[
+            "apply-style",
+            t1.to_str().unwrap(),
+            "--profile",
+            unref_path.to_str().unwrap(),
+            "--cube",
+            cube_path.to_str().unwrap(),
+            "-o",
+            explicit_out.to_str().unwrap(),
+        ]),
+        "unreferenced residual_lut_path with explicit --cube",
+    );
 
     // Tampered .cube fails closed on SHA-256 digest mismatch.
     let tampered = prof_dir.join("tampered.cube");

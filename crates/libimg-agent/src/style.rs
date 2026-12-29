@@ -32,11 +32,11 @@ use libimg_ops::{
     evaluate_color_match_rgba_f32, measure_headroom_rgba_f32, parse_cube_lut, plan_geometry,
 };
 use libimg_raw::{
-    CameraProfile, DevelopParams, DngCameraProfile, DngMetadata, HighlightRecoveryMode,
-    MAX_DCP_BYTES, RawMosaicBuffer, RawStyleApply, RawStylePair, StyleProfile,
-    decode_camera_raw_source_with_simd, decode_dng_source_with_simd, develop_raw_pixels_with_simd,
-    develop_raw_with_style_with_simd, fit_style_from_raw_pairs_with_simd, looks_like_camera_raw,
-    looks_like_dng,
+    CameraProfile, DevelopParams, DngCameraProfile, DngMetadata, FittedStyleProfile,
+    HighlightRecoveryMode, MAX_DCP_BYTES, RawMosaicBuffer, RawStyleApply, RawStylePair,
+    StyleProfile, decode_camera_raw_source_with_simd, decode_dng_source_with_simd,
+    develop_raw_pixels_with_simd, develop_raw_with_style_with_simd,
+    fit_style_from_raw_pairs_with_simd, looks_like_camera_raw, looks_like_dng,
 };
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
@@ -755,6 +755,13 @@ impl DagApplyStyleOp {
         let mut ov_map = Map::new();
         for &key in StyleOverrides::FIELD_NAMES {
             if let Some(v) = params.get(key) {
+                if v.is_null() {
+                    return Err(AgentError::schema_invalid(
+                        format!("node `{node_id}` parameter `{key}` must not be null"),
+                        Some(node_id.to_owned()),
+                        Some(format!("Omit `{key}` to use its default value.")),
+                    ));
+                }
                 ov_map.insert(key.to_owned(), v.clone());
             }
         }
@@ -799,7 +806,7 @@ impl DagApplyStyleOp {
             profile
                 .validate()
                 .map_err(|e| AgentError::from(e).with_node_id(node_id))?;
-            if profile.color_grade.residual_lut.is_some() {
+            if profile.color_grade.residual_lut.is_some() || profile.residual_lut_path.is_some() {
                 return Err(AgentError::schema_invalid(
                     format!(
                         "node `{node_id}` inline StyleProfile references an external residual LUT"
@@ -1054,6 +1061,7 @@ pub struct FitStyleReport {
     pub pair_count: usize,
     pub default_apply_mode: ApplyModeArg,
     pub mean_de2000: f64,
+    /// 95th-percentile CIEDE2000 error (worst-pair p95 across `pairs` for multi-pair fits).
     pub p95_de2000: f64,
     pub max_de2000: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1241,12 +1249,6 @@ pub(crate) fn register_agent_style_ops(registry: &mut OpRegistry) -> AgentResult
                 required: false,
                 kind: OpParameterKind::Bool { default: false },
             },
-            OpParameterSchema {
-                name: "aspect".to_owned(),
-                description: "Aspect-ratio crop shorthand W:H (e.g. 4:5)".to_owned(),
-                required: false,
-                kind: OpParameterKind::String { default: String::new() },
-            },
             enum_param("filter", "Resampling kernel", &["bilinear", "bicubic", "lanczos3"], "bicubic"),
             enum_param("border", "Boundary fill policy", &["zero", "clamp", "reflect"], "zero"),
         ]),
@@ -1345,6 +1347,14 @@ pub(crate) fn enrich_ops_json_schema(ops_schema: &mut Value, root_defs: &mut Map
         );
         props.insert("crop".to_owned(), json!({ "$ref": "#/$defs/DagCropSpec" }));
         props.insert(
+            "aspect".to_owned(),
+            json!({
+                "type": "string",
+                "minLength": 3,
+                "description": "Optional aspect-ratio crop shorthand W:H of positive integers (e.g. 4:5)"
+            }),
+        );
+        props.insert(
             "anchor".to_owned(),
             json!({
                 "type": "array",
@@ -1374,7 +1384,7 @@ pub(crate) fn enrich_ops_json_schema(ops_schema: &mut Value, root_defs: &mut Map
             "profile".to_owned(),
             json!({
                 "type": "object",
-                "description": "Optional inline serialized StyleProfile JSON object (without external residual_lut reference)"
+                "description": "Optional inline serialized StyleProfile JSON object (without external residual_lut or residual_lut_path reference)"
             }),
         );
     }
@@ -1744,56 +1754,58 @@ pub fn fit_style_paths(req: &FitStyleRequest, ctx: &AgentContext) -> AgentResult
         });
     }
     let fit_budget = remaining_budget(budget, retained_live, 0)?;
-    let mut fitted =
-        fit_style_from_raw_pairs_with_simd(&raw_pairs, dcp.as_ref(), &opts, &fit_budget, simd)
-            .map_err(AgentError::from)?;
+    let FittedStyleProfile {
+        profile: mut fitted_profile,
+        residual_lut,
+    } = fit_style_from_raw_pairs_with_simd(&raw_pairs, dcp.as_ref(), &opts, &fit_budget, simd)
+        .map_err(AgentError::from)?;
     drop(raw_pairs);
     check_wall_timeout(started, budget)?;
 
-    fitted.profile.name = req.name.clone();
+    fitted_profile.name = req.name.clone();
     if let Some(mode) = req.mode {
-        fitted.profile.default_apply_mode = mode.into();
+        fitted_profile.default_apply_mode = mode.into();
     }
 
-    let lut_live_bytes = (fitted.residual_lut.entries().len() as u64).saturating_mul(12);
-    let (cube_payload, cube_sha_hex, residual_lut_linked) = if let Some(ref cube_path) = req.cube {
+    let lut_live_bytes = (residual_lut.entries().len() as u64).saturating_mul(12);
+    let (cube_payload, cube_sha_hex, residual_lut_linked, kept_lut) = if let Some(ref cube_path) =
+        req.cube
+    {
         let ser_budget = remaining_budget(budget, retained_live.saturating_add(lut_live_bytes), 0)?;
         let cube_opts = CubeWriteOptions {
-            color_space: Some(fitted.profile.color_grade.lut_color_space),
+            color_space: Some(fitted_profile.color_grade.lut_color_space),
             comments: &[],
         };
-        let bytes = fitted
-            .residual_lut
+        let bytes = residual_lut
             .to_cube_bytes_with_options(&cube_opts, &ser_budget)
             .map_err(AgentError::from)?;
         let digest = sha256_digest(&bytes);
         let hex_str = hex::encode(digest);
-        if let Some(ref mut lut_ref) = fitted.profile.color_grade.residual_lut {
+        if let Some(ref mut lut_ref) = fitted_profile.color_grade.residual_lut {
             lut_ref.digest = Some(digest);
         }
         let rel_hint = compute_safe_relative_hint(&req.output, cube_path);
         let linked = rel_hint.is_some();
-        fitted.profile.residual_lut_path = rel_hint;
-        (Some(bytes), Some(hex_str), linked)
+        fitted_profile.residual_lut_path = rel_hint;
+        (Some(bytes), Some(hex_str), linked, Some(residual_lut))
     } else {
-        fitted.profile.color_grade.residual_lut = None;
-        fitted.profile.residual_lut_path = None;
-        (None, None, false)
+        // Release the residual 3D LUT before the eval loop so live memory matches
+        // `fixed_lut_live == 0` when `--cube` is omitted.
+        drop(residual_lut);
+        fitted_profile.color_grade.residual_lut = None;
+        fitted_profile.residual_lut_path = None;
+        (None, None, false, None)
     };
-    fitted.profile.validate().map_err(AgentError::from)?;
+    fitted_profile.validate().map_err(AgentError::from)?;
 
-    let mut eval_profile = fitted.profile.clone();
+    let mut eval_profile = fitted_profile.clone();
     eval_profile.grain = None;
-    let eval_lut = if req.cube.is_some() {
-        Some(&fitted.residual_lut)
-    } else {
-        None
-    };
+    let eval_lut = kept_lut.as_ref();
     let eval_apply = RawStyleApply {
         profile: &eval_profile,
         residual_lut: eval_lut,
         dcp_override: None,
-        options: StyleApplyOptions::with_mode(fitted.profile.default_apply_mode),
+        options: StyleApplyOptions::with_mode(fitted_profile.default_apply_mode),
     };
     let fixed_lut_live = if eval_lut.is_some() {
         lut_live_bytes
@@ -1889,7 +1901,8 @@ pub fn fit_style_paths(req: &FitStyleRequest, ctx: &AgentContext) -> AgentResult
         (0.0, None)
     };
 
-    let profile_text = serialize_style_profile(&fitted.profile, profile_format)?;
+    drop(kept_lut);
+    let profile_text = serialize_style_profile(&fitted_profile, profile_format)?;
     let profile_bytes_slice = profile_text.as_bytes();
     budget
         .check_alloc_bytes(profile_bytes_slice.len() as u64)
@@ -1902,7 +1915,7 @@ pub fn fit_style_paths(req: &FitStyleRequest, ctx: &AgentContext) -> AgentResult
     }
     write_output_file(&req.output, profile_bytes_slice)?;
 
-    let p = &fitted.profile;
+    let p = &fitted_profile;
     let edit_delta_val = serde_json::to_value(p.raw_edit.edit_delta)
         .map_err(|e| AgentError::internal(format!("failed to serialize edit_delta: {e}")))?;
     let stages = StyleStagesSummary {
@@ -2637,6 +2650,15 @@ fn open_raw_or_decoded(
             })
         }
         RawKind::Other(_) => {
+            if explicit_cam.is_some() {
+                return Err(AgentError::invalid_input(
+                    "`--camera-profile` applies only to RAW/DNG inputs",
+                    Some(
+                        "Omit `--camera-profile` when applying a style to an already-decoded image."
+                            .to_owned(),
+                    ),
+                ));
+            }
             let dec_ctx = ctx.with_budget(budget.clone())?;
             let (decoded, _snap) = dec_ctx
                 .img()
@@ -2876,20 +2898,33 @@ fn resolve_and_load_cube(
     let cube_path = if let Some(p) = explicit_cube {
         Some(p.to_path_buf())
     } else if let (Some(pp), Some(prof)) = (profile_path, profile) {
-        if let Some(ref hint) = prof.residual_lut_path {
-            Some(resolve_profile_relative_hint(
-                pp,
-                hint,
-                "residual_lut_path",
-            )?)
-        } else if prof.color_grade.residual_lut.is_some() {
+        if prof.color_grade.residual_lut.is_some() {
+            if let Some(ref hint) = prof.residual_lut_path {
+                Some(resolve_profile_relative_hint(
+                    pp,
+                    hint,
+                    "residual_lut_path",
+                )?)
+            } else {
+                return Err(AgentError::invalid_input(
+                    format!(
+                        "StyleProfile `{}` references a residual 3D LUT, but no `--cube` path was supplied",
+                        pp.display()
+                    ),
+                    Some(
+                        "Pass `--cube <path/to/lut.cube>` matching the profile's residual LUT."
+                            .to_owned(),
+                    ),
+                ));
+            }
+        } else if prof.residual_lut_path.is_some() {
             return Err(AgentError::invalid_input(
                 format!(
-                    "StyleProfile `{}` references a residual 3D LUT, but no `--cube` path was supplied",
+                    "StyleProfile `{}` sets `residual_lut_path` without a `color_grade.residual_lut` reference",
                     pp.display()
                 ),
                 Some(
-                    "Pass `--cube <path/to/lut.cube>` matching the profile's residual LUT."
+                    "Pass `--cube <path/to/lut.cube>` explicitly, or remove `residual_lut_path` from the profile."
                         .to_owned(),
                 ),
             ));

@@ -1008,6 +1008,119 @@ fn flush_lpf_h_u8(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LpfWalkGrid {
+    max_r0: usize,
+    max_c0: usize,
+    row_step: usize,
+    col_step: usize,
+    sub_x: usize,
+    sub_y: usize,
+    stride: usize,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn walk_lpf_v_edges(
+    g: LpfWalkGrid,
+    pair_rows: bool,
+    edge_info: impl Fn(usize, usize) -> (Option<LpfEdgeU8>, usize),
+    mut flush_v: impl FnMut(usize, usize, LpfEdgeU8),
+) {
+    let mut r0 = 0usize;
+    while r0 < g.max_r0 {
+        let r1 = r0 + g.row_step;
+        let yp0 = (r0 * MI_SIZE) >> g.sub_y;
+        if pair_rows && r1 < g.max_r0 {
+            let yp1 = yp0 + MI_SIZE;
+            let mut c0 = g.col_step;
+            while c0 < g.max_c0 {
+                let xp = (c0 * MI_SIZE) >> g.sub_x;
+                let (e0, tw0) = edge_info(r0, c0);
+                let (e1, tw1) = edge_info(r1, c0);
+                match (e0, e1) {
+                    (Some(a), Some(b)) if a == b => {
+                        flush_v(yp0 * g.stride + xp, 8, a);
+                    }
+                    _ => {
+                        if let Some(a) = e0 {
+                            flush_v(yp0 * g.stride + xp, 4, a);
+                        }
+                        if let Some(b) = e1 {
+                            flush_v(yp1 * g.stride + xp, 4, b);
+                        }
+                    }
+                }
+                let adv0 = tw0 - (xp & (tw0 - 1));
+                let adv1 = tw1 - (xp & (tw1 - 1));
+                c0 += (adv0.min(adv1) >> 2) << g.sub_x;
+            }
+            r0 += 2 * g.row_step;
+        } else {
+            let mut c0 = g.col_step;
+            while c0 < g.max_c0 {
+                let xp = (c0 * MI_SIZE) >> g.sub_x;
+                let (e0, tw0) = edge_info(r0, c0);
+                if let Some(a) = e0 {
+                    flush_v(yp0 * g.stride + xp, 4, a);
+                }
+                let adv = tw0 - (xp & (tw0 - 1));
+                c0 += (adv >> 2) << g.sub_x;
+            }
+            r0 += g.row_step;
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn walk_lpf_h_edges(
+    g: LpfWalkGrid,
+    edge_info: impl Fn(usize, usize) -> (Option<LpfEdgeU8>, usize),
+    tx_height: impl Fn(usize, usize) -> usize,
+    mut flush_h: impl FnMut(usize, usize, LpfEdgeU8),
+) {
+    let mut r0 = g.row_step;
+    while r0 < g.max_r0 {
+        let yp = (r0 * MI_SIZE) >> g.sub_y;
+        let row_base = yp * g.stride;
+        let mut c0 = 0usize;
+        let mut run_edge: Option<LpfEdgeU8> = None;
+        let mut run_xp = 0usize;
+        let mut run_len = 0usize;
+        while c0 < g.max_c0 {
+            let xp = (c0 * MI_SIZE) >> g.sub_x;
+            let (e, tw) = edge_info(r0, c0);
+            if let Some(cur) = e {
+                if run_edge == Some(cur) {
+                    run_len += MI_SIZE;
+                } else {
+                    if let Some(prev) = run_edge {
+                        flush_h(row_base + run_xp, run_len, prev);
+                    }
+                    run_edge = Some(cur);
+                    run_xp = xp;
+                    run_len = MI_SIZE;
+                }
+                c0 += g.col_step;
+            } else {
+                if let Some(prev) = run_edge.take() {
+                    flush_h(row_base + run_xp, run_len, prev);
+                }
+                let tx_h = tx_height(r0, c0);
+                if (yp & (tx_h - 1)) != 0 {
+                    let adv = tw - (xp & (tw - 1));
+                    c0 += (adv >> 2) << g.sub_x;
+                } else {
+                    c0 += g.col_step;
+                }
+            }
+        }
+        if let Some(prev) = run_edge {
+            flush_h(row_base + run_xp, run_len, prev);
+        }
+        r0 += g.row_step;
+    }
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn flush_lpf_v_u8(
     buf: &mut [u8],
@@ -1494,126 +1607,31 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                 )
             };
 
+            let walk_grid = LpfWalkGrid {
+                max_r0,
+                max_c0,
+                row_step,
+                col_step,
+                sub_x,
+                sub_y,
+                stride,
+            };
+            let tx_height = |r0: usize, c0: usize| {
+                let tx_sz = ctx.lf_tx_sz(plane, r0 | sub_y, c0 | sub_x, sub_x, sub_y);
+                usize::from(t::TX_HEIGHT[usize::from(tx_sz)])
+            };
+
             if !cfg!(target_arch = "wasm32")
                 && let PlaneMut::Eight(buf) = &mut samples
             {
                 if pass == 0 {
-                    let mut r0 = 0usize;
-                    while r0 < max_r0 {
-                        let r1 = r0 + row_step;
-                        let has_r1 = ctx.simd && r1 < max_r0;
-                        let yp0 = (r0 * MI_SIZE) >> sub_y;
-                        if has_r1 {
-                            let yp1 = yp0 + MI_SIZE;
-                            let mut c0 = col_step;
-                            while c0 < max_c0 {
-                                let xp = (c0 * MI_SIZE) >> sub_x;
-                                let (e0, tw0) = edge_info(r0, c0);
-                                let (e1, tw1) = edge_info(r1, c0);
-                                match (e0, e1) {
-                                    (Some(a), Some(b)) if a == b => {
-                                        flush_lpf_v_u8(buf, yp0 * stride + xp, stride, 8, a, true);
-                                    }
-                                    _ => {
-                                        if let Some(a) = e0 {
-                                            flush_lpf_v_u8(
-                                                buf,
-                                                yp0 * stride + xp,
-                                                stride,
-                                                4,
-                                                a,
-                                                true,
-                                            );
-                                        }
-                                        if let Some(b) = e1 {
-                                            flush_lpf_v_u8(
-                                                buf,
-                                                yp1 * stride + xp,
-                                                stride,
-                                                4,
-                                                b,
-                                                true,
-                                            );
-                                        }
-                                    }
-                                }
-                                let adv0 = tw0 - (xp & (tw0 - 1));
-                                let adv1 = tw1 - (xp & (tw1 - 1));
-                                c0 += (adv0.min(adv1) >> 2) << sub_x;
-                            }
-                            r0 += 2 * row_step;
-                        } else {
-                            let mut c0 = col_step;
-                            while c0 < max_c0 {
-                                let xp = (c0 * MI_SIZE) >> sub_x;
-                                let (e0, tw0) = edge_info(r0, c0);
-                                if let Some(a) = e0 {
-                                    flush_lpf_v_u8(buf, yp0 * stride + xp, stride, 4, a, ctx.simd);
-                                }
-                                let adv = tw0 - (xp & (tw0 - 1));
-                                c0 += (adv >> 2) << sub_x;
-                            }
-                            r0 += row_step;
-                        }
-                    }
+                    walk_lpf_v_edges(walk_grid, ctx.simd, edge_info, |base, count, e| {
+                        flush_lpf_v_u8(buf, base, stride, count, e, ctx.simd);
+                    });
                 } else {
-                    let mut r0 = row_step;
-                    while r0 < max_r0 {
-                        let yp = (r0 * MI_SIZE) >> sub_y;
-                        let row_base = yp * stride;
-                        let mut c0 = 0usize;
-                        let mut run_edge: Option<LpfEdgeU8> = None;
-                        let mut run_xp = 0usize;
-                        let mut run_len = 0usize;
-                        while c0 < max_c0 {
-                            let xp = (c0 * MI_SIZE) >> sub_x;
-                            let (e, tw) = edge_info(r0, c0);
-                            if let Some(cur) = e {
-                                if run_edge == Some(cur) {
-                                    run_len += MI_SIZE;
-                                } else {
-                                    if let Some(prev) = run_edge {
-                                        flush_lpf_h_u8(
-                                            buf,
-                                            row_base + run_xp,
-                                            stride,
-                                            run_len,
-                                            prev,
-                                            ctx.simd,
-                                        );
-                                    }
-                                    run_edge = Some(cur);
-                                    run_xp = xp;
-                                    run_len = MI_SIZE;
-                                }
-                                c0 += col_step;
-                            } else {
-                                if let Some(prev) = run_edge.take() {
-                                    flush_lpf_h_u8(
-                                        buf,
-                                        row_base + run_xp,
-                                        stride,
-                                        run_len,
-                                        prev,
-                                        ctx.simd,
-                                    );
-                                }
-                                let tx_sz =
-                                    ctx.lf_tx_sz(plane, r0 | sub_y, c0 | sub_x, sub_x, sub_y);
-                                let tx_h = usize::from(t::TX_HEIGHT[usize::from(tx_sz)]);
-                                if (yp & (tx_h - 1)) != 0 {
-                                    let adv = tw - (xp & (tw - 1));
-                                    c0 += (adv >> 2) << sub_x;
-                                } else {
-                                    c0 += col_step;
-                                }
-                            }
-                        }
-                        if let Some(prev) = run_edge {
-                            flush_lpf_h_u8(buf, row_base + run_xp, stride, run_len, prev, ctx.simd);
-                        }
-                        r0 += row_step;
-                    }
+                    walk_lpf_h_edges(walk_grid, edge_info, tx_height, |base, count, e| {
+                        flush_lpf_h_u8(buf, base, stride, count, e, ctx.simd);
+                    });
                 }
                 continue;
             }
@@ -1630,142 +1648,13 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                     filter_len: e.filter_len,
                 };
                 if pass == 0 {
-                    let mut r0 = 0usize;
-                    while r0 < max_r0 {
-                        let r1 = r0 + row_step;
-                        let yp0 = (r0 * MI_SIZE) >> sub_y;
-                        if r1 < max_r0 {
-                            let yp1 = yp0 + MI_SIZE;
-                            let mut c0 = col_step;
-                            while c0 < max_c0 {
-                                let xp = (c0 * MI_SIZE) >> sub_x;
-                                let (e0, tw0) = edge_info(r0, c0);
-                                let (e1, tw1) = edge_info(r1, c0);
-                                match (e0, e1) {
-                                    (Some(a), Some(b)) if a == b => {
-                                        libimg_simd::av1_lpf_v_edge_u16(
-                                            buf,
-                                            yp0 * stride + xp,
-                                            stride,
-                                            8,
-                                            to_p(a),
-                                            bd,
-                                        );
-                                    }
-                                    _ => {
-                                        if let Some(a) = e0 {
-                                            libimg_simd::av1_lpf_v_edge_u16(
-                                                buf,
-                                                yp0 * stride + xp,
-                                                stride,
-                                                4,
-                                                to_p(a),
-                                                bd,
-                                            );
-                                        }
-                                        if let Some(b) = e1 {
-                                            libimg_simd::av1_lpf_v_edge_u16(
-                                                buf,
-                                                yp1 * stride + xp,
-                                                stride,
-                                                4,
-                                                to_p(b),
-                                                bd,
-                                            );
-                                        }
-                                    }
-                                }
-                                let adv0 = tw0 - (xp & (tw0 - 1));
-                                let adv1 = tw1 - (xp & (tw1 - 1));
-                                c0 += (adv0.min(adv1) >> 2) << sub_x;
-                            }
-                            r0 += 2 * row_step;
-                        } else {
-                            let mut c0 = col_step;
-                            while c0 < max_c0 {
-                                let xp = (c0 * MI_SIZE) >> sub_x;
-                                let (e0, tw0) = edge_info(r0, c0);
-                                if let Some(a) = e0 {
-                                    libimg_simd::av1_lpf_v_edge_u16(
-                                        buf,
-                                        yp0 * stride + xp,
-                                        stride,
-                                        4,
-                                        to_p(a),
-                                        bd,
-                                    );
-                                }
-                                let adv = tw0 - (xp & (tw0 - 1));
-                                c0 += (adv >> 2) << sub_x;
-                            }
-                            r0 += row_step;
-                        }
-                    }
+                    walk_lpf_v_edges(walk_grid, true, edge_info, |base, count, e| {
+                        libimg_simd::av1_lpf_v_edge_u16(buf, base, stride, count, to_p(e), bd);
+                    });
                 } else {
-                    let mut r0 = row_step;
-                    while r0 < max_r0 {
-                        let yp = (r0 * MI_SIZE) >> sub_y;
-                        let row_base = yp * stride;
-                        let mut c0 = 0usize;
-                        let mut run_edge: Option<LpfEdgeU8> = None;
-                        let mut run_xp = 0usize;
-                        let mut run_len = 0usize;
-                        while c0 < max_c0 {
-                            let xp = (c0 * MI_SIZE) >> sub_x;
-                            let (e, tw) = edge_info(r0, c0);
-                            if let Some(cur) = e {
-                                if run_edge == Some(cur) {
-                                    run_len += MI_SIZE;
-                                } else {
-                                    if let Some(prev) = run_edge {
-                                        libimg_simd::av1_lpf_h_edge_u16(
-                                            buf,
-                                            row_base + run_xp,
-                                            stride,
-                                            run_len,
-                                            to_p(prev),
-                                            bd,
-                                        );
-                                    }
-                                    run_edge = Some(cur);
-                                    run_xp = xp;
-                                    run_len = MI_SIZE;
-                                }
-                                c0 += col_step;
-                            } else {
-                                if let Some(prev) = run_edge.take() {
-                                    libimg_simd::av1_lpf_h_edge_u16(
-                                        buf,
-                                        row_base + run_xp,
-                                        stride,
-                                        run_len,
-                                        to_p(prev),
-                                        bd,
-                                    );
-                                }
-                                let tx_sz =
-                                    ctx.lf_tx_sz(plane, r0 | sub_y, c0 | sub_x, sub_x, sub_y);
-                                let tx_h = usize::from(t::TX_HEIGHT[usize::from(tx_sz)]);
-                                if (yp & (tx_h - 1)) != 0 {
-                                    let adv = tw - (xp & (tw - 1));
-                                    c0 += (adv >> 2) << sub_x;
-                                } else {
-                                    c0 += col_step;
-                                }
-                            }
-                        }
-                        if let Some(prev) = run_edge {
-                            libimg_simd::av1_lpf_h_edge_u16(
-                                buf,
-                                row_base + run_xp,
-                                stride,
-                                run_len,
-                                to_p(prev),
-                                bd,
-                            );
-                        }
-                        r0 += row_step;
-                    }
+                    walk_lpf_h_edges(walk_grid, edge_info, tx_height, |base, count, e| {
+                        libimg_simd::av1_lpf_h_edge_u16(buf, base, stride, count, to_p(e), bd);
+                    });
                 }
                 continue;
             }

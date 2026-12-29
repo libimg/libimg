@@ -89,6 +89,8 @@ const DAG_OPS: &[&str] = &[
     "porter_duff_out",
     "porter_duff_screen",
     "porter_duff_multiply",
+    "geometry",
+    "apply_style",
     "unknown_op",
 ];
 
@@ -653,6 +655,46 @@ fn arb_dag_params(
                 vals.push(arb_json_num(u)?);
             }
             p.insert("table".to_owned(), Value::Array(vals));
+        }
+        "geometry" => {
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("rotate_deg".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("scale".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("keystone_v".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("auto_crop".to_owned(), Value::from(u.arbitrary::<bool>()?));
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                let s = match u.arbitrary::<u8>()? % 4 {
+                    0 => "4:5",
+                    1 => "1:1",
+                    2 => "0:5",
+                    _ => "",
+                };
+                p.insert("aspect".to_owned(), Value::from(s));
+            }
+        }
+        "apply_style" => {
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("ev".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("vignette".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("clarity".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("grain".to_owned(), arb_json_num(u)?);
+            }
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                p.insert("grain_seed".to_owned(), Value::from(u.arbitrary::<u64>()?));
+            }
         }
         _ => {
             if u.arbitrary::<bool>().unwrap_or(false) {
