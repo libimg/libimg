@@ -2293,7 +2293,7 @@ pub(super) fn parse_embedded_ifd(
     }
     let src = SliceSource::new(slice);
     let ctx = TiffReaderCtx {
-        source: &src,
+        source: &src as &dyn ByteSource,
         header_bytes,
         source_len: Some(slice.len() as u64),
         big_endian,

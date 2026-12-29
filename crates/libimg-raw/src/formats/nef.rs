@@ -791,7 +791,7 @@ fn parse_nikon_makernote(
     }
     let src = SliceSource::new(tiff);
     let ctx = TiffReaderCtx {
-        source: &src,
+        source: &src as &dyn ByteSource,
         header_bytes: 8,
         source_len: Some(tiff.len() as u64),
         big_endian,

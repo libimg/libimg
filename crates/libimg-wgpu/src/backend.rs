@@ -17177,6 +17177,30 @@ impl WgpuBackend {
         }
     }
 
+    /// Fast workspace-cache equality check for two already-validated graphs
+    /// (called after `plan_with_limits_ext`), short-circuiting shared
+    /// `Arc<CubeLut>` and `Arc<SoftProofProgram>` payloads via `Arc::ptr_eq`
+    /// so warm calls avoid scanning non-`Eq` `f32` LUT slices.
+    fn workspace_graphs_eq(a: &GpuGraph, b: &GpuGraph) -> bool {
+        if a.ops.len() != b.ops.len() {
+            return false;
+        }
+        a.ops.iter().zip(&b.ops).all(|pair| match pair {
+            #[cfg(not(target_arch = "wasm32"))]
+            (GpuGraphOp::CubeLut(x), GpuGraphOp::CubeLut(y)) => {
+                x.options == y.options && (Arc::ptr_eq(&x.lut, &y.lut) || x.lut == y.lut)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (GpuGraphOp::SoftProof(x), GpuGraphOp::SoftProof(y)) => {
+                x.premultiplied == y.premultiplied
+                    && x.overlay == y.overlay
+                    && x.emit_delta_e == y.emit_delta_e
+                    && (Arc::ptr_eq(&x.program, &y.program) || x.program == y.program)
+            }
+            (x, y) => x == y,
+        })
+    }
+
     fn ensure_workspace_slot(
         &self,
         slot: &mut Option<TrackedGpuBuffer>,
@@ -17270,7 +17294,11 @@ impl WgpuBackend {
 
         let t_up = Instant::now();
         let prep_key: WorkspacePrepKey = (width, height, self.pointwise_wg, max_mega);
-        if workspace.cached_graph.as_ref() != Some(graph) {
+        if !workspace
+            .cached_graph
+            .as_ref()
+            .is_some_and(|cached| Self::workspace_graphs_eq(cached, graph))
+        {
             workspace.cached_prepared = None;
             workspace.cached_aux = CachedOpBuffers::default();
             workspace.cached_graph = None;

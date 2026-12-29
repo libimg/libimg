@@ -2147,6 +2147,47 @@ fn picture_to_rgb_with_simd(
         }
         Ok(RasterSamples::U8(out))
     } else {
+        #[cfg(feature = "simd")]
+        if simd
+            && !pic.monochrome
+            && let YuvMatrix::KrKb { kr, kb } = matrix
+            && let (
+                av1_dec::Samples::High(yp),
+                av1_dec::Samples::High(up_raw),
+                av1_dec::Samples::High(vp_raw),
+            ) = (&pic.y, &pic.u, &pic.v)
+        {
+            let (up, vp): (&[u16], &[u16]) = if pic.packed_pw != 0 {
+                (&yp[pic.packed_pw..], &yp[2 * pic.packed_pw..])
+            } else {
+                (up_raw.as_slice(), vp_raw.as_slice())
+            };
+            let kg = 1.0 - kr - kb;
+            let params = libimg_simd::Av1Yuv8Params {
+                y_off,
+                y_scale,
+                c_mid,
+                c_scale,
+                k_rcr: 2.0 * (1.0 - kr),
+                k_bcb: 2.0 * (1.0 - kb),
+                k_gcb: 2.0 * kb * (1.0 - kb) / kg,
+                k_gcr: 2.0 * kr * (1.0 - kr) / kg,
+            };
+            let max_u16 = ((1u32 << bd) - 1) as u16;
+            let mut out = vec![0u16; w * h * 3];
+            let out_px = out.as_chunks_mut::<3>().0;
+            let uv_w = (w + sx) >> sx;
+            let sx1 = sx == 1;
+            for row in 0..h {
+                let y_row = &yp[row * pic.y_stride..row * pic.y_stride + w];
+                let uv_base = (row >> sy) * pic.uv_stride;
+                let u_row = &up[uv_base..uv_base + uv_w];
+                let v_row = &vp[uv_base..uv_base + uv_w];
+                let dst = &mut out_px[row * w..(row + 1) * w];
+                libimg_simd::av1_yuv16_to_rgb_row(y_row, u_row, v_row, dst, sx1, &params, max_u16);
+            }
+            return Ok(RasterSamples::U16(out));
+        }
         let mut out = Vec::with_capacity(w * h * 3);
         for row in 0..h {
             for x in 0..w {

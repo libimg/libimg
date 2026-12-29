@@ -287,7 +287,7 @@ fn read_pef_exif_and_mn<S: ByteSource + ?Sized>(
         // `PENTAX \0MM/II` uses offsets relative to the start of the MakerNote payload.
         let sub = super::SubSliceSource::new(ctx.source, mn_off, mn_tag.payload_bytes);
         let mn_ctx = TiffReaderCtx {
-            source: &sub,
+            source: &sub as &dyn ByteSource,
             header_bytes: 10,
             source_len: sub.len(),
             big_endian: mn_be,

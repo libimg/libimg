@@ -351,7 +351,7 @@ fn read_ttw(
     }
     let first_ifd = u64::from(read_u32_from(&thdr[4..8], big_endian));
     let ctx = TiffReaderCtx {
-        source: &sub,
+        source: &sub as &dyn ByteSource,
         header_bytes: 8,
         source_len: sub.len(),
         big_endian,

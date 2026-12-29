@@ -4086,6 +4086,376 @@ pub fn png_filter_row_adaptive(row: &[u8], prev: Option<&[u8]>, bpp: usize, out:
     scalar::png_filter_row_adaptive(row, prev, bpp, out)
 }
 
+// ============================================================================
+// OpenEXR DWA sparse/CSC/RGBA-f16 & AV1 10/12-bit kernels (FMA-free, bit-exact)
+// ============================================================================
+
+/// Run OpenEXR DWA 8x8 inverse DCT on column-major (transposed) binary16 blocks
+/// `raw_t[c][col * 8 + row]` with per-component zigzag `last_nz[c]` sparsity
+/// (`0` = DC-only, `< 10` = 4x4 low-frequency, `< 14` = cols `0..4`, `>= 14` = full),
+/// apply inverse BT.709 CSC, round to binary16, map through `lut`, convert to binary32,
+/// and store interleaved native-endian `RGBA_F32` (alpha `1.0`) into `dst`
+/// (`dst_stride` bytes per row; no-op when `dst_stride < 128` or
+/// `dst.len() < 7 * dst_stride + 128`). Matches [`scalar::exr_dwa_idct_csc_lut_rgba_8x8_t`]
+/// in exact non-FMA IEEE-754 order.
+#[inline]
+pub fn exr_dwa_idct_csc_lut_rgba_8x8_t(
+    raw_t: &[[u16; 64]; 3],
+    last_nz: [u8; 3],
+    lut: &[u16; 65536],
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::exr_dwa_idct_csc_lut_rgba_8x8_t_avx2(
+                    raw_t, last_nz, lut, dst, dst_stride,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON and fp16 runtime availability checked immediately above.
+                unsafe {
+                    aarch64::hbd_dwa_kernels::exr_dwa_idct_csc_lut_rgba_8x8_t_fp16(
+                        raw_t, last_nz, lut, dst, dst_stride,
+                    )
+                };
+                return;
+            }
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::exr_dwa_idct_csc_lut_rgba_8x8_t(
+                    raw_t, last_nz, lut, dst, dst_stride,
+                )
+            };
+            return;
+        }
+    }
+    scalar::exr_dwa_idct_csc_lut_rgba_8x8_t(raw_t, last_nz, lut, dst, dst_stride);
+}
+
+/// Apply OpenEXR DWA inverse BT.709 `Y'CbCr -> R'G'B'` CSC in place across an
+/// 8x8 `f32` block in exact non-FMA IEEE-754 order.
+#[inline]
+pub fn exr_dwa_csc709_inv_8x8(y: &mut [f32; 64], cb: &mut [f32; 64], cr: &mut [f32; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_dwa_csc709_inv_8x8_avx2(y, cb, cr) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::hbd_dwa_kernels::exr_dwa_csc709_inv_8x8(y, cb, cr) };
+            return;
+        }
+    }
+    scalar::exr_dwa_csc709_inv_8x8(y, cb, cr);
+}
+
+/// Unpack `n = min(r.len()/2, g.len()/2, b.len()/2, a.len()/2, dst.len())` planar
+/// little-endian IEEE 754 binary16 samples into interleaved native-endian `RGBA_F32`,
+/// preserving `-0.0`, subnormals, `±Inf`, and exact `NaN` payloads.
+#[inline]
+pub fn exr_unpack_rgba_f16_le_to_f32(r: &[u8], g: &[u8], b: &[u8], a: &[u8], dst: &mut [[u8; 16]]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX2 and F16C runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::exr_unpack_rgba_f16_le_to_f32_avx2(r, g, b, a, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON and fp16 runtime availability checked immediately above.
+                unsafe {
+                    aarch64::hbd_dwa_kernels::exr_unpack_rgba_f16_le_to_f32_fp16(r, g, b, a, dst)
+                };
+                return;
+            }
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::hbd_dwa_kernels::exr_unpack_rgba_f16_le_to_f32(r, g, b, a, dst) };
+            return;
+        }
+    }
+    scalar::exr_unpack_rgba_f16_le_to_f32(r, g, b, a, dst);
+}
+
+/// Add a constant signed residual `dc` (clamped to `0..=max_val`) to a `w × h`
+/// 10/12-bit `u16` block in `dst` (`stride` samples per row). No-op if `dc == 0`
+/// or bounds are insufficient.
+#[inline]
+pub fn av1_add_dc_u16(dst: &mut [u16], stride: usize, w: usize, h: usize, dc: i32, max_val: u16) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::codec_kernels::av1_add_dc_u16_avx2(dst, stride, w, h, dc, max_val) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::hbd_dwa_kernels::av1_add_dc_u16(dst, stride, w, h, dc, max_val) };
+            return;
+        }
+    }
+    scalar::av1_add_dc_u16(dst, stride, w, h, dc, max_val);
+}
+
+/// Run an AV1 §7.13 2D inverse transform for 10- or 12-bit dequantized `i32`
+/// coefficients (each clamped to signed `bit_depth + 8` bits) using caller-owned
+/// `res` scratch, and add clamped residuals (`0..=(1 << bit_depth) - 1`) into `dst`.
+/// No-op when `bit_depth` is not `10` or `12` or `params`/bounds are invalid.
+/// Matches [`scalar::av1_inv_tx_2d_add_u16`] bit-for-bit.
+#[inline]
+pub fn av1_inv_tx_2d_add_u16(
+    coeffs: &[i32],
+    res: &mut [i32; 2048],
+    dst: &mut [u16],
+    stride: usize,
+    params: Av1InvTxParams,
+    bit_depth: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_inv_tx_2d_add_u16_avx2(
+                    coeffs, res, dst, stride, params, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::av1_inv_tx_2d_add_u16(
+                    coeffs, res, dst, stride, params, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    scalar::av1_inv_tx_2d_add_u16(coeffs, res, dst, stride, params, bit_depth);
+}
+
+/// Run AV1 §7.15 CDEF filtering on an interior 10/12-bit `u16` block (`w, h` in
+/// `{4, 8}`) with a full 2-sample border available in `src`. Matches
+/// [`scalar::av1_cdef_filter_interior_u16`] bit-for-bit.
+#[inline]
+pub fn av1_cdef_filter_interior_u16(
+    src: &[u16],
+    dst: &mut [u16],
+    stride: usize,
+    base: usize,
+    p: &Av1CdefParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_cdef_filter_interior_u16_avx2(src, dst, stride, base, p)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::av1_cdef_filter_interior_u16(src, dst, stride, base, p)
+            };
+            return;
+        }
+    }
+    scalar::av1_cdef_filter_interior_u16(src, dst, stride, base, p);
+}
+
+/// Apply AV1 §7.14 horizontal-edge deblocking (filtering vertically across rows,
+/// `step = stride`) for `count` contiguous 10/12-bit `u16` samples starting at `base`.
+/// No-op when `bit_depth` is not `10` or `12` or bounds are insufficient.
+#[inline]
+pub fn av1_lpf_h_edge_u16(
+    plane: &mut [u16],
+    base: usize,
+    stride: usize,
+    count: usize,
+    p: Av1LpfParams,
+    bit_depth: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_lpf_h_edge_u16_avx2(
+                    plane, base, stride, count, p, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::av1_lpf_h_edge_u16(
+                    plane, base, stride, count, p, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    scalar::av1_lpf_h_edge_u16(plane, base, stride, count, p, bit_depth);
+}
+
+/// Apply AV1 §7.14 vertical-edge deblocking (filtering horizontally across columns,
+/// `step = 1`) for `count` contiguous 10/12-bit `u16` rows starting at `base`.
+/// No-op when `bit_depth` is not `10` or `12` or bounds are insufficient.
+#[inline]
+pub fn av1_lpf_v_edge_u16(
+    plane: &mut [u16],
+    base: usize,
+    stride: usize,
+    count: usize,
+    p: Av1LpfParams,
+    bit_depth: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_lpf_v_edge_u16_avx2(
+                    plane, base, stride, count, p, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::av1_lpf_v_edge_u16(
+                    plane, base, stride, count, p, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    scalar::av1_lpf_v_edge_u16(plane, base, stride, count, p, bit_depth);
+}
+
+/// Run the AV1 §7.17.4 7-tap separable Wiener loop-restoration filter for a
+/// 10- or 12-bit chunk of `dims = (w, h)` (`1..=32`) from a pre-padded
+/// `(h + 6) × (w + 6)` `pad` tile into `dst` (`stride` samples per row).
+/// `wiener[0]` holds vertical `[c0, c1, c2]` and `wiener[1]` holds horizontal.
+/// Matches [`scalar::av1_wiener_chunk_u16`] bit-for-bit.
+#[inline]
+pub fn av1_wiener_chunk_u16(
+    pad: &[[u16; 38]],
+    dst: &mut [u16],
+    stride: usize,
+    dims: (usize, usize),
+    wiener: [[i8; 3]; 2],
+    bit_depth: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_wiener_chunk_u16_avx2(
+                    pad, dst, stride, dims, wiener, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::av1_wiener_chunk_u16(
+                    pad, dst, stride, dims, wiener, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    scalar::av1_wiener_chunk_u16(pad, dst, stride, dims, wiener, bit_depth);
+}
+
+/// Convert a row of 10/12-bit (or general `u16`) AV1 `Y'CbCr` samples to
+/// interleaved `[u16; 3]` RGB in `0..=max_val` using exact non-FMA `f32` math
+/// and round-to-nearest-ties-away-from-zero (`sx1 = true` duplicates each chroma
+/// sample horizontally for 4:2:0/4:2:2). Matches [`scalar::av1_yuv16_to_rgb_row`]
+/// bit-for-bit.
+#[inline]
+pub fn av1_yuv16_to_rgb_row(
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    out: &mut [[u16; 3]],
+    sx1: bool,
+    p: &Av1Yuv8Params,
+    max_val: u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::codec_kernels::av1_yuv16_to_rgb_row_avx2(y, u, v, out, sx1, p, max_val)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::hbd_dwa_kernels::av1_yuv16_to_rgb_row(y, u, v, out, sx1, p, max_val)
+            };
+            return;
+        }
+    }
+    scalar::av1_yuv16_to_rgb_row(y, u, v, out, sx1, p, max_val);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

@@ -6,8 +6,160 @@ pub(in crate::avif_codec) const QM_OFFSET: [u16; 19] = [
     1680, 2192,
 ];
 
+/// Return the 3344-byte AV1 §9.4 `Quantizer_Matrix[level][is_chroma]` slice
+/// (`level < 15`, `is_chroma < 2`).
+///
+/// On `wasm32`, the normative table is stored compactly (exact transpose
+/// symmetry: square upper triangles delta-coded across levels `14..=0` from
+/// `32`, plus one orientation per rectangular pair coded as a wrapping residual
+/// against the subsampled `h × h` square matrix) and expanded lazily once on
+/// first `using_qmatrix` decode, keeping all 100,320 bytes bit-exact while
+/// trimming `.rodata` from `100,320 B` to `51,060 B`.
+#[inline]
+pub(in crate::avif_codec) fn quantizer_matrix_slice(
+    level: usize,
+    is_chroma: usize,
+) -> &'static [u8] {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        &QUANTIZER_MATRIX[level][is_chroma]
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::sync::OnceLock;
+        static UNPACKED: [OnceLock<Vec<u8>>; 2] = [OnceLock::new(), OnceLock::new()];
+        let packed = if is_chroma == 0 {
+            &QM_PACKED_LUMA
+        } else {
+            &QM_PACKED_CHROMA
+        };
+        let plane = UNPACKED[is_chroma].get_or_init(|| unpack_qm_plane(packed));
+        let off = level * 3344;
+        &plane[off..off + 3344]
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+const QM_SQ_BLOCKS: [(usize, usize); 4] = [(0, 4), (16, 8), (80, 16), (336, 32)];
+#[cfg(any(target_arch = "wasm32", test))]
+const QM_RECT_BLOCKS: [(usize, usize, usize, usize, usize); 5] = [
+    (1360, 1392, 4, 8, 16),
+    (1424, 1552, 8, 16, 80),
+    (1680, 2192, 16, 32, 336),
+    (2704, 2768, 4, 16, 80),
+    (2832, 3088, 8, 32, 336),
+];
+#[cfg(any(target_arch = "wasm32", test))]
+const QM_SQ_TRI_LEN: usize = 10 + 36 + 136 + 528;
+#[cfg(any(target_arch = "wasm32", test))]
+const QM_RECT_LEN: usize = 32 + 128 + 512 + 64 + 256;
+#[cfg(any(target_arch = "wasm32", test))]
+const QM_PLANE_PACKED_LEN: usize = 15 * (QM_SQ_TRI_LEN + QM_RECT_LEN);
+
+#[cfg(any(target_arch = "wasm32", test))]
+const fn pack_qm_plane(raw: &[[[u8; 3344]; 2]; 15], c: usize) -> [u8; QM_PLANE_PACKED_LEN] {
+    let mut out = [0u8; QM_PLANE_PACKED_LEN];
+    let mut prev_sq = [32u8; QM_SQ_TRI_LEN];
+    let mut pos = 0usize;
+    let mut step_l = 0usize;
+    while step_l < 15 {
+        let l = 14 - step_l;
+        let a = &raw[l][c];
+        let mut si = 0usize;
+        let mut bi = 0usize;
+        while bi < QM_SQ_BLOCKS.len() {
+            let (off, n) = QM_SQ_BLOCKS[bi];
+            let mut r = 0usize;
+            while r < n {
+                let mut k = r;
+                while k < n {
+                    let v = a[off + r * n + k];
+                    out[pos] = v.wrapping_sub(prev_sq[si]);
+                    prev_sq[si] = v;
+                    pos += 1;
+                    si += 1;
+                    k += 1;
+                }
+                r += 1;
+            }
+            bi += 1;
+        }
+        step_l += 1;
+    }
+    let mut step_l = 0usize;
+    while step_l < 15 {
+        let l = 14 - step_l;
+        let a = &raw[l][c];
+        let mut bi = 0usize;
+        while bi < QM_RECT_BLOCKS.len() {
+            let (o1, _o2, w, h, sq_off) = QM_RECT_BLOCKS[bi];
+            let stride = h / w;
+            let mut r = 0usize;
+            while r < h {
+                let mut k = 0usize;
+                while k < w {
+                    let pred = a[sq_off + r * h + k * stride];
+                    out[pos] = a[o1 + r * w + k].wrapping_sub(pred);
+                    pos += 1;
+                    k += 1;
+                }
+                r += 1;
+            }
+            bi += 1;
+        }
+        step_l += 1;
+    }
+    out
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn unpack_qm_plane(packed: &[u8; QM_PLANE_PACKED_LEN]) -> Vec<u8> {
+    let mut out = vec![0u8; 15 * 3344];
+    let mut prev_sq = [32u8; QM_SQ_TRI_LEN];
+    let mut pos = 0usize;
+    for l in (0..15).rev() {
+        let a = &mut out[l * 3344..(l + 1) * 3344];
+        let mut si = 0usize;
+        for &(off, n) in &QM_SQ_BLOCKS {
+            for r in 0..n {
+                for k in r..n {
+                    let v = prev_sq[si].wrapping_add(packed[pos]);
+                    prev_sq[si] = v;
+                    a[off + r * n + k] = v;
+                    a[off + k * n + r] = v;
+                    pos += 1;
+                    si += 1;
+                }
+            }
+        }
+    }
+    for l in (0..15).rev() {
+        let a = &mut out[l * 3344..(l + 1) * 3344];
+        for &(o1, o2, w, h, sq_off) in &QM_RECT_BLOCKS {
+            let stride = h / w;
+            for r in 0..h {
+                for k in 0..w {
+                    let v = a[sq_off + r * h + k * stride].wrapping_add(packed[pos]);
+                    a[o1 + r * w + k] = v;
+                    a[o2 + k * h + r] = v;
+                    pos += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static QUANTIZER_MATRIX: [[[u8; 3344]; 2]; 15] = *QUANTIZER_MATRIX_RAW;
+
+#[cfg(target_arch = "wasm32")]
+static QM_PACKED_LUMA: [u8; QM_PLANE_PACKED_LEN] = pack_qm_plane(QUANTIZER_MATRIX_RAW, 0);
+#[cfg(target_arch = "wasm32")]
+static QM_PACKED_CHROMA: [u8; QM_PLANE_PACKED_LEN] = pack_qm_plane(QUANTIZER_MATRIX_RAW, 1);
+
 /// AV1 v1.0.0-errata1 `Quantizer_Matrix`.
-pub(in crate::avif_codec) static QUANTIZER_MATRIX: [[[u8; 3344]; 2]; 15] = [
+const QUANTIZER_MATRIX_RAW: &[[[u8; 3344]; 2]; 15] = &[
     [
         [
             32, 43, 73, 97, 43, 67, 94, 110, 73, 94, 137, 150, 97, 110, 150, 200, 32, 32, 38, 51,
@@ -4758,3 +4910,21 @@ pub(in crate::avif_codec) static QUANTIZER_MATRIX: [[[u8; 3344]; 2]; 15] = [
         ],
     ],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_quantizer_matrix_roundtrips_all_100320_bytes_exact() {
+        for c in [0usize, 1] {
+            let packed = pack_qm_plane(QUANTIZER_MATRIX_RAW, c);
+            let unpacked = unpack_qm_plane(&packed);
+            for (l, row) in QUANTIZER_MATRIX_RAW.iter().enumerate() {
+                let got = &unpacked[l * 3344..(l + 1) * 3344];
+                assert_eq!(got, &row[c], "level={l} chroma={c}");
+                assert_eq!(quantizer_matrix_slice(l, c), got, "slice l={l} c={c}");
+            }
+        }
+    }
+}

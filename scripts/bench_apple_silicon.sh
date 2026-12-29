@@ -327,8 +327,8 @@ else
 fi
 if [[ -n "$bench_bin_override" ]]; then
     bench_bin="$(abs_from_caller "$bench_bin_override")"
-    if [[ "$dry_run" -eq 0 && ! -x "$bench_bin" ]]; then
-        die "--bench-bin '$bench_bin' does not exist or is not executable"
+    if [[ "$dry_run" -eq 0 && ( ! -f "$bench_bin" || ! -x "$bench_bin" ) ]]; then
+        die "--bench-bin '$bench_bin' does not exist, is not a regular file, or is not executable"
     fi
 else
     bench_bin="${target_dir}/release/libimg-bench"
@@ -434,7 +434,7 @@ detect_sim_target() {
     local brand="$1"
     local gpu_cores="$2"
     local norm
-    norm="$(printf '%s' "$brand" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' ' ')"
+    norm="$(printf '%s' "$brand" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9' ' ')"
     local toks=()
     local t
     for t in $norm; do
@@ -528,6 +528,7 @@ detect_sim_target() {
         i=$((i + 1))
     done
     echo "m2-max-38c"
+    return 1
 }
 
 # Parse Darwin sysctl topology (logical physical p_cores e_cores preferred_mt)
@@ -634,11 +635,14 @@ if [[ "$is_darwin_probe" -eq 1 ]]; then
     read -r topo_logical topo_physical topo_p topo_e topo_pref_mt < <(parse_darwin_topology)
 fi
 
-sim_target_norm="$(printf '%s' "$sim_target" | tr '[:upper:]' '[:lower:]')"
+sim_target_norm="$(printf '%s' "$sim_target" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
 if [[ "$sim_target_norm" == "auto" ]]; then
     if [[ "$is_darwin_probe" -eq 1 && -n "$cpu_brand" ]]; then
-        sim_target="$(detect_sim_target "$cpu_brand" "$gpu_cores")"
-        sim_target_source="auto_sysctl"
+        if sim_target="$(detect_sim_target "$cpu_brand" "$gpu_cores")"; then
+            sim_target_source="auto_sysctl"
+        else
+            sim_target_source="auto_fallback"
+        fi
     else
         sim_target="m2-max-38c"
         sim_target_source="auto_fallback"
@@ -647,7 +651,7 @@ else
     if [[ "$sim_target_norm" == "m2-max" ]]; then
         sim_target_norm="m2-max-38c"
     fi
-    if [[ " $VALID_TARGETS " != *" $sim_target_norm "* ]]; then
+    if [[ ! "$sim_target_norm" =~ ^[a-z0-9-]+$ ]] || [[ " $VALID_TARGETS " != *" $sim_target_norm "* ]]; then
         die "unknown --target '$sim_target' (expected 'auto', 'm2-max', or one of: ${VALID_TARGETS})"
     fi
     sim_target="$sim_target_norm"
@@ -1037,6 +1041,9 @@ sota_summary="${out_dir}/sota_summary.json"
 scaling_run_ids_csv=""
 
 if [[ "$sota_mode" -eq 1 ]]; then
+    if [[ -n "${scaling_threads[0]+x}" && "$dry_run" -eq 0 ]] && ! command -v python3 >/dev/null 2>&1; then
+        die "--thread-scaling requires python3 to extract the primary HostEnv record"
+    fi
     sota_args=(
         sota
         --config "$SOTA_CONFIG"
@@ -1077,9 +1084,6 @@ if [[ "$sota_mode" -eq 1 ]]; then
         if [[ "$dry_run" -eq 1 ]]; then
             echo "[dry-run] extract primary HostEnv record from ${sota_jsonl} -> ${host_env_path}"
         else
-            if ! command -v python3 >/dev/null 2>&1; then
-                die "--thread-scaling requires python3 to extract the primary HostEnv record"
-            fi
             python3 - "$sota_jsonl" "$host_env_path" <<'PY'
 import json, pathlib, sys
 src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])

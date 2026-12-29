@@ -500,31 +500,33 @@ fn idct16_r16_x<const L: usize>(b: &mut [[i16; L]; 16]) {
 /// AV1 §7.13.2.3 inverse DCT for `n` in `2..=6` (`len = 1 << n`).
 #[inline]
 fn idct(out: &mut [i32], n: usize, r: u32) {
-    if r == 16 {
+    if cfg!(target_arch = "wasm32") {
+        idct_large::<0, false>(out, n.clamp(2, 6), r);
+    } else if r == 16 {
         match n {
             2 => idct4::<true>(out, 16),
             3 => idct8::<true>(out, 16),
-            4 => idct_large::<4, true>(out, 16),
-            5 => idct_large::<5, true>(out, 16),
-            _ => idct_large::<6, true>(out, 16),
+            4 => idct_large::<4, true>(out, 4, 16),
+            5 => idct_large::<5, true>(out, 5, 16),
+            _ => idct_large::<6, true>(out, 6, 16),
         }
     } else {
         match n {
             2 => idct4::<false>(out, r),
             3 => idct8::<false>(out, r),
-            4 => idct_large::<4, false>(out, r),
-            5 => idct_large::<5, false>(out, r),
-            _ => idct_large::<6, false>(out, r),
+            4 => idct_large::<4, false>(out, 4, r),
+            5 => idct_large::<5, false>(out, 5, r),
+            _ => idct_large::<6, false>(out, 6, r),
         }
     }
 }
 
-fn idct_large<const N: usize, const R16: bool>(out: &mut [i32], r: u32) {
-    let n = N;
-    let len = 1usize << N;
+fn idct_large<const N: usize, const R16: bool>(out: &mut [i32], n_dyn: usize, r: u32) {
+    let n = if N == 0 { n_dyn } else { N };
+    let len = 1usize << n;
     let mut work = [0i32; 64];
     for (i, &v) in out[..len].iter().enumerate() {
-        work[brev(N, i) & 63] = v;
+        work[brev(n, i) & 63] = v;
     }
     let buf = &mut work;
     let bf = bf_g::<R16>;
@@ -1053,6 +1055,12 @@ fn add_dc_block(plane: &mut PlaneMut<'_>, p: &ReconstructParams, w: usize, h: us
         }
         PlaneMut::High(dst) => {
             let max_v = (1i32 << p.bit_depth) - 1;
+            #[cfg(feature = "simd")]
+            if p.simd {
+                let start = p.y * p.stride + p.x;
+                libimg_simd::av1_add_dc_u16(&mut dst[start..], p.stride, w, h, r, max_v as u16);
+                return;
+            }
             for i in 0..h {
                 let row = &mut dst[(p.y + i) * p.stride + p.x..][..w];
                 for px in row {
@@ -1261,7 +1269,7 @@ pub(super) fn reconstruct(
     let use_qm = p.using_qmatrix && p.tx_type < IDTX && p.qm_level < 15;
     let qm = if use_qm {
         Some((
-            t::QUANTIZER_MATRIX[usize::from(p.qm_level)][usize::from(p.is_chroma)].as_slice(),
+            t::quantizer_matrix_slice(usize::from(p.qm_level), usize::from(p.is_chroma)),
             usize::from(t::QM_OFFSET[txi]),
         ))
     } else {
@@ -1348,6 +1356,54 @@ pub(super) fn reconstruct(
         } else {
             for &(pos_u, _) in nz {
                 sc.coeffs16[usize::from(pos_u) & 1023] = 0;
+            }
+        }
+        return;
+    }
+
+    #[cfg(feature = "simd")]
+    if p.simd
+        && matches!(p.bit_depth, 10 | 12)
+        && let PlaneMut::High(dst) = plane
+    {
+        let mut max_r = 0usize;
+        let mut max_c = 0usize;
+        for &(pos_u, qv) in nz {
+            let pos = usize::from(pos_u) & 1023;
+            let v = dequant_one(pos, qv, p, qm, dq_shift, dq_lim, rect_scale);
+            sc.coeffs[pos] = v;
+            max_r = max_r.max(pos >> log2_tw);
+            max_c = max_c.max(pos & tw_mask);
+        }
+        let max_nz_row = max_r + 1;
+        let max_nz_col = max_c + 1;
+        let span = max_nz_row * tw;
+        let start = p.y * p.stride + p.x;
+        libimg_simd::av1_inv_tx_2d_add_u16(
+            &sc.coeffs[..span],
+            &mut sc.res,
+            &mut dst[start..],
+            p.stride,
+            libimg_simd::Av1InvTxParams {
+                log2_w: log2_w as u8,
+                log2_h: log2_h as u8,
+                row_kind: to_simd_tx(row_kind),
+                col_kind: to_simd_tx(col_kind),
+                flip_ud,
+                flip_lr,
+                row_shift: row_shift as u8,
+                max_nz_row: max_nz_row as u8,
+                max_nz_col: max_nz_col as u8,
+            },
+            p.bit_depth,
+        );
+        if span <= 16 {
+            sc.coeffs[..16].fill(0);
+        } else if span >= 64 && nz.len() * 4 >= span {
+            sc.coeffs[..span].fill(0);
+        } else {
+            for &(pos_u, _) in nz {
+                sc.coeffs[usize::from(pos_u) & 1023] = 0;
             }
         }
         return;
@@ -1666,7 +1722,8 @@ pub(super) fn reconstruct(
     }
 
     // Auto-vectorizable 4/8-lane `i16` DCT column pass for 8-bit `h in {4, 8, 16}`.
-    if col_clamp == 16
+    if !cfg!(target_arch = "wasm32")
+        && col_clamp == 16
         && matches!(col_kind, Tx1d::Dct)
         && (2..=4).contains(&log2_h)
         && !flip_lr

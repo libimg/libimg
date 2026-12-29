@@ -820,6 +820,58 @@ mod wgpu_mega_tests {
         assert_bit_eq(&w_g2.pixels, &ref_g2.pixels, "ws graph swap");
         assert_eq!(w_g2.telemetry.transfer.compute_dispatches, 2);
         assert!(ws.reserved_bytes() > 0);
+
+        // Live warm graph swaps evict populated cached_graph/cached_aux/cached_prepared:
+        // (1) same-shape graph with modified OpChain gain, (2) back to `g` (shared Arc<CubeLut>),
+        // (3) warm repeat on a freshly built graph sharing the same Arc<CubeLut> (ptr_eq hit).
+        let op_alt = GpuOpChainParams {
+            gain_bias: Some(([0.72, 1.18, 0.85, 1.0], [0.05, -0.02, 0.01, 0.0])),
+            ..op
+        };
+        let mut g2_alt = GpuGraph::new();
+        g2_alt
+            .sharpen(GpuSharpenParams::unsharp_mask(1.2, 0.7, 0.0).unwrap())
+            .opchain(op_alt);
+        let ref_g2_alt = gpu
+            .run_graph_rgba_f32(sw, sh, &small, &g2_alt, &budget)
+            .unwrap();
+        assert_ne!(ref_g2_alt.pixels, ref_g2.pixels);
+        let w_g2_alt = gpu
+            .run_graph_rgba_f32_in_workspace(&mut ws, (sw, sh), &small, &g2_alt, &budget)
+            .unwrap();
+        assert_bit_eq(
+            &w_g2_alt.pixels,
+            &ref_g2_alt.pixels,
+            "ws warm same-shape swap",
+        );
+        assert_eq!(w_g2_alt.telemetry.transfer.compute_dispatches, 2);
+        assert!(w_g2_alt.telemetry.transfer.h2d_bytes > small_bytes);
+
+        let w_back = gpu
+            .run_graph_rgba_f32_in_workspace(&mut ws, (sw, sh), &small, &g, &budget)
+            .unwrap();
+        assert_bit_eq(&w_back.pixels, &ref_s.pixels, "ws warm swap back to g");
+        assert_eq!(w_back.telemetry.transfer.compute_dispatches, 1);
+        assert!(w_back.telemetry.transfer.h2d_bytes >= small_bytes + lut17.table_bytes() as u64);
+
+        let mut g_shared = GpuGraph::new();
+        g_shared
+            .opchain(op)
+            .tone_map(ToneMapParams::default())
+            .unwrap()
+            .cube_lut(GpuCubeLutParams::from_arc(
+                Arc::clone(&lut17),
+                LutApplyOptions::default(),
+            ));
+        let w_shared = gpu
+            .run_graph_rgba_f32_in_workspace(&mut ws, (sw, sh), &small, &g_shared, &budget)
+            .unwrap();
+        assert_bit_eq(
+            &w_shared.pixels,
+            &ref_s.pixels,
+            "ws warm shared Arc<CubeLut>",
+        );
+        assert_eq!(w_shared.telemetry.transfer.h2d_bytes, small_bytes);
         ws.clear();
         assert_eq!(ws.reserved_bytes(), 0);
 

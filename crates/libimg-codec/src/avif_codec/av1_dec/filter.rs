@@ -1494,7 +1494,9 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                 )
             };
 
-            if let PlaneMut::Eight(buf) = &mut samples {
+            if !cfg!(target_arch = "wasm32")
+                && let PlaneMut::Eight(buf) = &mut samples
+            {
                 if pass == 0 {
                     let mut r0 = 0usize;
                     while r0 < max_r0 {
@@ -1609,6 +1611,158 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
                         }
                         if let Some(prev) = run_edge {
                             flush_lpf_h_u8(buf, row_base + run_xp, stride, run_len, prev, ctx.simd);
+                        }
+                        r0 += row_step;
+                    }
+                }
+                continue;
+            }
+
+            #[cfg(feature = "simd")]
+            if ctx.simd
+                && matches!(bd, 10 | 12)
+                && let PlaneMut::High(buf) = &mut samples
+            {
+                let to_p = |e: LpfEdgeU8| libimg_simd::Av1LpfParams {
+                    limit: e.limit,
+                    blimit: e.blimit,
+                    thresh: e.thresh,
+                    filter_len: e.filter_len,
+                };
+                if pass == 0 {
+                    let mut r0 = 0usize;
+                    while r0 < max_r0 {
+                        let r1 = r0 + row_step;
+                        let yp0 = (r0 * MI_SIZE) >> sub_y;
+                        if r1 < max_r0 {
+                            let yp1 = yp0 + MI_SIZE;
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let (e0, tw0) = edge_info(r0, c0);
+                                let (e1, tw1) = edge_info(r1, c0);
+                                match (e0, e1) {
+                                    (Some(a), Some(b)) if a == b => {
+                                        libimg_simd::av1_lpf_v_edge_u16(
+                                            buf,
+                                            yp0 * stride + xp,
+                                            stride,
+                                            8,
+                                            to_p(a),
+                                            bd,
+                                        );
+                                    }
+                                    _ => {
+                                        if let Some(a) = e0 {
+                                            libimg_simd::av1_lpf_v_edge_u16(
+                                                buf,
+                                                yp0 * stride + xp,
+                                                stride,
+                                                4,
+                                                to_p(a),
+                                                bd,
+                                            );
+                                        }
+                                        if let Some(b) = e1 {
+                                            libimg_simd::av1_lpf_v_edge_u16(
+                                                buf,
+                                                yp1 * stride + xp,
+                                                stride,
+                                                4,
+                                                to_p(b),
+                                                bd,
+                                            );
+                                        }
+                                    }
+                                }
+                                let adv0 = tw0 - (xp & (tw0 - 1));
+                                let adv1 = tw1 - (xp & (tw1 - 1));
+                                c0 += (adv0.min(adv1) >> 2) << sub_x;
+                            }
+                            r0 += 2 * row_step;
+                        } else {
+                            let mut c0 = col_step;
+                            while c0 < max_c0 {
+                                let xp = (c0 * MI_SIZE) >> sub_x;
+                                let (e0, tw0) = edge_info(r0, c0);
+                                if let Some(a) = e0 {
+                                    libimg_simd::av1_lpf_v_edge_u16(
+                                        buf,
+                                        yp0 * stride + xp,
+                                        stride,
+                                        4,
+                                        to_p(a),
+                                        bd,
+                                    );
+                                }
+                                let adv = tw0 - (xp & (tw0 - 1));
+                                c0 += (adv >> 2) << sub_x;
+                            }
+                            r0 += row_step;
+                        }
+                    }
+                } else {
+                    let mut r0 = row_step;
+                    while r0 < max_r0 {
+                        let yp = (r0 * MI_SIZE) >> sub_y;
+                        let row_base = yp * stride;
+                        let mut c0 = 0usize;
+                        let mut run_edge: Option<LpfEdgeU8> = None;
+                        let mut run_xp = 0usize;
+                        let mut run_len = 0usize;
+                        while c0 < max_c0 {
+                            let xp = (c0 * MI_SIZE) >> sub_x;
+                            let (e, tw) = edge_info(r0, c0);
+                            if let Some(cur) = e {
+                                if run_edge == Some(cur) {
+                                    run_len += MI_SIZE;
+                                } else {
+                                    if let Some(prev) = run_edge {
+                                        libimg_simd::av1_lpf_h_edge_u16(
+                                            buf,
+                                            row_base + run_xp,
+                                            stride,
+                                            run_len,
+                                            to_p(prev),
+                                            bd,
+                                        );
+                                    }
+                                    run_edge = Some(cur);
+                                    run_xp = xp;
+                                    run_len = MI_SIZE;
+                                }
+                                c0 += col_step;
+                            } else {
+                                if let Some(prev) = run_edge.take() {
+                                    libimg_simd::av1_lpf_h_edge_u16(
+                                        buf,
+                                        row_base + run_xp,
+                                        stride,
+                                        run_len,
+                                        to_p(prev),
+                                        bd,
+                                    );
+                                }
+                                let tx_sz =
+                                    ctx.lf_tx_sz(plane, r0 | sub_y, c0 | sub_x, sub_x, sub_y);
+                                let tx_h = usize::from(t::TX_HEIGHT[usize::from(tx_sz)]);
+                                if (yp & (tx_h - 1)) != 0 {
+                                    let adv = tw - (xp & (tw - 1));
+                                    c0 += (adv >> 2) << sub_x;
+                                } else {
+                                    c0 += col_step;
+                                }
+                            }
+                        }
+                        if let Some(prev) = run_edge {
+                            libimg_simd::av1_lpf_h_edge_u16(
+                                buf,
+                                row_base + run_xp,
+                                stride,
+                                run_len,
+                                to_p(prev),
+                                bd,
+                            );
                         }
                         r0 += row_step;
                     }
@@ -1789,36 +1943,36 @@ fn cdef_filter_block(src: PlaneRef<'_>, dst: &mut PlaneMut<'_>, p: &CdefBlockPar
         && (p.x0 + p.w + 2) as isize <= p.lim_x
         && (p.y0 + p.h + 2) as isize <= p.lim_y;
     #[cfg(feature = "simd")]
-    if interior
-        && p.simd
-        && (0..=255).contains(&p.pri_str)
-        && (0..=255).contains(&p.sec_str)
-        && let (PlaneRef::Eight(s), PlaneMut::Eight(d)) = (src, &mut *dst)
-    {
+    if interior && p.simd && (0..=255).contains(&p.pri_str) && (0..=255).contains(&p.sec_str) {
         let pair =
             |dir: usize, k: usize| (t::CDEF_DIRECTIONS[dir][k][0], t::CDEF_DIRECTIONS[dir][k][1]);
-        libimg_simd::av1_cdef_filter_interior_u8(
-            s,
-            d,
-            p.stride,
-            p.y0 * p.stride + p.x0,
-            &libimg_simd::Av1CdefParams {
-                w: p.w as u8,
-                h: p.h as u8,
-                pri_str: p.pri_str as u8,
-                sec_str: p.sec_str as u8,
-                pri_adj: pri_adj.min(31) as u8,
-                sec_adj: sec_adj.min(31) as u8,
-                pri_taps: [pri_taps[0] as i8, pri_taps[1] as i8],
-                sec_taps: [sec_taps[0] as i8, sec_taps[1] as i8],
-                pri_offs: [pair(dir_p, 0), pair(dir_p, 1)],
-                sec_offs: [
-                    [pair(dir_s0, 0), pair(dir_s1, 0)],
-                    [pair(dir_s0, 1), pair(dir_s1, 1)],
-                ],
-            },
-        );
-        return;
+        let cp = libimg_simd::Av1CdefParams {
+            w: p.w as u8,
+            h: p.h as u8,
+            pri_str: p.pri_str as u8,
+            sec_str: p.sec_str as u8,
+            pri_adj: pri_adj.min(31) as u8,
+            sec_adj: sec_adj.min(31) as u8,
+            pri_taps: [pri_taps[0] as i8, pri_taps[1] as i8],
+            sec_taps: [sec_taps[0] as i8, sec_taps[1] as i8],
+            pri_offs: [pair(dir_p, 0), pair(dir_p, 1)],
+            sec_offs: [
+                [pair(dir_s0, 0), pair(dir_s1, 0)],
+                [pair(dir_s0, 1), pair(dir_s1, 1)],
+            ],
+        };
+        let base = p.y0 * p.stride + p.x0;
+        match (src, &mut *dst) {
+            (PlaneRef::Eight(s), PlaneMut::Eight(d)) => {
+                libimg_simd::av1_cdef_filter_interior_u8(s, d, p.stride, base, &cp);
+                return;
+            }
+            (PlaneRef::High(s), PlaneMut::High(d)) => {
+                libimg_simd::av1_cdef_filter_interior_u16(s, d, p.stride, base, &cp);
+                return;
+            }
+            _ => {}
+        }
     }
 
     // Stage the (w+4)x(h+4) neighborhood into a 12x12 tile (-1 = out of bounds).
@@ -2206,8 +2360,51 @@ fn lr_wiener_chunk(
     dst: &mut PlaneMut<'_>,
     rect: (usize, usize, usize, usize),
     wiener: [[i8; 3]; 2],
+    simd: bool,
 ) {
     let (x, y, w, h) = rect;
+    #[cfg(not(feature = "simd"))]
+    let _ = simd;
+    #[cfg(feature = "simd")]
+    if simd
+        && matches!(src.bit_depth, 10 | 12)
+        && w <= LR_CHUNK
+        && h <= LR_CHUNK
+        && let (PlaneRef::High(curr), PlaneRef::High(cdef), PlaneMut::High(d)) =
+            (src.curr, src.cdef, &mut *dst)
+    {
+        let mut pad = [[0u16; LR_CHUNK + 6]; LR_CHUNK + 6];
+        let x_interior = x >= 3 && (x + w + 2) as isize <= src.end_x;
+        let pw = w + 6;
+        for (r, prow) in pad[..h + 6].iter_mut().enumerate() {
+            let cy = (y as isize + r as isize - 3).clamp(0, src.end_y);
+            let (plane, ry) = if cy < src.stripe_start_y {
+                (curr, cy.max(src.stripe_start_y - 2) as usize)
+            } else if cy > src.stripe_end_y {
+                (curr, cy.min(src.stripe_end_y + 2) as usize)
+            } else {
+                (cdef, cy as usize)
+            };
+            let srow = &plane[ry * src.stride..];
+            if x_interior {
+                prow[..pw].copy_from_slice(&srow[x - 3..x - 3 + pw]);
+            } else {
+                for (c, cell) in prow[..pw].iter_mut().enumerate() {
+                    let cx = (x as isize + c as isize - 3).clamp(0, src.end_x) as usize;
+                    *cell = srow[cx];
+                }
+            }
+        }
+        libimg_simd::av1_wiener_chunk_u16(
+            &pad[..h + 6],
+            &mut d[y * src.stride + x..],
+            src.stride,
+            (w, h),
+            wiener,
+            src.bit_depth,
+        );
+        return;
+    }
     let (r0, r1, _) = inter_rounding(src.bit_depth, false);
     let vf = wiener_coeffs(wiener[0]);
     let hf = wiener_coeffs(wiener[1]);
@@ -2422,6 +2619,7 @@ pub(super) fn apply_loop_restoration(
     fh: &FrameHeader,
     lr_units: &[Vec<LrUnit>; 3],
     live: &mut LiveBudget<'_>,
+    simd: bool,
 ) -> ImgResult<FramePlanes> {
     let mut out = up_cdef.clone_budgeted(live)?;
     let sx = usize::from(seq.color.subsampling_x);
@@ -2486,7 +2684,7 @@ pub(super) fn apply_loop_restoration(
                     while cx < x1 {
                         let cw = (x1 - cx).min(LR_CHUNK);
                         if unit.lr_type == RESTORE_WIENER {
-                            lr_wiener_chunk(&src, &mut dst_s, (cx, cy, cw, ch), unit.wiener);
+                            lr_wiener_chunk(&src, &mut dst_s, (cx, cy, cw, ch), unit.wiener, simd);
                         } else if unit.lr_type == RESTORE_SGRPROJ {
                             lr_sgr_chunk(&src, &mut dst_s, (cx, cy, cw, ch), unit);
                         }

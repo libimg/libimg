@@ -6083,3 +6083,947 @@ pub fn png_filter_row_adaptive(row: &[u8], prev: Option<&[u8]>, bpp: usize, out:
         }
     }
 }
+
+// ============================================================================
+// OpenEXR DWA sparse/CSC/RGBA-f16 & AV1 10/12-bit scalar references (M24 W3)
+// ============================================================================
+
+/// Scalar reference for [`crate::exr_dwa_idct_csc_lut_rgba_8x8_t`].
+pub fn exr_dwa_idct_csc_lut_rgba_8x8_t(
+    raw_t: &[[u16; 64]; 3],
+    last_nz: [u8; 3],
+    lut: &[u16; 65536],
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let Some(need) = dst_stride.checked_mul(7).and_then(|v| v.checked_add(128)) else {
+        return;
+    };
+    if dst_stride < 128 || dst.len() < need {
+        return;
+    }
+    let mut raw = [[0u16; 64]; 3];
+    let mut is_dc = [false; 3];
+    for c in 0..3 {
+        let lnz = last_nz[c];
+        if lnz == 0 {
+            raw[c][0] = raw_t[c][0];
+            is_dc[c] = true;
+        } else {
+            let (cols, rows) = if lnz < 10 {
+                (4, 4)
+            } else if lnz < 14 {
+                (4, 8)
+            } else {
+                (8, 8)
+            };
+            for col in 0..cols {
+                for row in 0..rows {
+                    raw[c][row * 8 + col] = raw_t[c][col * 8 + row];
+                }
+            }
+        }
+    }
+    exr_dwa_idct_csc_lut_rgba_8x8(&raw, is_dc, lut, dst, dst_stride);
+}
+
+/// Scalar reference for [`crate::exr_dwa_csc709_inv_8x8`].
+pub fn exr_dwa_csc709_inv_8x8(y: &mut [f32; 64], cb: &mut [f32; 64], cr: &mut [f32; 64]) {
+    for ((c0, c1), c2) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let (yv, cbv, crv) = (*c0, *c1, *c2);
+        *c0 = yv + DWA_CSC_CR_R * crv;
+        *c1 = yv - DWA_CSC_CB_G * cbv - DWA_CSC_CR_G * crv;
+        *c2 = yv + DWA_CSC_CB_B * cbv;
+    }
+}
+
+/// Scalar reference for [`crate::exr_unpack_rgba_f16_le_to_f32`].
+pub fn exr_unpack_rgba_f16_le_to_f32(r: &[u8], g: &[u8], b: &[u8], a: &[u8], dst: &mut [[u8; 16]]) {
+    let n = (r.len() / 2)
+        .min(g.len() / 2)
+        .min(b.len() / 2)
+        .min(a.len() / 2)
+        .min(dst.len());
+    let rc = &r.as_chunks::<2>().0[..n];
+    let gc = &g.as_chunks::<2>().0[..n];
+    let bc = &b.as_chunks::<2>().0[..n];
+    let ac = &a.as_chunks::<2>().0[..n];
+    for ((((px, &rv), &gv), &bv), &av) in dst[..n].iter_mut().zip(rc).zip(gc).zip(bc).zip(ac) {
+        let h = [
+            u16::from_le_bytes(rv),
+            u16::from_le_bytes(gv),
+            u16::from_le_bytes(bv),
+            u16::from_le_bytes(av),
+        ];
+        let mut bits = [0u32; 4];
+        exr_f16_to_f32_bits(&h, &mut bits);
+        let (r4, g4, b4, a4) = (
+            bits[0].to_ne_bytes(),
+            bits[1].to_ne_bytes(),
+            bits[2].to_ne_bytes(),
+            bits[3].to_ne_bytes(),
+        );
+        *px = [
+            r4[0], r4[1], r4[2], r4[3], g4[0], g4[1], g4[2], g4[3], b4[0], b4[1], b4[2], b4[3],
+            a4[0], a4[1], a4[2], a4[3],
+        ];
+    }
+}
+
+/// Scalar reference for [`crate::av1_add_dc_u16`].
+pub fn av1_add_dc_u16(dst: &mut [u16], stride: usize, w: usize, h: usize, dc: i32, max_val: u16) {
+    if dc == 0 || !av1_rect_fits(dst.len(), stride, w, h) {
+        return;
+    }
+    let mv = i32::from(max_val);
+    for i in 0..h {
+        let row = &mut dst[i * stride..i * stride + w];
+        for px in row {
+            *px = i32::from(*px).saturating_add(dc).clamp(0, mv) as u16;
+        }
+    }
+}
+
+#[inline(always)]
+fn av1_clamp_r(v: i64, lo: i64, hi: i64) -> i32 {
+    v.clamp(lo, hi) as i32
+}
+
+#[inline(always)]
+fn av1_bf_r(buf: &mut [i32], a: usize, b: usize, angle: i32, flip: bool, (lo, hi): (i64, i64)) {
+    let ta = i64::from(buf[a]);
+    let tb = i64::from(buf[b]);
+    let c = i64::from(av1_cos128(angle));
+    let s = i64::from(av1_sin128(angle));
+    let x = av1_clamp_r((ta * c - tb * s + 2048) >> 12, lo, hi);
+    let y = av1_clamp_r((ta * s + tb * c + 2048) >> 12, lo, hi);
+    if flip {
+        buf[a] = y;
+        buf[b] = x;
+    } else {
+        buf[a] = x;
+        buf[b] = y;
+    }
+}
+
+#[inline(always)]
+fn av1_hd_r(buf: &mut [i32], a: usize, b: usize, flip: bool, (lo, hi): (i64, i64)) {
+    let (i, j) = if flip { (b, a) } else { (a, b) };
+    let x = i64::from(buf[i]);
+    let y = i64::from(buf[j]);
+    buf[i] = av1_clamp_r(x + y, lo, hi);
+    buf[j] = av1_clamp_r(x - y, lo, hi);
+}
+
+fn av1_idct_1d_r(out: &mut [i32], n: usize, lim: (i64, i64)) {
+    let len = 1usize << n;
+    let mut work = [0i32; 64];
+    for (i, &v) in out[..len].iter().enumerate() {
+        work[av1_brev(n, i) & 63] = v;
+    }
+    let buf = &mut work;
+    if n == 6 {
+        for i in 0..16 {
+            av1_bf_r(
+                buf,
+                32 + i,
+                63 - i,
+                63 - 4 * (av1_brev(4, i) as i32),
+                false,
+                lim,
+            );
+        }
+    }
+    if n >= 5 {
+        for i in 0..8 {
+            av1_bf_r(
+                buf,
+                16 + i,
+                31 - i,
+                6 + ((av1_brev(3, 7 - i) as i32) << 3),
+                false,
+                lim,
+            );
+        }
+    }
+    if n == 6 {
+        for i in 0..16 {
+            av1_hd_r(buf, 32 + i * 2, 33 + i * 2, (i & 1) != 0, lim);
+        }
+    }
+    if n >= 4 {
+        for i in 0..4 {
+            av1_bf_r(
+                buf,
+                8 + i,
+                15 - i,
+                12 + ((av1_brev(2, 3 - i) as i32) << 4),
+                false,
+                lim,
+            );
+        }
+    }
+    if n >= 5 {
+        for i in 0..8 {
+            av1_hd_r(buf, 16 + 2 * i, 17 + 2 * i, (i & 1) != 0, lim);
+        }
+    }
+    if n == 6 {
+        for i in 0..4 {
+            for j in 0..2 {
+                av1_bf_r(
+                    buf,
+                    62 - i * 4 - j,
+                    33 + i * 4 + j,
+                    60 - 16 * (av1_brev(2, i) as i32) + 64 * (j as i32),
+                    true,
+                    lim,
+                );
+            }
+        }
+    }
+    if n >= 3 {
+        for i in 0..2 {
+            av1_bf_r(buf, 4 + i, 7 - i, 56 - 32 * (i as i32), false, lim);
+        }
+    }
+    if n >= 4 {
+        for i in 0..4 {
+            av1_hd_r(buf, 8 + 2 * i, 9 + 2 * i, (i & 1) != 0, lim);
+        }
+    }
+    if n >= 5 {
+        for i in 0..2 {
+            for j in 0..2 {
+                av1_bf_r(
+                    buf,
+                    30 - 4 * i - j,
+                    17 + 4 * i + j,
+                    24 + ((j as i32) << 6) + (((1 - i) as i32) << 5),
+                    true,
+                    lim,
+                );
+            }
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            for j in 0..2 {
+                av1_hd_r(buf, 32 + i * 4 + j, 35 + i * 4 - j, (i & 1) != 0, lim);
+            }
+        }
+    }
+    for i in 0..2 {
+        av1_bf_r(buf, 2 * i, 2 * i + 1, 32 + 16 * (i as i32), i == 0, lim);
+    }
+    if n >= 3 {
+        for i in 0..2 {
+            av1_hd_r(buf, 4 + 2 * i, 5 + 2 * i, i != 0, lim);
+        }
+    }
+    if n >= 4 {
+        for i in 0..2 {
+            av1_bf_r(buf, 14 - i, 9 + i, 48 + 64 * (i as i32), true, lim);
+        }
+    }
+    if n >= 5 {
+        for i in 0..4 {
+            for j in 0..2 {
+                av1_hd_r(buf, 16 + 4 * i + j, 19 + 4 * i - j, (i & 1) != 0, lim);
+            }
+        }
+    }
+    if n == 6 {
+        for i in 0..2 {
+            for j in 0..4 {
+                av1_bf_r(
+                    buf,
+                    61 - i * 8 - j,
+                    34 + i * 8 + j,
+                    56 - (i as i32) * 32 + ((j >> 1) as i32) * 64,
+                    true,
+                    lim,
+                );
+            }
+        }
+    }
+    for i in 0..2 {
+        av1_hd_r(buf, i, 3 - i, false, lim);
+    }
+    if n >= 3 {
+        av1_bf_r(buf, 6, 5, 32, true, lim);
+    }
+    if n >= 4 {
+        for i in 0..2 {
+            for j in 0..2 {
+                av1_hd_r(buf, 8 + 4 * i + j, 11 + 4 * i - j, i != 0, lim);
+            }
+        }
+    }
+    if n >= 5 {
+        for i in 0..4 {
+            av1_bf_r(buf, 29 - i, 18 + i, 48 + ((i >> 1) as i32) * 64, true, lim);
+        }
+    }
+    if n == 6 {
+        for i in 0..4 {
+            for j in 0..4 {
+                av1_hd_r(buf, 32 + 8 * i + j, 39 + 8 * i - j, (i & 1) != 0, lim);
+            }
+        }
+    }
+    if n >= 3 {
+        for i in 0..4 {
+            av1_hd_r(buf, i, 7 - i, false, lim);
+        }
+    }
+    if n >= 4 {
+        for i in 0..2 {
+            av1_bf_r(buf, 13 - i, 10 + i, 32, true, lim);
+        }
+    }
+    if n >= 5 {
+        for i in 0..2 {
+            for j in 0..4 {
+                av1_hd_r(buf, 16 + i * 8 + j, 23 + i * 8 - j, i != 0, lim);
+            }
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            av1_bf_r(buf, 59 - i, 36 + i, if i < 4 { 48 } else { 112 }, true, lim);
+        }
+    }
+    if n >= 4 {
+        for i in 0..8 {
+            av1_hd_r(buf, i, 15 - i, false, lim);
+        }
+    }
+    if n >= 5 {
+        for i in 0..4 {
+            av1_bf_r(buf, 27 - i, 20 + i, 32, true, lim);
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            av1_hd_r(buf, 32 + i, 47 - i, false, lim);
+            av1_hd_r(buf, 48 + i, 63 - i, true, lim);
+        }
+    }
+    if n >= 5 {
+        for i in 0..16 {
+            av1_hd_r(buf, i, 31 - i, false, lim);
+        }
+    }
+    if n == 6 {
+        for i in 0..8 {
+            av1_bf_r(buf, 55 - i, 40 + i, 32, true, lim);
+        }
+        for i in 0..32 {
+            av1_hd_r(buf, i, 63 - i, false, lim);
+        }
+    }
+    out[..len].copy_from_slice(&buf[..len]);
+}
+
+fn av1_iadst_1d_r(buf: &mut [i32], n: usize, lim: (i64, i64)) {
+    match n {
+        2 => {
+            let (t0, t1, t2, t3) = (
+                i64::from(buf[0]),
+                i64::from(buf[1]),
+                i64::from(buf[2]),
+                i64::from(buf[3]),
+            );
+            let s0 = 1321 * t0 + 3803 * t2 + 2482 * t3;
+            let s1 = 2482 * t0 - 1321 * t2 - 3803 * t3;
+            let s2 = 3344 * (t0 - t2 + t3);
+            let s3 = 3344 * t1;
+            buf[0] = av1_clamp_r((s0 + s3 + 2048) >> 12, lim.0, lim.1);
+            buf[1] = av1_clamp_r((s1 + s3 + 2048) >> 12, lim.0, lim.1);
+            buf[2] = av1_clamp_r((s2 + 2048) >> 12, lim.0, lim.1);
+            buf[3] = av1_clamp_r((s0 + s1 - s3 + 2048) >> 12, lim.0, lim.1);
+        }
+        3 => {
+            let mut b = [
+                buf[7], buf[0], buf[5], buf[2], buf[3], buf[4], buf[1], buf[6],
+            ];
+            for i in 0..4 {
+                av1_bf_r(&mut b, 2 * i, 2 * i + 1, 60 - 16 * (i as i32), true, lim);
+            }
+            for i in 0..4 {
+                av1_hd_r(&mut b, i, 4 + i, false, lim);
+            }
+            for i in 0..2 {
+                av1_bf_r(&mut b, 4 + 3 * i, 5 + i, 48 - 32 * (i as i32), true, lim);
+            }
+            for i in 0..2 {
+                for j in 0..2 {
+                    av1_hd_r(&mut b, 4 * j + i, 2 + 4 * j + i, false, lim);
+                }
+            }
+            for i in 0..2 {
+                av1_bf_r(&mut b, 2 + 4 * i, 3 + 4 * i, 32, true, lim);
+            }
+            for (i, &idx) in AV1_IADST8_OUT.iter().enumerate() {
+                let v = b[usize::from(idx)];
+                buf[i] = if (i & 1) != 0 { -v } else { v };
+            }
+        }
+        _ => {
+            let mut b = [0i32; 16];
+            for (i, cell) in b.iter_mut().enumerate() {
+                *cell = buf[if (i & 1) != 0 { i - 1 } else { 15 - i }];
+            }
+            for i in 0..8 {
+                av1_bf_r(&mut b, 2 * i, 2 * i + 1, 62 - 8 * (i as i32), true, lim);
+            }
+            for i in 0..8 {
+                av1_hd_r(&mut b, i, 8 + i, false, lim);
+            }
+            for i in 0..2 {
+                av1_bf_r(
+                    &mut b,
+                    8 + 2 * i,
+                    9 + 2 * i,
+                    56 - 32 * (i as i32),
+                    true,
+                    lim,
+                );
+                av1_bf_r(
+                    &mut b,
+                    13 + 2 * i,
+                    12 + 2 * i,
+                    8 + 32 * (i as i32),
+                    true,
+                    lim,
+                );
+            }
+            for i in 0..4 {
+                for j in 0..2 {
+                    av1_hd_r(&mut b, 8 * j + i, 4 + 8 * j + i, false, lim);
+                }
+            }
+            for i in 0..2 {
+                for j in 0..2 {
+                    av1_bf_r(
+                        &mut b,
+                        4 + 8 * j + 3 * i,
+                        5 + 8 * j + i,
+                        48 - 32 * (i as i32),
+                        true,
+                        lim,
+                    );
+                }
+            }
+            for i in 0..2 {
+                for j in 0..4 {
+                    av1_hd_r(&mut b, 4 * j + i, 2 + 4 * j + i, false, lim);
+                }
+            }
+            for i in 0..4 {
+                av1_bf_r(&mut b, 2 + 4 * i, 3 + 4 * i, 32, true, lim);
+            }
+            for (i, &idx) in AV1_IADST16_OUT.iter().enumerate() {
+                let v = b[usize::from(idx)];
+                buf[i] = if (i & 1) != 0 { -v } else { v };
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn av1_iidtx_elem_r(v: i32, n: usize) -> i32 {
+    match n {
+        2 => ((i64::from(v) * 5793 + 2048) >> 12) as i32,
+        3 => v.saturating_mul(2),
+        4 => ((i64::from(v) * 11586 + 2048) >> 12) as i32,
+        _ => v.saturating_mul(4),
+    }
+}
+
+pub(crate) fn av1_inv_1d_r(buf: &mut [i32], kind: Av1Tx1d, n: usize, r: u32, nz_len: usize) {
+    let hi = (1i64 << (r - 1)) - 1;
+    let lo = -(1i64 << (r - 1));
+    match kind {
+        Av1Tx1d::Dct => {
+            if nz_len <= 1 {
+                let v = av1_clamp_r((i64::from(buf[0]) * 2896 + 2048) >> 12, lo, hi);
+                buf[..1usize << n].fill(v);
+            } else {
+                av1_idct_1d_r(buf, n, (lo, hi));
+            }
+        }
+        Av1Tx1d::Adst => av1_iadst_1d_r(buf, n, (lo, hi)),
+        Av1Tx1d::Idtx => {
+            for v in &mut buf[..nz_len.min(1usize << n)] {
+                *v = av1_iidtx_elem_r(*v, n);
+            }
+        }
+    }
+}
+
+/// Scalar reference for [`crate::av1_inv_tx_2d_add_u16`].
+pub fn av1_inv_tx_2d_add_u16(
+    coeffs: &[i32],
+    res: &mut [i32; 2048],
+    dst: &mut [u16],
+    stride: usize,
+    p: Av1InvTxParams,
+    bit_depth: u8,
+) {
+    if !matches!(bit_depth, 10 | 12) {
+        return;
+    }
+    let Some((w, h, tw, nr, nc)) = av1_tx_valid(coeffs.len(), dst.len(), stride, p) else {
+        return;
+    };
+    let bd = u32::from(bit_depth);
+    let row_r = bd + 8;
+    let col_r = (bd + 6).max(16);
+    let row_lo = -(1i32 << (row_r - 1));
+    let row_hi = (1i32 << (row_r - 1)) - 1;
+    let col_lo = -(1i32 << (col_r - 1));
+    let col_hi = (1i32 << (col_r - 1)) - 1;
+    let max_v = (1i32 << bd) - 1;
+    let rs = u32::from(p.row_shift);
+    let lw = usize::from(p.log2_w);
+    let lh = usize::from(p.log2_h);
+
+    for i in 0..nr {
+        let src = &coeffs[i * tw..i * tw + nc];
+        let out_row = &mut res[i * w..(i + 1) * w];
+        let mut rlen = 0usize;
+        for (j, &c) in src.iter().enumerate() {
+            let v = c.clamp(row_lo, row_hi);
+            out_row[j] = v;
+            if v != 0 {
+                rlen = j + 1;
+            }
+        }
+        if rlen == 0 {
+            out_row[..w].fill(0);
+            continue;
+        }
+        out_row[rlen..w].fill(0);
+        av1_inv_1d_r(out_row, p.row_kind, lw, row_r, rlen);
+        for d in out_row.iter_mut() {
+            *d = av1_round2(*d, rs).clamp(col_lo, col_hi);
+        }
+    }
+
+    let mut line = [0i32; 64];
+    for j in 0..w {
+        let mut clen = 0usize;
+        for (i, slot) in line[..nr].iter_mut().enumerate() {
+            let v = res[i * w + j];
+            *slot = v;
+            if v != 0 {
+                clen = i + 1;
+            }
+        }
+        if clen == 0 {
+            continue;
+        }
+        line[nr..h].fill(0);
+        av1_inv_1d_r(&mut line[..h], p.col_kind, lh, col_r, clen);
+        let xx = if p.flip_lr { w - j - 1 } else { j };
+        for (i, &v) in line[..h].iter().enumerate() {
+            let yy = if p.flip_ud { h - i - 1 } else { i };
+            let idx = yy * stride + xx;
+            let rv = (v + 8) >> 4;
+            dst[idx] = (i32::from(dst[idx]) + rv).clamp(0, max_v) as u16;
+        }
+    }
+}
+
+/// Scalar reference for [`crate::av1_cdef_filter_interior_u16`].
+pub fn av1_cdef_filter_interior_u16(
+    src: &[u16],
+    dst: &mut [u16],
+    stride: usize,
+    base: usize,
+    p: &Av1CdefParams,
+) {
+    if (p.pri_str == 0 && p.sec_str == 0) || !av1_cdef_valid(src.len(), dst.len(), stride, base, p)
+    {
+        return;
+    }
+    let w = usize::from(p.w);
+    let h = usize::from(p.h);
+    let st = stride as isize;
+    let pri_str = i32::from(p.pri_str);
+    let sec_str = i32::from(p.sec_str);
+    let pri_adj = u32::from(p.pri_adj.min(31));
+    let sec_adj = u32::from(p.sec_adj.min(31));
+    let pt = [i32::from(p.pri_taps[0]), i32::from(p.pri_taps[1])];
+    let stp = [i32::from(p.sec_taps[0]), i32::from(p.sec_taps[1])];
+    let po = [
+        isize::from(p.pri_offs[0].0) * st + isize::from(p.pri_offs[0].1),
+        isize::from(p.pri_offs[1].0) * st + isize::from(p.pri_offs[1].1),
+    ];
+    let so = [
+        [
+            isize::from(p.sec_offs[0][0].0) * st + isize::from(p.sec_offs[0][0].1),
+            isize::from(p.sec_offs[0][1].0) * st + isize::from(p.sec_offs[0][1].1),
+        ],
+        [
+            isize::from(p.sec_offs[1][0].0) * st + isize::from(p.sec_offs[1][0].1),
+            isize::from(p.sec_offs[1][1].0) * st + isize::from(p.sec_offs[1][1].1),
+        ],
+    ];
+    for i in 0..h {
+        let rb = base + i * stride;
+        for j in 0..w {
+            let c = (rb + j) as isize;
+            let x = i32::from(src[rb + j]);
+            let mut sum = 0i32;
+            let mut mx = x;
+            let mut mn = x;
+            for k in 0..2 {
+                let p0 = i32::from(src[(c - po[k]) as usize]);
+                let p1 = i32::from(src[(c + po[k]) as usize]);
+                mx = mx.max(p0).max(p1);
+                mn = mn.min(p0).min(p1);
+                if pri_str != 0 {
+                    sum += pt[k]
+                        * (av1_cdef_constrain(p0 - x, pri_str, pri_adj)
+                            + av1_cdef_constrain(p1 - x, pri_str, pri_adj));
+                }
+                for o in so[k] {
+                    let s0 = i32::from(src[(c - o) as usize]);
+                    let s1 = i32::from(src[(c + o) as usize]);
+                    mx = mx.max(s0).max(s1);
+                    mn = mn.min(s0).min(s1);
+                    if sec_str != 0 {
+                        sum += stp[k]
+                            * (av1_cdef_constrain(s0 - x, sec_str, sec_adj)
+                                + av1_cdef_constrain(s1 - x, sec_str, sec_adj));
+                    }
+                }
+            }
+            dst[rb + j] = (x + ((8 + sum - i32::from(sum < 0)) >> 4)).clamp(mn, mx) as u16;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn av1_lpf_sample_u16(
+    plane: &mut [u16],
+    base: usize,
+    step: usize,
+    p: Av1LpfParams,
+    bit_depth: u8,
+) {
+    let bd_shift = u32::from(bit_depth - 8);
+    let p1 = i32::from(plane[base - 2 * step]);
+    let p0 = i32::from(plane[base - step]);
+    let q0 = i32::from(plane[base]);
+    let q1 = i32::from(plane[base + step]);
+    let limit = i32::from(p.limit) << bd_shift;
+    let blimit = i32::from(p.blimit) << bd_shift;
+    if (p1 - p0).abs() > limit
+        || (q1 - q0).abs() > limit
+        || (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > blimit
+    {
+        return;
+    }
+    let fl = p.filter_len;
+    let (mut p2, mut q2, mut p3, mut q3) = (0, 0, 0, 0);
+    if fl >= 6 {
+        p2 = i32::from(plane[base - 3 * step]);
+        q2 = i32::from(plane[base + 2 * step]);
+        if (p2 - p1).abs() > limit || (q2 - q1).abs() > limit {
+            return;
+        }
+    }
+    if fl >= 8 {
+        p3 = i32::from(plane[base - 4 * step]);
+        q3 = i32::from(plane[base + 3 * step]);
+        if (p3 - p2).abs() > limit || (q3 - q2).abs() > limit {
+            return;
+        }
+    }
+    let flat_thr = 1i32 << bd_shift;
+    let flat1 = if fl >= 6 {
+        let mut ok = (p1 - p0).abs() <= flat_thr
+            && (q1 - q0).abs() <= flat_thr
+            && (p2 - p0).abs() <= flat_thr
+            && (q2 - q0).abs() <= flat_thr;
+        if ok && fl >= 8 {
+            ok = (p3 - p0).abs() <= flat_thr && (q3 - q0).abs() <= flat_thr;
+        }
+        ok
+    } else {
+        false
+    };
+    if fl == 4 || !flat1 {
+        let thresh = i32::from(p.thresh) << bd_shift;
+        let hev = (p1 - p0).abs() > thresh || (q1 - q0).abs() > thresh;
+        let mid = 0x80i32 << bd_shift;
+        let lo = -(1i32 << (bit_depth - 1));
+        let hi = (1i32 << (bit_depth - 1)) - 1;
+        let ps1 = p1 - mid;
+        let ps0 = p0 - mid;
+        let qs0 = q0 - mid;
+        let qs1 = q1 - mid;
+        let f0 = if hev { (ps1 - qs1).clamp(lo, hi) } else { 0 };
+        let f = (f0 + 3 * (qs0 - ps0)).clamp(lo, hi);
+        let f1 = (f + 4).clamp(lo, hi) >> 3;
+        let f2 = (f + 3).clamp(lo, hi) >> 3;
+        plane[base] = ((qs0 - f1).clamp(lo, hi) + mid) as u16;
+        plane[base - step] = ((ps0 + f2).clamp(lo, hi) + mid) as u16;
+        if !hev {
+            let fh = (f1 + 1) >> 1;
+            plane[base + step] = ((qs1 - fh).clamp(lo, hi) + mid) as u16;
+            plane[base - 2 * step] = ((ps1 + fh).clamp(lo, hi) + mid) as u16;
+        }
+        return;
+    }
+    let (mut p4, mut p5, mut p6, mut q4, mut q5, mut q6) = (0, 0, 0, 0, 0, 0);
+    let flat2 = if fl == 16 {
+        p6 = i32::from(plane[base - 7 * step]);
+        q6 = i32::from(plane[base + 6 * step]);
+        p5 = i32::from(plane[base - 6 * step]);
+        q5 = i32::from(plane[base + 5 * step]);
+        p4 = i32::from(plane[base - 5 * step]);
+        q4 = i32::from(plane[base + 4 * step]);
+        (p6 - p0).abs() <= flat_thr
+            && (q6 - q0).abs() <= flat_thr
+            && (p5 - p0).abs() <= flat_thr
+            && (q5 - q0).abs() <= flat_thr
+            && (p4 - p0).abs() <= flat_thr
+            && (q4 - q0).abs() <= flat_thr
+    } else {
+        false
+    };
+    if fl == 6 {
+        plane[base - 2 * step] = ((3 * p2 + 2 * p1 + 2 * p0 + q0 + 4) >> 3) as u16;
+        plane[base - step] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u16;
+        plane[base] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u16;
+        plane[base + step] = ((p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4) >> 3) as u16;
+    } else if fl == 8 || !flat2 {
+        let s0 = p3 + p2 + p1 + p0 + q0;
+        plane[base - 3 * step] = ((2 * p3 + s0 + p2 + 4) >> 3) as u16;
+        plane[base - 2 * step] = ((p3 + s0 + q1 + p1 + 4) >> 3) as u16;
+        plane[base - step] = ((s0 + q1 + q2 + p0 + 4) >> 3) as u16;
+        let s1 = p2 + p1 + p0 + q0 + q1 + q2 + q3;
+        plane[base] = ((s1 + q0 + 4) >> 3) as u16;
+        plane[base + step] = ((s1 - p2 + q3 + q1 + 4) >> 3) as u16;
+        plane[base + 2 * step] = ((s1 - p2 - p1 + 2 * q3 + q2 + 4) >> 3) as u16;
+    } else {
+        let pad = [
+            p6, p6, p6, p6, p6, p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, q6, q6, q6,
+            q6, q6,
+        ];
+        let mut win = 6 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0;
+        for k in 0..12 {
+            let center = pad[k + 5] + pad[k + 6] + pad[k + 7];
+            let v = ((win + center + 8) >> 4) as u16;
+            if k < 6 {
+                plane[base - (6 - k) * step] = v;
+            } else {
+                plane[base + (k - 6) * step] = v;
+            }
+            if k < 11 {
+                win += pad[k + 13] - pad[k];
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn av1_lpf_h_valid(
+    len: usize,
+    base: usize,
+    stride: usize,
+    count: usize,
+    filter_len: u8,
+) -> bool {
+    let Some((pre, post)) = av1_lpf_radius(filter_len) else {
+        return false;
+    };
+    if count == 0 || stride < count {
+        return false;
+    }
+    let Some(pre_off) = pre.checked_mul(stride) else {
+        return false;
+    };
+    let Some(end) = post
+        .checked_mul(stride)
+        .and_then(|o| base.checked_add(o))
+        .and_then(|o| o.checked_add(count))
+    else {
+        return false;
+    };
+    base >= pre_off && end <= len
+}
+
+#[inline]
+pub(crate) fn av1_lpf_v_valid(
+    len: usize,
+    base: usize,
+    stride: usize,
+    count: usize,
+    filter_len: u8,
+) -> bool {
+    let Some((pre, post)) = av1_lpf_radius(filter_len) else {
+        return false;
+    };
+    if count == 0 || stride < pre + post + 1 || base < pre {
+        return false;
+    }
+    let Some(end) = (count - 1)
+        .checked_mul(stride)
+        .and_then(|o| base.checked_add(o))
+        .and_then(|o| o.checked_add(post + 1))
+    else {
+        return false;
+    };
+    end <= len
+}
+
+/// Scalar reference for [`crate::av1_lpf_h_edge_u16`].
+pub fn av1_lpf_h_edge_u16(
+    plane: &mut [u16],
+    base: usize,
+    stride: usize,
+    count: usize,
+    p: Av1LpfParams,
+    bit_depth: u8,
+) {
+    if !matches!(bit_depth, 10 | 12)
+        || !av1_lpf_h_valid(plane.len(), base, stride, count, p.filter_len)
+    {
+        return;
+    }
+    for k in 0..count {
+        av1_lpf_sample_u16(plane, base + k, stride, p, bit_depth);
+    }
+}
+
+/// Scalar reference for [`crate::av1_lpf_v_edge_u16`].
+pub fn av1_lpf_v_edge_u16(
+    plane: &mut [u16],
+    base: usize,
+    stride: usize,
+    count: usize,
+    p: Av1LpfParams,
+    bit_depth: u8,
+) {
+    if !matches!(bit_depth, 10 | 12)
+        || !av1_lpf_v_valid(plane.len(), base, stride, count, p.filter_len)
+    {
+        return;
+    }
+    for k in 0..count {
+        av1_lpf_sample_u16(plane, base + k * stride, 1, p, bit_depth);
+    }
+}
+
+/// Scalar reference for [`crate::av1_wiener_chunk_u16`].
+pub fn av1_wiener_chunk_u16(
+    pad: &[[u16; 38]],
+    dst: &mut [u16],
+    stride: usize,
+    dims: (usize, usize),
+    wiener: [[i8; 3]; 2],
+    bit_depth: u8,
+) {
+    let (w, h) = dims;
+    if !matches!(bit_depth, 10 | 12)
+        || w == 0
+        || h == 0
+        || w > 32
+        || h > 32
+        || pad.len() < h + 6
+        || !av1_rect_fits(dst.len(), stride, w, h)
+    {
+        return;
+    }
+    let (r0, r1) = if bit_depth == 12 {
+        (5u32, 9u32)
+    } else {
+        (3u32, 11u32)
+    };
+    let bd = u32::from(bit_depth);
+    let offset = 1i32 << (bd + 7 - r0 - 1);
+    let lo = -offset;
+    let hi = ((1i32 << (bd + 8 - r0)) - 1) - offset;
+    let max_v = (1i32 << bd) - 1;
+    let (v0, v1, v2) = (
+        i32::from(wiener[0][0]),
+        i32::from(wiener[0][1]),
+        i32::from(wiener[0][2]),
+    );
+    let v3 = 128 - 2 * (v0 + v1 + v2);
+    let (h0, h1, h2) = (
+        i32::from(wiener[1][0]),
+        i32::from(wiener[1][1]),
+        i32::from(wiener[1][2]),
+    );
+    let h3 = 128 - 2 * (h0 + h1 + h2);
+    let rnd0 = 1i32 << (r0 - 1);
+    let rnd1 = 1i32 << (r1 - 1);
+
+    let mut inter = [[0i32; 32]; 38];
+    for (r, irow) in inter[..h + 6].iter_mut().enumerate() {
+        let pr = &pad[r];
+        for (c, cell) in irow[..w].iter_mut().enumerate() {
+            let s = h0 * (i32::from(pr[c]) + i32::from(pr[c + 6]))
+                + h1 * (i32::from(pr[c + 1]) + i32::from(pr[c + 5]))
+                + h2 * (i32::from(pr[c + 2]) + i32::from(pr[c + 4]))
+                + h3 * i32::from(pr[c + 3]);
+            *cell = ((s + rnd0) >> r0).clamp(lo, hi);
+        }
+    }
+    for r in 0..h {
+        let out = &mut dst[r * stride..r * stride + w];
+        for (c, cell) in out.iter_mut().enumerate() {
+            let s = v0 * (inter[r][c] + inter[r + 6][c])
+                + v1 * (inter[r + 1][c] + inter[r + 5][c])
+                + v2 * (inter[r + 2][c] + inter[r + 4][c])
+                + v3 * inter[r + 3][c];
+            *cell = ((s + rnd1) >> r1).clamp(0, max_v) as u16;
+        }
+    }
+}
+
+#[inline(always)]
+fn av1_yuv_to_u16(v: f32, max_f: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * max_f).round() as u16
+}
+
+/// Scalar reference for [`crate::av1_yuv16_to_rgb_row`].
+pub fn av1_yuv16_to_rgb_row(
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    out: &mut [[u16; 3]],
+    sx1: bool,
+    p: &Av1Yuv8Params,
+    max_val: u16,
+) {
+    let uv_len = u.len().min(v.len());
+    let max_n = if sx1 {
+        uv_len.saturating_mul(2)
+    } else {
+        uv_len
+    };
+    let n = y.len().min(out.len()).min(max_n);
+    let max_f = f32::from(max_val);
+    for i in 0..n {
+        let ci = if sx1 { i >> 1 } else { i };
+        let yn = (f32::from(y[i]) - p.y_off) * p.y_scale;
+        let cb = (f32::from(u[ci]) - p.c_mid) * p.c_scale;
+        let cr = (f32::from(v[ci]) - p.c_mid) * p.c_scale;
+        let r = yn + p.k_rcr * cr;
+        let g = yn - p.k_gcb * cb - p.k_gcr * cr;
+        let b = yn + p.k_bcb * cb;
+        out[i] = [
+            av1_yuv_to_u16(r, max_f),
+            av1_yuv_to_u16(g, max_f),
+            av1_yuv_to_u16(b, max_f),
+        ];
+    }
+}

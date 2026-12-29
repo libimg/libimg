@@ -643,6 +643,14 @@ fn apple_silicon_runner_dry_run_validation_and_synthetic_bundle() {
         vec!["--out".into(), String::new(), "--dry-run".into()],
         vec!["--cache".into(), String::new(), "--dry-run".into()],
         vec!["--target".into(), "m99-bogus".into(), "--dry-run".into()],
+        vec!["--target".into(), "m1 m1-pro".into(), "--dry-run".into()],
+        vec!["--target".into(), String::new(), "--dry-run".into()],
+        vec![
+            "--bench-bin".into(),
+            tmp.path().to_string_lossy().into_owned(),
+            "--sota-only".into(),
+            "--offline".into(),
+        ],
         vec![
             "--seed".into(),
             "18446744073709551616".into(),
@@ -744,8 +752,11 @@ fn apple_silicon_runner_dry_run_validation_and_synthetic_bundle() {
             )
             .unwrap();
         }
-        let expected = libimg::SimulationTarget::match_apple_brand(brand, *cores)
-            .map_or("m2-max-38c", |t| t.id());
+        let (expected, expected_src) =
+            match libimg::SimulationTarget::match_apple_brand(brand, *cores) {
+                Some(t) => (t.id(), "auto_sysctl"),
+                None => ("m2-max-38c", "auto_fallback"),
+            };
         let out = run_script(
             &["--out", dry_out_s, "--sota-only", "--offline", "--dry-run"],
             Some(&fx),
@@ -753,8 +764,8 @@ fn apple_silicon_runner_dry_run_validation_and_synthetic_bundle() {
         assert!(out.status.success(), "dry-run failed for {brand}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains(&format!("sim_target={expected} ")),
-            "brand {brand:?} cores={cores:?}: expected {expected}, got:\n{stdout}"
+            stdout.contains(&format!("sim_target={expected} ({expected_src})")),
+            "brand {brand:?} cores={cores:?}: expected {expected} ({expected_src}), got:\n{stdout}"
         );
         assert!(!dry_out.exists(), "--dry-run must not create --out");
     }

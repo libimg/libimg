@@ -733,7 +733,7 @@ fn parse_cmt_ifd(
     }
     let src = SliceSource::new(bx.body);
     let ctx = TiffReaderCtx {
-        source: &src,
+        source: &src as &dyn ByteSource,
         header_bytes: 8,
         source_len: Some(bx.body.len() as u64),
         big_endian: hdr.big_endian,
@@ -927,7 +927,7 @@ fn read_ctmd_color_data<S: ByteSource + ?Sized>(
                 {
                     let src = SliceSource::new(td);
                     let ctx = TiffReaderCtx {
-                        source: &src,
+                        source: &src as &dyn ByteSource,
                         header_bytes: 8,
                         source_len: Some(td.len() as u64),
                         big_endian: hdr.big_endian,

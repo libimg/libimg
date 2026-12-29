@@ -1374,7 +1374,15 @@ impl Decoder {
                 (curr, cdef_opt)
             };
             let up_cdef_ref = up_cdef_opt.as_ref().unwrap_or(&up_curr);
-            let out = apply_loop_restoration(&up_curr, up_cdef_ref, seq, &fh, &fw.lr_units, live)?;
+            let out = apply_loop_restoration(
+                &up_curr,
+                up_cdef_ref,
+                seq,
+                &fh,
+                &fw.lr_units,
+                live,
+                self.simd,
+            )?;
             up_curr.release(live);
             if let Some(ud) = up_cdef_opt {
                 ud.release(live);

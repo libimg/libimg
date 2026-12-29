@@ -3163,35 +3163,33 @@ hw.perflevel1.logicalcpu: 24
             TargetCapabilities::portable_default().thread_scaling_ladder(),
             vec![1]
         );
-        if !cfg!(target_arch = "wasm32") {
-            assert_eq!(
-                SimulationTarget::M6.capabilities().thread_scaling_ladder(),
-                vec![1, 2, 4, 6, 8, 12]
-            );
-            assert_eq!(
-                SimulationTarget::M2Max38Core
-                    .capabilities()
-                    .thread_scaling_ladder(),
-                vec![1, 2, 4, 8, 12]
-            );
-            assert_eq!(
-                SimulationTarget::M5Ultra
-                    .capabilities()
-                    .thread_scaling_ladder(),
-                vec![1, 2, 4, 8, 16, 32, 36]
-            );
-            let mut small = TargetCapabilities::portable_default();
-            small.topology.logical_cores = 6;
-            small.topology.performance_cores = 2;
-            small.topology.efficiency_cores = 4;
-            assert_eq!(small.thread_scaling_ladder(), vec![1, 2, 4, 6]);
-            for target in SimulationTarget::ALL {
-                let caps = target.capabilities();
-                let ladder = caps.thread_scaling_ladder();
-                assert_eq!(ladder.first().copied(), Some(1));
-                assert_eq!(ladder.last().copied(), Some(caps.topology.logical_cores));
-                assert!(ladder.windows(2).all(|w| w[0] < w[1]));
-            }
+        assert_eq!(
+            SimulationTarget::M6.capabilities().thread_scaling_ladder(),
+            vec![1, 2, 4, 6, 8, 12]
+        );
+        assert_eq!(
+            SimulationTarget::M2Max38Core
+                .capabilities()
+                .thread_scaling_ladder(),
+            vec![1, 2, 4, 8, 12]
+        );
+        assert_eq!(
+            SimulationTarget::M5Ultra
+                .capabilities()
+                .thread_scaling_ladder(),
+            vec![1, 2, 4, 8, 16, 32, 36]
+        );
+        let mut small = TargetCapabilities::portable_default();
+        small.topology.logical_cores = 6;
+        small.topology.performance_cores = 2;
+        small.topology.efficiency_cores = 4;
+        assert_eq!(small.thread_scaling_ladder(), vec![1, 2, 4, 6]);
+        for target in SimulationTarget::ALL {
+            let caps = target.capabilities();
+            let ladder = caps.thread_scaling_ladder();
+            assert_eq!(ladder.first().copied(), Some(1));
+            assert_eq!(ladder.last().copied(), Some(caps.topology.logical_cores));
+            assert!(ladder.windows(2).all(|w| w[0] < w[1]));
         }
 
         // Generation monotonicity & strict token-boundary offline brand matching.

@@ -2320,7 +2320,20 @@ fn shift_bayer_quad(q: [f32; 4], dx: u32, dy: u32) -> [f32; 4] {
 /// Encode a [`RawMosaicBuffer`] using default [`DngMetadata`] and [`DngWriteOptions`].
 pub fn encode_dng_simple(mosaic: &RawMosaicBuffer) -> ImgResult<Vec<u8>> {
     let metadata = DngMetadata::from_mosaic(mosaic)?;
-    encode_dng(mosaic, &metadata, &DngWriteOptions::default())
+    #[cfg(target_arch = "wasm32")]
+    {
+        encode_dng_with_cfa_inner::<false>(
+            mosaic,
+            mosaic.pattern()?,
+            &metadata,
+            &DngWriteOptions::default(),
+            None,
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        encode_dng(mosaic, &metadata, &DngWriteOptions::default())
+    }
 }
 
 /// Encode a [`RawMosaicBuffer`] and [`DngMetadata`] into a clean-room DNG 1.4/1.7 byte stream.
@@ -2365,7 +2378,7 @@ pub fn encode_dng_payload(
         DngPayload::CfaF32(mosaic) => {
             validate_bayer_pattern(mosaic.pattern)?;
             let base_live = (mosaic.samples.len() as u64).saturating_mul(4);
-            encode_dng_inner(
+            encode_dng_inner::<true>(
                 DngEncodeInput {
                     width: mosaic.width,
                     height: mosaic.height,
@@ -2404,7 +2417,7 @@ pub fn encode_dng_payload(
                     ));
                 }
             };
-            encode_dng_inner(
+            encode_dng_inner::<true>(
                 DngEncodeInput {
                     width: linear.width,
                     height: linear.height,
@@ -2429,6 +2442,16 @@ pub(crate) fn encode_dng_with_cfa(
     options: &DngWriteOptions,
     budget: Option<(&ResourceBudget, u64)>,
 ) -> ImgResult<Vec<u8>> {
+    encode_dng_with_cfa_inner::<true>(mosaic, pattern, metadata, options, budget)
+}
+
+fn encode_dng_with_cfa_inner<const FULL: bool>(
+    mosaic: &RawMosaicBuffer,
+    pattern: CfaPattern,
+    metadata: &DngMetadata,
+    options: &DngWriteOptions,
+    budget: Option<(&ResourceBudget, u64)>,
+) -> ImgResult<Vec<u8>> {
     validate_cfa_pattern(pattern)?;
     let xtrans_pattern = if pattern == CfaPattern::XTrans6x6 {
         let xp = metadata
@@ -2440,7 +2463,7 @@ pub(crate) fn encode_dng_with_cfa(
     } else {
         None
     };
-    encode_dng_inner(
+    encode_dng_inner::<FULL>(
         DngEncodeInput {
             width: mosaic.width(),
             height: mosaic.height(),
@@ -2720,12 +2743,23 @@ fn build_white_level_entry(
     }
 }
 
-fn encode_dng_inner(
+fn encode_dng_inner<const FULL: bool>(
     input: DngEncodeInput<'_>,
     metadata: &DngMetadata,
     options: &DngWriteOptions,
     budget: Option<(&ResourceBudget, u64)>,
 ) -> ImgResult<Vec<u8>> {
+    if !FULL
+        && (options.compression != DngCompression::Uncompressed
+            || options.emit_subifd_preview
+            || options.tile_size.is_some()
+            || !matches!(input.samples, DngEncodeSamples::U16(_)))
+    {
+        return Err(ImgError::unsupported(
+            "simple DNG encode path only supports uncompressed untiled U16 without preview",
+            None,
+        ));
+    }
     let w = input.width;
     let h = input.height;
     if w == 0 || h == 0 {
@@ -3086,7 +3120,7 @@ fn encode_dng_inner(
     let mut chunk_offsets = vec![0u32; n_chunks];
     let mut chunk_counts = vec![0u32; n_chunks];
 
-    let (ifd_end, sub_layout, payload_start) = if options.emit_subifd_preview {
+    let (ifd_end, sub_layout, payload_start) = if FULL && options.emit_subifd_preview {
         let mut ifd0_entries = build_top_metadata_entries();
         ifd0_entries.push(IfdWriteEntry::long(TAG_NEW_SUBFILE_TYPE, vec![1]));
         ifd0_entries.push(IfdWriteEntry::long(TAG_IMAGE_WIDTH, vec![2]));
@@ -3239,22 +3273,33 @@ fn encode_dng_inner(
                         }
                         &u16_scratch
                     };
-                    encode_chunk_samples(
-                        slice,
-                        ChunkEncodeSpec {
-                            w: cw,
-                            h: ch,
-                            spp: spp_u16,
-                            bits,
-                            big_endian,
-                            max_out: max_chunk_out,
-                        },
-                        options,
-                        &mut row_scratch,
-                        pred_budget,
-                    )?
+                    if FULL {
+                        encode_chunk_samples(
+                            slice,
+                            ChunkEncodeSpec {
+                                w: cw,
+                                h: ch,
+                                spp: spp_u16,
+                                bits,
+                                big_endian,
+                                max_out: max_chunk_out,
+                            },
+                            options,
+                            &mut row_scratch,
+                            pred_budget,
+                        )?
+                    } else {
+                        let row_w = (cw as usize).checked_mul(spp).ok_or_else(|| {
+                            ImgError::overflow(
+                                "dng_encode_row_samples",
+                                Some(u64::from(cw)),
+                                Some(spp as u64),
+                            )
+                        })?;
+                        encode_uncompressed_chunk(slice, row_w, ch as usize, bits, big_endian)?
+                    }
                 }
-                DngEncodeSamples::F32(all) => {
+                DngEncodeSamples::F32(all) if FULL => {
                     let slice: &[f32] = if !is_tiled {
                         let start = (y0 as usize) * (w as usize) * spp;
                         &all[start..start + chunk_elems]
@@ -3290,6 +3335,12 @@ fn encode_dng_inner(
                         &mut row_scratch,
                         pred_budget,
                     )?
+                }
+                DngEncodeSamples::F32(_) => {
+                    return Err(ImgError::unsupported(
+                        "simple DNG encode path only supports uncompressed untiled U16 without preview",
+                        None,
+                    ));
                 }
             };
 

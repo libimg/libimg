@@ -185,7 +185,7 @@ fn dwa_to_linear_half(x: u16) -> u16 {
     sign | f32_to_f16_bits(lin)
 }
 
-fn fill_to_linear_lut(lut: &mut [u16]) {
+fn compute_to_linear_lut(lut: &mut [u16]) {
     debug_assert_eq!(lut.len(), DWA_LUT_LEN);
     lut[0] = 0;
     lut[0x8000] = 0;
@@ -206,6 +206,22 @@ fn fill_to_linear_lut(lut: &mut [u16]) {
         lut[i] = 0;
         lut[0x8000 | i] = 0;
     }
+}
+
+fn fill_to_linear_lut(lut: &mut [u16]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        static CACHED: OnceLock<Vec<u16>> = OnceLock::new();
+        let src = CACHED.get_or_init(|| {
+            let mut v = vec![0u16; DWA_LUT_LEN];
+            compute_to_linear_lut(&mut v);
+            v
+        });
+        lut.copy_from_slice(src);
+    }
+    #[cfg(target_arch = "wasm32")]
+    compute_to_linear_lut(lut);
 }
 
 #[inline]
@@ -1015,6 +1031,32 @@ fn write_dct_block(
             }
         }
     } else {
+        #[cfg(feature = "simd")]
+        if use_simd
+            && max_x == 8
+            && max_y == 8
+            && (!linearize || lut.is_some_and(|t| t.len() == DWA_LUT_LEN))
+        {
+            let mut halfs = f32_block_to_f16(block, true);
+            if linearize
+                && let Some(t) = lut
+                && let Ok(t) = <&[u16; DWA_LUT_LEN]>::try_from(t)
+            {
+                for h in &mut halfs {
+                    *h = t[*h as usize];
+                }
+            }
+            let mut bits = [0u32; 64];
+            libimg_simd::exr_f16_to_f32_bits(&halfs, &mut bits);
+            for dy in 0..8 {
+                let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 4;
+                let row = dst[off..off + 32].as_chunks_mut::<4>().0;
+                for (slot, &b) in row.iter_mut().zip(&bits[dy * 8..dy * 8 + 8]) {
+                    *slot = b.to_le_bytes();
+                }
+            }
+            return;
+        }
         for dy in 0..max_y {
             let off = (y0 + dy) * row_stride + target.ch_row_off + x0 * 4;
             let row = dst[off..off + max_x * 4].as_chunks_mut::<4>().0;
@@ -1108,6 +1150,18 @@ fn decode_dct_group<const N: usize>(
                 }
             } else {
                 if let [b0, b1, b2] = blocks.as_mut_slice() {
+                    #[cfg(feature = "simd")]
+                    if streams.use_simd {
+                        libimg_simd::exr_dwa_csc709_inv_8x8(b0, b1, b2);
+                    } else {
+                        for ((c0, c1), c2) in b0.iter_mut().zip(b1.iter_mut()).zip(b2.iter_mut()) {
+                            let (r, g, b) = csc709_inverse(*c0, *c1, *c2);
+                            *c0 = r;
+                            *c1 = g;
+                            *c2 = b;
+                        }
+                    }
+                    #[cfg(not(feature = "simd"))]
                     for ((c0, c1), c2) in b0.iter_mut().zip(b1.iter_mut()).zip(b2.iter_mut()) {
                         let (r, g, b) = csc709_inverse(*c0, *c1, *c2);
                         *c0 = r;
@@ -1178,31 +1232,30 @@ fn decode_csc_rgb_into_rgba(
             let b_idx = by * blocks_x + bx;
             let dst_base = (clip.dst_y0 + y0) * dst_stride + (clip.dst_x0 + x0) * 16;
 
-            #[cfg(feature = "simd")]
+            #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
             if streams.use_simd
                 && max_x == 8
                 && max_y == 8
                 && let Some(lut) = lut_arr
             {
-                let mut raw = [[0u16; 64]; 3];
-                let mut is_dc = [false; 3];
+                let mut lnzs = [0u8; 3];
                 for comp in 0..3 {
                     let dc_h = u16::from_le_bytes(dc_pairs[dc_base + comp * plane_blocks + b_idx]);
                     if streams.ac.get(streams.ac_pos) == Some(&0xff00) {
                         streams.ac_pos += 1;
-                        is_dc[comp] = true;
                     } else {
+                        raws[comp] = [0u16; 64];
                         let lnz =
-                            un_rle_ac_into_raw(streams.ac, &mut streams.ac_pos, &mut raw[comp])?;
-                        is_dc[comp] = lnz == 0;
+                            un_rle_ac_into_raw_t(streams.ac, &mut streams.ac_pos, &mut raws[comp])?;
+                        lnzs[comp] = lnz.min(63) as u8;
                     }
-                    raw[comp][0] = dc_h;
+                    raws[comp][0] = dc_h;
                 }
-                if is_dc == [true, true, true] {
+                if lnzs == [0, 0, 0] {
                     let (r, g, b) = csc709_inverse(
-                        f16_to_f32(raw[0][0]) * IDCT_DC_SCALE,
-                        f16_to_f32(raw[1][0]) * IDCT_DC_SCALE,
-                        f16_to_f32(raw[2][0]) * IDCT_DC_SCALE,
+                        f16_to_f32(raws[0][0]) * IDCT_DC_SCALE,
+                        f16_to_f32(raws[1][0]) * IDCT_DC_SCALE,
+                        f16_to_f32(raws[2][0]) * IDCT_DC_SCALE,
                     );
                     let px = pack_rgba(
                         f16_to_f32_bits(lut[f32_to_f16_bits(r) as usize]).to_ne_bytes(),
@@ -1215,9 +1268,9 @@ fn decode_csc_rgb_into_rgba(
                         out[off..off + 128].as_chunks_mut::<16>().0.fill(px);
                     }
                 } else {
-                    libimg_simd::exr_dwa_idct_csc_lut_rgba_8x8(
-                        &raw,
-                        is_dc,
+                    libimg_simd::exr_dwa_idct_csc_lut_rgba_8x8_t(
+                        &raws,
+                        lnzs,
                         lut,
                         &mut out[dst_base..],
                         dst_stride,
@@ -1416,6 +1469,130 @@ fn decode_csc_rgb_into_rgba(
         }
     }
     Ok(())
+}
+
+/// Scatter a single lossless (`Rle` byte-planar or `Unknown` scanline-LE)
+/// `Half` or `Float` alpha channel into the alpha lane of an unclipped
+/// `RGBA_F32` block already populated with `1.0` by [`decode_csc_rgb_into_rgba`].
+#[cfg(not(target_arch = "wasm32"))]
+fn scatter_direct_alpha(
+    clip: BlockClip,
+    src: &[u8],
+    scheme: Scheme,
+    sample_type: ExrSampleType,
+    use_simd: bool,
+    out: &mut [u8],
+) {
+    #[cfg(not(feature = "simd"))]
+    let _ = use_simd;
+    let width = clip.bw;
+    let height = clip.bh;
+    let pixels = width * height;
+    let dst_stride = clip.disp_w * 16;
+    match (scheme, sample_type) {
+        (Scheme::Rle, ExrSampleType::Half) => {
+            let (p0, p1) = src[..pixels * 2].split_at(pixels);
+            // `decode_csc_rgb_into_rgba` already wrote `1.0` (`0x3c00` in binary16).
+            if p0.iter().all(|&b| b == 0x00) && p1.iter().all(|&b| b == 0x3c) {
+                return;
+            }
+            for y in 0..height {
+                let s = y * width;
+                let r0 = &p0[s..s + width];
+                let r1 = &p1[s..s + width];
+                let d = (clip.dst_y0 + y) * dst_stride + clip.dst_x0 * 16;
+                let row = out[d..d + width * 16].as_chunks_mut::<16>().0;
+                let mut x = 0usize;
+                #[cfg(feature = "simd")]
+                if use_simd {
+                    let mut h = [0u16; 64];
+                    let mut bits = [0u32; 64];
+                    while x + 64 <= width {
+                        for i in 0..64 {
+                            h[i] = u16::from_le_bytes([r0[x + i], r1[x + i]]);
+                        }
+                        libimg_simd::exr_f16_to_f32_bits(&h, &mut bits);
+                        for (px, &b) in row[x..x + 64].iter_mut().zip(&bits) {
+                            px[12..16].copy_from_slice(&b.to_ne_bytes());
+                        }
+                        x += 64;
+                    }
+                }
+                while x < width {
+                    let b = f16_to_f32_bits(u16::from_le_bytes([r0[x], r1[x]]));
+                    row[x][12..16].copy_from_slice(&b.to_ne_bytes());
+                    x += 1;
+                }
+            }
+        }
+        (Scheme::Rle, ExrSampleType::Float) => {
+            let p0 = &src[..pixels];
+            let p1 = &src[pixels..pixels * 2];
+            let p2 = &src[pixels * 2..pixels * 3];
+            let p3 = &src[pixels * 3..pixels * 4];
+            if p0.iter().all(|&b| b == 0x00)
+                && p1.iter().all(|&b| b == 0x00)
+                && p2.iter().all(|&b| b == 0x80)
+                && p3.iter().all(|&b| b == 0x3f)
+            {
+                return;
+            }
+            for y in 0..height {
+                let s = y * width;
+                let d = (clip.dst_y0 + y) * dst_stride + clip.dst_x0 * 16;
+                let row = out[d..d + width * 16].as_chunks_mut::<16>().0;
+                for ((((px, &b0), &b1), &b2), &b3) in row
+                    .iter_mut()
+                    .zip(&p0[s..s + width])
+                    .zip(&p1[s..s + width])
+                    .zip(&p2[s..s + width])
+                    .zip(&p3[s..s + width])
+                {
+                    let ne = u32::from_le_bytes([b0, b1, b2, b3]).to_ne_bytes();
+                    px[12..16].copy_from_slice(&ne);
+                }
+            }
+        }
+        (Scheme::Unknown, ExrSampleType::Half) => {
+            for y in 0..height {
+                let sr = src[y * width * 2..(y + 1) * width * 2].as_chunks::<2>().0;
+                let d = (clip.dst_y0 + y) * dst_stride + clip.dst_x0 * 16;
+                let row = out[d..d + width * 16].as_chunks_mut::<16>().0;
+                let mut x = 0usize;
+                #[cfg(feature = "simd")]
+                if use_simd {
+                    let mut h = [0u16; 64];
+                    let mut bits = [0u32; 64];
+                    while x + 64 <= width {
+                        for (slot, &pair) in h.iter_mut().zip(&sr[x..x + 64]) {
+                            *slot = u16::from_le_bytes(pair);
+                        }
+                        libimg_simd::exr_f16_to_f32_bits(&h, &mut bits);
+                        for (px, &b) in row[x..x + 64].iter_mut().zip(&bits) {
+                            px[12..16].copy_from_slice(&b.to_ne_bytes());
+                        }
+                        x += 64;
+                    }
+                }
+                while x < width {
+                    let b = f16_to_f32_bits(u16::from_le_bytes(sr[x]));
+                    row[x][12..16].copy_from_slice(&b.to_ne_bytes());
+                    x += 1;
+                }
+            }
+        }
+        (Scheme::Unknown, ExrSampleType::Float) => {
+            for y in 0..height {
+                let sr = src[y * width * 4..(y + 1) * width * 4].as_chunks::<4>().0;
+                let d = (clip.dst_y0 + y) * dst_stride + clip.dst_x0 * 16;
+                let row = out[d..d + width * 16].as_chunks_mut::<16>().0;
+                for (px, &quad) in row.iter_mut().zip(sr) {
+                    px[12..16].copy_from_slice(&u32::from_le_bytes(quad).to_ne_bytes());
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Decompress a `DWAA` or `DWAB` block. Returns `Ok(true)` when an unclipped
@@ -1642,13 +1819,12 @@ pub(super) fn decompress_dwa(
         ));
     }
 
-    let direct_rgb_csc = channels.len() == 3
+    let unclipped =
+        clip.src_x0 == 0 && clip.src_y0 == 0 && clip.copy_w == width && clip.copy_h == height;
+    let direct_rgb_only = channels.len() == 3
         && req_unknown == 0
         && req_rle == 0
-        && clip.src_x0 == 0
-        && clip.src_y0 == 0
-        && clip.copy_w == width
-        && clip.copy_h == height
+        && unclipped
         && matches!(
             (sc.csc_sets.as_slice(), mode),
             (&[[ri, gi, bi]], ExrChannelMode::Rgb { r, g, b })
@@ -1656,6 +1832,30 @@ pub(super) fn decompress_dwa(
                     && channels[gi].byte_offset == g.byte_offset
                     && channels[bi].byte_offset == b.byte_offset
         );
+    #[cfg(not(target_arch = "wasm32"))]
+    let direct_rgba_alpha: Option<(Scheme, ExrSampleType)> = if channels.len() == 4
+        && num_dct == 3
+        && unclipped
+        && let (&[[ri, gi, bi]], ExrChannelMode::Rgba { r, g, b, a }) =
+            (sc.csc_sets.as_slice(), mode)
+        && channels[ri].byte_offset == r.byte_offset
+        && channels[gi].byte_offset == g.byte_offset
+        && channels[bi].byte_offset == b.byte_offset
+        && let Some(ai) = (0..4).find(|&i| i != ri && i != gi && i != bi)
+        && channels[ai].byte_offset == a.byte_offset
+        && matches!(sc.schemes[ai], Scheme::Rle | Scheme::Unknown)
+        && matches!(
+            channels[ai].sample_type,
+            ExrSampleType::Half | ExrSampleType::Float
+        ) {
+        Some((sc.schemes[ai], channels[ai].sample_type))
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let direct_rgb_csc = direct_rgb_only || direct_rgba_alpha.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let direct_rgb_csc = direct_rgb_only;
 
     // Reserve the intermediate scanline buffer before optional Huffman /
     // `toLinear` LUTs when not taking the direct RGBA_F32 path so tight budgets
@@ -1803,6 +2003,14 @@ pub(super) fn decompress_dwa(
 
     if direct_rgb_csc {
         decode_csc_rgb_into_rgba(clip, &mut streams, lut_f32, out)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((scheme, sample_type)) = direct_rgba_alpha {
+            let alpha_src = match scheme {
+                Scheme::Rle => &sc.rle_raw[..rle_raw_len],
+                _ => &sc.unknown[..unknown_len],
+            };
+            scatter_direct_alpha(clip, alpha_src, scheme, sample_type, use_hw_f16c, out);
+        }
         return Ok(true);
     }
 

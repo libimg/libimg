@@ -779,7 +779,8 @@ pub(super) fn huf_decompress_pair(
     let pb = huf_prepare(src_b, out_b.len(), sc_b, live)?;
     let (mut bpa, mut opa) = (0u64, 0usize);
     let (mut bpb, mut opb) = (0u64, 0usize);
-    if let (Some(ra), Some(rb)) = (&pa, &pb)
+    if !cfg!(target_arch = "wasm32")
+        && let (Some(ra), Some(rb)) = (&pa, &pb)
         && ra.use_fast_len
         && rb.use_fast_len
         && !ra.use_fast2
@@ -1261,7 +1262,7 @@ fn huf_finish(
     let slow_end_16 = prep.slow_end_16;
     let out_len = out.len();
 
-    if table.use_fast && data.len() >= 9 && n_bits >= 72 {
+    if !cfg!(target_arch = "wasm32") && table.use_fast && data.len() >= 9 && n_bits >= 72 {
         let symbols = &scratch.symbols[..slow_total];
         let slow16 = &scratch.fast[FAST_SIZE..FAST_SIZE + slow_end_16];
         // Guarantee `(bit_pos >> 3) + 9 <= data.len()` and at least 72 bits

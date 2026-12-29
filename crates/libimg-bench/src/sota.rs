@@ -3184,6 +3184,217 @@ fn run_wgpu_tiled_synthetic(
             ),
         ),
     )?;
+
+    // (d)-(e) M24 W2 fused GPU RgbaF32 mega-pipeline rows (rgba_mega & sharpen_mega).
+    // Uses dedicated `libimg-wgpu-mega-*` engine IDs so the historical `wgpu-vs-cpu`
+    // (`libimg-wgpu-tiled` vs `libimg-cpu-1t`) scoreboard denominator stays unchanged.
+    let mega_cpu_eng = EngineMeta {
+        id: "libimg-wgpu-mega-cpu-ref",
+        label: "libimg CPU 1T (mega ref)",
+        version: LIBIMG_VERSION,
+        is_libimg: false,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let mega_tiled_eng = EngineMeta {
+        id: "libimg-wgpu-mega-tiled",
+        label: "libimg wgpu Mega 2D-Tiled",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::WgpuCompute,
+        threads: 1,
+    };
+    let mega_ws_eng = EngineMeta {
+        id: "libimg-wgpu-mega-ws",
+        label: "libimg wgpu Mega Workspace",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::WgpuCompute,
+        threads: 1,
+    };
+    let pre_gain = [1.06f32, 1.01, 0.96, 1.0];
+    let pre_bias = [0.01f32, 0.0, -0.005, 0.0];
+    let post_gain = [0.99f32, 1.0, 1.01, 1.0];
+    let post_bias = [0.0f32, 0.0, 0.0, 0.0];
+    let op_pre = libimg::GpuOpChainParams {
+        gain_bias: Some((pre_gain, pre_bias)),
+        clamp: Some(([0.0; 4], [1.0; 4])),
+        ..libimg::GpuOpChainParams::identity()
+    };
+    let op_post = libimg::GpuOpChainParams {
+        gain_bias: Some((post_gain, post_bias)),
+        clamp: Some(([0.0; 4], [1.0; 4])),
+        ..libimg::GpuOpChainParams::identity()
+    };
+    let apply_gb_clamp = |buf: &mut [[f32; 4]], g: [f32; 4], b: [f32; 4]| {
+        for px in buf.iter_mut() {
+            for c in 0..4 {
+                px[c] = (px[c] * g[c] + b[c]).clamp(0.0, 1.0);
+            }
+        }
+    };
+    let push_mega_rows = |ctx: &mut SotaCtx,
+                          inp: &InputMeta<'_>,
+                          graph: &libimg::wgpu::GpuGraph,
+                          st_cpu: SampleStats,
+                          cpu_px: &[[f32; 4]],
+                          desc: &str|
+     -> Result<()> {
+        let untiled = backend.run_graph_rgba_f32_tiled(
+            (side, side),
+            &rgba_src,
+            graph,
+            untiled_cfg,
+            budget,
+        )?;
+        let (st_tiled, tiled) = time_op(w.min(1), r, 0, || {
+            Ok(backend.run_graph_rgba_f32_tiled(
+                (side, side),
+                &rgba_src,
+                graph,
+                tiled_cfg,
+                budget,
+            )?)
+        })?;
+        let (t_seam, _) = diff_rgba_f32(&tiled.pixels, &untiled.pixels);
+        let (t_max, t_rmse) = diff_rgba_f32(&tiled.pixels, cpu_px);
+        let t_parity = check_wgpu_parity_tol(inp.workload_id, inp.input_id, t_seam, t_max, t_rmse)?;
+
+        let mut ws = backend.create_graph_workspace();
+        let _ = backend.run_graph_rgba_f32_in_workspace(
+            &mut ws,
+            (side, side),
+            &rgba_src,
+            graph,
+            budget,
+        )?;
+        let (st_ws, ws_out) = time_op(w.min(1), r, 0, || {
+            Ok(backend.run_graph_rgba_f32_in_workspace(
+                &mut ws,
+                (side, side),
+                &rgba_src,
+                graph,
+                budget,
+            )?)
+        })?;
+        let (ws_seam, _) = diff_rgba_f32(&ws_out.pixels, &untiled.pixels);
+        let (ws_max, ws_rmse) = diff_rgba_f32(&ws_out.pixels, cpu_px);
+        let ws_parity =
+            check_wgpu_parity_tol(inp.workload_id, inp.input_id, ws_seam, ws_max, ws_rmse)?;
+
+        ctx.push_row(ctx.base_row(
+            inp,
+            &mega_cpu_eng,
+            Some(st_cpu),
+            SotaParityStatus::Reference,
+        ))?;
+
+        let mut r_t = ctx.base_row(inp, &mega_tiled_eng, Some(st_tiled), t_parity);
+        r_t.peak_vram_bytes = Some(tiled.telemetry.transfer.vram_peak_bytes);
+        r_t.h2d_bytes = Some(tiled.telemetry.transfer.h2d_bytes);
+        r_t.d2h_bytes = Some(tiled.telemetry.transfer.d2h_bytes);
+        r_t.tile_count = u32::try_from(tiled.plan.tile_count).ok();
+        r_t.tile_inner_px = Some(tiled.plan.inner_tile_w);
+        r_t.tile_halo_px = Some(tiled.plan.halo);
+        r_t.seam_max_err = Some(t_seam);
+        r_t.max_abs_err = Some(t_max);
+        r_t.rmse = Some(t_rmse);
+        r_t.notes = Some(format!(
+            "{adapter_tag}; {desc}; dispatches={} readbacks={}",
+            tiled.telemetry.transfer.compute_dispatches, tiled.telemetry.transfer.readback_count
+        ));
+        ctx.push_row(r_t)?;
+
+        let mut r_ws = ctx.base_row(inp, &mega_ws_eng, Some(st_ws), ws_parity);
+        r_ws.peak_vram_bytes = Some(ws_out.telemetry.transfer.vram_peak_bytes);
+        r_ws.h2d_bytes = Some(ws_out.telemetry.transfer.h2d_bytes);
+        r_ws.d2h_bytes = Some(ws_out.telemetry.transfer.d2h_bytes);
+        r_ws.tile_count = Some(1);
+        r_ws.tile_inner_px = Some(side);
+        r_ws.tile_halo_px = Some(0);
+        r_ws.seam_max_err = Some(ws_seam);
+        r_ws.max_abs_err = Some(ws_max);
+        r_ws.rmse = Some(ws_rmse);
+        r_ws.notes = Some(format!(
+            "{adapter_tag}; {desc}; warm workspace dispatches={} readbacks={} reserved={} B",
+            ws_out.telemetry.transfer.compute_dispatches,
+            ws_out.telemetry.transfer.readback_count,
+            ws.reserved_bytes()
+        ));
+        ctx.push_row(r_ws)
+    };
+
+    let mut mega_pw = libimg::wgpu::GpuGraph::new();
+    mega_pw
+        .opchain(op_pre)
+        .cube_lut(libimg::GpuCubeLutParams::new(lut17.clone(), lut_opts))
+        .soft_proof(sp_params);
+    let (st_mpw_cpu, mpw_cpu) = time_op(w.min(1), r, 0, || {
+        let mut buf = rgba_src.clone();
+        apply_gb_clamp(&mut buf, pre_gain, pre_bias);
+        lut17.apply_rgba_f32_with_options(&mut buf, lut_opts)?;
+        let mut dst = vec![[0.0f32; 4]; buf.len()];
+        let _ = sp_tf.apply_rgba_f32(&buf, &mut dst, false, budget)?;
+        Ok(dst)
+    })?;
+    push_mega_rows(
+        ctx,
+        &InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id: "synth_mega_pointwise",
+            input_id: "synth_rgba_f32_512x512",
+            format_family: "rgba_f32",
+            format_variant: "opchain_lut17_softproof_fused",
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        &mega_pw,
+        st_mpw_cpu,
+        &mpw_cpu,
+        "rgba_mega (OpChain+CubeLut17+SoftProof)",
+    )?;
+
+    let mut mega_sh = libimg::wgpu::GpuGraph::new();
+    mega_sh
+        .opchain(op_pre)
+        .cube_lut(libimg::GpuCubeLutParams::new(lut17.clone(), lut_opts))
+        .sharpen(sh_params)
+        .opchain(op_post);
+    let (st_msh_cpu, msh_cpu) = time_op(w.min(1), r, 0, || {
+        let mut buf = rgba_src.clone();
+        apply_gb_clamp(&mut buf, pre_gain, pre_bias);
+        lut17.apply_rgba_f32_with_options(&mut buf, lut_opts)?;
+        libimg::sharpen_for_output_rgba_f32(side, side, &mut buf, &sh_opts, budget)?;
+        apply_gb_clamp(&mut buf, post_gain, post_bias);
+        Ok(buf)
+    })?;
+    push_mega_rows(
+        ctx,
+        &InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id: "synth_mega_sharpen",
+            input_id: "synth_rgba_f32_512x512",
+            format_family: "rgba_f32",
+            format_variant: "opchain_lut17_sharpen_opchain_fused",
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        &mega_sh,
+        st_msh_cpu,
+        &msh_cpu,
+        "rgba_mega+sharpen_mega (OpChain+CubeLut17+Sharpen+OpChain)",
+    )?;
     Ok(())
 }
 
@@ -4488,6 +4699,11 @@ fn run_exr_dwa_and_ultrahdr(ctx: &mut SotaCtx) -> Result<()> {
     // 7d. M23 W1 SIMD encode rows (JPEG, lossy WebP VP8, PNG) with dedicated
     //     `libimg-*-enc-*` engine IDs so `codecs` decode matchup counts stay exact.
     run_m23_encode_simd(ctx, &sdr_lg, &budget, w, r)?;
+
+    // 7e. M24 codec rows (progressive JPEG SOF2, fast PNG vs image-rs-png-fast-adapt,
+    //     EXR DWAA/DWAB SIMD decode, AV1 10/12-bit SIMD decode) with dedicated
+    //     workload & engine IDs preserving all historical scoreboard denominators.
+    run_m24_codec_simd(ctx, &sdr_lg, (&exr_src, exr_stem, exr_peak), &budget, w, r)?;
     Ok(())
 }
 
@@ -5167,6 +5383,649 @@ fn run_m23_encode_simd(
                 wire_s.len()
             ));
             ctx.push_row(r_s)?;
+        }
+    }
+    Ok(())
+}
+
+fn rgba_f32_max_abs_diff(a: &[u8], b: &[u8]) -> (u64, f64) {
+    let mut mismatches = 0u64;
+    let mut max_err = 0.0f64;
+    for (ca, cb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        if ca != cb {
+            mismatches += 1;
+            let fa = f32::from_ne_bytes(*ca);
+            let fb = f32::from_ne_bytes(*cb);
+            let d = if fa.is_nan() && fb.is_nan() {
+                0.0
+            } else if fa.is_finite() && fb.is_finite() {
+                (f64::from(fa) - f64::from(fb)).abs()
+            } else {
+                f64::INFINITY
+            };
+            if d > max_err {
+                max_err = d;
+            }
+        }
+    }
+    (mismatches, max_err)
+}
+
+fn try_encode_avif_ffmpeg(
+    ffmpeg: &Path,
+    png_path: &Path,
+    out_path: &Path,
+    pix_fmt: &str,
+) -> Option<Vec<u8>> {
+    let status = std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(png_path)
+        .args([
+            "-c:v",
+            "libaom-av1",
+            "-still-picture",
+            "1",
+            "-cpu-used",
+            "8",
+            "-crf",
+            "30",
+            "-pix_fmt",
+            pix_fmt,
+        ])
+        .arg(out_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    fs::read(out_path).ok().filter(|b| !b.is_empty())
+}
+
+/// M24 codec benchmark rows:
+/// - `jpeg_progressive_encode` (`libimg-jpeg-prog-{safe,simd}`, SOF2 4:2:0 & 4:4:4)
+/// - `png_encode_fast` (`libimg-png-fast-{safe,simd}` vs `image-rs-png-fast-adapt`)
+/// - `exr_dwa_decode_simd` (`libimg-dwa-{safe,simd}`, DWAA/DWAB RGBA + optional real RGB F16)
+/// - `avif_hbd_decode` (`libimg-av1-hbd-{safe,simd}`, native 10-bit + optional `ffmpeg` 10/12-bit)
+///
+/// Engine IDs intentionally avoid `libimg-{safe,simd}`, `*-enc-{safe,simd}`, and
+/// `isHostCEngine` prefixes, and `image-rs-png-fast-adapt` lives strictly on
+/// `png_encode_fast` (emitted after classic `decode` rows), so every historical
+/// `app.js` scoreboard denominator remains unchanged.
+fn run_m24_codec_simd(
+    ctx: &mut SotaCtx,
+    fallback_rgb: &DecodedImage,
+    exr_ref: (&DecodedImage, &str, f64),
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use libimg::codec::{AvifBitDepth, AvifEncodeOptions, ExrCompression};
+
+    let runs = r.max(3);
+    let ctx_safe = ImgContext::new(budget.clone())?.with_simd_enabled(false);
+    let ctx_simd = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
+    let fallback_stem = format!(
+        "synth_{}x{}",
+        fallback_rgb.spec.width, fallback_rgb.spec.height
+    );
+    let owned_real;
+    let (stem, src_img) = if !ctx.skip_real_assets
+        && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_flower_png")?
+    {
+        let dec = ctx_safe.decode_bytes(&bytes)?;
+        if dec.spec.format == libimg::PixelFormat::RGB8 {
+            owned_real = dec;
+            ("real_flower_2268x1512", &owned_real)
+        } else {
+            (fallback_stem.as_str(), fallback_rgb)
+        }
+    } else {
+        (fallback_stem.as_str(), fallback_rgb)
+    };
+    let src_sha = sha256_hex(&src_img.data);
+    let src_bytes = u64::try_from(src_img.data.len()).unwrap_or(u64::MAX);
+    let (sw, sh) = (src_img.spec.width, src_img.spec.height);
+
+    // (a) W1 Progressive JPEG SOF2 encode (4:2:0 & 4:4:4, q85): safe 1T & SIMD 1T.
+    for (tag, variant, subsampling) in [
+        (
+            "q85_420",
+            "progressive_sof2_q85_420",
+            libimg::JpegSubsampling::S420,
+        ),
+        (
+            "q85_444",
+            "progressive_sof2_q85_444",
+            libimg::JpegSubsampling::S444,
+        ),
+    ] {
+        let base_opts = libimg::JpegEncodeOptions {
+            quality: 85,
+            subsampling,
+        };
+        let popts = base_opts.progressive();
+        let sof0 = libimg::encode_jpeg_with_simd(
+            &src_img.spec,
+            &src_img.data,
+            base_opts,
+            None,
+            budget,
+            false,
+        )?;
+        let dec_sof0 = ctx_safe.decode_bytes(&sof0)?;
+        let input_id = format!("{stem}_{tag}");
+        let inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "jpeg_progressive_encode",
+            input_id: &input_id,
+            format_family: "jpeg",
+            format_variant: variant,
+            vendor: None,
+            width: sw,
+            height: sh,
+            frames: 1,
+            input_bytes: src_bytes,
+            input_sha256: Some(&src_sha),
+        };
+        let (st_safe, wire_safe) = time_op(w, runs, 20, || {
+            Ok(libimg::encode_jpeg_progressive_with_simd(
+                &src_img.spec,
+                &src_img.data,
+                popts,
+                None,
+                budget,
+                false,
+            )?)
+        })?;
+        let dec_safe = ctx_safe.decode_bytes(&wire_safe)?;
+        if dec_safe.data != dec_sof0.data {
+            bail!("jpeg_progressive_encode SOF2 decoded pixels diverged from SOF0 on {input_id}");
+        }
+        let safe_sha = sha256_hex(&wire_safe);
+        let (rmse, psnr) = u8_rmse_psnr(&src_img.data, &dec_safe.data);
+        let vs_sof0_pct =
+            ((wire_safe.len() as f64) - (sof0.len() as f64)) * 100.0 / (sof0.len().max(1) as f64);
+        let mut r_safe = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-jpeg-prog-safe",
+                label: "libimg JPEG SOF2 Encode (safe)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_safe),
+            SotaParityStatus::Verified,
+        );
+        r_safe.output_sha256 = Some(safe_sha.clone());
+        r_safe.rmse = Some(rmse);
+        r_safe.psnr_db = Some(psnr);
+        r_safe.notes = Some(format!(
+            "out={} B (sof0={} B, {vs_sof0_pct:+.2}%); pixels==SOF0",
+            wire_safe.len(),
+            sof0.len()
+        ));
+        ctx.push_row(r_safe)?;
+
+        if cfg!(feature = "simd") {
+            let (st_s, wire_s) = time_op(w, runs, 20, || {
+                Ok(libimg::encode_jpeg_progressive_with_simd(
+                    &src_img.spec,
+                    &src_img.data,
+                    popts,
+                    None,
+                    budget,
+                    true,
+                )?)
+            })?;
+            let s_sha = sha256_hex(&wire_s);
+            let exact = s_sha == safe_sha;
+            if !exact {
+                let dec_s = ctx_safe.decode_bytes(&wire_s)?;
+                if dec_s.data != dec_sof0.data {
+                    bail!(
+                        "jpeg_progressive_encode SIMD decoded pixels diverged from SOF0 on {input_id}"
+                    );
+                }
+            }
+            let mut r_s = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-jpeg-prog-simd",
+                    label: "libimg JPEG SOF2 Encode (SIMD)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_s),
+                if exact {
+                    SotaParityStatus::BitExact
+                } else {
+                    SotaParityStatus::Verified
+                },
+            );
+            r_s.output_sha256 = Some(s_sha);
+            r_s.rmse = Some(rmse);
+            r_s.psnr_db = Some(psnr);
+            if exact {
+                r_s.exact_mismatches = Some(0);
+            }
+            let ratio = if st_s.median_ns > 0 {
+                (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+            } else {
+                1.0
+            };
+            r_s.notes = Some(format!(
+                "out={} B ({vs_sof0_pct:+.2}% vs SOF0); {ratio:.2}x vs safe; wire_exact={exact}",
+                wire_s.len()
+            ));
+            ctx.push_row(r_s)?;
+        }
+    }
+
+    // (b) W1 Fast PNG encode vs in-process `image-rs-png-fast-adapt` (Fast + Adaptive).
+    {
+        let input_id = format!("{stem}_rgb8_fast");
+        let inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "png_encode_fast",
+            input_id: &input_id,
+            format_family: "png",
+            format_variant: "fast_adaptive_rgb8",
+            vendor: None,
+            width: sw,
+            height: sh,
+            frames: 1,
+            input_bytes: src_bytes,
+            input_sha256: Some(&src_sha),
+        };
+        let (st_img, wire_img) = time_op(w, runs, 20, || {
+            let mut buf = Vec::with_capacity(src_img.data.len() / 2);
+            PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Adaptive)
+                .write_image(&src_img.data, sw, sh, image::ExtendedColorType::Rgb8)
+                .context("image-rs PngEncoder Fast+Adaptive")?;
+            Ok(buf)
+        })?;
+        let dec_img = ctx_safe.decode_bytes(&wire_img)?;
+        if dec_img.data != src_img.data {
+            bail!("png_encode_fast image-rs-png-fast-adapt round-trip mismatch on {input_id}");
+        }
+        let (st_safe, wire_safe) = time_op(w, runs, 20, || {
+            Ok(libimg::encode_png_with_simd(
+                &src_img.spec,
+                &src_img.data,
+                false,
+            )?)
+        })?;
+        let dec_safe = ctx_safe.decode_bytes(&wire_safe)?;
+        if dec_safe.data != src_img.data {
+            bail!("png_encode_fast safe round-trip mismatch on {input_id}");
+        }
+        let safe_sha = sha256_hex(&wire_safe);
+        let safe_vs_img = if st_safe.median_ns > 0 {
+            (st_img.median_ns as f64) / (st_safe.median_ns as f64)
+        } else {
+            1.0
+        };
+        let mut r_safe = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "libimg-png-fast-safe",
+                label: "libimg Fast PNG Encode (safe)",
+                version: LIBIMG_VERSION,
+                is_libimg: true,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_safe),
+            SotaParityStatus::BitExact,
+        );
+        r_safe.output_sha256 = Some(safe_sha.clone());
+        r_safe.exact_mismatches = Some(0);
+        r_safe.notes = Some(format!(
+            "out={} B; {safe_vs_img:.2}x vs image-rs-png-fast-adapt; lossless",
+            wire_safe.len()
+        ));
+        ctx.push_row(r_safe)?;
+
+        if cfg!(feature = "simd") {
+            let (st_s, wire_s) = time_op(w, runs, 20, || {
+                Ok(libimg::encode_png_with_simd(
+                    &src_img.spec,
+                    &src_img.data,
+                    true,
+                )?)
+            })?;
+            let s_sha = sha256_hex(&wire_s);
+            let exact = s_sha == safe_sha;
+            if !exact {
+                let dec_s = ctx_safe.decode_bytes(&wire_s)?;
+                if dec_s.data != src_img.data {
+                    bail!("png_encode_fast SIMD round-trip mismatch on {input_id}");
+                }
+            }
+            let ratio = if st_s.median_ns > 0 {
+                (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+            } else {
+                1.0
+            };
+            let vs_img = if st_s.median_ns > 0 {
+                (st_img.median_ns as f64) / (st_s.median_ns as f64)
+            } else {
+                1.0
+            };
+            let mut r_s = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-png-fast-simd",
+                    label: "libimg Fast PNG Encode (SIMD)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_s),
+                SotaParityStatus::BitExact,
+            );
+            r_s.output_sha256 = Some(s_sha);
+            r_s.exact_mismatches = Some(0);
+            r_s.notes = Some(format!(
+                "out={} B; {ratio:.2}x vs safe; {vs_img:.2}x vs image-rs-png-fast-adapt; wire_exact={exact}",
+                wire_s.len()
+            ));
+            ctx.push_row(r_s)?;
+        }
+
+        let mut r_img = ctx.base_row(
+            &inp,
+            &EngineMeta {
+                id: "image-rs-png-fast-adapt",
+                label: "image-rs 0.25.10 PNG (Fast+Adaptive)",
+                version: IMAGE_RS_VERSION,
+                is_libimg: false,
+                unsafe_tier: UnsafeTier::ForbidUnsafe,
+                methodology: SotaMethodology::InProcess,
+                threads: 1,
+            },
+            Some(st_img),
+            SotaParityStatus::BitExact,
+        );
+        r_img.output_sha256 = Some(sha256_hex(&wire_img));
+        r_img.exact_mismatches = Some(0);
+        r_img.notes = Some(format!(
+            "out={} B; CompressionType::Fast + FilterType::Adaptive; lossless",
+            wire_img.len()
+        ));
+        ctx.push_row(r_img)?;
+    }
+
+    // (c) W3 OpenEXR DWAA/DWAB SIMD decode (safe 1T vs SIMD 1T).
+    {
+        let (exr_src, exr_stem, exr_peak) = exr_ref;
+        let dwa_opts = libimg::ExrDwaOptions::default();
+        let mut cases: Vec<(String, &'static str, Vec<u8>, bool)> = Vec::new();
+        for (comp, tag, variant) in [
+            (ExrCompression::Dwaa, "dwaa", "dwaa_32_rgba_q45"),
+            (ExrCompression::Dwab, "dwab", "dwab_256_rgba_q45"),
+        ] {
+            let encoded = libimg::encode_exr_dwa_with_budget(
+                &exr_src.spec,
+                &exr_src.data,
+                comp,
+                dwa_opts,
+                budget,
+            )?;
+            cases.push((format!("{exr_stem}_{tag}"), variant, encoded, true));
+        }
+        if !ctx.skip_real_assets
+            && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_red_brick_exr")?
+        {
+            cases.push((
+                "real_s1_red_brick_dwaa".to_owned(),
+                "scanline_dwaa_rgb_f16",
+                bytes,
+                false,
+            ));
+        }
+        for (input_id, variant, encoded, has_ref) in cases {
+            let enc_sha = sha256_hex(&encoded);
+            let (st_safe, dec_safe) =
+                time_op(w, runs, 20, || Ok(ctx_safe.decode_bytes(&encoded)?))?;
+            let safe_sha = sha256_hex(&dec_safe.data);
+            let inp = InputMeta {
+                category: SotaCategory::Codecs,
+                workload_id: "exr_dwa_decode_simd",
+                input_id: &input_id,
+                format_family: "exr",
+                format_variant: variant,
+                vendor: None,
+                width: dec_safe.spec.width,
+                height: dec_safe.spec.height,
+                frames: 1,
+                input_bytes: u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+                input_sha256: Some(&enc_sha),
+            };
+            let ref_metrics = if has_ref {
+                Some(rgba_f32_rgb_rmse_psnr(
+                    &exr_src.data,
+                    &dec_safe.data,
+                    exr_peak,
+                ))
+            } else {
+                None
+            };
+            let mut r_safe = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-dwa-safe",
+                    label: "libimg EXR DWA (safe)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::ForbidUnsafe,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_safe),
+                SotaParityStatus::Verified,
+            );
+            r_safe.output_sha256 = Some(safe_sha.clone());
+            if let Some((rmse, psnr)) = ref_metrics {
+                r_safe.rmse = Some(rmse);
+                r_safe.psnr_db = Some(psnr);
+            }
+            r_safe.notes = Some(format!("in={} B; safe 1T reference", encoded.len()));
+            ctx.push_row(r_safe)?;
+
+            if cfg!(feature = "simd") {
+                let (st_s, dec_s) = time_op(w, runs, 20, || Ok(ctx_simd.decode_bytes(&encoded)?))?;
+                if dec_s.data.len() != dec_safe.data.len() {
+                    bail!("exr_dwa_decode_simd output length mismatch on {input_id}");
+                }
+                let s_sha = sha256_hex(&dec_s.data);
+                let (mismatches, max_err) = rgba_f32_max_abs_diff(&dec_safe.data, &dec_s.data);
+                if !max_err.is_finite() || max_err > 1e-3 {
+                    bail!(
+                        "exr_dwa_decode_simd parity mismatch on {input_id}: mismatches={mismatches} max_abs_err={max_err}"
+                    );
+                }
+                let exact = s_sha == safe_sha;
+                let ratio = if st_s.median_ns > 0 {
+                    (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+                } else {
+                    1.0
+                };
+                let mut r_s = ctx.base_row(
+                    &inp,
+                    &EngineMeta {
+                        id: "libimg-dwa-simd",
+                        label: "libimg EXR DWA (SIMD)",
+                        version: LIBIMG_VERSION,
+                        is_libimg: true,
+                        unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                        methodology: SotaMethodology::InProcess,
+                        threads: 1,
+                    },
+                    Some(st_s),
+                    if exact {
+                        SotaParityStatus::BitExact
+                    } else {
+                        SotaParityStatus::WithinTol
+                    },
+                );
+                r_s.output_sha256 = Some(s_sha);
+                r_s.exact_mismatches = Some(mismatches);
+                r_s.max_abs_err = Some(max_err);
+                if let Some((rmse, psnr)) = ref_metrics {
+                    r_s.rmse = Some(rmse);
+                    r_s.psnr_db = Some(psnr);
+                }
+                r_s.notes = Some(format!(
+                    "in={} B; {ratio:.2}x vs safe; bit_exact={exact} max_abs_err={max_err:.3e}",
+                    encoded.len()
+                ));
+                ctx.push_row(r_s)?;
+            }
+        }
+    }
+
+    // (d) W3 AVIF/AV1 10-bit & 12-bit SIMD decode (safe 1T vs SIMD 1T).
+    {
+        // High-efficiency 10/12-bit AV1 on smooth synthetic inputs can compress
+        // past the default 256:1 ratio against 16-bit RGBA output.
+        let hbd_budget = ResourceBudget {
+            max_decompressed_ratio: budget.max_decompressed_ratio.max(16_384),
+            ..budget.clone()
+        };
+        let hbd_safe = ImgContext::new(hbd_budget.clone())?.with_simd_enabled(false);
+        let hbd_simd = ImgContext::new(hbd_budget)?.with_simd_enabled(cfg!(feature = "simd"));
+        let owned_avif_real;
+        let (avif_stem, avif_src) = if !ctx.skip_real_assets
+            && let Some((_entry, bytes)) = ctx.try_load_asset("real_s0_wesaturate_photo_png")?
+        {
+            let dec = ctx_safe.decode_bytes(&bytes)?;
+            if dec.spec.format == libimg::PixelFormat::RGB8 {
+                owned_avif_real = dec;
+                ("real_keong_500", &owned_avif_real)
+            } else {
+                (fallback_stem.as_str(), fallback_rgb)
+            }
+        } else {
+            (fallback_stem.as_str(), fallback_rgb)
+        };
+        let mut cases: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
+        let native_10b = libimg::encode_avif_with_options(
+            &avif_src.spec,
+            &avif_src.data,
+            AvifEncodeOptions {
+                quality: 75.0,
+                alpha_quality: 90.0,
+                speed: 8,
+                bit_depth: AvifBitDepth::Ten,
+            },
+        )?;
+        cases.push((
+            format!("{avif_stem}_10b_native"),
+            "av1_10b_native_q75",
+            native_10b,
+        ));
+        if !ctx.skip_real_assets
+            && let Some(ffmpeg) = find_in_path("ffmpeg")
+            && let Ok(tmp) = tempfile::tempdir()
+        {
+            let png_path = tmp.path().join("src.png");
+            let png_bytes = libimg::encode_png_with_simd(&avif_src.spec, &avif_src.data, false)?;
+            if fs::write(&png_path, &png_bytes).is_ok() {
+                for (tag, variant, pix_fmt) in [
+                    ("10b_420_aom", "av1_10b_420_aom_crf30", "yuv420p10le"),
+                    ("12b_420_aom", "av1_12b_420_aom_crf30", "yuv420p12le"),
+                ] {
+                    let out_path = tmp.path().join(format!("{tag}.avif"));
+                    if let Some(bytes) =
+                        try_encode_avif_ffmpeg(&ffmpeg, &png_path, &out_path, pix_fmt)
+                    {
+                        cases.push((format!("{avif_stem}_{tag}"), variant, bytes));
+                    }
+                }
+            }
+        }
+        for (input_id, variant, encoded) in cases {
+            let enc_sha = sha256_hex(&encoded);
+            let (st_safe, dec_safe) =
+                time_op(w, runs, 20, || Ok(hbd_safe.decode_bytes(&encoded)?))?;
+            let safe_sha = sha256_hex(&dec_safe.data);
+            let inp = InputMeta {
+                category: SotaCategory::Codecs,
+                workload_id: "avif_hbd_decode",
+                input_id: &input_id,
+                format_family: "avif",
+                format_variant: variant,
+                vendor: None,
+                width: dec_safe.spec.width,
+                height: dec_safe.spec.height,
+                frames: 1,
+                input_bytes: u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+                input_sha256: Some(&enc_sha),
+            };
+            let mut r_safe = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-av1-hbd-safe",
+                    label: "libimg AV1 10/12b (safe)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::ForbidUnsafe,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_safe),
+                SotaParityStatus::Verified,
+            );
+            r_safe.output_sha256 = Some(safe_sha.clone());
+            r_safe.notes = Some(format!("in={} B; safe 1T reference", encoded.len()));
+            ctx.push_row(r_safe)?;
+
+            if cfg!(feature = "simd") {
+                let (st_s, dec_s) = time_op(w, runs, 20, || Ok(hbd_simd.decode_bytes(&encoded)?))?;
+                if dec_s.data != dec_safe.data {
+                    bail!("avif_hbd_decode SIMD diverged from safe on {input_id}");
+                }
+                let ratio = if st_s.median_ns > 0 {
+                    (st_safe.median_ns as f64) / (st_s.median_ns as f64)
+                } else {
+                    1.0
+                };
+                let mut r_s = ctx.base_row(
+                    &inp,
+                    &EngineMeta {
+                        id: "libimg-av1-hbd-simd",
+                        label: "libimg AV1 10/12b (SIMD)",
+                        version: LIBIMG_VERSION,
+                        is_libimg: true,
+                        unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                        methodology: SotaMethodology::InProcess,
+                        threads: 1,
+                    },
+                    Some(st_s),
+                    SotaParityStatus::BitExact,
+                );
+                r_s.output_sha256 = Some(safe_sha);
+                r_s.exact_mismatches = Some(0);
+                r_s.notes = Some(format!(
+                    "in={} B; {ratio:.2}x vs safe; bit_exact=true",
+                    encoded.len()
+                ));
+                ctx.push_row(r_s)?;
+            }
         }
     }
     Ok(())
@@ -6562,6 +7421,165 @@ mod tests {
                 "{wl} simd vs safe sha"
             );
             assert_eq!(simd.parity_status, SotaParityStatus::BitExact);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn m24_codec_rows_preserve_scoreboard_denominators() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let budget = ResourceBudget::default();
+        let proto = SotaProtocol {
+            codec_warmup: 0,
+            codec_runs: 3,
+            codec_min_sample_ms: 0,
+            jxl_warmup: 0,
+            jxl_runs: 3,
+            raw_warmup: 0,
+            raw_runs: 3,
+            raw_min_sample_ms: 0,
+            color_warmup: 0,
+            color_runs: 3,
+            wgpu_warmup: 0,
+            wgpu_runs: 3,
+            burst_warmup: 0,
+            burst_runs: 3,
+            mt_threads: 1,
+        };
+        let mut ctx = SotaCtx {
+            run_id: "test-m24-w3".to_owned(),
+            host_env_sha256: "0".repeat(64),
+            cache_dir: tmp.path().to_path_buf(),
+            assets: BTreeMap::new(),
+            protocol: proto,
+            skip_real_assets: true,
+            allow_missing: true,
+            skipped_missing_assets: 0,
+            #[cfg(feature = "wgpu")]
+            gpu_backend: SotaGpuBackend::Auto,
+            rows: Vec::new(),
+        };
+
+        let (fallback, fallback_hdr) = make_synth_sdr_hdr_pair(64, 64, 4.0, [1.0, 1.0, 1.0])?;
+        run_m24_codec_simd(
+            &mut ctx,
+            &fallback,
+            (&fallback_hdr, "synth_hdr_64x64", 4.0),
+            &budget,
+            0,
+            3,
+        )?;
+
+        let workloads: std::collections::BTreeSet<&str> =
+            ctx.rows.iter().map(|r| r.workload_id.as_str()).collect();
+        for expected in [
+            "jpeg_progressive_encode",
+            "png_encode_fast",
+            "exr_dwa_decode_simd",
+            "avif_hbd_decode",
+        ] {
+            assert!(
+                workloads.contains(expected),
+                "missing M24 workload {expected} in {workloads:?}"
+            );
+        }
+
+        let img_rs: Vec<_> = ctx
+            .rows
+            .iter()
+            .filter(|r| r.engine_id == "image-rs-png-fast-adapt")
+            .collect();
+        assert_eq!(img_rs.len(), 1);
+        assert_eq!(img_rs[0].workload_id, "png_encode_fast");
+        assert!(!img_rs[0].is_libimg);
+        assert_eq!(img_rs[0].parity_status, SotaParityStatus::BitExact);
+
+        let host_c_prefixes = [
+            "host-c-", "libpng", "libjpeg", "libwebp", "libavif", "libtiff", "giflib", "openexr",
+        ];
+        for row in &ctx.rows {
+            assert_eq!(row.category, SotaCategory::Codecs);
+            assert!(
+                !matches!(
+                    row.workload_id.as_str(),
+                    "decode"
+                        | "jpeg_encode"
+                        | "webp_lossy_encode"
+                        | "png_encode"
+                        | "exr_dwa_decode"
+                        | "exr_dwa_encode"
+                ),
+                "M24 row collided with historical workload {}",
+                row.workload_id
+            );
+            assert!(
+                !matches!(
+                    row.engine_id.as_str(),
+                    "libimg-simd" | "libimg-safe" | "libimg-wgpu-tiled" | "libimg-cpu-1t"
+                ),
+                "M24 row {} polluted classic engine ID {}",
+                row.workload_id,
+                row.engine_id
+            );
+            assert!(
+                !row.engine_id.ends_with("-enc-simd") && !row.engine_id.ends_with("-enc-safe"),
+                "M24 row {} polluted M23 codecs-enc-* matchup: {}",
+                row.workload_id,
+                row.engine_id
+            );
+            assert!(
+                !host_c_prefixes.iter().any(|p| row.engine_id.starts_with(p)),
+                "M24 row {} matched isHostCEngine: {}",
+                row.workload_id,
+                row.engine_id
+            );
+            if !row.is_libimg {
+                assert_eq!(row.engine_id, "image-rs-png-fast-adapt");
+                assert_eq!(row.workload_id, "png_encode_fast");
+            }
+            assert!(row.output_sha256.is_some());
+            assert!(row.median_ns.is_some_and(|ns| ns > 0));
+        }
+
+        // Verify both DWAA and DWAB are present and SIMD matches safe bit-for-bit.
+        for tag in ["synth_hdr_64x64_dwaa", "synth_hdr_64x64_dwab"] {
+            assert!(
+                ctx.rows
+                    .iter()
+                    .any(|r| r.workload_id == "exr_dwa_decode_simd" && r.input_id == tag),
+                "missing {tag}"
+            );
+        }
+        #[cfg(feature = "simd")]
+        for wl in [
+            "jpeg_progressive_encode",
+            "png_encode_fast",
+            "exr_dwa_decode_simd",
+            "avif_hbd_decode",
+        ] {
+            let safe_rows: Vec<_> = ctx
+                .rows
+                .iter()
+                .filter(|r| r.workload_id == wl && r.engine_id.ends_with("-safe"))
+                .collect();
+            assert!(!safe_rows.is_empty(), "missing safe rows for {wl}");
+            for safe in safe_rows {
+                let simd = ctx
+                    .rows
+                    .iter()
+                    .find(|r| {
+                        r.workload_id == wl
+                            && r.input_id == safe.input_id
+                            && r.engine_id.ends_with("-simd")
+                    })
+                    .expect("paired simd row");
+                assert_eq!(
+                    safe.output_sha256, simd.output_sha256,
+                    "{wl}/{} simd vs safe sha",
+                    safe.input_id
+                );
+                assert_eq!(simd.parity_status, SotaParityStatus::BitExact);
+            }
         }
         Ok(())
     }

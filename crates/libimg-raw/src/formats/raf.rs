@@ -1039,7 +1039,7 @@ fn parse_fuji_exif_tiff(
     let ifd0 = parse_embedded_ifd(tiff, 8, first_ifd, big_endian, 1, total_entries, budget)?;
     let src = SliceSource::new(tiff);
     let ctx = TiffReaderCtx {
-        source: &src,
+        source: &src as &dyn ByteSource,
         header_bytes: 8,
         source_len: Some(tiff.len() as u64),
         big_endian,
@@ -1136,7 +1136,7 @@ fn parse_fuji_makernote(
     let mut guard = CycleGuard::from_budget(budget);
     let src = SliceSource::new(mn);
     let ctx = TiffReaderCtx {
-        source: &src,
+        source: &src as &dyn ByteSource,
         header_bytes: 12,
         source_len: Some(mn.len() as u64),
         big_endian: false,

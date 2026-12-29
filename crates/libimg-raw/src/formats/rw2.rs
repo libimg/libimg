@@ -705,7 +705,7 @@ fn read_rw2_jpeg_exif<S: ByteSource + ?Sized>(
     }
     let src = SliceSource::new(&tiff);
     let ectx = TiffReaderCtx {
-        source: &src,
+        source: &src as &dyn ByteSource,
         header_bytes: 8,
         source_len: Some(tiff.len() as u64),
         big_endian: hdr.big_endian,

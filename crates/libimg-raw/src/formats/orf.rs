@@ -538,7 +538,7 @@ fn parse_olympus_makernote_tag<S: ByteSource + ?Sized>(
 
     let sub = SubSliceSource::new(ctx.source, mn_off, mn_len);
     let mn_ctx = TiffReaderCtx {
-        source: &sub,
+        source: &sub as &dyn ByteSource,
         header_bytes: hdr_len,
         source_len: Some(mn_len),
         big_endian: be,

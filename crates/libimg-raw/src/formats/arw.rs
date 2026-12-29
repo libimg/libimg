@@ -710,7 +710,7 @@ fn read_sr2_private_ifds<S: ByteSource + ?Sized>(
 }
 
 fn parse_windowed_ifd_chain(
-    wctx: &TiffReaderCtx<'_, WindowSource<'_>>,
+    wctx: &TiffReaderCtx<'_, dyn ByteSource + '_>,
     first_off: u64,
     walk: &mut TiffWalk,
     label: &str,
@@ -789,7 +789,7 @@ fn read_sony_makernote<S: ByteSource + ?Sized>(
             data: &mn_bytes,
         };
         let wctx = TiffReaderCtx {
-            source: &win,
+            source: &win as &dyn ByteSource,
             header_bytes: ifd_off,
             source_len: Some(mn_end),
             big_endian: ctx.big_endian,
@@ -888,7 +888,7 @@ fn read_sr2_subifd<S: ByteSource + ?Sized>(
             data: &buf,
         };
         let wctx = TiffReaderCtx {
-            source: &win,
+            source: &win as &dyn ByteSource,
             header_bytes: spec.offset,
             source_len: Some(win_end),
             big_endian: ctx.big_endian,

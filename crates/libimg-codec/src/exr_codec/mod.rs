@@ -1830,6 +1830,11 @@ fn write_exr_row(
                     ExrSampleType::Half,
                     ExrSampleType::Half,
                 ) => {
+                    #[cfg(feature = "simd")]
+                    if use_simd {
+                        libimg_simd::exr_unpack_rgba_f16_le_to_f32(rs, gs, bs, as_, dst);
+                        return;
+                    }
                     for ((((px, &rv), &gv), &bv), &av) in dst
                         .iter_mut()
                         .zip(rs.as_chunks::<2>().0)
@@ -1948,7 +1953,20 @@ fn pack_scanline_block_le(
 /// using default [`ExrEncodeOptions`] (`ZIP` lossless compression), preserving
 /// full HDR range (`> 1.0`, `< 0.0`, `NaN`, `Inf`).
 pub fn encode_exr(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
-    encode_exr_with_options(spec, data, ExrEncodeOptions::default())
+    #[cfg(target_arch = "wasm32")]
+    {
+        encode_exr_inner::<false>(
+            spec,
+            data,
+            ExrEncodeOptions::default(),
+            ExrDwaOptions::default(),
+            None,
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        encode_exr_with_options(spec, data, ExrEncodeOptions::default())
+    }
 }
 
 /// Encode `F32` / `F16` (`Gray`, `Rgb`, `Rgba`) pixel data as a single-part
@@ -1963,7 +1981,7 @@ pub fn encode_exr_with_options(
     data: &[u8],
     options: ExrEncodeOptions,
 ) -> ImgResult<Vec<u8>> {
-    encode_exr_inner(spec, data, options, ExrDwaOptions::default(), None)
+    encode_exr_inner::<true>(spec, data, options, ExrDwaOptions::default(), None)
 }
 
 /// Encode `F32` / `F16` (`Gray`, `Rgb`, `Rgba`) pixel data as a single-part
@@ -1974,7 +1992,7 @@ pub fn encode_exr_with_budget(
     options: ExrEncodeOptions,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
-    encode_exr_inner(spec, data, options, ExrDwaOptions::default(), Some(budget))
+    encode_exr_inner::<true>(spec, data, options, ExrDwaOptions::default(), Some(budget))
 }
 
 /// Encode `F32` / `F16` (`Gray`, `Rgb`, `Rgba`) pixel data as a lossy OpenEXR
@@ -1994,7 +2012,7 @@ pub fn encode_exr_dwa_with_budget(
         ));
     }
     dwa.validate()?;
-    encode_exr_inner(
+    encode_exr_inner::<true>(
         spec,
         data,
         ExrEncodeOptions { compression },
@@ -2030,18 +2048,29 @@ fn enc_alloc_zeroed(len: usize, live: Option<&mut LiveBudget<'_>>) -> ImgResult<
     }
 }
 
-fn encode_exr_inner(
+fn encode_exr_inner<const FULL: bool>(
     spec: &ImageSpec,
     data: &[u8],
     options: ExrEncodeOptions,
     dwa: ExrDwaOptions,
     budget: Option<&ResourceBudget>,
 ) -> ImgResult<Vec<u8>> {
+    if !FULL
+        && !matches!(
+            options.compression,
+            ExrCompression::Zip | ExrCompression::Zips
+        )
+    {
+        return Err(ImgError::unsupported(
+            "default OpenEXR encode path only supports ZIP/ZIPS compression",
+            None,
+        ));
+    }
     if let Some(b) = budget {
         b.validate()?;
         b.check_spec(spec)?;
     }
-    if options.compression.is_dwa() {
+    if FULL && options.compression.is_dwa() {
         dwa.validate()?;
     }
     spec.format.validate()?;
@@ -2224,10 +2253,8 @@ fn encode_exr_inner(
     };
     let mut piz_scratch = PizEncodeScratch::default();
     let mut dwa_scratch = DwaEncodeScratch::default();
-    let dwa_quant = options
-        .compression
-        .is_dwa()
-        .then(|| DwaQuantTables::new(dwa.compression_level));
+    let dwa_quant =
+        (FULL && options.compression.is_dwa()).then(|| DwaQuantTables::new(dwa.compression_level));
 
     for chunk_idx in 0..num_chunks {
         let y0 = chunk_idx * lpb;
@@ -2235,7 +2262,7 @@ fn encode_exr_inner(
         let raw_len = rows * row_bytes;
         let src_slice = &data[y0 * row_bytes..(y0 + rows) * row_bytes];
         let raw = &mut raw_buf[..raw_len];
-        if !options.compression.is_dwa() {
+        if !(FULL && options.compression.is_dwa()) {
             pack_scanline_block_le(src_slice, w, rows, bps, channel_order, raw);
         }
 
@@ -2247,11 +2274,11 @@ fn encode_exr_inner(
         enc_extend(&mut out, &y_i32.to_le_bytes(), live.as_mut())?;
 
         match options.compression {
-            ExrCompression::Uncompressed => {
+            ExrCompression::Uncompressed if FULL => {
                 enc_extend(&mut out, &(raw_len as i32).to_le_bytes(), live.as_mut())?;
                 enc_extend(&mut out, raw, live.as_mut())?;
             }
-            ExrCompression::Rle => {
+            ExrCompression::Rle if FULL => {
                 let payload =
                     match compress_rle(raw, &mut aux_buf[..raw_len], &mut comp_buf[..raw_len]) {
                         Some(clen) => &comp_buf[..clen],
@@ -2286,7 +2313,7 @@ fn encode_exr_inner(
                     lb.release(zbound);
                 }
             }
-            ExrCompression::Piz => {
+            ExrCompression::Piz if FULL => {
                 let payload = match compress_piz(
                     raw,
                     num_ch,
@@ -2306,7 +2333,7 @@ fn encode_exr_inner(
                 )?;
                 enc_extend(&mut out, payload, live.as_mut())?;
             }
-            ExrCompression::Dwaa | ExrCompression::Dwab => {
+            ExrCompression::Dwaa | ExrCompression::Dwab if FULL => {
                 let Some(ref quant) = dwa_quant else {
                     return Err(ImgError::malformed("missing DWA quantization table", None));
                 };
@@ -2337,6 +2364,12 @@ fn encode_exr_inner(
                     live.as_mut(),
                 )?;
                 enc_extend(&mut out, payload, live.as_mut())?;
+            }
+            _ => {
+                return Err(ImgError::unsupported(
+                    "default OpenEXR encode path only supports ZIP/ZIPS compression",
+                    None,
+                ));
             }
         }
     }

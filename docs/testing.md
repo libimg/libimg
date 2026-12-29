@@ -199,6 +199,12 @@ Each format family is isolated in its own feature-gated integration test binary:
   readback, `run_graph_rgba_f32_pinned`, `GpuGraphWorkspace` warm-reuse/shrink/
   budget accounting, and `libimg-hal` M1–M6+ `TargetCapabilities`/`TuningProfile`
   facade checks
+- `m24_w3_exr_dwa_and_av1_hbd.rs` — `ImgContext` facade tests for EXR
+  `DWAA`/`DWAB` (odd/multi-block dims, `Gray`/`RGB`/`RGBA` `F16`/`F32`, opaque
+  & varying lossless RLE alpha, clipped `displayWindow` vs direct-path parity,
+  `RGBA_F16` ZIP/RLE/ZIPS/PIZ unpack) and AVIF/AV1 10-bit & 12-bit (native
+  10-bit odd dims + optional `ffmpeg` `libaom-av1` 10/12-bit CDEF/LR/QM)
+  `safe == SIMD` bit-exact determinism
 
 ### `crates/libimg-bench/tests/`
 
