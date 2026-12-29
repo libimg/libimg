@@ -2200,3 +2200,12 @@ fn decode_vp8_body(
 
     Ok(())
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers in `minimal` and
+// `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+mod par;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use par::decode_vp8_into_with_bands;
+#[cfg(not(target_arch = "wasm32"))]
+pub use par::{WebpBandExecutor, WebpBandTask};

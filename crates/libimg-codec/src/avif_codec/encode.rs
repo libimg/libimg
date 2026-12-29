@@ -2,9 +2,15 @@
 //! all-intra `avis` ISOBMFF encoding and direct single-pass muxing backed by
 //! [`super::av1_enc`].
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::av1_enc::encode_av1_frame_with;
 use super::av1_enc::{
     AV1_MAX_DIMENSION, Av1ColorConfig, Av1FrameInput, ChromaFormat, EncodedAv1, LiveBudget,
     PlaneView, encode_av1_frame, quality_to_qindex,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use super::av1_enc::{
+    AvifBandExecutor, AvifBandSlot, AvifBandTask, AvifEncodeExec, AvifTileGrid,
 };
 use super::*;
 
@@ -56,6 +62,52 @@ pub fn encode_avif_with_budget(
     encode_avif_with_xmp_and_budget(spec, data, opts, gain_map, None, budget)
 }
 
+/// Encode an interleaved `U8` or `U16` image as a still AVIF under `budget`
+/// with explicit SIMD dispatch control (active when `feature = "simd"` is
+/// enabled). Output is bit-exact with [`encode_avif_with_budget`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_avif_with_simd(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    gain_map: Option<&GainMap>,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<Vec<u8>> {
+    encode_avif_with_bands(
+        spec,
+        data,
+        opts,
+        gain_map,
+        budget,
+        AvifEncodeExec {
+            simd_enabled,
+            tiles: AvifTileGrid::SINGLE,
+            parallel: None,
+        },
+    )
+}
+
+/// Encode an interleaved `U8` or `U16` image as a still AVIF under `budget`
+/// with explicit SIMD, uniform AV1 tile grid, and optional parallel tile
+/// dispatch via [`AvifEncodeExec`].
+///
+/// For any fixed [`AvifTileGrid`], output is SHA-256 bit-exact across Safe,
+/// SIMD, sequential, and parallel execution. Falls back to sequential tile
+/// encoding when `budget` cannot fit the per-tile split reserve.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_avif_with_bands(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    gain_map: Option<&GainMap>,
+    budget: &ResourceBudget,
+    exec: AvifEncodeExec<'_>,
+) -> ImgResult<Vec<u8>> {
+    exec.tiles.validate()?;
+    encode_avif_inner(spec, data, opts, gain_map, None, budget, exec)
+}
+
 pub(crate) fn encode_avif_with_xmp_and_budget(
     spec: &ImageSpec,
     data: &[u8],
@@ -63,6 +115,27 @@ pub(crate) fn encode_avif_with_xmp_and_budget(
     gain_map: Option<&GainMap>,
     primary_xmp: Option<&[u8]>,
     budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    encode_avif_inner(
+        spec,
+        data,
+        opts,
+        gain_map,
+        primary_xmp,
+        budget,
+        #[cfg(not(target_arch = "wasm32"))]
+        AvifEncodeExec::default(),
+    )
+}
+
+fn encode_avif_inner(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: AvifEncodeOptions,
+    gain_map: Option<&GainMap>,
+    primary_xmp: Option<&[u8]>,
+    budget: &ResourceBudget,
+    #[cfg(not(target_arch = "wasm32"))] exec: AvifEncodeExec<'_>,
 ) -> ImgResult<Vec<u8>> {
     if spec.width == 0 || spec.height == 0 {
         return Err(ImgError::malformed(
@@ -150,7 +223,16 @@ pub(crate) fn encode_avif_with_xmp_and_budget(
         }
     }
 
-    let parts = encode_frame_parts(spec, data, opts, true, 0, &mut live)?;
+    let parts = encode_frame_parts(
+        spec,
+        data,
+        opts,
+        true,
+        0,
+        #[cfg(not(target_arch = "wasm32"))]
+        exec,
+        &mut live,
+    )?;
     let premultiplied = parts.alpha.is_some() && spec.color.alpha == AlphaMode::Premultiplied;
     let bit_depth = bit_depth_u8(opts.bit_depth);
     let out = mux_still_avif(
@@ -475,12 +557,29 @@ impl OwnedPlane {
     }
 }
 
+#[inline]
+fn run_av1_frame(
+    input: &Av1FrameInput<'_>,
+    #[cfg(not(target_arch = "wasm32"))] exec: AvifEncodeExec<'_>,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<EncodedAv1> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        encode_av1_frame_with(input, exec, live)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        encode_av1_frame(input, live)
+    }
+}
+
 fn encode_color_obu(
     spec: &ImageSpec,
     reader: SampleReader<'_>,
     color: Av1ColorConfig,
     opts: AvifEncodeOptions,
     still_picture: bool,
+    #[cfg(not(target_arch = "wasm32"))] exec: AvifEncodeExec<'_>,
     live: &mut LiveBudget<'_>,
 ) -> ImgResult<EncodedAv1> {
     let w = spec.width as usize;
@@ -492,7 +591,7 @@ fn encode_color_obu(
 
     // Zero-copy fast path for 8-bit Gray -> 8-bit 4:0:0.
     if color.chroma == ChromaFormat::Mono400 && !high_bd && !reader.is_u16 && reader.channels == 1 {
-        return encode_av1_frame(
+        return run_av1_frame(
             &Av1FrameInput {
                 width: spec.width,
                 height: spec.height,
@@ -510,6 +609,8 @@ fn encode_color_obu(
                 speed: opts.speed,
                 still_picture,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            exec,
             live,
         );
     }
@@ -548,22 +649,101 @@ fn encode_color_obu(
         }
         ChromaFormat::Yuv444 => {
             let conv = YuvConverter::new(color.matrix_coefficients, color.bit_depth);
-            for i in 0..px_count {
-                let (r, g, b) = reader.read_rgb(i);
-                let (y, u, v) = conv.rgb_to_yuv(f32::from(r), f32::from(g), f32::from(b));
-                y_plane.push(y);
-                u_plane.push(u);
-                v_plane.push(v);
+            #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+            let done_simd = if exec.simd_enabled
+                && libimg_simd::has_hw_av1()
+                && !high_bd
+                && !reader.is_u16
+                && matches!(reader.channels, 3 | 4)
+                && let YuvMatrix::KrKb { kr, kb } = conv.matrix
+                && let (OwnedPlane::U8(yb), OwnedPlane::U8(ub), OwnedPlane::U8(vb)) =
+                    (&mut y_plane, &mut u_plane, &mut v_plane)
+            {
+                yb.resize(px_count, 0);
+                ub.resize(px_count, 0);
+                vb.resize(px_count, 0);
+                let p = libimg_simd::Av1RgbToYuvParams {
+                    kr,
+                    kg: 1.0 - kr - kb,
+                    kb,
+                    cb_denom: 2.0 * (1.0 - kb),
+                    cr_denom: 2.0 * (1.0 - kr),
+                    c_mid: conv.c_mid,
+                    channels: reader.channels as u8,
+                    weight_alpha: false,
+                };
+                libimg_simd::av1_rgb8_to_yuv444_row(reader.data, yb, ub, vb, &p);
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "simd", not(target_arch = "wasm32"))))]
+            let done_simd = false;
+            if !done_simd {
+                for i in 0..px_count {
+                    let (r, g, b) = reader.read_rgb(i);
+                    let (y, u, v) = conv.rgb_to_yuv(f32::from(r), f32::from(g), f32::from(b));
+                    y_plane.push(y);
+                    u_plane.push(u);
+                    v_plane.push(v);
+                }
             }
         }
         ChromaFormat::Yuv420 => {
             let conv = YuvConverter::new(color.matrix_coefficients, color.bit_depth);
             let weight_alpha = reader.channels == 4 && spec.color.alpha != AlphaMode::Premultiplied;
-            for i in 0..px_count {
+            #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+            let done_simd = if exec.simd_enabled
+                && libimg_simd::has_hw_av1()
+                && !high_bd
+                && !reader.is_u16
+                && matches!(reader.channels, 3 | 4)
+                && let YuvMatrix::KrKb { kr, kb } = conv.matrix
+                && let (OwnedPlane::U8(yb), OwnedPlane::U8(ub), OwnedPlane::U8(vb)) =
+                    (&mut y_plane, &mut u_plane, &mut v_plane)
+            {
+                let pairs = h / 2;
+                let even_h = pairs * 2;
+                yb.resize(even_h * w, 0);
+                ub.resize(pairs * uv_w, 0);
+                vb.resize(pairs * uv_w, 0);
+                let row_bytes = w * reader.channels;
+                let p = libimg_simd::Av1RgbToYuvParams {
+                    kr,
+                    kg: 1.0 - kr - kb,
+                    kb,
+                    cb_denom: 2.0 * (1.0 - kb),
+                    cr_denom: 2.0 * (1.0 - kr),
+                    c_mid: conv.c_mid,
+                    channels: reader.channels as u8,
+                    weight_alpha,
+                };
+                for cy in 0..pairs {
+                    let s0 = cy * 2 * row_bytes;
+                    let (y_top, y_bot) = yb[cy * 2 * w..(cy * 2 + 2) * w].split_at_mut(w);
+                    let u_row = &mut ub[cy * uv_w..(cy + 1) * uv_w];
+                    let v_row = &mut vb[cy * uv_w..(cy + 1) * uv_w];
+                    libimg_simd::av1_rgb8_to_yuv420_pair(
+                        &reader.data[s0..s0 + row_bytes],
+                        &reader.data[s0 + row_bytes..s0 + 2 * row_bytes],
+                        y_top,
+                        y_bot,
+                        u_row,
+                        v_row,
+                        &p,
+                    );
+                }
+                pairs
+            } else {
+                0
+            };
+            #[cfg(not(all(feature = "simd", not(target_arch = "wasm32"))))]
+            let done_simd = 0usize;
+            for i in (done_simd * 2 * w)..px_count {
                 let (r, g, b) = reader.read_rgb(i);
                 y_plane.push(conv.rgb_to_y(f32::from(r), f32::from(g), f32::from(b)));
             }
-            for cy in 0..uv_h {
+            for cy in done_simd..uv_h {
                 let y0 = cy * 2;
                 let y_end = (y0 + 2).min(h);
                 for cx in 0..uv_w {
@@ -602,7 +782,7 @@ fn encode_color_obu(
         }
     }
 
-    let encoded = encode_av1_frame(
+    let encoded = run_av1_frame(
         &Av1FrameInput {
             width: spec.width,
             height: spec.height,
@@ -616,6 +796,8 @@ fn encode_color_obu(
             speed: opts.speed,
             still_picture,
         },
+        #[cfg(not(target_arch = "wasm32"))]
+        exec,
         live,
     );
     y_plane.release(live);
@@ -641,6 +823,7 @@ fn encode_optional_alpha_obu(
     reader: SampleReader<'_>,
     opts: AvifEncodeOptions,
     still_picture: bool,
+    #[cfg(not(target_arch = "wasm32"))] exec: AvifEncodeExec<'_>,
     live: &mut LiveBudget<'_>,
 ) -> ImgResult<Option<EncodedAv1>> {
     let alpha_ch = match spec.format.layout {
@@ -676,7 +859,7 @@ fn encode_optional_alpha_obu(
     let bd = bit_depth_u8(opts.bit_depth);
     let color = alpha_color_config(bd);
     if all_same {
-        return encode_av1_frame(
+        return run_av1_frame(
             &Av1FrameInput {
                 width: spec.width,
                 height: spec.height,
@@ -690,6 +873,8 @@ fn encode_optional_alpha_obu(
                 speed: opts.speed,
                 still_picture,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            exec,
             live,
         )
         .map(Some);
@@ -699,7 +884,7 @@ fn encode_optional_alpha_obu(
     for i in 0..px_count {
         a_plane.push(reader.read_sample(i, alpha_ch));
     }
-    let encoded = encode_av1_frame(
+    let encoded = run_av1_frame(
         &Av1FrameInput {
             width: spec.width,
             height: spec.height,
@@ -713,6 +898,8 @@ fn encode_optional_alpha_obu(
             speed: opts.speed,
             still_picture,
         },
+        #[cfg(not(target_arch = "wasm32"))]
+        exec,
         live,
     );
     a_plane.release(live);
@@ -745,12 +932,30 @@ fn encode_frame_parts(
     opts: AvifEncodeOptions,
     still_picture: bool,
     delay_ms: u32,
+    #[cfg(not(target_arch = "wasm32"))] exec: AvifEncodeExec<'_>,
     live: &mut LiveBudget<'_>,
 ) -> ImgResult<EncodedFrameParts> {
     let color = resolve_color_config(spec, opts);
     let reader = SampleReader::new(spec, data, color.bit_depth);
-    let c_enc = encode_color_obu(spec, reader, color, opts, still_picture, live)?;
-    let a_enc = encode_optional_alpha_obu(spec, reader, opts, still_picture, live)?;
+    let c_enc = encode_color_obu(
+        spec,
+        reader,
+        color,
+        opts,
+        still_picture,
+        #[cfg(not(target_arch = "wasm32"))]
+        exec,
+        live,
+    )?;
+    let a_enc = encode_optional_alpha_obu(
+        spec,
+        reader,
+        opts,
+        still_picture,
+        #[cfg(not(target_arch = "wasm32"))]
+        exec,
+        live,
+    )?;
     let nclx = NclxColor {
         primaries: u16::from(color.color_primaries),
         transfer: u16::from(color.transfer_characteristics),
@@ -1560,6 +1765,22 @@ pub(crate) fn encode_avif_frames_with_budget(
     encode_avif_frames_inner(sequence, default_avif_sequence_options(sequence), budget)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn encode_avif_frames_with_bands(
+    sequence: &ImageSequence,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &crate::sequence::SequenceBandExecutor<'_>)>,
+) -> ImgResult<Vec<u8>> {
+    encode_avif_frames_impl(
+        sequence,
+        default_avif_sequence_options(sequence),
+        budget,
+        simd_enabled,
+        parallel,
+    )
+}
+
 fn build_elst_and_duration(
     loop_count: LoopCount,
     media_duration: u64,
@@ -1946,6 +2167,199 @@ fn encode_avif_frames_inner(
     opts: AvifEncodeOptions,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
+    encode_avif_frames_impl(
+        sequence,
+        opts,
+        budget,
+        #[cfg(not(target_arch = "wasm32"))]
+        false,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pack_sample_desc(d: EncodedSampleDesc) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[0..4].copy_from_slice(&d.av1c);
+    if let Some(n) = d.nclx {
+        out[4] = 1;
+        out[5] = u8::from(n.full_range);
+        out[6..8].copy_from_slice(&n.primaries.to_le_bytes());
+        out[8..10].copy_from_slice(&n.transfer.to_le_bytes());
+        out[10..12].copy_from_slice(&n.matrix.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unpack_sample_desc(b: &[u8]) -> EncodedSampleDesc {
+    let av1c = [b[0], b[1], b[2], b[3]];
+    let nclx = if b[4] != 0 {
+        Some(NclxColor {
+            primaries: u16::from_le_bytes([b[6], b[7]]),
+            transfer: u16::from_le_bytes([b[8], b[9]]),
+            matrix: u16::from_le_bytes([b[10], b[11]]),
+            full_range: b[5] != 0,
+        })
+    } else {
+        None
+    };
+    EncodedSampleDesc { av1c, nclx }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn avif_frames_same_input(
+    a: &crate::ImageFrame,
+    b: &crate::ImageFrame,
+    opts: AvifEncodeOptions,
+    simd_enabled: bool,
+) -> bool {
+    let sa = &a.image.spec;
+    let sb = &b.image.spec;
+    sa.width == sb.width
+        && sa.height == sb.height
+        && sa.format == sb.format
+        && sa.color.alpha == sb.color.alpha
+        && resolve_color_config(sa, opts) == resolve_color_config(sb, opts)
+        && crate::sequence::frame_bytes_equal(&a.image.data, &b.image.data, simd_enabled)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_encode_avif_frames_parallel(
+    sequence: &ImageSequence,
+    opts: AvifEncodeOptions,
+    simd_enabled: bool,
+    max_workers: usize,
+    exec: &crate::sequence::SequenceBandExecutor<'_>,
+    live: &mut LiveBudget<'_>,
+) -> ImgResult<Option<Vec<EncodedFrameParts>>> {
+    let n = sequence.frames.len();
+    if n < 2 || max_workers < 2 {
+        return Ok(None);
+    }
+    let mut unique_indices = Vec::with_capacity(n);
+    let mut frame_to_unique = Vec::with_capacity(n);
+    for (i, frame) in sequence.frames.iter().enumerate() {
+        if i > 0 && avif_frames_same_input(&sequence.frames[i - 1], frame, opts, simd_enabled) {
+            frame_to_unique.push(unique_indices.len() - 1);
+        } else {
+            frame_to_unique.push(unique_indices.len());
+            unique_indices.push(i);
+        }
+    }
+    let u = unique_indices.len();
+    if u < 2 {
+        return Ok(None);
+    }
+    let rem_live = live.remaining();
+    let rem_total = live.budget().max_total_bytes.saturating_sub(live.total());
+    let per_live = rem_live / (u as u64);
+    let per_total = rem_total / (u as u64);
+    let px = u64::from(sequence.width) * u64::from(sequence.height);
+    if per_live < px.saturating_add(65_536) || per_total < px.saturating_add(65_536) {
+        return Ok(None);
+    }
+    let mut worker_budget = live.budget().clone();
+    worker_budget.max_live_bytes = per_live;
+    worker_budget.max_total_bytes = per_total;
+    let mut slots: Vec<crate::sequence::SequenceBandSlot> =
+        (0..u).map(|_| Default::default()).collect();
+    {
+        let mut bands: Vec<&mut [crate::sequence::SequenceBandSlot]> =
+            slots.chunks_mut(1).collect();
+        let frame_exec = AvifEncodeExec {
+            simd_enabled,
+            tiles: AvifTileGrid::SINGLE,
+            parallel: None,
+        };
+        let task = |idx: usize, band: &mut [crate::sequence::SequenceBandSlot]| -> ImgResult<()> {
+            let slot = &mut band[0];
+            let frame = &sequence.frames[unique_indices[idx]];
+            let mut wlive = LiveBudget::new(&worker_budget);
+            match encode_frame_parts(
+                &frame.image.spec,
+                &frame.image.data,
+                opts,
+                false,
+                frame.delay_ms,
+                frame_exec,
+                &mut wlive,
+            ) {
+                Ok(parts) => {
+                    slot.meta[0..12].copy_from_slice(&pack_sample_desc(parts.color_desc));
+                    slot.bytes = parts.color_obu;
+                    if let Some((a_obu, a_desc)) = parts.alpha {
+                        slot.flag = true;
+                        slot.meta[12..24].copy_from_slice(&pack_sample_desc(a_desc));
+                        slot.aux = a_obu;
+                    }
+                    slot.total_bytes = wlive.total();
+                    Ok(())
+                }
+                Err(ImgError::BudgetExceeded { .. }) => {
+                    slot.budget_hit = true;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        exec(&mut bands, &task)?;
+    }
+    if slots.iter().any(|s| s.budget_hit) {
+        return Ok(None);
+    }
+    let mut unique_parts: Vec<Option<EncodedFrameParts>> = Vec::with_capacity(u);
+    for slot in slots {
+        let held = (slot.bytes.capacity() as u64).saturating_add(slot.aux.capacity() as u64);
+        live.merge_worker(held, slot.total_bytes)?;
+        let color_desc = unpack_sample_desc(&slot.meta[0..12]);
+        let alpha = if slot.flag {
+            Some((slot.aux, unpack_sample_desc(&slot.meta[12..24])))
+        } else {
+            None
+        };
+        unique_parts.push(Some(EncodedFrameParts {
+            color_obu: slot.bytes,
+            color_desc,
+            alpha,
+            delay_ms: 0,
+        }));
+    }
+    let mut out = live.alloc_vec(n)?;
+    for (i, &uidx) in frame_to_unique.iter().enumerate() {
+        let delay_ms = sequence.frames[i].delay_ms;
+        if let Some(mut parts) = unique_parts[uidx].take() {
+            parts.delay_ms = delay_ms;
+            out.push(parts);
+        } else {
+            let prev: &EncodedFrameParts = &out[i - 1];
+            let color_obu = live.clone_bytes(&prev.color_obu)?;
+            let alpha = match &prev.alpha {
+                Some((a, d)) => Some((live.clone_bytes(a)?, *d)),
+                None => None,
+            };
+            out.push(EncodedFrameParts {
+                color_obu,
+                color_desc: prev.color_desc,
+                alpha,
+                delay_ms,
+            });
+        }
+    }
+    Ok(Some(out))
+}
+
+fn encode_avif_frames_impl(
+    sequence: &ImageSequence,
+    opts: AvifEncodeOptions,
+    budget: &ResourceBudget,
+    #[cfg(not(target_arch = "wasm32"))] simd_enabled: bool,
+    #[cfg(not(target_arch = "wasm32"))] parallel: Option<(
+        usize,
+        &crate::sequence::SequenceBandExecutor<'_>,
+    )>,
+) -> ImgResult<Vec<u8>> {
     validate_encode_sequence(sequence, budget)?;
     validate_avif_encode_options(opts)?;
     let (Ok(w16), Ok(h16)) = (
@@ -2019,25 +2433,82 @@ fn encode_avif_frames_inner(
         budget.check_metadata_bytes(icc_bytes.len() as u64)?;
     }
 
-    let mut encoded = live.alloc_vec(sequence.frames.len())?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let par_encoded = if let Some((max_workers, exec)) = parallel {
+        try_encode_avif_frames_parallel(sequence, opts, simd_enabled, max_workers, exec, &mut live)?
+    } else {
+        None
+    };
+    #[cfg(target_arch = "wasm32")]
+    let par_encoded: Option<Vec<EncodedFrameParts>> = None;
+
     let mut mdat_bytes = 0u64;
-    for frame in &sequence.frames {
-        let parts = encode_frame_parts(
-            &frame.image.spec,
-            &frame.image.data,
-            opts,
-            false,
-            frame.delay_ms,
-            &mut live,
-        )?;
-        let frame_bytes = (parts.color_obu.len() as u64)
-            .saturating_add(parts.alpha.as_ref().map_or(0, |(a, _)| a.len() as u64));
-        mdat_bytes = mdat_bytes.checked_add(frame_bytes).ok_or_else(|| {
-            ImgError::overflow("avis_mdat_bytes", Some(mdat_bytes), Some(frame_bytes))
-        })?;
-        budget.check_alloc_bytes(mdat_bytes)?;
-        encoded.push(parts);
-    }
+    let mut encoded = if let Some(parts_vec) = par_encoded {
+        for parts in &parts_vec {
+            let frame_bytes = (parts.color_obu.len() as u64)
+                .saturating_add(parts.alpha.as_ref().map_or(0, |(a, _)| a.len() as u64));
+            mdat_bytes = mdat_bytes.checked_add(frame_bytes).ok_or_else(|| {
+                ImgError::overflow("avis_mdat_bytes", Some(mdat_bytes), Some(frame_bytes))
+            })?;
+            budget.check_alloc_bytes(mdat_bytes)?;
+        }
+        parts_vec
+    } else {
+        let mut encoded: Vec<EncodedFrameParts> = live.alloc_vec(sequence.frames.len())?;
+        for (i, frame) in sequence.frames.iter().enumerate() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let parts = if i > 0
+                && avif_frames_same_input(&sequence.frames[i - 1], frame, opts, simd_enabled)
+            {
+                let prev = &encoded[i - 1];
+                let color_obu = live.clone_bytes(&prev.color_obu)?;
+                let alpha = match &prev.alpha {
+                    Some((a, d)) => Some((live.clone_bytes(a)?, *d)),
+                    None => None,
+                };
+                EncodedFrameParts {
+                    color_obu,
+                    color_desc: prev.color_desc,
+                    alpha,
+                    delay_ms: frame.delay_ms,
+                }
+            } else {
+                encode_frame_parts(
+                    &frame.image.spec,
+                    &frame.image.data,
+                    opts,
+                    false,
+                    frame.delay_ms,
+                    AvifEncodeExec {
+                        simd_enabled,
+                        tiles: AvifTileGrid::SINGLE,
+                        parallel: None,
+                    },
+                    &mut live,
+                )?
+            };
+            #[cfg(target_arch = "wasm32")]
+            let parts = {
+                let _ = i;
+                encode_frame_parts(
+                    &frame.image.spec,
+                    &frame.image.data,
+                    opts,
+                    false,
+                    frame.delay_ms,
+                    &mut live,
+                )?
+            };
+            let frame_bytes = (parts.color_obu.len() as u64)
+                .saturating_add(parts.alpha.as_ref().map_or(0, |(a, _)| a.len() as u64));
+            mdat_bytes = mdat_bytes.checked_add(frame_bytes).ok_or_else(|| {
+                ImgError::overflow("avis_mdat_bytes", Some(mdat_bytes), Some(frame_bytes))
+            })?;
+            budget.check_alloc_bytes(mdat_bytes)?;
+            encoded.push(parts);
+        }
+        encoded
+    };
 
     let has_alpha = encoded.iter().any(|f| f.alpha.is_some());
     let premultiplied = has_alpha
@@ -2309,6 +2780,15 @@ pub(crate) fn encode_av1_gain_map_item(
     }
     validate_avif_pixel_format(spec.format)?;
     let mut live = LiveBudget::new(budget);
-    let parts = encode_frame_parts(spec, data, opts, true, 0, &mut live)?;
+    let parts = encode_frame_parts(
+        spec,
+        data,
+        opts,
+        true,
+        0,
+        #[cfg(not(target_arch = "wasm32"))]
+        AvifEncodeExec::default(),
+        &mut live,
+    )?;
     Ok((parts.color_obu, parts.color_desc.av1c))
 }

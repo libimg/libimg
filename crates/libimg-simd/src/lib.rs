@@ -2188,6 +2188,12 @@ pub fn exr_dwa_idct_csc_lut_rgba_8x8(
     dst: &mut [u8],
     dst_stride: usize,
 ) {
+    let Some(need) = dst_stride.checked_mul(7).and_then(|v| v.checked_add(128)) else {
+        return;
+    };
+    if dst_stride < 128 || dst.len() < need {
+        return;
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         #[cfg(target_arch = "x86_64")]
@@ -2210,7 +2216,29 @@ pub fn exr_dwa_idct_csc_lut_rgba_8x8(
                     }
                 }
             }
-            exr_dwa_idct_csc_lut_rgba_8x8_t(&raw_t, last_nz, lut, dst, dst_stride);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: AVX2 and F16C runtime availability checked via `has_simd` above.
+            unsafe {
+                x86_64::codec_kernels::exr_dwa_idct_csc_lut_rgba_8x8_t_avx2(
+                    &raw_t, last_nz, lut, dst, dst_stride,
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON checked via `has_simd` above; fp16 checked immediately above.
+                unsafe {
+                    aarch64::hbd_dwa_kernels::exr_dwa_idct_csc_lut_rgba_8x8_t_fp16(
+                        &raw_t, last_nz, lut, dst, dst_stride,
+                    );
+                }
+            } else {
+                // SAFETY: NEON runtime availability checked via `has_simd` above.
+                unsafe {
+                    aarch64::hbd_dwa_kernels::exr_dwa_idct_csc_lut_rgba_8x8_t(
+                        &raw_t, last_nz, lut, dst, dst_stride,
+                    );
+                }
+            }
             return;
         }
     }
@@ -4458,6 +4486,415 @@ pub fn av1_yuv16_to_rgb_row(
         }
     }
     scalar::av1_yuv16_to_rgb_row(y, u, v, out, sx1, p, max_val);
+}
+
+// ============================================================================
+// AV1 / AVIF encode & animated-sequence RGBA/GIF kernels (AVX2 + NEON + scalar)
+// ============================================================================
+
+/// Parameters for [`av1_quantize_block`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1QuantParams {
+    /// DC dequantization step (`> 0`).
+    pub dc_q: i32,
+    /// AC dequantization step (`> 0`).
+    pub ac_q: i32,
+    /// AV1 §7.12.3 `dqDenom` (`1` for `4/8/16`, `2` for `32×32`).
+    pub dq_denom: i32,
+    /// Coded bit depth (`8`, `10`, or `12`).
+    pub bit_depth: u8,
+    /// DC dead-zone rounding numerator out of 8 (`0..=8`).
+    pub round_num_dc: i32,
+    /// AC dead-zone rounding numerator out of 8 (`0..=8`).
+    pub round_num_ac: i32,
+}
+
+/// Matrix and layout parameters for exact non-FMA 8-bit `KrKb` RGB(A) → Y'CbCr
+/// conversion ([`av1_rgb8_to_yuv444_row`] and [`av1_rgb8_to_yuv420_pair`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Av1RgbToYuvParams {
+    /// Red luma weight `Kr`.
+    pub kr: f32,
+    /// Green luma weight `Kg` (`1.0 - kr - kb`).
+    pub kg: f32,
+    /// Blue luma weight `Kb`.
+    pub kb: f32,
+    /// `Cb` denominator `2.0 * (1.0 - kb)`.
+    pub cb_denom: f32,
+    /// `Cr` denominator `2.0 * (1.0 - kr)`.
+    pub cr_denom: f32,
+    /// Chroma midpoint (typically `128.0`).
+    pub c_mid: f32,
+    /// Interleaved input bytes per pixel (`3` for RGB, `4` for RGBA).
+    pub channels: u8,
+    /// When `true` and `channels == 4`, exclude `alpha == 0` pixels from 2×2
+    /// 4:2:0 chroma averages unless all pixels in the quad have `alpha == 0`.
+    pub weight_alpha: bool,
+}
+
+/// Exact-transpose 2D forward AV1 square transform (`log2_n` in `2..=5`,
+/// `DCT`/`ADST`/`IDTX`, `ADST` for `log2_n <= 4`, `bit_depth` in `{8, 10, 12}`)
+/// outputting coefficients in AV1 `Dequant` scale clamped to
+/// `[-(1 << (7 + bit_depth)), (1 << (7 + bit_depth)) - 1]`.
+///
+/// No-op on invalid parameters or short slices. Matches [`scalar::av1_fwd_tx_2d`]
+/// bit-for-bit.
+#[inline]
+pub fn av1_fwd_tx_2d(
+    res: &[i32],
+    coeff: &mut [i32],
+    log2_n: u8,
+    col_kind: Av1Tx1d,
+    row_kind: Av1Tx1d,
+    bit_depth: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::av1_enc_seq_kernels::av1_fwd_tx_2d(
+                    res, coeff, log2_n, col_kind, row_kind, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::av1_enc_seq_kernels::av1_fwd_tx_2d(
+                    res, coeff, log2_n, col_kind, row_kind, bit_depth,
+                )
+            };
+            return;
+        }
+    }
+    scalar::av1_fwd_tx_2d(res, coeff, log2_n, col_kind, row_kind, bit_depth);
+}
+
+/// Exact AV1 §7.13.3 2D inverse square transform (`log2_n` in `2..=5`,
+/// `bit_depth` in `{8, 10, 12}`) returning `true` iff every intermediate
+/// rotation butterfly and `iadst4` product satisfied the normative signed
+/// bit-width conformance bound (`false` on overflow, invalid params, or short
+/// slices). Matches [`scalar::av1_inv_tx_2d_checked`] bit-for-bit.
+#[inline]
+pub fn av1_inv_tx_2d_checked(
+    dequant: &[i32],
+    res_out: &mut [i32],
+    log2_n: u8,
+    col_kind: Av1Tx1d,
+    row_kind: Av1Tx1d,
+    bit_depth: u8,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::av1_enc_seq_kernels::av1_inv_tx_2d_checked(
+                    dequant, res_out, log2_n, col_kind, row_kind, bit_depth,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::av1_enc_seq_kernels::av1_inv_tx_2d_checked(
+                    dequant, res_out, log2_n, col_kind, row_kind, bit_depth,
+                )
+            };
+        }
+    }
+    scalar::av1_inv_tx_2d_checked(dequant, res_out, log2_n, col_kind, row_kind, bit_depth)
+}
+
+/// Dead-zone quantize `coeff` (in AV1 `Dequant` scale) into `quant` over
+/// `count = min(coeff.len(), quant.len(), iscan.len())` and return
+/// `eob = max(iscan[i] + 1)` across all non-zero `quant[i]` (`0` when all zero
+/// or on invalid parameters). Matches [`scalar::av1_quantize_block`] bit-for-bit.
+#[inline]
+pub fn av1_quantize_block(
+    coeff: &[i32],
+    quant: &mut [i32],
+    iscan: &[u16],
+    p: &Av1QuantParams,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::av1_enc_seq_kernels::av1_quantize_block(coeff, quant, iscan, p)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::av1_enc_seq_kernels::av1_quantize_block(coeff, quant, iscan, p)
+            };
+        }
+    }
+    scalar::av1_quantize_block(coeff, quant, iscan, p)
+}
+
+/// Sum of absolute differences between an `n × n` region of `src` (row stride
+/// `src_stride`) and tightly packed `pred` (row stride `n`). Returns `0` when
+/// `n == 0` or either slice is too short. Matches [`scalar::av1_sad_u16`].
+#[inline]
+pub fn av1_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::av1_enc_seq_kernels::av1_sad_u16(src, src_stride, pred, n) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_enc_seq_kernels::av1_sad_u16(src, src_stride, pred, n) };
+        }
+    }
+    scalar::av1_sad_u16(src, src_stride, pred, n)
+}
+
+/// Sum of 4×4 Hadamard-transformed absolute differences (SATD, normalized via
+/// `(total + 1) >> 1`) between an `n × n` region of `src` (row stride
+/// `src_stride`) and tightly packed `pred` (`n` a positive multiple of 4).
+/// Returns `0` on invalid `n` or short slices. Matches [`scalar::av1_satd_u16`].
+#[inline]
+pub fn av1_satd_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::av1_enc_seq_kernels::av1_satd_u16(src, src_stride, pred, n) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_enc_seq_kernels::av1_satd_u16(src, src_stride, pred, n) };
+        }
+    }
+    scalar::av1_satd_u16(src, src_stride, pred, n)
+}
+
+/// Wrapping `u64` sum of squared differences `(a[i] - b[i])^2` (computed via
+/// lossless `u32` `abs_diff` widened to `u64`) over `min(a.len(), b.len())`.
+/// Matches [`scalar::av1_sse_i32`].
+#[inline]
+pub fn av1_sse_i32(a: &[i32], b: &[i32]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::av1_enc_seq_kernels::av1_sse_i32(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_enc_seq_kernels::av1_sse_i32(a, b) };
+        }
+    }
+    scalar::av1_sse_i32(a, b)
+}
+
+/// Convert interleaved 8-bit RGB (`channels = 3`) or RGBA (`channels = 4`)
+/// samples to planar 8-bit 4:4:4 `Y'CbCr` using exact non-FMA IEEE-754 `f32`
+/// arithmetic (including exact division by `cb_denom`/`cr_denom`) and
+/// round-to-nearest-ties-away-from-zero. Matches
+/// [`scalar::av1_rgb8_to_yuv444_row`] bit-for-bit.
+#[inline]
+pub fn av1_rgb8_to_yuv444_row(
+    src: &[u8],
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    p: &Av1RgbToYuvParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::av1_enc_seq_kernels::av1_rgb8_to_yuv444_row(src, y, u, v, p) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_enc_seq_kernels::av1_rgb8_to_yuv444_row(src, y, u, v, p) };
+            return;
+        }
+    }
+    scalar::av1_rgb8_to_yuv444_row(src, y, u, v, p);
+}
+
+/// Convert a pair of interleaved 8-bit RGB/RGBA rows (`row0`, `row1`) to two
+/// luma rows (`y0`, `y1`) and one 2×2-averaged 4:2:0 chroma row (`u`, `v`),
+/// honoring `p.weight_alpha` and odd trailing widths, using exact non-FMA
+/// IEEE-754 `f32` arithmetic and round-to-nearest-ties-away-from-zero. Matches
+/// [`scalar::av1_rgb8_to_yuv420_pair`] bit-for-bit.
+#[inline]
+pub fn av1_rgb8_to_yuv420_pair(
+    row0: &[u8],
+    row1: &[u8],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    p: &Av1RgbToYuvParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::av1_enc_seq_kernels::av1_rgb8_to_yuv420_pair(row0, row1, y0, y1, u, v, p)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::av1_enc_seq_kernels::av1_rgb8_to_yuv420_pair(row0, row1, y0, y1, u, v, p)
+            };
+            return;
+        }
+    }
+    scalar::av1_rgb8_to_yuv420_pair(row0, row1, y0, y1, u, v, p);
+}
+
+/// Composite straight-alpha `src` over `dst` in place using exact RFC 9649
+/// §2.7.1.1 rounded integer Porter-Duff source-over arithmetic over
+/// `min(dst.len(), src.len())` pixels. Matches [`scalar::rgba_blend_over_u8`]
+/// bit-for-bit.
+#[inline]
+pub fn rgba_blend_over_u8(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::av1_enc_seq_kernels::rgba_blend_over_u8(dst, src) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_enc_seq_kernels::rgba_blend_over_u8(dst, src) };
+            return;
+        }
+    }
+    scalar::rgba_blend_over_u8(dst, src);
+}
+
+/// Return the tight half-open pixel span `Some((first, last_excl))` of
+/// differing RGBA8 pixels across `0..min(a.len(), b.len())`, or `None` when
+/// the compared prefix is identical. Matches [`scalar::rgba_diff_bounds_u8`].
+#[inline]
+pub fn rgba_diff_bounds_u8(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::av1_enc_seq_kernels::rgba_diff_bounds_u8(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::av1_enc_seq_kernels::rgba_diff_bounds_u8(a, b) };
+        }
+    }
+    scalar::rgba_diff_bounds_u8(a, b)
+}
+
+/// Copy `min(src.len(), dst.len() / 3)` RGBA8 pixels into tightly packed RGB8
+/// bytes in `dst`, discarding alpha. Matches [`scalar::rgba_to_rgb_copy`].
+#[inline]
+pub fn rgba_to_rgb_copy(src: &[[u8; 4]], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::av1_enc_seq_kernels::rgba_to_rgb_copy(src, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::av1_enc_seq_kernels::rgba_to_rgb_copy(src, dst) };
+            return;
+        }
+    }
+    scalar::rgba_to_rgb_copy(src, dst);
+}
+
+/// Composite a row of 8-bit palette `indices` through `lut` onto `dst`,
+/// writing `lut[idx]` wherever `lut[idx][3] != 0` and leaving `dst` unchanged
+/// otherwise. `transparent` is an optional fast-skip hint (ignored unless
+/// `lut[t][3] == 0`). Matches [`scalar::gif_composite_indexed_row`].
+#[inline]
+pub fn gif_composite_indexed_row(
+    dst: &mut [[u8; 4]],
+    indices: &[u8],
+    lut: &[[u8; 4]; 256],
+    transparent: Option<u8>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::av1_enc_seq_kernels::gif_composite_indexed_row(
+                    dst,
+                    indices,
+                    lut,
+                    transparent,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::av1_enc_seq_kernels::gif_composite_indexed_row(
+                    dst,
+                    indices,
+                    lut,
+                    transparent,
+                )
+            };
+            return;
+        }
+    }
+    scalar::gif_composite_indexed_row(dst, indices, lut, transparent);
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

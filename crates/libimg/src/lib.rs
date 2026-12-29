@@ -1388,3 +1388,21 @@ pub use libimg_ops::{
     apply_geometry_plan_rgba_f32_into, apply_geometry_rgba_f32, compute_auto_crop, plan_geometry,
     resolve_crop,
 };
+
+// M25 W1 AVIF SIMD/multi-tile, animated sequence, and MT VP8 re-exports
+// (appended at EOF to preserve wasm32 line numbers).
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub use libimg_codec::{
+    AvifBandExecutor, AvifBandSlot, AvifBandTask, AvifEncodeExec, AvifTileGrid,
+    encode_avif_with_bands, encode_avif_with_simd,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_codec::{
+    SequenceBandExecutor, SequenceBandSlot, SequenceBandTask, decode_frames_with_bands,
+    encode_frames_with_bands, encode_frames_with_simd,
+};
+#[cfg(all(feature = "webp", not(target_arch = "wasm32")))]
+pub use libimg_codec::{
+    WebpBandExecutor, WebpBandTask, WebpTokenPartitions, decode_webp_with_bands,
+    encode_webp_frames_delta, encode_webp_lossy_with_partitions,
+};

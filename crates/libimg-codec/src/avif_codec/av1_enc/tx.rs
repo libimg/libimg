@@ -927,6 +927,7 @@ fn dequantize_block(quant: &[i32], dequant: &mut [i32], tx_sz: TxSize, qp: Quant
 /// Forward-transform, quantize, dequantize, and inverse-transform a lossy
 /// residual block, guaranteeing §7.13.2 intermediate-range conformance.
 /// Returns `eob`; when `eob == 0`, `res_io` is left unused (caller keeps `pred`).
+#[cfg(target_arch = "wasm32")]
 pub(super) fn transform_quant_reconstruct(
     res_io: &mut [i32],
     quant: &mut [i32],
@@ -951,6 +952,167 @@ pub(super) fn transform_quant_reconstruct(
     eob = quantize_block(scratch, quant, tx_sz, qp, 0, 0);
     while eob > 0 {
         dequantize_block(quant, &mut dq[..count], tx_sz, qp);
+        if inv_tx_2d_checked(&dq[..count], res_io, tx_sz, tx_type, qp.bit_depth) {
+            return eob;
+        }
+        for v in &mut quant[..count] {
+            *v /= 2;
+        }
+        eob = compute_eob(quant, tx_sz.scan());
+    }
+    0
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+const fn build_iscan<const N: usize>(scan: &[u16; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0usize;
+    while i < N {
+        out[scan[i] as usize] = i as u16;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+const ISCAN_4X4: [u16; 16] = build_iscan(&tables::DEFAULT_SCAN_4X4);
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+const ISCAN_8X8: [u16; 64] = build_iscan(&tables::DEFAULT_SCAN_8X8);
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+const ISCAN_16X16: [u16; 256] = build_iscan(&tables::DEFAULT_SCAN_16X16);
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+const ISCAN_32X32: [u16; 1024] = build_iscan(&tables::DEFAULT_SCAN_32X32);
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_tx1d(k: Tx1d) -> libimg_simd::Av1Tx1d {
+    match k {
+        Tx1d::Dct => libimg_simd::Av1Tx1d::Dct,
+        Tx1d::Adst => libimg_simd::Av1Tx1d::Adst,
+        Tx1d::Idtx => libimg_simd::Av1Tx1d::Idtx,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn dequantize_block_sparse(
+    quant: &[i32],
+    dequant: &mut [i32],
+    tx_sz: TxSize,
+    qp: QuantParams,
+    eob: usize,
+) {
+    let count = tx_sz.size() * tx_sz.size();
+    if eob * 2 >= count {
+        dequantize_block(quant, dequant, tx_sz, qp);
+        return;
+    }
+    dequant[..count].fill(0);
+    let denom = tx_sz.dq_denom();
+    let dq_lim = 1i32 << (7 + u32::from(qp.bit_depth));
+    let scan = tx_sz.scan();
+    for &pos in &scan[..eob] {
+        let i = usize::from(pos);
+        let qv = quant[i];
+        if qv == 0 {
+            continue;
+        }
+        let step = if i == 0 { qp.dc_q } else { qp.ac_q };
+        let dq = i64::from(qv) * i64::from(step);
+        let mag = ((dq.unsigned_abs() as i32) & 0x00FF_FFFF) / denom;
+        let dq2 = if dq < 0 { -mag } else { mag };
+        dequant[i] = dq2.clamp(-dq_lim, dq_lim - 1);
+    }
+}
+
+/// Transform/quantization request for [`transform_quant_reconstruct_fast`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(super) struct TxBlockCfg {
+    pub(super) tx_sz: TxSize,
+    pub(super) tx_type: TxType,
+    pub(super) qp: QuantParams,
+    pub(super) use_simd: bool,
+}
+
+/// Non-`wasm32` forward-transform, quantize, dequantize, and §7.13.2-checked
+/// inverse-transform reusing caller-supplied `dq` scratch and optionally
+/// dispatching to bit-exact `libimg-simd` kernels.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn transform_quant_reconstruct_fast(
+    res_io: &mut [i32],
+    quant: &mut [i32],
+    scratch: &mut [i32],
+    dq: &mut [i32],
+    cfg: TxBlockCfg,
+) -> usize {
+    let TxBlockCfg {
+        tx_sz,
+        tx_type,
+        qp,
+        use_simd,
+    } = cfg;
+    let count = tx_sz.size() * tx_sz.size();
+    #[cfg(feature = "simd")]
+    if use_simd {
+        let ln = tx_sz.log2() as u8;
+        let (ck, rk) = tx_type.split_1d();
+        let (sck, srk) = (to_simd_tx1d(ck), to_simd_tx1d(rk));
+        let iscan: &[u16] = match tx_sz {
+            TxSize::Tx4x4 => &ISCAN_4X4,
+            TxSize::Tx8x8 => &ISCAN_8X8,
+            TxSize::Tx16x16 => &ISCAN_16X16,
+            TxSize::Tx32x32 => &ISCAN_32X32,
+        };
+        libimg_simd::av1_fwd_tx_2d(res_io, scratch, ln, sck, srk, qp.bit_depth);
+        let sqp = libimg_simd::Av1QuantParams {
+            dc_q: qp.dc_q,
+            ac_q: qp.ac_q,
+            dq_denom: tx_sz.dq_denom(),
+            bit_depth: qp.bit_depth,
+            round_num_dc: 4,
+            round_num_ac: 3,
+        };
+        let mut eob = libimg_simd::av1_quantize_block(scratch, quant, iscan, &sqp);
+        if eob == 0 {
+            return 0;
+        }
+        dequantize_block_sparse(quant, &mut dq[..count], tx_sz, qp, eob);
+        if libimg_simd::av1_inv_tx_2d_checked(&dq[..count], res_io, ln, sck, srk, qp.bit_depth) {
+            return eob;
+        }
+        let sqp0 = libimg_simd::Av1QuantParams {
+            round_num_dc: 0,
+            round_num_ac: 0,
+            ..sqp
+        };
+        eob = libimg_simd::av1_quantize_block(scratch, quant, iscan, &sqp0);
+        while eob > 0 {
+            dequantize_block_sparse(quant, &mut dq[..count], tx_sz, qp, eob);
+            if libimg_simd::av1_inv_tx_2d_checked(&dq[..count], res_io, ln, sck, srk, qp.bit_depth)
+            {
+                return eob;
+            }
+            for v in &mut quant[..count] {
+                *v /= 2;
+            }
+            eob = compute_eob(quant, tx_sz.scan());
+        }
+        return 0;
+    }
+    let _ = use_simd;
+    fwd_tx_2d(res_io, scratch, tx_sz, tx_type, qp.bit_depth);
+    let mut eob = quantize_block(scratch, quant, tx_sz, qp, 4, 3);
+    if eob == 0 {
+        return 0;
+    }
+    dequantize_block_sparse(quant, &mut dq[..count], tx_sz, qp, eob);
+    if inv_tx_2d_checked(&dq[..count], res_io, tx_sz, tx_type, qp.bit_depth) {
+        return eob;
+    }
+    eob = quantize_block(scratch, quant, tx_sz, qp, 0, 0);
+    while eob > 0 {
+        dequantize_block_sparse(quant, &mut dq[..count], tx_sz, qp, eob);
         if inv_tx_2d_checked(&dq[..count], res_io, tx_sz, tx_type, qp.bit_depth) {
             return eob;
         }

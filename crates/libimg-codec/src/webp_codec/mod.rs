@@ -1464,5 +1464,14 @@ fn write_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
 mod vp8_enc;
 #[cfg(not(target_arch = "wasm32"))]
 pub use vp8_enc::{
-    WebpLossyOptions, encode_webp_lossy, encode_webp_lossy_with_budget, encode_webp_lossy_with_simd,
+    WebpLossyOptions, WebpTokenPartitions, encode_webp_lossy, encode_webp_lossy_with_budget,
+    encode_webp_lossy_with_partitions, encode_webp_lossy_with_simd,
 };
+#[cfg(not(target_arch = "wasm32"))]
+mod anim_fast;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use anim_fast::{decode_webp_sequence_with_bands, encode_webp_frames_with_bands};
+#[cfg(not(target_arch = "wasm32"))]
+pub use anim_fast::{decode_webp_with_bands, encode_webp_frames_delta};
+#[cfg(not(target_arch = "wasm32"))]
+pub use vp8::{WebpBandExecutor, WebpBandTask};

@@ -2354,3 +2354,491 @@ fn m24_av1_hbd_cdef_lpf_wiener_yuv16_parity() {
         }
     }
 }
+
+fn m25_next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+#[test]
+fn m25_av1_fwd_and_inv_tx_2d_checked_parity() {
+    use libimg_simd::Av1Tx1d;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut saw_ovf = false;
+    let mut saw_ok = false;
+
+    for log2_n in 2u8..=5 {
+        let n = 1usize << log2_n;
+        let count = n * n;
+        let kinds: &[(Av1Tx1d, Av1Tx1d)] = if log2_n <= 4 {
+            &[
+                (Av1Tx1d::Dct, Av1Tx1d::Dct),
+                (Av1Tx1d::Adst, Av1Tx1d::Dct),
+                (Av1Tx1d::Dct, Av1Tx1d::Adst),
+                (Av1Tx1d::Adst, Av1Tx1d::Adst),
+                (Av1Tx1d::Idtx, Av1Tx1d::Idtx),
+                (Av1Tx1d::Dct, Av1Tx1d::Idtx),
+            ]
+        } else {
+            &[
+                (Av1Tx1d::Dct, Av1Tx1d::Dct),
+                (Av1Tx1d::Idtx, Av1Tx1d::Idtx),
+                (Av1Tx1d::Dct, Av1Tx1d::Idtx),
+            ]
+        };
+        for bd in [8u8, 10, 12] {
+            let max_r = (1i32 << bd) - 1;
+            let dq_lim = 1i32 << (7 + u32::from(bd));
+            for &(ck, rk) in kinds {
+                for regime in 0..7 {
+                    let mut res = vec![0i32; count];
+                    match regime {
+                        0 => {}
+                        1 => res.fill(if bd == 10 && log2_n == 5 { 1000 } else { max_r }),
+                        2 => res.fill(if bd == 10 && log2_n == 5 {
+                            -1000
+                        } else {
+                            -max_r
+                        }),
+                        3 => res.fill(if bd == 10 { 1023 } else { -max_r }),
+                        4 => {
+                            for v in &mut res {
+                                let r = (m25_next_u64(&mut rng) % (2 * max_r as u64 + 1)) as i32;
+                                *v = r - max_r;
+                            }
+                        }
+                        5 => {
+                            // Sparse / low-amplitude
+                            for v in &mut res[..n.min(count)] {
+                                *v = ((m25_next_u64(&mut rng) % 65) as i32) - 32;
+                            }
+                        }
+                        _ => {
+                            res[count - 1] = i32::MIN;
+                            res[0] = i32::MAX;
+                        }
+                    }
+                    let mut got = vec![0x5555i32; count];
+                    let mut exp = vec![0x5555i32; count];
+                    libimg_simd::av1_fwd_tx_2d(&res, &mut got, log2_n, ck, rk, bd);
+                    scalar::av1_fwd_tx_2d(&res, &mut exp, log2_n, ck, rk, bd);
+                    assert_eq!(
+                        got, exp,
+                        "fwd ln={log2_n} bd={bd} {ck:?}/{rk:?} reg={regime}"
+                    );
+
+                    // Inverse checked on forward output (and sparse / extreme / OOB regimes).
+                    let mut dq = exp.clone();
+                    if regime == 5 {
+                        // Force all-zero lower row strips (exercises zero-strip skip).
+                        dq[n..].fill(0);
+                    } else if regime == 6 {
+                        for v in &mut dq {
+                            *v = if (m25_next_u64(&mut rng) & 1) == 0 {
+                                dq_lim - 1
+                            } else {
+                                -dq_lim
+                            };
+                        }
+                    }
+                    let mut ig = vec![0x3333i32; count];
+                    let mut ie = vec![0x3333i32; count];
+                    let ok_g = libimg_simd::av1_inv_tx_2d_checked(&dq, &mut ig, log2_n, ck, rk, bd);
+                    let ok_e = scalar::av1_inv_tx_2d_checked(&dq, &mut ie, log2_n, ck, rk, bd);
+                    assert_eq!(
+                        ok_g, ok_e,
+                        "inv ok ln={log2_n} bd={bd} {ck:?}/{rk:?} reg={regime}"
+                    );
+                    assert_eq!(
+                        ig, ie,
+                        "inv out ln={log2_n} bd={bd} {ck:?}/{rk:?} reg={regime}"
+                    );
+                    if ok_e {
+                        saw_ok = true;
+                    } else {
+                        saw_ovf = true;
+                    }
+                }
+            }
+        }
+    }
+    // Out-of-range dequant & iadst4 r=18 x3a extreme.
+    for dq in [
+        [131_071i32; 16],
+        [-131_072i32; 16],
+        [200_000i32; 16],
+        [
+            131_071, -131_072, 131_071, -131_072, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    ] {
+        let mut ig = [7i32; 16];
+        let mut ie = [7i32; 16];
+        let ok_g =
+            libimg_simd::av1_inv_tx_2d_checked(&dq, &mut ig, 2, Av1Tx1d::Adst, Av1Tx1d::Adst, 10);
+        let ok_e = scalar::av1_inv_tx_2d_checked(&dq, &mut ie, 2, Av1Tx1d::Adst, Av1Tx1d::Adst, 10);
+        assert_eq!((ok_g, ig), (ok_e, ie));
+    }
+    // Invalid params / short slices are no-ops.
+    let mut short = [99i32; 15];
+    libimg_simd::av1_fwd_tx_2d(&[1; 16], &mut short, 2, Av1Tx1d::Dct, Av1Tx1d::Dct, 8);
+    assert_eq!(short, [99; 15]);
+    assert!(!libimg_simd::av1_inv_tx_2d_checked(
+        &[1; 1024],
+        &mut [0; 1024],
+        5,
+        Av1Tx1d::Adst,
+        Av1Tx1d::Dct,
+        8
+    ));
+    assert!(saw_ok && saw_ovf);
+}
+
+#[test]
+fn m25_av1_quant_sad_satd_sse_parity() {
+    use libimg_simd::Av1QuantParams;
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+
+    // Quantize block
+    for count in [0usize, 1, 3, 4, 7, 8, 15, 16, 64, 256, 1024] {
+        let iscan: Vec<u16> = (0..count)
+            .map(|i| ((i * 37 + 13) % count.max(1)) as u16)
+            .collect();
+        for (dc_q, ac_q) in [
+            (1, 1),
+            (4, 4),
+            (16, 32),
+            (23, 37),
+            (100, 255),
+            (4095, 7352),
+            (65_535, 65_535),
+            (70_000, 70_000),
+            (0, 10),
+        ] {
+            for (bd, denom, rdc, rac) in
+                [(8u8, 1, 4, 3), (8, 2, 0, 0), (10, 2, 8, 8), (12, 1, 4, 4)]
+            {
+                let mut coeff = vec![0i32; count];
+                for (i, v) in coeff.iter_mut().enumerate() {
+                    let r = m25_next_u64(&mut rng);
+                    *v = if i % 5 == 0 {
+                        0
+                    } else if i % 7 == 0 {
+                        ac_q - 1
+                    } else if i % 11 == 0 {
+                        -(ac_q + 1)
+                    } else {
+                        ((r % 262_144) as i32) - 131_072
+                    };
+                }
+                let p = Av1QuantParams {
+                    dc_q,
+                    ac_q,
+                    dq_denom: denom,
+                    bit_depth: bd,
+                    round_num_dc: rdc,
+                    round_num_ac: rac,
+                };
+                let mut qg = vec![-999i32; count];
+                let mut qe = vec![-999i32; count];
+                let eg = libimg_simd::av1_quantize_block(&coeff, &mut qg, &iscan, &p);
+                let ee = scalar::av1_quantize_block(&coeff, &mut qe, &iscan, &p);
+                assert_eq!(eg, ee, "eob count={count} p={p:?}");
+                assert_eq!(qg, qe, "quant count={count} p={p:?}");
+            }
+        }
+    }
+    // Extreme i32::MIN / i32::MAX and all-zero DC-only
+    let p = Av1QuantParams {
+        dc_q: 17,
+        ac_q: 19,
+        dq_denom: 1,
+        bit_depth: 8,
+        round_num_dc: 4,
+        round_num_ac: 3,
+    };
+    let iscan: Vec<u16> = (0..16).rev().collect();
+    for coeff in [
+        [0i32; 16],
+        [50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [
+            0,
+            i32::MIN,
+            i32::MAX,
+            1 << 28,
+            -(1 << 28),
+            (1 << 28) + 1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ] {
+        let (mut qg, mut qe) = ([0i32; 16], [0i32; 16]);
+        let eg = libimg_simd::av1_quantize_block(&coeff, &mut qg, &iscan, &p);
+        let ee = scalar::av1_quantize_block(&coeff, &mut qe, &iscan, &p);
+        assert_eq!((eg, qg), (ee, qe));
+    }
+
+    // SAD & SATD
+    for n in [0usize, 1, 4, 5, 8, 12, 16, 19, 32, 64, 256, 260] {
+        let stride = n + 7;
+        let mut src = vec![0u16; stride * n];
+        let mut pred = vec![0u16; n * n];
+        for v in &mut src {
+            *v = m25_next_u64(&mut rng) as u16;
+        }
+        for v in &mut pred {
+            *v = m25_next_u64(&mut rng) as u16;
+        }
+        assert_eq!(
+            libimg_simd::av1_sad_u16(&src, stride, &pred, n),
+            scalar::av1_sad_u16(&src, stride, &pred, n),
+            "sad n={n}"
+        );
+        assert_eq!(
+            libimg_simd::av1_satd_u16(&src, stride, &pred, n),
+            scalar::av1_satd_u16(&src, stride, &pred, n),
+            "satd n={n}"
+        );
+        if n <= 64 && n > 0 {
+            src.fill(u16::MAX);
+            pred.fill(0);
+            assert_eq!(
+                libimg_simd::av1_sad_u16(&src, stride, &pred, n),
+                scalar::av1_sad_u16(&src, stride, &pred, n)
+            );
+            assert_eq!(
+                libimg_simd::av1_satd_u16(&src, stride, &pred, n),
+                scalar::av1_satd_u16(&src, stride, &pred, n)
+            );
+            // Short pred / stride
+            assert_eq!(
+                libimg_simd::av1_sad_u16(&src, stride, &pred[..n * n - 1], n),
+                0
+            );
+            assert_eq!(libimg_simd::av1_satd_u16(&src, n - 1, &pred, n), 0);
+        }
+    }
+
+    // SSE (including i32::MIN vs i32::MAX wrapping)
+    for len in [0usize, 1, 3, 4, 7, 8, 9, 16, 33, 1024] {
+        let a: Vec<i32> = (0..len).map(|_| m25_next_u64(&mut rng) as i32).collect();
+        let b: Vec<i32> = (0..len).map(|_| m25_next_u64(&mut rng) as i32).collect();
+        assert_eq!(
+            libimg_simd::av1_sse_i32(&a, &b),
+            scalar::av1_sse_i32(&a, &b)
+        );
+    }
+    let lo = [i32::MIN; 11];
+    let hi = [i32::MAX; 11];
+    assert_eq!(
+        libimg_simd::av1_sse_i32(&lo, &hi),
+        scalar::av1_sse_i32(&lo, &hi)
+    );
+}
+
+#[test]
+fn m25_av1_rgb8_to_yuv_and_sequence_kernels_parity() {
+    use libimg_simd::Av1RgbToYuvParams;
+    let mut rng = 0x94D0_49BB_1331_11EBu64;
+
+    for (kr, kb) in [
+        (0.2126f32, 0.0722f32),
+        (0.299, 0.114),
+        (0.2627, 0.0593),
+        (0.5, 0.0),
+        (f32::from_bits(0x3eff_ffff), 0.0),
+        (f32::NAN, 0.0722),
+    ] {
+        for ch in [3u8, 4] {
+            for weight_alpha in [false, true] {
+                let p = Av1RgbToYuvParams {
+                    kr,
+                    kg: 1.0 - kr - kb,
+                    kb,
+                    cb_denom: 2.0 * (1.0 - kb),
+                    cr_denom: 2.0 * (1.0 - kr),
+                    c_mid: 128.0,
+                    channels: ch,
+                    weight_alpha,
+                };
+                for w in [0usize, 1, 2, 7, 8, 15, 16, 17, 33, 65] {
+                    let c = usize::from(ch);
+                    let mut r0 = vec![0u8; w * c];
+                    let mut r1 = vec![0u8; w * c];
+                    for (i, (a, b)) in r0.iter_mut().zip(r1.iter_mut()).enumerate() {
+                        *a = m25_next_u64(&mut rng) as u8;
+                        *b = m25_next_u64(&mut rng) as u8;
+                        if ch == 4 && i % 4 == 3 && i / 4 < 16 {
+                            // Keep first 16 px non-zero alpha to exercise fast SIMD path;
+                            // force all-zero alpha quad at x=16..18 when present.
+                            *a = (*a).max(1);
+                            *b = (*b).max(1);
+                        } else if ch == 4 && i % 4 == 3 && (16..18).contains(&(i / 4)) {
+                            *a = 0;
+                            *b = 0;
+                        }
+                    }
+                    let (mut yg, mut ug, mut vg) = (vec![0u8; w], vec![0u8; w], vec![0u8; w]);
+                    let (mut ye, mut ue, mut ve) = (vec![0u8; w], vec![0u8; w], vec![0u8; w]);
+                    libimg_simd::av1_rgb8_to_yuv444_row(&r0, &mut yg, &mut ug, &mut vg, &p);
+                    scalar::av1_rgb8_to_yuv444_row(&r0, &mut ye, &mut ue, &mut ve, &p);
+                    assert_eq!((yg, ug, vg), (ye, ue, ve), "444 kr={kr} ch={ch} w={w}");
+
+                    let uvw = w.div_ceil(2);
+                    let (mut y0g, mut y1g, mut u4g, mut v4g) =
+                        (vec![0u8; w], vec![0u8; w], vec![0u8; uvw], vec![0u8; uvw]);
+                    let (mut y0e, mut y1e, mut u4e, mut v4e) =
+                        (vec![0u8; w], vec![0u8; w], vec![0u8; uvw], vec![0u8; uvw]);
+                    libimg_simd::av1_rgb8_to_yuv420_pair(
+                        &r0, &r1, &mut y0g, &mut y1g, &mut u4g, &mut v4g, &p,
+                    );
+                    scalar::av1_rgb8_to_yuv420_pair(
+                        &r0, &r1, &mut y0e, &mut y1e, &mut u4e, &mut v4e, &p,
+                    );
+                    assert_eq!(
+                        (y0g, y1g, u4g, v4g),
+                        (y0e, y1e, u4e, v4e),
+                        "420 kr={kr} ch={ch} wa={weight_alpha} w={w}"
+                    );
+                }
+            }
+        }
+    }
+    // Explicit `0.49999997` and `.5` tie check (r=1, g=0, b=0).
+    let tie_p = Av1RgbToYuvParams {
+        kr: f32::from_bits(0x3eff_ffff),
+        kg: 0.0,
+        kb: 0.0,
+        cb_denom: 2.0,
+        cr_denom: 2.0,
+        c_mid: 128.0,
+        channels: 3,
+        weight_alpha: false,
+    };
+    let ones_rgb: Vec<u8> = (0..19).flat_map(|_| [1u8, 0, 0]).collect();
+    let (mut yg, mut ug, mut vg) = (vec![9u8; 19], vec![9u8; 19], vec![9u8; 19]);
+    let (mut ye, mut ue, mut ve) = (vec![9u8; 19], vec![9u8; 19], vec![9u8; 19]);
+    libimg_simd::av1_rgb8_to_yuv444_row(&ones_rgb, &mut yg, &mut ug, &mut vg, &tie_p);
+    scalar::av1_rgb8_to_yuv444_row(&ones_rgb, &mut ye, &mut ue, &mut ve, &tie_p);
+    assert_eq!((yg.clone(), ug, vg), (ye, ue, ve));
+    assert!(yg.iter().all(|&v| v == 0));
+
+    // rgba_blend_over_u8: all 256x256 (sa, da) pairs + fast-path runs + tails.
+    let mut dst_base = Vec::with_capacity(65_536 + 64);
+    let mut src_base = Vec::with_capacity(65_536 + 64);
+    for sa in 0u16..=255 {
+        for da in 0u16..=255 {
+            let r = m25_next_u64(&mut rng).to_le_bytes();
+            src_base.push([r[0], r[1], r[2], sa as u8]);
+            dst_base.push([r[3], r[4], r[5], da as u8]);
+        }
+    }
+    // Opaque-dst run, all-zero-src run, all-opaque-src run, mixed trivial run, odd tail.
+    for k in 0..16u8 {
+        src_base.push([200, k, 17, k * 15]);
+        dst_base.push([33, 180, k, 255]);
+    }
+    for k in 0..16u8 {
+        src_base.push([1, 2, 3, if k % 2 == 0 { 0 } else { 255 }]);
+        dst_base.push([9, 8, 7, 0]);
+    }
+    for k in 0..5u8 {
+        src_base.push([255, 254, 1, 127 + k]);
+        dst_base.push([254, 255, 255, 254 - k]);
+    }
+    let mut dg = dst_base.clone();
+    let mut de = dst_base;
+    libimg_simd::rgba_blend_over_u8(&mut dg, &src_base);
+    scalar::rgba_blend_over_u8(&mut de, &src_base);
+    assert_eq!(dg, de);
+
+    // rgba_diff_bounds_u8
+    for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 37] {
+        let a: Vec<[u8; 4]> = (0..len)
+            .map(|_| {
+                let b = m25_next_u64(&mut rng).to_le_bytes();
+                [b[0], b[1], b[2], b[3]]
+            })
+            .collect();
+        assert_eq!(libimg_simd::rgba_diff_bounds_u8(&a, &a), None);
+        for i in 0..len {
+            let mut b = a.clone();
+            b[i][i % 4] ^= 1;
+            assert_eq!(
+                libimg_simd::rgba_diff_bounds_u8(&a, &b),
+                scalar::rgba_diff_bounds_u8(&a, &b)
+            );
+            for j in [i, (i + 1).min(len - 1), len - 1] {
+                let mut c = b.clone();
+                c[j][3] ^= 0x80;
+                assert_eq!(
+                    libimg_simd::rgba_diff_bounds_u8(&a, &c),
+                    scalar::rgba_diff_bounds_u8(&a, &c)
+                );
+            }
+        }
+    }
+
+    // rgba_to_rgb_copy
+    for len in 0..=67usize {
+        let src: Vec<[u8; 4]> = (0..len)
+            .map(|i| [i as u8, (i * 3) as u8, (i * 7) as u8, 0xAA])
+            .collect();
+        let mut g = vec![0xEEu8; len * 3 + 2];
+        let mut e = vec![0xEEu8; len * 3 + 2];
+        libimg_simd::rgba_to_rgb_copy(&src, &mut g);
+        scalar::rgba_to_rgb_copy(&src, &mut e);
+        assert_eq!(g, e, "rgba_to_rgb_copy len={len}");
+    }
+
+    // gif_composite_indexed_row (both aligned and +1-byte unaligned LUT, bogus hint, OOB zero-alpha)
+    let mut raw_lut = vec![0u8; 256 * 4 + 4];
+    for off in [0usize, 1] {
+        let lut_slice = raw_lut[off..off + 1024].as_chunks_mut::<4>().0;
+        for (i, slot) in lut_slice.iter_mut().enumerate() {
+            *slot = if i == 7 || i >= 200 {
+                [99, 88, 77, 0]
+            } else {
+                [i as u8, (255 - i) as u8, (i * 5) as u8, 255]
+            };
+        }
+        let lut: &[[u8; 4]; 256] = raw_lut[off..off + 1024]
+            .as_chunks::<4>()
+            .0
+            .try_into()
+            .expect("256 entries");
+        let mut idx = vec![7u8; 40]; // 32+ transparent run
+        idx.extend((0..100).map(|_| m25_next_u64(&mut rng) as u8));
+        idx.extend([7u8; 10]);
+        idx.extend([1, 2, 3, 250, 5]);
+        let base: Vec<[u8; 4]> = (0..idx.len()).map(|i| [11, 22, 33, i as u8]).collect();
+        for hint in [None, Some(7u8), Some(1u8), Some(220u8)] {
+            let mut g = base.clone();
+            let mut e = base.clone();
+            libimg_simd::gif_composite_indexed_row(&mut g, &idx, lut, hint);
+            scalar::gif_composite_indexed_row(&mut e, &idx, lut, hint);
+            assert_eq!(g, e, "gif off={off} hint={hint:?}");
+        }
+    }
+
+    // P3-2: exr_dwa_idct_csc_lut_rgba_8x8 short-dst / overflow-stride no-op guard.
+    let raw = [[0x3C00u16; 64]; 3];
+    let lut = [0x3C00u16; 65_536];
+    for (stride, len) in [(0usize, 2048), (127, 2048), (128, 1023), (usize::MAX, 2048)] {
+        let mut dst = vec![0xABu8; len];
+        libimg_simd::exr_dwa_idct_csc_lut_rgba_8x8(&raw, [false; 3], &lut, &mut dst, stride);
+        assert!(dst.iter().all(|&b| b == 0xAB), "stride={stride} len={len}");
+    }
+}

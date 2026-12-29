@@ -924,6 +924,21 @@ impl ImgContext {
         if format == CodecFormat::Png && self.simd_enabled() {
             return libimg_codec::encode_png_with_simd(&image.spec, &image.data, true);
         }
+        #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+        if format == CodecFormat::Avif && self.simd_enabled() {
+            let mut opts = libimg_codec::AvifEncodeOptions::default();
+            if image.spec.format.sample_type == libimg_core::SampleType::U16 {
+                opts.bit_depth = libimg_codec::AvifBitDepth::Ten;
+            }
+            return libimg_codec::encode_avif_with_simd(
+                &image.spec,
+                &image.data,
+                opts,
+                image.gain_map.as_ref(),
+                &self.budget,
+                true,
+            );
+        }
         encode_format_with_budget(image, format, &self.budget)
     }
 
@@ -932,7 +947,12 @@ impl ImgContext {
     pub fn decode_frames(&self, src: &[u8]) -> ImgResult<libimg_codec::ImageSequence> {
         #[cfg(all(
             feature = "simd",
-            any(feature = "png", feature = "webp", feature = "avif")
+            any(
+                feature = "png",
+                feature = "webp",
+                feature = "avif",
+                all(feature = "gif", not(target_arch = "wasm32"))
+            )
         ))]
         if self.simd_enabled() {
             return libimg_codec::sequence::decode_frames_with_simd(src, &self.budget, true);
@@ -1061,6 +1081,10 @@ impl ImgContext {
         sequence: &libimg_codec::ImageSequence,
         format: CodecFormat,
     ) -> ImgResult<Vec<u8>> {
+        #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+        if self.simd_enabled() {
+            return libimg_codec::encode_frames_with_simd(sequence, format, &self.budget, true);
+        }
         libimg_codec::encode_frames_with_budget(sequence, format, &self.budget)
     }
 
@@ -2141,5 +2165,125 @@ impl ImgContext {
         };
         let (out, plan) = self.apply_geometry(image, &transform)?;
         Ok((out, plan.output_rect()))
+    }
+
+    /// Encode an AVIF image under `self.budget`, honoring [`Self::simd_enabled`] and
+    /// dispatching independent AV1 tiles (per `tiles`) through `executor` (e.g.
+    /// [`SequentialExecutor`] or `RayonExecutor` under `feature = "parallel"`).
+    ///
+    /// For any fixed `tiles` grid, output bytes are SHA-256 bit-exact across
+    /// safe/SIMD and sequential/parallel execution; [`libimg_codec::AvifTileGrid::SINGLE`]
+    /// is wire-identical to [`libimg_codec::encode_avif_with_budget`].
+    #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+    pub fn encode_avif_with<E: TileExecutor + ?Sized>(
+        &self,
+        image: &DecodedImage,
+        opts: libimg_codec::AvifEncodeOptions,
+        tiles: libimg_codec::AvifTileGrid,
+        executor: &E,
+    ) -> ImgResult<Vec<u8>> {
+        let run = |bands: &mut [&mut [libimg_codec::AvifBandSlot]],
+                   task: &libimg_codec::AvifBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_codec::encode_avif_with_bands(
+            &image.spec,
+            &image.data,
+            opts,
+            image.gain_map.as_ref(),
+            &self.budget,
+            libimg_codec::AvifEncodeExec {
+                simd_enabled: self.simd_enabled(),
+                tiles,
+                parallel: Some((executor.max_workers(), &run)),
+            },
+        )
+    }
+
+    /// Decode a WebP image under `self.budget`, honoring [`Self::simd_enabled`] and
+    /// dispatching multi-partition RFC 6386 §9.5 VP8 keyframes (`2`, `4`, or `8`
+    /// token partitions) through `executor` (e.g. [`SequentialExecutor`] or
+    /// `RayonExecutor` under `feature = "parallel"`). Output is SHA-256 bit-exact
+    /// with [`libimg_codec::decode_webp`].
+    #[cfg(all(feature = "webp", not(target_arch = "wasm32")))]
+    pub fn decode_webp_with<E: TileExecutor + ?Sized>(
+        &self,
+        src: &[u8],
+        executor: &E,
+    ) -> ImgResult<DecodedImage> {
+        let run = |bands: &mut [&mut [u8]], task: &libimg_codec::WebpBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_codec::decode_webp_with_bands(
+            src,
+            &self.budget,
+            self.simd_enabled(),
+            Some((executor.max_workers(), &run)),
+        )
+    }
+
+    /// Encode a lossy WebP with `partitions` (`1`, `2`, `4`, or `8`) RFC 6386 §9.5
+    /// DCT token partitions under `self.budget`, honoring [`Self::simd_enabled`].
+    #[cfg(all(feature = "webp", not(target_arch = "wasm32")))]
+    pub fn encode_webp_lossy_with_partitions(
+        &self,
+        image: &DecodedImage,
+        opts: libimg_codec::WebpLossyOptions,
+        partitions: libimg_codec::WebpTokenPartitions,
+    ) -> ImgResult<Vec<u8>> {
+        libimg_codec::encode_webp_lossy_with_partitions(
+            &image.spec,
+            &image.data,
+            opts,
+            partitions,
+            &self.budget,
+            self.simd_enabled(),
+        )
+    }
+
+    /// Decode all frames of a multi-frame container under `self.budget`, honoring
+    /// [`Self::simd_enabled`] and dispatching eligible independent frames (animated
+    /// WebP `ANMF` payloads and self-contained all-intra AVIF `avis` keyframes)
+    /// through `executor`. Output is bit-exact with [`Self::decode_frames`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn decode_frames_with<E: TileExecutor + ?Sized>(
+        &self,
+        src: &[u8],
+        executor: &E,
+    ) -> ImgResult<libimg_codec::ImageSequence> {
+        let run = |bands: &mut [&mut [libimg_codec::SequenceBandSlot]],
+                   task: &libimg_codec::SequenceBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_codec::decode_frames_with_bands(
+            src,
+            &self.budget,
+            self.simd_enabled(),
+            Some((executor.max_workers(), &run)),
+        )
+    }
+
+    /// Encode a multi-frame [`libimg_codec::ImageSequence`] under `self.budget`,
+    /// honoring [`Self::simd_enabled`] and dispatching eligible independent frames
+    /// (animated WebP `VP8L`, GIF quantization/LZW, and all-intra AVIF `avis`)
+    /// through `executor`. Output is bit-exact with [`Self::encode_frames`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn encode_frames_with<E: TileExecutor + ?Sized>(
+        &self,
+        sequence: &libimg_codec::ImageSequence,
+        format: CodecFormat,
+        executor: &E,
+    ) -> ImgResult<Vec<u8>> {
+        let run = |bands: &mut [&mut [libimg_codec::SequenceBandSlot]],
+                   task: &libimg_codec::SequenceBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_codec::encode_frames_with_bands(
+            sequence,
+            format,
+            &self.budget,
+            self.simd_enabled(),
+            Some((executor.max_workers(), &run)),
+        )
     }
 }

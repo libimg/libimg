@@ -82,6 +82,38 @@ pub fn encode_webp_lossy_with_budget(
     encode_webp_lossy_with_simd(spec, data, opts, budget, false)
 }
 
+/// Number of RFC 6386 §9.5 VP8 DCT token partitions (`1`, `2`, `4`, or `8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WebpTokenPartitions {
+    /// Single token partition (`log2 = 0`, default; wire-identical to [`encode_webp_lossy`]).
+    #[default]
+    One = 0,
+    /// Two interleaved macroblock-row token partitions (`log2 = 1`).
+    Two = 1,
+    /// Four interleaved macroblock-row token partitions (`log2 = 2`).
+    Four = 2,
+    /// Eight interleaved macroblock-row token partitions (`log2 = 3`).
+    Eight = 3,
+}
+
+impl WebpTokenPartitions {
+    /// Return `log2_nbr_of_dct_partitions` (`0..=3`).
+    #[inline]
+    pub const fn log2(self) -> u8 {
+        self as u8
+    }
+
+    /// Return the partition count (`1`, `2`, `4`, or `8`).
+    #[inline]
+    pub const fn count(self) -> usize {
+        1usize << (self as u8)
+    }
+}
+
+/// Maximum size of each of the first `num_parts - 1` VP8 token partitions
+/// (24-bit unsigned little-endian field, RFC 6386 §9.5).
+const VP8_MAX_TOKEN_PART_BYTES: usize = 0x00FF_FFFF;
+
 /// Encode a lossy WebP container like [`encode_webp_lossy_with_budget`], optionally dispatching
 /// BT.601 YUV420 conversion, `16×16` intra prediction, `4×4` FDCT/WHT, quantization, and `4×4`
 /// IDCT reconstruction to `libimg-simd` when `simd_enabled` is `true` and `feature = "simd"` is
@@ -92,6 +124,31 @@ pub fn encode_webp_lossy_with_simd(
     spec: &ImageSpec,
     data: &[u8],
     opts: WebpLossyOptions,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<Vec<u8>> {
+    encode_webp_lossy_with_partitions(
+        spec,
+        data,
+        opts,
+        WebpTokenPartitions::One,
+        budget,
+        simd_enabled,
+    )
+}
+
+/// Encode a lossy WebP container like [`encode_webp_lossy_with_simd`] using
+/// `partitions` (`1`, `2`, `4`, or `8`) RFC 6386 §9.5 DCT token partitions so
+/// multi-threaded decoders can decode macroblock rows concurrently.
+///
+/// Decoded pixels are bit-exact across all partition counts and across
+/// `simd_enabled = false | true`; [`WebpTokenPartitions::One`] is wire-identical
+/// to [`encode_webp_lossy_with_budget`].
+pub fn encode_webp_lossy_with_partitions(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: WebpLossyOptions,
+    partitions: WebpTokenPartitions,
     budget: &ResourceBudget,
     simd_enabled: bool,
 ) -> ImgResult<Vec<u8>> {
@@ -184,7 +241,7 @@ pub fn encode_webp_lossy_with_simd(
         .as_ref()
         .map_or(0, |a| a.capacity() as u64)
         .saturating_add(exif.as_ref().map_or(0, |e| e.len() as u64));
-    let (mut part0, mut part1) = encode_vp8_partitions(
+    let (mut part0, mut token_parts) = encode_vp8_partitions_multi(
         data,
         spec.width as usize,
         spec.height as usize,
@@ -196,14 +253,33 @@ pub fn encode_webp_lossy_with_simd(
             part0_limit: VP8_MAX_PART0_BYTES,
             budget,
         },
+        partitions,
     )?;
     if part0.len() > VP8_MAX_PART0_BYTES {
         return Err(part0_overflow_err(VP8_MAX_PART0_BYTES, part0.len() as u64));
     }
+    let num_parts = token_parts.len();
+    for p in &token_parts[..num_parts - 1] {
+        if p.len() > VP8_MAX_TOKEN_PART_BYTES {
+            return Err(ImgError::malformed_bounds(
+                "WebP VP8 token partition exceeds 24-bit RFC 6386 §9.5 size limit",
+                None,
+                VP8_MAX_TOKEN_PART_BYTES as u64,
+                p.len() as u64,
+            ));
+        }
+    }
+    let size_table_len = 3 * (num_parts - 1);
+    let mut token_total_len = size_table_len;
+    for p in &token_parts {
+        token_total_len = token_total_len
+            .checked_add(p.len())
+            .ok_or_else(|| ImgError::overflow("webp_vp8_chunk_len", None, None))?;
+    }
 
     let vp8_len = 10usize
         .checked_add(part0.len())
-        .and_then(|v| v.checked_add(part1.len()))
+        .and_then(|v| v.checked_add(token_total_len))
         .ok_or_else(|| ImgError::overflow("webp_vp8_chunk_len", None, None))?;
     budget.check_chunk_bytes(vp8_len as u64)?;
     if let Some(ref a) = alph {
@@ -225,17 +301,23 @@ pub fn encode_webp_lossy_with_simd(
         ));
     }
     let alph_cap = alph.as_ref().map_or(0, |a| a.capacity() as u64);
+    let token_cap = |ps: &[Vec<u8>]| -> u64 {
+        ps.iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.capacity() as u64))
+    };
     let mut live_parts = (part0.capacity() as u64)
-        .saturating_add(part1.capacity() as u64)
+        .saturating_add(token_cap(&token_parts))
         .saturating_add(alph_cap);
     if budget
         .check_alloc_bytes(total_len.saturating_add(live_parts))
         .is_err()
     {
         part0.shrink_to_fit();
-        part1.shrink_to_fit();
+        for p in &mut token_parts {
+            p.shrink_to_fit();
+        }
         live_parts = (part0.capacity() as u64)
-            .saturating_add(part1.capacity() as u64)
+            .saturating_add(token_cap(&token_parts))
             .saturating_add(alph_cap);
     }
     budget.check_alloc_bytes(total_len.saturating_add(live_parts))?;
@@ -279,7 +361,12 @@ pub fn encode_webp_lossy_with_simd(
     out.extend_from_slice(&(spec.width as u16).to_le_bytes());
     out.extend_from_slice(&(spec.height as u16).to_le_bytes());
     out.extend_from_slice(&part0);
-    out.extend_from_slice(&part1);
+    for p in &token_parts[..num_parts - 1] {
+        write_u24_le(&mut out, p.len() as u32);
+    }
+    for p in &token_parts {
+        out.extend_from_slice(p);
+    }
     if (vp8_len & 1) != 0 {
         out.push(0);
     }
@@ -1340,6 +1427,7 @@ struct Vp8PartitionCfg<'a> {
     budget: &'a ResourceBudget,
 }
 
+#[cfg(test)]
 fn encode_vp8_partitions(
     data: &[u8],
     width: usize,
@@ -1347,6 +1435,22 @@ fn encode_vp8_partitions(
     layout: ChannelLayout,
     cfg: Vp8PartitionCfg<'_>,
 ) -> ImgResult<(Vec<u8>, Vec<u8>)> {
+    let (p0, mut parts) =
+        encode_vp8_partitions_multi(data, width, height, layout, cfg, WebpTokenPartitions::One)?;
+    let p1 = parts
+        .pop()
+        .ok_or_else(|| ImgError::malformed("missing VP8 token partition", None))?;
+    Ok((p0, p1))
+}
+
+fn encode_vp8_partitions_multi(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    layout: ChannelLayout,
+    cfg: Vp8PartitionCfg<'_>,
+    partitions: WebpTokenPartitions,
+) -> ImgResult<(Vec<u8>, Vec<Vec<u8>>)> {
     let quality = cfg.quality;
     let use_simd = cfg.use_simd;
     let budget = cfg.budget;
@@ -1402,8 +1506,13 @@ fn encode_vp8_partitions(
         p0_init = p0_init.min(quarter);
         p1_init = p1_init.min(quarter);
     }
+    let num_parts = partitions.count();
     let mut p0 = BoolEncoder::new(p0_init, budget, &live, Some(part0_limit))?;
-    let mut p1 = BoolEncoder::new(p1_init, budget, &live, None)?;
+    let per_part_init = p1_init / num_parts;
+    let mut token_parts = Vec::with_capacity(num_parts);
+    for _ in 0..num_parts {
+        token_parts.push(BoolEncoder::new(per_part_init, budget, &live, None)?);
+    }
 
     // Compressed keyframe header (RFC 6386 §9.2–9.11).
     p0.put_bit(false)?; // color_space = 0 (BT.601 YUV)
@@ -1413,7 +1522,7 @@ fn encode_vp8_partitions(
     p0.put_uint(lf_level, 6)?;
     p0.put_uint(0, 3)?; // sharpness = 0
     p0.put_bit(false)?; // loop_filter_adj_enable = 0
-    p0.put_uint(0, 2)?; // log2_nbr_of_dct_partitions = 0 (1 token partition)
+    p0.put_uint(u32::from(partitions.log2()), 2)?; // log2_nbr_of_dct_partitions (RFC 6386 §9.5)
     p0.put_uint(u32::from(q_idx), 7)?;
     for _ in 0..5 {
         p0.put_bit(false)?; // zero y1_dc, y2_dc, y2_ac, uv_dc, uv_ac deltas
@@ -1468,6 +1577,7 @@ fn encode_vp8_partitions(
     let mut c_dct = [0i16; 16];
 
     for mb_y in 0..mb_rows {
+        let p1 = &mut token_parts[mb_y & (num_parts - 1)];
         let has_top = mb_y > 0;
         let mut left_bmode = [0u8; 4];
         let mut left_nz = [0u8; 9];
@@ -1706,21 +1816,15 @@ fn encode_vp8_partitions(
                         for (bx, an) in anz.iter_mut().enumerate().take(4) {
                             let k = by * 4 + bx;
                             let ctx = usize::from(*an + *lnz);
-                            let nz = write_block(&mut p1, yp, &i4.levels[k], i4.masks[k], 0, ctx)?;
+                            let nz = write_block(p1, yp, &i4.levels[k], i4.masks[k], 0, ctx)?;
                             *an = nz;
                             *lnz = nz;
                         }
                     }
                 } else {
                     let y2_ctx = usize::from(anz[8] + left_nz[8]);
-                    let y2_nz = write_block(
-                        &mut p1,
-                        &FAST_COEFF_PROBS[1],
-                        &y2_levels,
-                        y2_mask,
-                        0,
-                        y2_ctx,
-                    )?;
+                    let y2_nz =
+                        write_block(p1, &FAST_COEFF_PROBS[1], &y2_levels, y2_mask, 0, y2_ctx)?;
                     anz[8] = y2_nz;
                     left_nz[8] = y2_nz;
                     let yp = &FAST_COEFF_PROBS[0];
@@ -1728,7 +1832,7 @@ fn encode_vp8_partitions(
                         for (bx, an) in anz.iter_mut().enumerate().take(4) {
                             let k = by * 4 + bx;
                             let ctx = usize::from(*an + *lnz);
-                            let nz = write_block(&mut p1, yp, &y_levels[k], y_masks[k], 1, ctx)?;
+                            let nz = write_block(p1, yp, &y_levels[k], y_masks[k], 1, ctx)?;
                             *an = nz;
                             *lnz = nz;
                         }
@@ -1740,7 +1844,7 @@ fn encode_vp8_partitions(
                         for bx in 0..2 {
                             let k = base + by * 2 + bx;
                             let ctx = usize::from(anz[ctx_base + bx] + left_nz[ctx_base + by]);
-                            let nz = write_block(&mut p1, uvp, &uv_levels[k], uv_masks[k], 0, ctx)?;
+                            let nz = write_block(p1, uvp, &uv_levels[k], uv_masks[k], 0, ctx)?;
                             anz[ctx_base + bx] = nz;
                             left_nz[ctx_base + by] = nz;
                         }
@@ -1753,7 +1857,12 @@ fn encode_vp8_partitions(
         top_y[y_stride..y_stride + 4].fill(right_px);
     }
 
-    Ok((p0.finish()?, p1.finish()?))
+    let p0_bytes = p0.finish()?;
+    let mut out_parts = Vec::with_capacity(num_parts);
+    for enc in token_parts {
+        out_parts.push(enc.finish()?);
+    }
+    Ok((p0_bytes, out_parts))
 }
 
 #[cfg(test)]

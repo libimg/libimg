@@ -840,6 +840,11 @@ pub use metadata::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub mod probe_meta;
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub use avif_codec::{
+    AvifBandExecutor, AvifBandSlot, AvifBandTask, AvifEncodeExec, AvifTileGrid,
+    encode_avif_with_bands, encode_avif_with_simd,
+};
 #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
 pub use jpeg_codec::{
     JpegBandExecutor, JpegBandSlot, JpegBandTask, JpegProgressiveOptions, encode_jpeg_progressive,
@@ -855,7 +860,14 @@ pub use probe_meta::{
     ContainerMetadata, ExifGps, ExifSummary, MetadataProbeOptions, XmpSummary, parse_exif_summary,
     parse_xmp_summary, probe_container_metadata, probe_container_metadata_bytes,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use sequence::{
+    SequenceBandExecutor, SequenceBandSlot, SequenceBandTask, decode_frames_with_bands,
+    encode_frames_with_bands, encode_frames_with_simd,
+};
 #[cfg(all(feature = "webp", not(target_arch = "wasm32")))]
 pub use webp_codec::{
-    WebpLossyOptions, encode_webp_lossy, encode_webp_lossy_with_budget, encode_webp_lossy_with_simd,
+    WebpBandExecutor, WebpBandTask, WebpLossyOptions, WebpTokenPartitions, decode_webp_with_bands,
+    encode_webp_frames_delta, encode_webp_lossy, encode_webp_lossy_with_budget,
+    encode_webp_lossy_with_partitions, encode_webp_lossy_with_simd,
 };

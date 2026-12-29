@@ -7027,3 +7027,1088 @@ pub fn av1_yuv16_to_rgb_row(
         ];
     }
 }
+
+// ============================================================================
+// AV1 / AVIF encode & animated-sequence RGBA/GIF scalar references & helpers
+// ============================================================================
+
+/// Shared AV1 §7.13.2 inverse DCT butterfly stages (`$n` in `2..=5`).
+macro_rules! av1_dct_inv_stages {
+    ($n:expr, $rot:expr, $had:expr) => {{
+        if $n >= 5 {
+            for i in 0..8 {
+                $rot(
+                    16 + i,
+                    31 - i,
+                    6 + (($crate::scalar::av1_brev(3, 7 - i) as i32) << 3),
+                    false,
+                );
+            }
+        }
+        if $n >= 4 {
+            for i in 0..4 {
+                $rot(
+                    8 + i,
+                    15 - i,
+                    12 + (($crate::scalar::av1_brev(2, 3 - i) as i32) << 4),
+                    false,
+                );
+            }
+        }
+        if $n >= 5 {
+            for i in 0..8 {
+                $had(16 + 2 * i, 17 + 2 * i, (i & 1) != 0);
+            }
+        }
+        if $n >= 3 {
+            for i in 0..2 {
+                $rot(4 + i, 7 - i, 56 - 32 * (i as i32), false);
+            }
+        }
+        if $n >= 4 {
+            for i in 0..4 {
+                $had(8 + 2 * i, 9 + 2 * i, (i & 1) != 0);
+            }
+        }
+        if $n >= 5 {
+            for i in 0..2 {
+                for j in 0..2 {
+                    let ang = 24 + ((j as i32) << 6) + (((1 - i) as i32) << 5);
+                    $rot(30 - 4 * i - j, 17 + 4 * i + j, ang, true);
+                }
+            }
+        }
+        for i in 0..2 {
+            $rot(2 * i, 2 * i + 1, 32 + 16 * (i as i32), i == 0);
+        }
+        if $n >= 3 {
+            for i in 0..2 {
+                $had(4 + 2 * i, 5 + 2 * i, i != 0);
+            }
+        }
+        if $n >= 4 {
+            for i in 0..2 {
+                $rot(14 - i, 9 + i, 48 + 64 * (i as i32), true);
+            }
+        }
+        if $n >= 5 {
+            for i in 0..4 {
+                for j in 0..2 {
+                    $had(16 + 4 * i + j, 19 + 4 * i - j, (i & 1) != 0);
+                }
+            }
+        }
+        for i in 0..2 {
+            $had(i, 3 - i, false);
+        }
+        if $n >= 3 {
+            $rot(6, 5, 32, true);
+        }
+        if $n >= 4 {
+            for i in 0..2 {
+                for j in 0..2 {
+                    $had(8 + 4 * i + j, 11 + 4 * i - j, i != 0);
+                }
+            }
+        }
+        if $n >= 5 {
+            for i in 0..4 {
+                $rot(29 - i, 18 + i, 48 + ((i >> 1) as i32) * 64, true);
+            }
+        }
+        if $n >= 3 {
+            for i in 0..4 {
+                $had(i, 7 - i, false);
+            }
+        }
+        if $n >= 4 {
+            for i in 0..2 {
+                $rot(13 - i, 10 + i, 32, true);
+            }
+        }
+        if $n >= 5 {
+            for i in 0..2 {
+                for j in 0..4 {
+                    $had(16 + i * 8 + j, 23 + i * 8 - j, i != 0);
+                }
+            }
+        }
+        if $n >= 4 {
+            for i in 0..8 {
+                $had(i, 15 - i, false);
+            }
+        }
+        if $n >= 5 {
+            for i in 0..4 {
+                $rot(27 - i, 20 + i, 32, true);
+            }
+            for i in 0..16 {
+                $had(i, 31 - i, false);
+            }
+        }
+    }};
+}
+
+/// Exact reverse of [`av1_dct_inv_stages!`] for forward DCT (`$n` in `2..=5`).
+macro_rules! av1_dct_fwd_stages {
+    ($n:expr, $rot:expr, $had:expr) => {{
+        if $n >= 5 {
+            for i in (0..16).rev() {
+                $had(i, 31 - i, false);
+            }
+            for i in (0..4).rev() {
+                $rot(27 - i, 20 + i, 32, true);
+            }
+        }
+        if $n >= 4 {
+            for i in (0..8).rev() {
+                $had(i, 15 - i, false);
+            }
+        }
+        if $n >= 5 {
+            for i in (0..2).rev() {
+                for j in (0..4).rev() {
+                    $had(16 + i * 8 + j, 23 + i * 8 - j, i != 0);
+                }
+            }
+        }
+        if $n >= 4 {
+            for i in (0..2).rev() {
+                $rot(13 - i, 10 + i, 32, true);
+            }
+        }
+        if $n >= 3 {
+            for i in (0..4).rev() {
+                $had(i, 7 - i, false);
+            }
+        }
+        if $n >= 5 {
+            for i in (0..4).rev() {
+                $rot(29 - i, 18 + i, 48 + ((i >> 1) as i32) * 64, true);
+            }
+        }
+        if $n >= 4 {
+            for i in (0..2).rev() {
+                for j in (0..2).rev() {
+                    $had(8 + 4 * i + j, 11 + 4 * i - j, i != 0);
+                }
+            }
+        }
+        if $n >= 3 {
+            $rot(6, 5, 32, true);
+        }
+        for i in (0..2).rev() {
+            $had(i, 3 - i, false);
+        }
+        if $n >= 5 {
+            for i in (0..4).rev() {
+                for j in (0..2).rev() {
+                    $had(16 + 4 * i + j, 19 + 4 * i - j, (i & 1) != 0);
+                }
+            }
+        }
+        if $n >= 4 {
+            for i in (0..2).rev() {
+                $rot(14 - i, 9 + i, 48 + 64 * (i as i32), true);
+            }
+        }
+        if $n >= 3 {
+            for i in (0..2).rev() {
+                $had(4 + 2 * i, 5 + 2 * i, i != 0);
+            }
+        }
+        for i in (0..2).rev() {
+            $rot(2 * i, 2 * i + 1, 32 + 16 * (i as i32), i == 0);
+        }
+        if $n >= 5 {
+            for i in (0..2).rev() {
+                for j in (0..2).rev() {
+                    let ang = 24 + ((j as i32) << 6) + (((1 - i) as i32) << 5);
+                    $rot(30 - 4 * i - j, 17 + 4 * i + j, ang, true);
+                }
+            }
+        }
+        if $n >= 4 {
+            for i in (0..4).rev() {
+                $had(8 + 2 * i, 9 + 2 * i, (i & 1) != 0);
+            }
+        }
+        if $n >= 3 {
+            for i in (0..2).rev() {
+                $rot(4 + i, 7 - i, 56 - 32 * (i as i32), false);
+            }
+        }
+        if $n >= 5 {
+            for i in (0..8).rev() {
+                $had(16 + 2 * i, 17 + 2 * i, (i & 1) != 0);
+            }
+        }
+        if $n >= 4 {
+            for i in (0..4).rev() {
+                $rot(
+                    8 + i,
+                    15 - i,
+                    12 + (($crate::scalar::av1_brev(2, 3 - i) as i32) << 4),
+                    false,
+                );
+            }
+        }
+        if $n >= 5 {
+            for i in (0..8).rev() {
+                $rot(
+                    16 + i,
+                    31 - i,
+                    6 + (($crate::scalar::av1_brev(3, 7 - i) as i32) << 3),
+                    false,
+                );
+            }
+        }
+    }};
+}
+
+/// Shared AV1 §7.13.2 inverse ADST-8 butterfly stages.
+macro_rules! av1_adst8_inv_stages {
+    ($rot:expr, $had:expr) => {{
+        for i in 0..4 {
+            $rot(2 * i, 2 * i + 1, 60 - 16 * (i as i32), true);
+        }
+        for i in 0..4 {
+            $had(i, 4 + i, false);
+        }
+        for i in 0..2 {
+            $rot(4 + 3 * i, 5 + i, 48 - 32 * (i as i32), true);
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                $had(4 * j + i, 2 + 4 * j + i, false);
+            }
+        }
+        for i in 0..2 {
+            $rot(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+    }};
+}
+
+/// Exact reverse of [`av1_adst8_inv_stages!`] for forward ADST-8.
+macro_rules! av1_adst8_fwd_stages {
+    ($rot:expr, $had:expr) => {{
+        for i in (0..2).rev() {
+            $rot(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+        for i in (0..2).rev() {
+            for j in (0..2).rev() {
+                $had(4 * j + i, 2 + 4 * j + i, false);
+            }
+        }
+        for i in (0..2).rev() {
+            $rot(4 + 3 * i, 5 + i, 48 - 32 * (i as i32), true);
+        }
+        for i in (0..4).rev() {
+            $had(i, 4 + i, false);
+        }
+        for i in (0..4).rev() {
+            $rot(2 * i, 2 * i + 1, 60 - 16 * (i as i32), true);
+        }
+    }};
+}
+
+/// Shared AV1 §7.13.2 inverse ADST-16 butterfly stages.
+macro_rules! av1_adst16_inv_stages {
+    ($rot:expr, $had:expr) => {{
+        for i in 0..8 {
+            $rot(2 * i, 2 * i + 1, 62 - 8 * (i as i32), true);
+        }
+        for i in 0..8 {
+            $had(i, 8 + i, false);
+        }
+        for i in 0..2 {
+            $rot(8 + 2 * i, 9 + 2 * i, 56 - 32 * (i as i32), true);
+            $rot(13 + 2 * i, 12 + 2 * i, 8 + 32 * (i as i32), true);
+        }
+        for i in 0..4 {
+            for j in 0..2 {
+                $had(8 * j + i, 4 + 8 * j + i, false);
+            }
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                $rot(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * (i as i32), true);
+            }
+        }
+        for i in 0..2 {
+            for j in 0..4 {
+                $had(4 * j + i, 2 + 4 * j + i, false);
+            }
+        }
+        for i in 0..4 {
+            $rot(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+    }};
+}
+
+/// Exact reverse of [`av1_adst16_inv_stages!`] for forward ADST-16.
+macro_rules! av1_adst16_fwd_stages {
+    ($rot:expr, $had:expr) => {{
+        for i in (0..4).rev() {
+            $rot(2 + 4 * i, 3 + 4 * i, 32, true);
+        }
+        for i in (0..2).rev() {
+            for j in (0..4).rev() {
+                $had(4 * j + i, 2 + 4 * j + i, false);
+            }
+        }
+        for i in (0..2).rev() {
+            for j in (0..2).rev() {
+                $rot(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * (i as i32), true);
+            }
+        }
+        for i in (0..4).rev() {
+            for j in (0..2).rev() {
+                $had(8 * j + i, 4 + 8 * j + i, false);
+            }
+        }
+        for i in (0..2).rev() {
+            $rot(13 + 2 * i, 12 + 2 * i, 8 + 32 * (i as i32), true);
+            $rot(8 + 2 * i, 9 + 2 * i, 56 - 32 * (i as i32), true);
+        }
+        for i in (0..8).rev() {
+            $had(i, 8 + i, false);
+        }
+        for i in (0..8).rev() {
+            $rot(2 * i, 2 * i + 1, 62 - 8 * (i as i32), true);
+        }
+    }};
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use {
+    av1_adst8_fwd_stages, av1_adst8_inv_stages, av1_adst16_fwd_stages, av1_adst16_inv_stages,
+    av1_dct_fwd_stages, av1_dct_inv_stages,
+};
+
+#[inline(always)]
+pub(crate) const fn av1_adst_out_idx(log2_n: usize, i: usize) -> usize {
+    let a = (i >> 3) & 1;
+    let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
+    let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
+    let d = (i & 1) ^ ((i >> 1) & 1);
+    ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - log2_n)
+}
+
+#[inline(always)]
+pub(crate) fn av1_enc_tx_valid(
+    log2_n: u8,
+    col_kind: Av1Tx1d,
+    row_kind: Av1Tx1d,
+    bit_depth: u8,
+    in_len: usize,
+    out_len: usize,
+) -> bool {
+    if !(2..=5).contains(&log2_n) || !matches!(bit_depth, 8 | 10 | 12) {
+        return false;
+    }
+    if !av1_tx_kind_valid(col_kind, log2_n) || !av1_tx_kind_valid(row_kind, log2_n) {
+        return false;
+    }
+    let n = 1usize << log2_n;
+    let count = n * n;
+    in_len >= count && out_len >= count
+}
+
+#[inline(always)]
+pub(crate) fn av1_quant_valid(p: &crate::Av1QuantParams) -> bool {
+    p.dc_q > 0
+        && p.ac_q > 0
+        && matches!(p.dq_denom, 1 | 2)
+        && matches!(p.bit_depth, 8 | 10 | 12)
+        && (0..=8).contains(&p.round_num_dc)
+        && (0..=8).contains(&p.round_num_ac)
+}
+
+/// Exact unsigned reciprocal multiplier `(mul, shift_minus_32)` for non-power-of-two
+/// `q` in `3..=65535`, satisfying `((num as u64 * mul as u64) >> (32 + k)) == num / q`
+/// for every `0 <= num < 2^31`. Returns `None` when `q` is a power of two.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+pub(crate) const fn av1_recip_div_u32(q: u32) -> Option<(u32, u32)> {
+    if q.is_power_of_two() {
+        return None;
+    }
+    let k = 31 - q.leading_zeros();
+    let mul = (1u64 << (32 + k)).div_ceil(q as u64) as u32;
+    Some((mul, k))
+}
+
+#[inline(always)]
+fn av1_enc_round2_i64(x: i64, n: u32) -> i32 {
+    if n == 0 {
+        x as i32
+    } else {
+        ((x + (1i64 << (n - 1))) >> n) as i32
+    }
+}
+
+#[inline(always)]
+fn av1_enc_round2_i32(x: i32, n: u32) -> i32 {
+    if n == 0 {
+        x
+    } else {
+        x.wrapping_add(1i32 << (n - 1)) >> n
+    }
+}
+
+#[inline(always)]
+fn av1_enc_rot_fwd(t: &mut [i32], a: usize, b: usize, angle: i32, flip: bool) {
+    let (ta, tb) = if flip {
+        (i64::from(t[b]), i64::from(t[a]))
+    } else {
+        (i64::from(t[a]), i64::from(t[b]))
+    };
+    let c = i64::from(av1_cos128(-angle));
+    let sn = i64::from(av1_sin128(-angle));
+    t[a] = av1_enc_round2_i64(ta * c - tb * sn, 12);
+    t[b] = av1_enc_round2_i64(ta * sn + tb * c, 12);
+}
+
+#[inline(always)]
+fn av1_enc_had_fwd(t: &mut [i32], a: usize, b: usize, flip: bool) {
+    let (ia, ib) = if flip { (b, a) } else { (a, b) };
+    let x = t[ia];
+    let y = t[ib];
+    t[ia] = x.wrapping_add(y);
+    t[ib] = x.wrapping_sub(y);
+}
+
+#[inline(always)]
+fn av1_enc_rot_inv(
+    t: &mut [i32],
+    a: usize,
+    b: usize,
+    angle: i32,
+    flip: bool,
+    (lo, hi): (i32, i32),
+    overflow: &mut bool,
+) {
+    let c = i64::from(av1_cos128(angle));
+    let sn = i64::from(av1_sin128(angle));
+    let ta = i64::from(t[a]);
+    let tb = i64::from(t[b]);
+    let x = av1_enc_round2_i64(ta * c - tb * sn, 12);
+    let y = av1_enc_round2_i64(ta * sn + tb * c, 12);
+    if x < lo || x > hi || y < lo || y > hi {
+        *overflow = true;
+    }
+    if flip {
+        t[a] = y;
+        t[b] = x;
+    } else {
+        t[a] = x;
+        t[b] = y;
+    }
+}
+
+#[inline(always)]
+fn av1_enc_had_inv(t: &mut [i32], a: usize, b: usize, flip: bool, (lo, hi): (i32, i32)) {
+    let (ia, ib) = if flip { (b, a) } else { (a, b) };
+    let x = t[ia];
+    let y = t[ib];
+    t[ia] = x.wrapping_add(y).clamp(lo, hi);
+    t[ib] = x.wrapping_sub(y).clamp(lo, hi);
+}
+
+#[inline(always)]
+fn av1_enc_idtx_1d(t: &mut [i32], log2_n: usize) {
+    let n = 1usize << log2_n;
+    match log2_n {
+        2 => {
+            for v in &mut t[..n] {
+                *v = av1_enc_round2_i64(i64::from(*v) * 5793, 12);
+            }
+        }
+        3 => {
+            for v in &mut t[..n] {
+                *v = v.wrapping_mul(2);
+            }
+        }
+        4 => {
+            for v in &mut t[..n] {
+                *v = av1_enc_round2_i64(i64::from(*v) * 11_586, 12);
+            }
+        }
+        _ => {
+            for v in &mut t[..n] {
+                *v = v.wrapping_mul(4);
+            }
+        }
+    }
+}
+
+fn av1_enc_fwd_1d(t: &mut [i32], kind: Av1Tx1d, log2_n: usize) {
+    let n = 1usize << log2_n;
+    match kind {
+        Av1Tx1d::Dct => {
+            av1_dct_fwd_stages!(
+                log2_n,
+                |a, b, ang, fl| av1_enc_rot_fwd(t, a, b, ang, fl),
+                |a, b, fl| av1_enc_had_fwd(t, a, b, fl)
+            );
+            let mut cp = [0i32; 32];
+            cp[..n].copy_from_slice(&t[..n]);
+            for (i, slot) in t[..n].iter_mut().enumerate() {
+                *slot = cp[av1_brev(log2_n, i)];
+            }
+        }
+        Av1Tx1d::Adst => {
+            if log2_n == 2 {
+                let (x0, x1, x2, x3) = (
+                    i64::from(t[0]),
+                    i64::from(t[1]),
+                    i64::from(t[2]),
+                    i64::from(t[3]),
+                );
+                let s0 = x0 + x3;
+                let s1 = x1 + x3;
+                let s3 = x0 + x1 - x3;
+                t[0] = av1_enc_round2_i64(1321 * s0 + 2482 * s1 + 3344 * x2, 12);
+                t[1] = av1_enc_round2_i64(3344 * s3, 12);
+                t[2] = av1_enc_round2_i64(3803 * s0 - 1321 * s1 - 3344 * x2, 12);
+                t[3] = av1_enc_round2_i64(2482 * s0 - 3803 * s1 + 3344 * x2, 12);
+                return;
+            }
+            let mut cp = [0i32; 16];
+            for (i, &v) in t[..n].iter().enumerate() {
+                cp[av1_adst_out_idx(log2_n, i)] = if (i & 1) != 0 { v.wrapping_neg() } else { v };
+            }
+            if log2_n == 3 {
+                av1_adst8_fwd_stages!(
+                    |a, b, ang, fl| av1_enc_rot_fwd(&mut cp, a, b, ang, fl),
+                    |a, b, fl| av1_enc_had_fwd(&mut cp, a, b, fl)
+                );
+            } else {
+                av1_adst16_fwd_stages!(
+                    |a, b, ang, fl| av1_enc_rot_fwd(&mut cp, a, b, ang, fl),
+                    |a, b, fl| av1_enc_had_fwd(&mut cp, a, b, fl)
+                );
+            }
+            for (i, &v) in cp[..n].iter().enumerate() {
+                let idx = if (i & 1) != 0 { i - 1 } else { n - i - 1 };
+                t[idx] = v;
+            }
+        }
+        Av1Tx1d::Idtx => av1_enc_idtx_1d(t, log2_n),
+    }
+}
+
+#[inline(always)]
+fn av1_in_signed_bits(v: i64, bits: u32) -> bool {
+    let lim = 1i64 << (bits - 1);
+    v >= -lim && v < lim
+}
+
+fn av1_enc_inv_1d(
+    t: &mut [i32],
+    kind: Av1Tx1d,
+    log2_n: usize,
+    range_bits: u32,
+    overflow: &mut bool,
+) {
+    let n = 1usize << log2_n;
+    let lim = (-(1i32 << (range_bits - 1)), (1i32 << (range_bits - 1)) - 1);
+    match kind {
+        Av1Tx1d::Dct => {
+            let mut cp = [0i32; 32];
+            cp[..n].copy_from_slice(&t[..n]);
+            for (i, slot) in t[..n].iter_mut().enumerate() {
+                *slot = cp[av1_brev(log2_n, i)];
+            }
+            av1_dct_inv_stages!(
+                log2_n,
+                |a, b, ang, fl| av1_enc_rot_inv(t, a, b, ang, fl, lim, overflow),
+                |a, b, fl| av1_enc_had_inv(t, a, b, fl, lim)
+            );
+        }
+        Av1Tx1d::Adst => {
+            if log2_n == 2 {
+                let (t0, t1, t2, t3) = (
+                    i64::from(t[0]),
+                    i64::from(t[1]),
+                    i64::from(t[2]),
+                    i64::from(t[3]),
+                );
+                let r12 = range_bits + 12;
+                let s0a = 1321 * t0;
+                let s1a = 2482 * t0;
+                let s3 = 3344 * t1;
+                let s3a = 3803 * t2;
+                let s4 = 1321 * t2;
+                let s5 = 2482 * t3;
+                let s6 = 3803 * t3;
+                let a7 = t0 - t2;
+                let b7 = a7 + t3;
+                let s0b = s0a + s3a;
+                let s1b = s1a - s4;
+                let s2 = 3344 * b7;
+                let s0 = s0b + s5;
+                let s1 = s1b - s6;
+                let x0 = s0 + s3;
+                let x1 = s1 + s3;
+                let x2 = s2;
+                let x3a = s0 + s1;
+                let x3 = x3a - s3;
+                if !av1_in_signed_bits(a7, range_bits + 1)
+                    || !av1_in_signed_bits(b7, range_bits)
+                    || [
+                        s0a, s1a, s3, s3a, s4, s5, s6, s0b, s1b, s2, s0, s1, x0, x1, x3a, x3,
+                    ]
+                    .iter()
+                    .any(|&v| !av1_in_signed_bits(v, r12))
+                {
+                    *overflow = true;
+                }
+                t[0] = av1_enc_round2_i64(x0, 12);
+                t[1] = av1_enc_round2_i64(x1, 12);
+                t[2] = av1_enc_round2_i64(x2, 12);
+                t[3] = av1_enc_round2_i64(x3, 12);
+                return;
+            }
+            let mut cp = [0i32; 16];
+            cp[..n].copy_from_slice(&t[..n]);
+            for (i, slot) in t[..n].iter_mut().enumerate() {
+                let idx = if (i & 1) != 0 { i - 1 } else { n - i - 1 };
+                *slot = cp[idx];
+            }
+            if log2_n == 3 {
+                av1_adst8_inv_stages!(
+                    |a, b, ang, fl| av1_enc_rot_inv(t, a, b, ang, fl, lim, overflow),
+                    |a, b, fl| av1_enc_had_inv(t, a, b, fl, lim)
+                );
+            } else {
+                av1_adst16_inv_stages!(
+                    |a, b, ang, fl| av1_enc_rot_inv(t, a, b, ang, fl, lim, overflow),
+                    |a, b, fl| av1_enc_had_inv(t, a, b, fl, lim)
+                );
+            }
+            cp[..n].copy_from_slice(&t[..n]);
+            for (i, slot) in t[..n].iter_mut().enumerate() {
+                let v = cp[av1_adst_out_idx(log2_n, i)];
+                *slot = if (i & 1) != 0 { v.wrapping_neg() } else { v };
+            }
+        }
+        Av1Tx1d::Idtx => av1_enc_idtx_1d(t, log2_n),
+    }
+}
+
+/// Scalar reference for [`crate::av1_fwd_tx_2d`].
+pub fn av1_fwd_tx_2d(
+    res: &[i32],
+    coeff: &mut [i32],
+    log2_n: u8,
+    col_kind: Av1Tx1d,
+    row_kind: Av1Tx1d,
+    bit_depth: u8,
+) {
+    if !av1_enc_tx_valid(
+        log2_n,
+        col_kind,
+        row_kind,
+        bit_depth,
+        res.len(),
+        coeff.len(),
+    ) {
+        return;
+    }
+    let ln = usize::from(log2_n);
+    let n = 1usize << ln;
+    let (mid_shift, post_shift) = match log2_n {
+        2 => (0u32, 0u32),
+        3 => (1, 0),
+        4 => (2, 0),
+        _ => (2, 2),
+    };
+    let mut line = [0i32; 32];
+    for j in 0..n {
+        for i in 0..n {
+            line[i] = res[i * n + j].wrapping_shl(2);
+        }
+        av1_enc_fwd_1d(&mut line[..n], col_kind, ln);
+        for i in 0..n {
+            coeff[i * n + j] = av1_enc_round2_i32(line[i], mid_shift);
+        }
+    }
+    let dq_lim = 1i32 << (7 + u32::from(bit_depth));
+    for i in 0..n {
+        let row = &mut coeff[i * n..(i + 1) * n];
+        line[..n].copy_from_slice(row);
+        av1_enc_fwd_1d(&mut line[..n], row_kind, ln);
+        for j in 0..n {
+            row[j] = av1_enc_round2_i32(line[j], post_shift).clamp(-dq_lim, dq_lim - 1);
+        }
+    }
+}
+
+/// Scalar reference for [`crate::av1_inv_tx_2d_checked`].
+pub fn av1_inv_tx_2d_checked(
+    dequant: &[i32],
+    res_out: &mut [i32],
+    log2_n: u8,
+    col_kind: Av1Tx1d,
+    row_kind: Av1Tx1d,
+    bit_depth: u8,
+) -> bool {
+    if !av1_enc_tx_valid(
+        log2_n,
+        col_kind,
+        row_kind,
+        bit_depth,
+        dequant.len(),
+        res_out.len(),
+    ) {
+        return false;
+    }
+    let ln = usize::from(log2_n);
+    let n = 1usize << ln;
+    let row_shift = match log2_n {
+        2 => 0u32,
+        3 => 1,
+        _ => 2,
+    };
+    let row_r = u32::from(bit_depth) + 8;
+    let col_r = (u32::from(bit_depth) + 6).max(16);
+    let col_lo = -(1i32 << (col_r - 1));
+    let col_hi = (1i32 << (col_r - 1)) - 1;
+    let mut overflow = false;
+    let mut line = [0i32; 32];
+
+    for i in 0..n {
+        let src = &dequant[i * n..(i + 1) * n];
+        let dst = &mut res_out[i * n..(i + 1) * n];
+        if src.iter().all(|&v| v == 0) {
+            dst.fill(0);
+            continue;
+        }
+        line[..n].copy_from_slice(src);
+        av1_enc_inv_1d(&mut line[..n], row_kind, ln, row_r, &mut overflow);
+        for j in 0..n {
+            dst[j] = av1_enc_round2_i32(line[j], row_shift).clamp(col_lo, col_hi);
+        }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            line[i] = res_out[i * n + j];
+        }
+        av1_enc_inv_1d(&mut line[..n], col_kind, ln, col_r, &mut overflow);
+        for i in 0..n {
+            res_out[i * n + j] = av1_enc_round2_i32(line[i], 4);
+        }
+    }
+    !overflow
+}
+
+/// Scalar reference for [`crate::av1_quantize_block`].
+pub fn av1_quantize_block(
+    coeff: &[i32],
+    quant: &mut [i32],
+    iscan: &[u16],
+    p: &crate::Av1QuantParams,
+) -> usize {
+    let count = coeff.len().min(quant.len()).min(iscan.len());
+    if count == 0 || !av1_quant_valid(p) {
+        return 0;
+    }
+    let denom = i64::from(p.dq_denom);
+    let dq_hi = (1i64 << (7 + u32::from(p.bit_depth))) - 1;
+    let max_prod = (dq_hi * denom).min(0x00FF_FFFF);
+    let dc_q = i64::from(p.dc_q);
+    let ac_q = i64::from(p.ac_q);
+    let max_q_dc = (max_prod / dc_q).min(0x000F_FFFF);
+    let max_q_ac = (max_prod / ac_q).min(0x000F_FFFF);
+    let dc_bias = (dc_q * i64::from(p.round_num_dc)) >> 3;
+    let ac_bias = (ac_q * i64::from(p.round_num_ac)) >> 3;
+
+    let mut eob = 0usize;
+    let c0 = coeff[0];
+    let a0 = i64::from(c0.unsigned_abs()) * denom;
+    let q0 = ((a0 + dc_bias) / dc_q).min(max_q_dc) as i32;
+    quant[0] = if c0 < 0 { -q0 } else { q0 };
+    if q0 != 0 {
+        eob = usize::from(iscan[0]) + 1;
+    }
+    for i in 1..count {
+        let c = coeff[i];
+        let a = i64::from(c.unsigned_abs()) * denom;
+        let q = ((a + ac_bias) / ac_q).min(max_q_ac) as i32;
+        quant[i] = if c < 0 { -q } else { q };
+        if q != 0 {
+            eob = eob.max(usize::from(iscan[i]) + 1);
+        }
+    }
+    eob
+}
+
+/// Scalar reference for [`crate::av1_sad_u16`].
+pub fn av1_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+    if n == 0
+        || !av1_rect_fits(src.len(), src_stride, n, n)
+        || n.checked_mul(n).is_none_or(|c| pred.len() < c)
+    {
+        return 0;
+    }
+    let mut acc = 0u64;
+    for r in 0..n {
+        let srow = &src[r * src_stride..r * src_stride + n];
+        let prow = &pred[r * n..(r + 1) * n];
+        for (&s, &p) in srow.iter().zip(prow.iter()) {
+            acc += u64::from(s.abs_diff(p));
+        }
+    }
+    acc
+}
+
+/// Scalar reference for [`crate::av1_satd_u16`].
+pub fn av1_satd_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+    if n == 0
+        || (n & 3) != 0
+        || !av1_rect_fits(src.len(), src_stride, n, n)
+        || n.checked_mul(n).is_none_or(|c| pred.len() < c)
+    {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut by = 0usize;
+    while by < n {
+        let mut bx = 0usize;
+        while bx < n {
+            let mut m = [0i32; 16];
+            for r in 0..4 {
+                let si = (by + r) * src_stride + bx;
+                let pi = (by + r) * n + bx;
+                let d0 = i32::from(src[si]) - i32::from(pred[pi]);
+                let d1 = i32::from(src[si + 1]) - i32::from(pred[pi + 1]);
+                let d2 = i32::from(src[si + 2]) - i32::from(pred[pi + 2]);
+                let d3 = i32::from(src[si + 3]) - i32::from(pred[pi + 3]);
+                let s0 = d0 + d1;
+                let s1 = d0 - d1;
+                let s2 = d2 + d3;
+                let s3 = d2 - d3;
+                m[r * 4] = s0 + s2;
+                m[r * 4 + 1] = s0 - s2;
+                m[r * 4 + 2] = s1 + s3;
+                m[r * 4 + 3] = s1 - s3;
+            }
+            let mut blk = 0u32;
+            for c in 0..4 {
+                let s0 = m[c] + m[4 + c];
+                let s1 = m[c] - m[4 + c];
+                let s2 = m[8 + c] + m[12 + c];
+                let s3 = m[8 + c] - m[12 + c];
+                blk += (s0 + s2).unsigned_abs()
+                    + (s0 - s2).unsigned_abs()
+                    + (s1 + s3).unsigned_abs()
+                    + (s1 - s3).unsigned_abs();
+            }
+            total += u64::from(blk);
+            bx += 4;
+        }
+        by += 4;
+    }
+    (total + 1) >> 1
+}
+
+/// Scalar reference for [`crate::av1_sse_i32`].
+pub fn av1_sse_i32(a: &[i32], b: &[i32]) -> u64 {
+    let mut acc = 0u64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = u64::from(x.abs_diff(y));
+        acc = acc.wrapping_add(d * d);
+    }
+    acc
+}
+
+#[inline(always)]
+fn av1_clamp_round_u8(v: f32) -> u8 {
+    v.clamp(0.0, 255.0).round() as u8
+}
+
+/// Scalar reference for [`crate::av1_rgb8_to_yuv444_row`].
+pub fn av1_rgb8_to_yuv444_row(
+    src: &[u8],
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    p: &crate::Av1RgbToYuvParams,
+) {
+    let ch = usize::from(p.channels);
+    if ch != 3 && ch != 4 {
+        return;
+    }
+    let n = (src.len() / ch).min(y.len()).min(u.len()).min(v.len());
+    for i in 0..n {
+        let off = i * ch;
+        let r = f32::from(src[off]);
+        let g = f32::from(src[off + 1]);
+        let b = f32::from(src[off + 2]);
+        let yf = p.kr * r + p.kg * g + p.kb * b;
+        let cb = (b - yf) / p.cb_denom + p.c_mid;
+        let cr = (r - yf) / p.cr_denom + p.c_mid;
+        y[i] = av1_clamp_round_u8(yf);
+        u[i] = av1_clamp_round_u8(cb);
+        v[i] = av1_clamp_round_u8(cr);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn av1_yuv420_pair_width(
+    row0_len: usize,
+    row1_len: usize,
+    y0_len: usize,
+    y1_len: usize,
+    u_len: usize,
+    v_len: usize,
+    ch: usize,
+) -> usize {
+    let max_uv_w = u_len.min(v_len).saturating_mul(2);
+    (row0_len / ch)
+        .min(row1_len / ch)
+        .min(y0_len)
+        .min(y1_len)
+        .min(max_uv_w)
+}
+
+/// Scalar reference for [`crate::av1_rgb8_to_yuv420_pair`].
+pub fn av1_rgb8_to_yuv420_pair(
+    row0: &[u8],
+    row1: &[u8],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    p: &crate::Av1RgbToYuvParams,
+) {
+    let ch = usize::from(p.channels);
+    if ch != 3 && ch != 4 {
+        return;
+    }
+    let w = av1_yuv420_pair_width(
+        row0.len(),
+        row1.len(),
+        y0.len(),
+        y1.len(),
+        u.len(),
+        v.len(),
+        ch,
+    );
+    let weight_alpha = ch == 4 && p.weight_alpha;
+    for (row, yout) in [(row0, y0), (row1, y1)] {
+        for (x, slot) in yout[..w].iter_mut().enumerate() {
+            let off = x * ch;
+            let yf = p.kr * f32::from(row[off])
+                + p.kg * f32::from(row[off + 1])
+                + p.kb * f32::from(row[off + 2]);
+            *slot = av1_clamp_round_u8(yf);
+        }
+    }
+    let uv_w = w.div_ceil(2);
+    for cx in 0..uv_w {
+        let x0 = cx * 2;
+        let x_end = (x0 + 2).min(w);
+        let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+        let (mut ar, mut ag, mut ab, mut acnt) = (0u32, 0u32, 0u32, 0u32);
+        for row in [row0, row1] {
+            for px in x0..x_end {
+                let off = px * ch;
+                let r = u32::from(row[off]);
+                let g = u32::from(row[off + 1]);
+                let b = u32::from(row[off + 2]);
+                ar += r;
+                ag += g;
+                ab += b;
+                acnt += 1;
+                if !weight_alpha || row[off + 3] > 0 {
+                    sr += r;
+                    sg += g;
+                    sb += b;
+                    cnt += 1;
+                }
+            }
+        }
+        let (tr, tg, tb, n) = if cnt > 0 {
+            (sr, sg, sb, cnt)
+        } else {
+            (ar, ag, ab, acnt)
+        };
+        let inv = 1.0f32 / (n as f32);
+        let rf = (tr as f32) * inv;
+        let gf = (tg as f32) * inv;
+        let bf = (tb as f32) * inv;
+        let yf = p.kr * rf + p.kg * gf + p.kb * bf;
+        u[cx] = av1_clamp_round_u8((bf - yf) / p.cb_denom + p.c_mid);
+        v[cx] = av1_clamp_round_u8((rf - yf) / p.cr_denom + p.c_mid);
+    }
+}
+
+/// Scalar reference for [`crate::rgba_blend_over_u8`].
+pub fn rgba_blend_over_u8(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let sa = u32::from(s[3]);
+        if sa == 0 {
+            continue;
+        }
+        let da = u32::from(d[3]);
+        if sa == 255 || da == 0 {
+            *d = s;
+            continue;
+        }
+        let sa_255 = sa * 255;
+        let da_inv = da * (255 - sa);
+        let out_a_255 = sa_255 + da_inv;
+        let half = out_a_255 / 2;
+        d[0] = ((u32::from(s[0]) * sa_255 + u32::from(d[0]) * da_inv + half) / out_a_255) as u8;
+        d[1] = ((u32::from(s[1]) * sa_255 + u32::from(d[1]) * da_inv + half) / out_a_255) as u8;
+        d[2] = ((u32::from(s[2]) * sa_255 + u32::from(d[2]) * da_inv + half) / out_a_255) as u8;
+        d[3] = ((out_a_255 + 127) / 255) as u8;
+    }
+}
+
+/// Scalar reference for [`crate::rgba_diff_bounds_u8`].
+pub fn rgba_diff_bounds_u8(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<(usize, usize)> {
+    let n = a.len().min(b.len());
+    let first = (0..n).find(|&i| a[i] != b[i])?;
+    let last = (first..n).rfind(|&i| a[i] != b[i]).unwrap_or(first);
+    Some((first, last + 1))
+}
+
+/// Scalar reference for [`crate::rgba_to_rgb_copy`].
+pub fn rgba_to_rgb_copy(src: &[[u8; 4]], dst: &mut [u8]) {
+    let dst_px = dst.as_chunks_mut::<3>().0;
+    for (d, s) in dst_px.iter_mut().zip(src.iter()) {
+        *d = [s[0], s[1], s[2]];
+    }
+}
+
+/// Scalar reference for [`crate::gif_composite_indexed_row`].
+pub fn gif_composite_indexed_row(
+    dst: &mut [[u8; 4]],
+    indices: &[u8],
+    lut: &[[u8; 4]; 256],
+    transparent: Option<u8>,
+) {
+    let skip = transparent.filter(|&t| lut[usize::from(t)][3] == 0);
+    if let Some(t) = skip {
+        for (d, &idx) in dst.iter_mut().zip(indices.iter()) {
+            if idx == t {
+                continue;
+            }
+            let px = lut[usize::from(idx)];
+            if px[3] != 0 {
+                *d = px;
+            }
+        }
+    } else {
+        for (d, &idx) in dst.iter_mut().zip(indices.iter()) {
+            let px = lut[usize::from(idx)];
+            if px[3] != 0 {
+                *d = px;
+            }
+        }
+    }
+}

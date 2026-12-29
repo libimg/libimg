@@ -33,7 +33,11 @@ use pred::{
     IntraEdges, IntraMode, SB_RECON_STRIDE, SB_SRC_STRIDE, UvMode, apply_cfl, compute_cfl_luma_ac,
     fit_cfl_alpha, predict_intra_square, sad_square, satd_square,
 };
-use tx::{QuantParams, TxSize, TxType, compute_eob, fwht4x4, transform_quant_reconstruct};
+#[cfg(target_arch = "wasm32")]
+use tx::transform_quant_reconstruct;
+use tx::{QuantParams, TxSize, TxType, compute_eob, fwht4x4};
+#[cfg(not(target_arch = "wasm32"))]
+use tx::{TxBlockCfg, transform_quant_reconstruct_fast};
 
 const SB_MI: usize = 16;
 const SB_SRC_LEN: usize = SB_SRC_STRIDE * SB_SRC_STRIDE;
@@ -154,6 +158,109 @@ pub(in crate::avif_codec) struct EncodedAv1 {
     pub(in crate::avif_codec) av1c: [u8; 4],
 }
 
+/// Requested uniform AV1 §5.9.15 tile grid for multi-tile AVIF encoding.
+///
+/// Kept as a separate additive struct so existing [`crate::AvifEncodeOptions`]
+/// struct literals remain source-compatible. Values must lie in `0..=6` and are
+/// clamped to the frame's normative `[min_log2, max_log2]` tile bounds;
+/// `(0, 0)` (the default) selects the minimum spec-valid tile grid, matching
+/// [`crate::encode_avif_with_budget`] bit-for-bit.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AvifTileGrid {
+    /// Requested `log2` uniform tile column count (`0..=6`).
+    pub tile_cols_log2: u8,
+    /// Requested `log2` uniform tile row count (`0..=6`).
+    pub tile_rows_log2: u8,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AvifTileGrid {
+    /// Minimum spec-valid uniform tile grid (1 tile for frames up to `4096×2304`).
+    pub const SINGLE: Self = Self {
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+    };
+
+    /// Construct an explicit `(tile_cols_log2, tile_rows_log2)` request.
+    pub const fn new(tile_cols_log2: u8, tile_rows_log2: u8) -> Self {
+        Self {
+            tile_cols_log2,
+            tile_rows_log2,
+        }
+    }
+
+    /// Deterministically pick a balanced uniform tile grid targeting up to
+    /// `target_tiles` tiles for a `width × height` frame, splitting the longer
+    /// axis first down to at least one `64 × 64` superblock per tile.
+    pub fn for_workers(width: u32, height: u32, target_tiles: usize) -> Self {
+        if target_tiles <= 1 || width == 0 || height == 0 {
+            return Self::SINGLE;
+        }
+        let sb_cols = (width as usize).div_ceil(64).max(1);
+        let sb_rows = (height as usize).div_ceil(64).max(1);
+        let (mut cl, mut rl) = (0u8, 0u8);
+        while (1usize << (cl + rl)) < target_tiles {
+            let tw = sb_cols.div_ceil(1usize << cl);
+            let th = sb_rows.div_ceil(1usize << rl);
+            let can_c = cl < 6 && tw >= 2;
+            let can_r = rl < 6 && th >= 2;
+            if !can_c && !can_r {
+                break;
+            }
+            if can_c && (!can_r || tw >= th) {
+                cl += 1;
+            } else {
+                rl += 1;
+            }
+        }
+        Self::new(cl, rl)
+    }
+
+    pub(in crate::avif_codec) fn validate(self) -> ImgResult<()> {
+        if self.tile_cols_log2 > 6 || self.tile_rows_log2 > 6 {
+            return Err(ImgError::malformed(
+                format!(
+                    "AVIF tile grid log2 ({}, {}) exceeds AV1 maximum 6",
+                    self.tile_cols_log2, self.tile_rows_log2
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Opaque per-worker output slot passed through [`AvifBandExecutor`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct AvifBandSlot {
+    tiles: Vec<(usize, Vec<u8>, u64)>,
+    budget_hit: bool,
+}
+
+/// Fallible per-band worker closure invoked by [`AvifBandExecutor`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type AvifBandTask<'a> = dyn Fn(usize, &mut [AvifBandSlot]) -> ImgResult<()> + Send + Sync + 'a;
+
+/// Zero-dependency parallel tile dispatcher for [`crate::encode_avif_with_bands`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type AvifBandExecutor<'a> =
+    dyn Fn(&mut [&mut [AvifBandSlot]], &AvifBandTask<'_>) -> ImgResult<()> + Sync + 'a;
+
+/// SIMD, tile-grid, and optional parallel dispatch options for
+/// [`crate::encode_avif_with_bands`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+pub struct AvifEncodeExec<'a> {
+    /// Enable isolated bit-exact `libimg-simd` kernels (when `feature = "simd"` is built).
+    pub simd_enabled: bool,
+    /// Requested uniform AV1 tile grid.
+    pub tiles: AvifTileGrid,
+    /// Optional `(max_workers, executor)` for parallel multi-tile encoding.
+    pub parallel: Option<(usize, &'a AvifBandExecutor<'a>)>,
+}
+
 /// Map `quality` in `1.0..=100.0` to AV1 `base_q_idx` in `0..=255`.
 /// `quality >= 100.0` selects `0` (exact lossless `WHT4×4`).
 pub(in crate::avif_codec) fn quality_to_qindex(quality: f32) -> u8 {
@@ -258,6 +365,8 @@ struct SbScratch {
     quant_u: [i32; 1024],
     quant_v: [i32; 1024],
     cfl_ac: [i32; 1024],
+    #[cfg(not(target_arch = "wasm32"))]
+    dq: [i32; 1024],
 }
 
 impl SbScratch {
@@ -278,6 +387,8 @@ impl SbScratch {
             quant_u: [0; 1024],
             quant_v: [0; 1024],
             cfl_ac: [0; 1024],
+            #[cfg(not(target_arch = "wasm32"))]
+            dq: [0; 1024],
         }
     }
 }
@@ -286,6 +397,8 @@ struct TileEncoder<'a, 'b> {
     color: Av1ColorConfig,
     qp: QuantParams,
     lossless: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    use_simd: bool,
     max_val: i32,
     cfg: SpeedConfig,
     mi_cols: usize,
@@ -301,10 +414,236 @@ struct TileEncoder<'a, 'b> {
     budget: &'a mut LiveBudget<'b>,
 }
 
+#[derive(Clone, Copy)]
+struct TileJobCtx<'a> {
+    color: Av1ColorConfig,
+    planes: &'a [PlaneView<'a>; 3],
+    tiles: &'a TileLayout,
+    base_q_idx: u8,
+    lossless: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    use_simd: bool,
+    qp: QuantParams,
+    cfg: SpeedConfig,
+    max_val: i32,
+}
+
+fn encode_one_tile(
+    job: &TileJobCtx<'_>,
+    tr: usize,
+    tc: usize,
+    scratch: &mut SbScratch,
+    budget: &mut LiveBudget<'_>,
+) -> ImgResult<Vec<u8>> {
+    let mi_row_start = job.tiles.mi_row_starts[tr];
+    let mi_row_end = job.tiles.mi_row_starts[tr + 1];
+    let mi_col_start = job.tiles.mi_col_starts[tc];
+    let mi_col_end = job.tiles.mi_col_starts[tc + 1];
+    let tile_mi_cols = mi_col_end - mi_col_start;
+    let tile_mi_rows = mi_row_end - mi_row_start;
+    let est_bytes = if job.lossless {
+        (tile_mi_cols.saturating_mul(tile_mi_rows).saturating_mul(16)).clamp(64, 1 << 20)
+    } else {
+        (tile_mi_cols.saturating_mul(tile_mi_rows).saturating_mul(4)).clamp(64, 1 << 19)
+    };
+    let tctx = TileCtx::new(tile_mi_cols, job.color.chroma, budget)?;
+    let ec = SymbolEncoder::new(est_bytes, budget)?;
+    let mut te = TileEncoder {
+        color: job.color,
+        qp: job.qp,
+        lossless: job.lossless,
+        #[cfg(not(target_arch = "wasm32"))]
+        use_simd: job.use_simd,
+        max_val: job.max_val,
+        cfg: job.cfg,
+        mi_cols: job.tiles.mi_cols,
+        mi_rows: job.tiles.mi_rows,
+        mi_col_start,
+        mi_row_start,
+        sb_mi_r: 0,
+        sb_mi_c: 0,
+        cdfs: TileCdfs::new(job.base_q_idx),
+        tctx,
+        ec,
+        scratch,
+        budget,
+    };
+    let res = te.encode_tile(job.planes, mi_row_end, mi_col_end);
+    let TileEncoder {
+        tctx, ec, budget, ..
+    } = te;
+    tctx.release(budget);
+    if let Err(err) = res {
+        budget.release_vec(ec.into_buf());
+        return Err(err);
+    }
+    let buf = ec.finish(budget)?;
+    if buf.is_empty() {
+        return Err(ImgError::malformed("AV1 encoder produced empty tile", None));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_encode_tiles_parallel(
+    job: &TileJobCtx<'_>,
+    max_workers: usize,
+    exec: &AvifBandExecutor<'_>,
+    budget: &mut LiveBudget<'_>,
+) -> ImgResult<Option<Vec<Vec<u8>>>> {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let num_tiles = job.tiles.num_tiles();
+    let workers = max_workers.min(num_tiles);
+    if workers < 2 {
+        return Ok(None);
+    }
+    let slot_overhead = (workers as u64)
+        .saturating_mul(size_of::<AvifBandSlot>() as u64)
+        .saturating_add(
+            (num_tiles as u64).saturating_mul(size_of::<(usize, Vec<u8>, u64)>() as u64),
+        )
+        .saturating_add((num_tiles as u64).saturating_mul(size_of::<Vec<u8>>() as u64));
+    let rem_live = budget
+        .budget()
+        .max_live_bytes
+        .saturating_sub(budget.live())
+        .saturating_sub(slot_overhead);
+    let rem_total = budget
+        .budget()
+        .max_total_bytes
+        .saturating_sub(budget.total())
+        .saturating_sub(slot_overhead);
+    let per_tile_live = rem_live / (num_tiles as u64);
+    let per_tile_total = rem_total / (num_tiles as u64);
+    if per_tile_live < 4096 || per_tile_total < 4096 {
+        return Ok(None);
+    }
+    let mut tile_budget = budget.budget().clone();
+    tile_budget.max_live_bytes = per_tile_live;
+    tile_budget.max_total_bytes = per_tile_total;
+
+    let mut slots: Vec<AvifBandSlot> = Vec::new();
+    if slots.try_reserve_exact(workers).is_err() {
+        return Ok(None);
+    }
+    slots.resize_with(workers, AvifBandSlot::default);
+    let next_tile = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let tile_cols = job.tiles.tile_cols;
+    {
+        let mut bands: Vec<&mut [AvifBandSlot]> = slots.chunks_mut(1).collect();
+        exec(&mut bands, &|_, band| {
+            let slot = &mut band[0];
+            let mut scratch = SbScratch::new();
+            loop {
+                if aborted.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if idx >= num_tiles {
+                    return Ok(());
+                }
+                let tr = idx / tile_cols;
+                let tc = idx % tile_cols;
+                let mut tb = LiveBudget::new(&tile_budget);
+                match encode_one_tile(job, tr, tc, &mut scratch, &mut tb) {
+                    Ok(buf) => {
+                        if slot.tiles.try_reserve(1).is_err() {
+                            slot.budget_hit = true;
+                            aborted.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        slot.tiles.push((idx, buf, tb.total()));
+                    }
+                    Err(ImgError::BudgetExceeded { .. }) => {
+                        slot.budget_hit = true;
+                        aborted.store(true, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                }
+            }
+        })?;
+    }
+    if slots.iter().any(|s| s.budget_hit) {
+        drop(slots);
+        return Ok(None);
+    }
+    let mut kept_live = 0u64;
+    let mut sum_total = 0u64;
+    let mut seen = 0usize;
+    for s in &slots {
+        for (_, buf, tot) in &s.tiles {
+            kept_live = kept_live.saturating_add(buf.capacity() as u64);
+            sum_total = sum_total.saturating_add(*tot);
+            seen += 1;
+        }
+    }
+    if seen != num_tiles {
+        return Err(ImgError::malformed(
+            "AV1 parallel tile executor did not finish all tiles",
+            None,
+        ));
+    }
+    let mut ordered: Vec<Vec<u8>> = match budget.alloc_vec(num_tiles) {
+        Ok(v) => v,
+        Err(ImgError::BudgetExceeded { .. }) => {
+            drop(slots);
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = budget.merge_worker(kept_live, sum_total) {
+        budget.release_vec(ordered);
+        drop(slots);
+        return match err {
+            ImgError::BudgetExceeded { .. } => Ok(None),
+            other => Err(other),
+        };
+    }
+    ordered.resize_with(num_tiles, Vec::new);
+    for s in slots {
+        for (idx, buf, _) in s.tiles {
+            ordered[idx] = buf;
+        }
+    }
+    Ok(Some(ordered))
+}
+
 /// Encode a single AV1 keyframe into `OBU_TEMPORAL_DELIMITER` +
 /// `OBU_SEQUENCE_HEADER` + `OBU_FRAME` with strict [`LiveBudget`] accounting.
 pub(in crate::avif_codec) fn encode_av1_frame(
     input: &Av1FrameInput<'_>,
+    budget: &mut LiveBudget<'_>,
+) -> ImgResult<EncodedAv1> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        encode_av1_frame_with(input, AvifEncodeExec::default(), budget)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        encode_av1_frame_impl(input, budget)
+    }
+}
+
+/// Encode a single AV1 keyframe with explicit SIMD, uniform tile grid, and
+/// optional parallel tile dispatch.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::avif_codec) fn encode_av1_frame_with(
+    input: &Av1FrameInput<'_>,
+    exec: AvifEncodeExec<'_>,
+    budget: &mut LiveBudget<'_>,
+) -> ImgResult<EncodedAv1> {
+    exec.tiles.validate()?;
+    encode_av1_frame_impl(input, exec, budget)
+}
+
+fn encode_av1_frame_impl(
+    input: &Av1FrameInput<'_>,
+    #[cfg(not(target_arch = "wasm32"))] exec: AvifEncodeExec<'_>,
     budget: &mut LiveBudget<'_>,
 ) -> ImgResult<EncodedAv1> {
     if input.width == 0 || input.height == 0 {
@@ -329,6 +668,18 @@ pub(in crate::avif_codec) fn encode_av1_frame(
         ));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let tiles = if exec.tiles == AvifTileGrid::SINGLE {
+        TileLayout::compute(input.width, input.height)?
+    } else {
+        TileLayout::compute_with_hint(
+            input.width,
+            input.height,
+            usize::from(exec.tiles.tile_cols_log2),
+            usize::from(exec.tiles.tile_rows_log2),
+        )?
+    };
+    #[cfg(target_arch = "wasm32")]
     let tiles = TileLayout::compute(input.width, input.height)?;
     let num_tiles = tiles.num_tiles();
     let seq_level_idx = select_seq_level_idx(input.width, input.height, tiles.tile_cols, num_tiles);
@@ -347,64 +698,55 @@ pub(in crate::avif_codec) fn encode_av1_frame(
     let qp = QuantParams::new(base_q_idx, input.color.bit_depth);
     let cfg = SpeedConfig::from_speed(input.speed);
     let max_val = (1i32 << u32::from(input.color.bit_depth)) - 1;
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    let use_simd = exec.simd_enabled && libimg_simd::has_hw_av1();
+    #[cfg(all(not(feature = "simd"), not(target_arch = "wasm32")))]
+    let use_simd = {
+        let _ = exec.simd_enabled;
+        false
+    };
 
-    let mut scratch = SbScratch::new();
-    let mut tile_bufs: Vec<Vec<u8>> = budget.alloc_vec(num_tiles)?;
+    let job = TileJobCtx {
+        color: input.color,
+        planes: &input.planes,
+        tiles: &tiles,
+        base_q_idx,
+        lossless,
+        #[cfg(not(target_arch = "wasm32"))]
+        use_simd,
+        qp,
+        cfg,
+        max_val,
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let par_tiles = if let Some((max_workers, runner)) = exec.parallel {
+        try_encode_tiles_parallel(&job, max_workers, runner, budget)?
+    } else {
+        None
+    };
+    #[cfg(target_arch = "wasm32")]
+    let par_tiles: Option<Vec<Vec<u8>>> = None;
+
+    let tile_bufs = if let Some(bufs) = par_tiles {
+        bufs
+    } else {
+        let mut scratch = SbScratch::new();
+        let mut bufs: Vec<Vec<u8>> = budget.alloc_vec(num_tiles)?;
+        for tr in 0..tiles.tile_rows {
+            for tc in 0..tiles.tile_cols {
+                bufs.push(encode_one_tile(&job, tr, tc, &mut scratch, budget)?);
+            }
+        }
+        bufs
+    };
     let mut max_tile_len = 1usize;
     let mut total_tile_bytes = 0usize;
-
-    for tr in 0..tiles.tile_rows {
-        let mi_row_start = tiles.mi_row_starts[tr];
-        let mi_row_end = tiles.mi_row_starts[tr + 1];
-        for tc in 0..tiles.tile_cols {
-            let mi_col_start = tiles.mi_col_starts[tc];
-            let mi_col_end = tiles.mi_col_starts[tc + 1];
-            let tile_mi_cols = mi_col_end - mi_col_start;
-            let tile_mi_rows = mi_row_end - mi_row_start;
-            let est_bytes = if lossless {
-                (tile_mi_cols.saturating_mul(tile_mi_rows).saturating_mul(16)).clamp(64, 1 << 20)
-            } else {
-                (tile_mi_cols.saturating_mul(tile_mi_rows).saturating_mul(4)).clamp(64, 1 << 19)
-            };
-            let tctx = TileCtx::new(tile_mi_cols, input.color.chroma, budget)?;
-            let ec = SymbolEncoder::new(est_bytes, budget)?;
-            let mut te = TileEncoder {
-                color: input.color,
-                qp,
-                lossless,
-                max_val,
-                cfg,
-                mi_cols: tiles.mi_cols,
-                mi_rows: tiles.mi_rows,
-                mi_col_start,
-                mi_row_start,
-                sb_mi_r: 0,
-                sb_mi_c: 0,
-                cdfs: TileCdfs::new(base_q_idx),
-                tctx,
-                ec,
-                scratch: &mut scratch,
-                budget,
-            };
-            let res = te.encode_tile(&input.planes, mi_row_end, mi_col_end);
-            let TileEncoder {
-                tctx, ec, budget, ..
-            } = te;
-            tctx.release(budget);
-            if let Err(err) = res {
-                budget.release_vec(ec.into_buf());
-                return Err(err);
-            }
-            let buf = ec.finish(budget)?;
-            if buf.is_empty() {
-                return Err(ImgError::malformed("AV1 encoder produced empty tile", None));
-            }
-            max_tile_len = max_tile_len.max(buf.len());
-            total_tile_bytes = total_tile_bytes
-                .checked_add(buf.len())
-                .ok_or_else(|| ImgError::overflow("av1_tile_bytes", None, None))?;
-            tile_bufs.push(buf);
-        }
+    for buf in &tile_bufs {
+        max_tile_len = max_tile_len.max(buf.len());
+        total_tile_bytes = total_tile_bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| ImgError::overflow("av1_tile_bytes", None, None))?;
     }
 
     let max_minus_1 = u32::try_from(max_tile_len - 1)
@@ -479,6 +821,18 @@ pub(in crate::avif_codec) fn encode_av1_frame(
 }
 
 impl TileEncoder<'_, '_> {
+    #[inline(always)]
+    const fn simd(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.use_simd
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     fn encode_tile(
         &mut self,
         planes: &[PlaneView<'_>; 3],
@@ -810,9 +1164,23 @@ impl TileEncoder<'_, '_> {
         for &mode in self.cfg.y_modes {
             predict_intra_square(&y_edges, mode, log2_n, &mut self.scratch.pred[..count]);
             let cost = if self.cfg.use_satd {
-                satd_square(&self.scratch.src[0], lx, ly, n, &self.scratch.pred[..count])
+                satd_sq(
+                    &self.scratch.src[0],
+                    lx,
+                    ly,
+                    n,
+                    &self.scratch.pred[..count],
+                    self.simd(),
+                )
             } else {
-                sad_square(&self.scratch.src[0], lx, ly, n, &self.scratch.pred[..count])
+                sad_sq(
+                    &self.scratch.src[0],
+                    lx,
+                    ly,
+                    n,
+                    &self.scratch.pred[..count],
+                    self.simd(),
+                )
             };
             if cost < best_y_cost {
                 best_y_cost = cost;
@@ -888,18 +1256,20 @@ impl TileEncoder<'_, '_> {
                     uv_log2,
                     &mut self.scratch.pred_v[..uv_count],
                 );
-                let cost = sad_square(
+                let cost = sad_sq(
                     &self.scratch.src[1],
                     uv_x,
                     uv_y,
                     uv_n,
                     &self.scratch.pred[..uv_count],
-                ) + sad_square(
+                    self.simd(),
+                ) + sad_sq(
                     &self.scratch.src[2],
                     uv_x,
                     uv_y,
                     uv_n,
                     &self.scratch.pred_v[..uv_count],
+                    self.simd(),
                 );
                 if cost < best_uv_cost {
                     best_uv_cost = cost;
@@ -958,18 +1328,20 @@ impl TileEncoder<'_, '_> {
                     );
                     // Small signaling bias for cfl_alpha_signs + alpha magnitudes.
                     let bias = (self.qp.ac_q as u64) / 2 + 8;
-                    let cost = sad_square(
+                    let cost = sad_sq(
                         &self.scratch.src[1],
                         uv_x,
                         uv_y,
                         uv_n,
                         &self.scratch.pred[..uv_count],
-                    ) + sad_square(
+                        self.simd(),
+                    ) + sad_sq(
                         &self.scratch.src[2],
                         uv_x,
                         uv_y,
                         uv_n,
                         &self.scratch.pred_v[..uv_count],
+                        self.simd(),
                     ) + bias;
                     if cost < best_uv_cost {
                         best_uv = UvMode::Cfl {
@@ -1001,13 +1373,15 @@ impl TileEncoder<'_, '_> {
                     &self.scratch.best_pred[..uv_count],
                     &mut self.scratch.res[..uv_count],
                 );
-                transform_quant_reconstruct(
+                tqr_block(
                     &mut self.scratch.res[..uv_count],
                     &mut self.scratch.quant_u[..uv_count],
                     &mut self.scratch.coeff[..uv_count],
-                    uv_tx_sz,
-                    uv_tx_type,
-                    self.qp,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &mut self.scratch.dq[..uv_count],
+                    (uv_tx_sz, uv_tx_type, self.qp),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.use_simd,
                 )
             };
             write_recon(
@@ -1031,13 +1405,15 @@ impl TileEncoder<'_, '_> {
                     &self.scratch.best_pred_v[..uv_count],
                     &mut self.scratch.res[..uv_count],
                 );
-                transform_quant_reconstruct(
+                tqr_block(
                     &mut self.scratch.res[..uv_count],
                     &mut self.scratch.quant_v[..uv_count],
                     &mut self.scratch.coeff[..uv_count],
-                    uv_tx_sz,
-                    uv_tx_type,
-                    self.qp,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &mut self.scratch.dq[..uv_count],
+                    (uv_tx_sz, uv_tx_type, self.qp),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.use_simd,
                 )
             };
             write_recon(
@@ -1176,13 +1552,15 @@ impl TileEncoder<'_, '_> {
         if n_cands == 1 {
             let tt = cands[0];
             self.scratch.best_res[..count].copy_from_slice(&self.scratch.res[..count]);
-            let eob = transform_quant_reconstruct(
+            let eob = tqr_block(
                 &mut self.scratch.best_res[..count],
                 &mut self.scratch.quant_y[..count],
                 &mut self.scratch.coeff[..count],
-                tx_sz,
-                tt,
-                self.qp,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut self.scratch.dq[..count],
+                (tx_sz, tt, self.qp),
+                #[cfg(not(target_arch = "wasm32"))]
+                self.use_simd,
             );
             return (tt, eob);
         }
@@ -1193,31 +1571,28 @@ impl TileEncoder<'_, '_> {
         let q = self.qp.ac_q as u64;
         // Approximate RD cost: SSE + lambda * estimated_bits.
         let lambda = ((q * q) / 16).max(1);
+        let simd = self.simd();
         for &tt in &cands[..n_cands] {
             self.scratch.res_try[..count].copy_from_slice(&self.scratch.res[..count]);
-            let eob = transform_quant_reconstruct(
+            let eob = tqr_block(
                 &mut self.scratch.res_try[..count],
                 &mut self.scratch.quant_try[..count],
                 &mut self.scratch.coeff[..count],
-                tx_sz,
-                tt,
-                self.qp,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut self.scratch.dq[..count],
+                (tx_sz, tt, self.qp),
+                #[cfg(not(target_arch = "wasm32"))]
+                self.use_simd,
             );
-            let mut sse = 0u64;
-            if eob == 0 {
-                for &orig in &self.scratch.res[..count] {
-                    let d = i64::from(orig);
-                    sse += (d * d) as u64;
-                }
+            let sse = if eob == 0 {
+                sse_zero(&self.scratch.res[..count], simd)
             } else {
-                for (&orig, &rec) in self.scratch.res[..count]
-                    .iter()
-                    .zip(&self.scratch.res_try[..count])
-                {
-                    let d = i64::from(orig - rec);
-                    sse += (d * d) as u64;
-                }
-            }
+                sse_diff(
+                    &self.scratch.res[..count],
+                    &self.scratch.res_try[..count],
+                    simd,
+                )
+            };
             let rate = estimate_coeff_bits(&self.scratch.quant_try[..count], tx_sz.scan(), eob);
             let score = sse.saturating_add(lambda.saturating_mul(rate));
             if score < best_score {
@@ -1589,4 +1964,99 @@ fn estimate_coeff_bits(quant: &[i32], scan: &[u16], eob: usize) -> u64 {
         }
     }
     bits
+}
+
+#[inline(always)]
+fn tqr_block(
+    res_io: &mut [i32],
+    quant: &mut [i32],
+    scratch: &mut [i32],
+    #[cfg(not(target_arch = "wasm32"))] dq: &mut [i32],
+    (tx_sz, tx_type, qp): (TxSize, TxType, QuantParams),
+    #[cfg(not(target_arch = "wasm32"))] use_simd: bool,
+) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        transform_quant_reconstruct_fast(
+            res_io,
+            quant,
+            scratch,
+            dq,
+            TxBlockCfg {
+                tx_sz,
+                tx_type,
+                qp,
+                use_simd,
+            },
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        transform_quant_reconstruct(res_io, quant, scratch, tx_sz, tx_type, qp)
+    }
+}
+
+#[inline(always)]
+fn sad_sq(
+    src: &[u16; SB_SRC_LEN],
+    lx: usize,
+    ly: usize,
+    n: usize,
+    pred: &[u16],
+    use_simd: bool,
+) -> u64 {
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    if use_simd {
+        return libimg_simd::av1_sad_u16(&src[ly * SB_SRC_STRIDE + lx..], SB_SRC_STRIDE, pred, n);
+    }
+    let _ = use_simd;
+    sad_square(src, lx, ly, n, pred)
+}
+
+#[inline(always)]
+fn satd_sq(
+    src: &[u16; SB_SRC_LEN],
+    lx: usize,
+    ly: usize,
+    n: usize,
+    pred: &[u16],
+    use_simd: bool,
+) -> u64 {
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    if use_simd {
+        return libimg_simd::av1_satd_u16(&src[ly * SB_SRC_STRIDE + lx..], SB_SRC_STRIDE, pred, n);
+    }
+    let _ = use_simd;
+    satd_square(src, lx, ly, n, pred)
+}
+
+#[inline(always)]
+fn sse_diff(a: &[i32], b: &[i32], use_simd: bool) -> u64 {
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    if use_simd {
+        return libimg_simd::av1_sse_i32(a, b);
+    }
+    let _ = use_simd;
+    let mut sse = 0u64;
+    for (&orig, &rec) in a.iter().zip(b) {
+        let d = i64::from(orig - rec);
+        sse += (d * d) as u64;
+    }
+    sse
+}
+
+#[inline(always)]
+fn sse_zero(a: &[i32], use_simd: bool) -> u64 {
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+    if use_simd {
+        static ZERO_1024: [i32; 1024] = [0; 1024];
+        return libimg_simd::av1_sse_i32(a, &ZERO_1024[..a.len()]);
+    }
+    let _ = use_simd;
+    let mut sse = 0u64;
+    for &orig in a {
+        let d = i64::from(orig);
+        sse += (d * d) as u64;
+    }
+    sse
 }

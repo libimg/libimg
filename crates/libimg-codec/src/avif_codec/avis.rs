@@ -1351,6 +1351,115 @@ pub(super) fn decode_avis_tracks(
     sample_limit: Option<usize>,
     simd_enabled: bool,
 ) -> ImgResult<ImageSequence> {
+    decode_avis_tracks_impl(
+        src,
+        moov,
+        budget,
+        sample_limit,
+        simd_enabled,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn decode_avis_tracks_with_bands(
+    src: &[u8],
+    moov: &AvisMoov<'_>,
+    budget: &ResourceBudget,
+    sample_limit: Option<usize>,
+    simd_enabled: bool,
+    parallel: Option<(usize, &crate::sequence::SequenceBandExecutor<'_>)>,
+) -> ImgResult<ImageSequence> {
+    decode_avis_tracks_impl(src, moov, budget, sample_limit, simd_enabled, parallel)
+}
+
+/// Conservative AV1 OBU scanner returning `true` only when `payload` contains
+/// an inline `OBU_SEQUENCE_HEADER` followed by a single shown `KEY_FRAME`
+/// (`show_existing_frame == 0`, `frame_type == 0`, `show_frame == 1`) with no
+/// extension headers, so it resets decoder state and does not depend on any
+/// prior reference frame.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_self_contained_av1_keyframe(payload: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut saw_seq = false;
+    let mut reduced_still = false;
+    let mut frame_hdrs = 0u32;
+    while pos < payload.len() {
+        let hdr = payload[pos];
+        pos += 1;
+        // forbidden == 0, extension == 0, has_size == 1, reserved == 0
+        if (hdr & 0x87) != 0x02 {
+            return false;
+        }
+        let obu_type = (hdr >> 3) & 0x0f;
+        let mut size = 0u64;
+        let mut done = false;
+        for k in 0..8 {
+            let Some(&b) = payload.get(pos) else {
+                return false;
+            };
+            pos += 1;
+            size |= u64::from(b & 0x7f) << (k * 7);
+            if (b & 0x80) == 0 {
+                done = true;
+                break;
+            }
+        }
+        if !done || size > u64::from(u32::MAX) {
+            return false;
+        }
+        let Some(end) = pos.checked_add(size as usize) else {
+            return false;
+        };
+        if end > payload.len() {
+            return false;
+        }
+        let body = &payload[pos..end];
+        pos = end;
+        match obu_type {
+            1 => {
+                // OBU_SEQUENCE_HEADER: seq_profile(3), still_picture(1), reduced_still(1)
+                if body.is_empty() || frame_hdrs > 0 {
+                    return false;
+                }
+                reduced_still = (body[0] & 0x08) != 0;
+                saw_seq = true;
+            }
+            3 | 6 => {
+                // OBU_FRAME_HEADER or OBU_FRAME
+                if !saw_seq || frame_hdrs > 0 {
+                    return false;
+                }
+                if !reduced_still {
+                    let Some(&b0) = body.first() else {
+                        return false;
+                    };
+                    // show_existing_frame(1)=0, frame_type(2)=00 (KEY_FRAME), show_frame(1)=1
+                    if (b0 & 0xf0) != 0x10 {
+                        return false;
+                    }
+                }
+                frame_hdrs += 1;
+            }
+            2 | 4 | 5 | 15 => {}
+            _ => return false,
+        }
+    }
+    saw_seq && frame_hdrs == 1
+}
+
+fn decode_avis_tracks_impl(
+    src: &[u8],
+    moov: &AvisMoov<'_>,
+    budget: &ResourceBudget,
+    sample_limit: Option<usize>,
+    simd_enabled: bool,
+    #[cfg(not(target_arch = "wasm32"))] parallel: Option<(
+        usize,
+        &crate::sequence::SequenceBandExecutor<'_>,
+    )>,
+) -> ImgResult<ImageSequence> {
     #[cfg(feature = "simd")]
     let simd = simd_enabled && libimg_simd::has_hw_av1();
     #[cfg(not(feature = "simd"))]
@@ -1469,9 +1578,186 @@ pub(super) fn decode_avis_tracks(
     let mut icc_cache: Vec<Option<Arc<[u8]>>> = vec![None; color_stsd.len()];
     let mut held_bytes = 0u64;
     let mut held_pixels = 0u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((max_workers, exec)) = parallel
+        && decode_count >= 2
+        && max_workers >= 2
+    {
+        let all_kf = (0..decode_count).all(|i| {
+            let cs = color_samples[i];
+            if !is_self_contained_av1_keyframe(&src[cs.offset..cs.offset + cs.len]) {
+                return false;
+            }
+            if let Some((_, ref alpha_samples, _)) = alpha_info {
+                let asamp = alpha_samples[i];
+                is_self_contained_av1_keyframe(&src[asamp.offset..asamp.offset + asamp.len])
+            } else {
+                true
+            }
+        });
+        if all_kf {
+            // Pre-populate ICC cache identically to sequential order.
+            let mut par_icc_bytes = 0u64;
+            for cs in &color_samples[..decode_count] {
+                let ce = av01_entry(color_stsd, cs.desc_idx)?;
+                if let Some(raw_icc) = ce.icc.filter(|b| !b.is_empty())
+                    && icc_cache[cs.desc_idx].is_none()
+                {
+                    let next =
+                        par_icc_bytes
+                            .checked_add(raw_icc.len() as u64)
+                            .ok_or_else(|| {
+                                ImgError::overflow(
+                                    "avis_icc_held_bytes",
+                                    Some(par_icc_bytes),
+                                    Some(raw_icc.len() as u64),
+                                )
+                            })?;
+                    budget.check_alloc_bytes(next)?;
+                    par_icc_bytes = next;
+                    icc_cache[cs.desc_idx] = Some(Arc::from(raw_icc));
+                }
+            }
+            held_bytes = par_icc_bytes;
+            let rem_live = budget.max_live_bytes.saturating_sub(held_bytes);
+            let rem_total = budget.max_total_bytes.saturating_sub(est_sample_bytes);
+            let per_live = rem_live / (decode_count as u64);
+            let per_total = rem_total / (decode_count as u64);
+            let min_frame = (est_total / (decode_count as u64)).saturating_add(4096);
+            if per_live >= min_frame && per_total >= min_frame {
+                let mut worker_budget = budget.clone();
+                worker_budget.max_live_bytes = per_live;
+                worker_budget.max_total_bytes = per_total;
+                let mut slots: Vec<crate::sequence::SequenceBandSlot> =
+                    (0..decode_count).map(|_| Default::default()).collect();
+                {
+                    let mut bands: Vec<&mut [crate::sequence::SequenceBandSlot]> =
+                        slots.chunks_mut(1).collect();
+                    let icc_ref = &icc_cache;
+                    let alpha_ref = &alpha_info;
+                    let task = |i: usize,
+                                band: &mut [crate::sequence::SequenceBandSlot]|
+                     -> ImgResult<()> {
+                        let slot = &mut band[0];
+                        let mut local_sample_bytes = 0u64;
+                        let res = (|| -> ImgResult<ImageFrame> {
+                            let cs = color_samples[i];
+                            let ce = av01_entry(color_stsd, cs.desc_idx)?;
+                            let icc = icc_ref[cs.desc_idx].clone();
+                            let mut c_dec = TrackAv1Decoder::new(3, src_len).with_simd(simd);
+                            let c_pic = c_dec.decode_sample(
+                                &src[cs.offset..cs.offset + cs.len],
+                                cs.desc_idx,
+                                ce,
+                                &worker_budget,
+                                &mut local_sample_bytes,
+                                false,
+                            )?;
+                            let c_samples = super::picture_to_rgb_with_simd(&c_pic, ce.nclx, simd)?;
+                            let color = DecodedRgb {
+                                width: c_pic.width as u32,
+                                height: c_pic.height as u32,
+                                bit_depth: c_pic.bit_depth,
+                                samples: c_samples,
+                                tile_grid: None,
+                                tile_shape: None,
+                                nclx: ce.nclx,
+                                icc,
+                            };
+                            drop(c_pic);
+                            let (alpha, is_prem) = if let Some((alpha_stsd, alpha_samples, prem)) =
+                                alpha_ref
+                            {
+                                let asamp = alpha_samples[i];
+                                let ae = av01_entry(alpha_stsd, asamp.desc_idx)?;
+                                let alpha_budget =
+                                    remaining_budget(&worker_budget, color.samples.byte_len())?;
+                                let mut a_dec = TrackAv1Decoder::new(1, src_len).with_simd(simd);
+                                let a_pic = a_dec.decode_sample(
+                                    &src[asamp.offset..asamp.offset + asamp.len],
+                                    asamp.desc_idx,
+                                    ae,
+                                    &alpha_budget,
+                                    &mut local_sample_bytes,
+                                    false,
+                                )?;
+                                let full_range = ae.nclx.map_or(a_pic.full_range, |n| n.full_range);
+                                let a_samples = picture_to_alpha(&a_pic, full_range);
+                                (
+                                    Some(DecodedAlpha {
+                                        width: a_pic.width as u32,
+                                        height: a_pic.height as u32,
+                                        bit_depth: a_pic.bit_depth,
+                                        samples: a_samples,
+                                    }),
+                                    *prem,
+                                )
+                            } else {
+                                (None, false)
+                            };
+                            let spec =
+                                build_rgb_spec(&color, alpha.is_some(), is_prem, total_frames)?;
+                            worker_budget.check_spec(&spec)?;
+                            let out_len = spec.buffer_bytes()?;
+                            let caps = build_avif_caps(None, None, color.bit_depth, out_len as u64);
+                            let data = compose_rgb_alpha(color, alpha, out_len, &worker_budget)?;
+                            Ok(ImageFrame::new(DecodedImage::new(spec, caps, data)?)
+                                .with_delay_ms(cs.delay_ms))
+                        })();
+                        match res {
+                            Ok(f) => {
+                                slot.frame = Some(f);
+                                slot.total_bytes = local_sample_bytes;
+                                Ok(())
+                            }
+                            Err(ImgError::BudgetExceeded { .. }) => {
+                                slot.budget_hit = true;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    exec(&mut bands, &task)?;
+                }
+                if !slots.iter().any(|s| s.budget_hit) {
+                    let mut par_frames = Vec::with_capacity(decode_count);
+                    for slot in slots {
+                        if slot.total_bytes > 0 {
+                            charge_sample(&mut est_sample_bytes, slot.total_bytes)?;
+                        }
+                        let f = slot.frame.ok_or_else(|| {
+                            ImgError::malformed("AVIF parallel frame slot empty", None)
+                        })?;
+                        let out_bytes = f.image.data.len() as u64;
+                        let next_pixels = held_pixels.checked_add(out_bytes).ok_or_else(|| {
+                            ImgError::overflow(
+                                "avis_cumulative_pixels",
+                                Some(held_pixels),
+                                Some(out_bytes),
+                            )
+                        })?;
+                        check_ratio(budget, src_len, next_pixels)?;
+                        held_bytes = held_bytes.checked_add(out_bytes).ok_or_else(|| {
+                            ImgError::overflow(
+                                "avis_cumulative_bytes",
+                                Some(held_bytes),
+                                Some(out_bytes),
+                            )
+                        })?;
+                        budget.check_alloc_bytes(held_bytes)?;
+                        held_pixels = next_pixels;
+                        par_frames.push(f);
+                    }
+                    let loop_count = derive_avis_loop_count(moov, color_track, stts_duration);
+                    return Ok(ImageSequence::from_frames(par_frames)?.with_loop_count(loop_count));
+                }
+            }
+        }
+    }
+
     let mut color_dec = TrackAv1Decoder::new(3, src_len).with_simd(simd);
     let mut alpha_dec = TrackAv1Decoder::new(1, src_len).with_simd(simd);
-    let mut frames = Vec::with_capacity(decode_count);
+    let mut frames: Vec<ImageFrame> = Vec::with_capacity(decode_count);
 
     for (i, cs) in color_samples[..decode_count].iter().enumerate() {
         let ce = av01_entry(color_stsd, cs.desc_idx)?;
@@ -1500,8 +1786,74 @@ pub(super) fn decode_avis_tracks(
         } else {
             budget.clone()
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let retain_refs = i + 1 < decode_count && {
+            let next_c = color_samples[i + 1];
+            let next_c_kf =
+                is_self_contained_av1_keyframe(&src[next_c.offset..next_c.offset + next_c.len]);
+            let next_a_kf = match alpha_info {
+                Some((_, ref alpha_samples, _)) => {
+                    let next_a = alpha_samples[i + 1];
+                    is_self_contained_av1_keyframe(&src[next_a.offset..next_a.offset + next_a.len])
+                }
+                None => true,
+            };
+            !(next_c_kf && next_a_kf)
+        };
+        #[cfg(target_arch = "wasm32")]
         let retain_refs = i + 1 < decode_count;
         let c_payload = &src[cs.offset..cs.offset + cs.len];
+        #[cfg(not(target_arch = "wasm32"))]
+        if i > 0 && !retain_refs && is_self_contained_av1_keyframe(c_payload) {
+            let prev_c = color_samples[i - 1];
+            let same_c = prev_c.desc_idx == cs.desc_idx
+                && crate::sequence::frame_bytes_equal(
+                    &src[prev_c.offset..prev_c.offset + prev_c.len],
+                    c_payload,
+                    simd,
+                );
+            let same_a = same_c
+                && match alpha_info {
+                    Some((_, ref alpha_samples, _)) => {
+                        let pa = alpha_samples[i - 1];
+                        let ca = alpha_samples[i];
+                        let ap = &src[ca.offset..ca.offset + ca.len];
+                        pa.desc_idx == ca.desc_idx
+                            && is_self_contained_av1_keyframe(ap)
+                            && crate::sequence::frame_bytes_equal(
+                                &src[pa.offset..pa.offset + pa.len],
+                                ap,
+                                simd,
+                            )
+                    }
+                    None => true,
+                };
+            if same_a {
+                let prev = &frames[i - 1].image;
+                frame_budget.check_spec(&prev.spec)?;
+                let out_bytes = prev.data.len() as u64;
+                let next_pixels = held_pixels.checked_add(out_bytes).ok_or_else(|| {
+                    ImgError::overflow("avis_cumulative_pixels", Some(held_pixels), Some(out_bytes))
+                })?;
+                check_ratio(budget, src_len, next_pixels)?;
+                let mut data = Vec::new();
+                data.try_reserve_exact(prev.data.len()).map_err(|_| {
+                    ImgError::budget_exceeded(
+                        libimg_core::BudgetKind::LiveBytes,
+                        frame_budget.max_live_bytes,
+                        out_bytes,
+                    )
+                })?;
+                data.extend_from_slice(&prev.data);
+                held_bytes = held_bytes.checked_add(out_bytes).ok_or_else(|| {
+                    ImgError::overflow("avis_cumulative_bytes", Some(held_bytes), Some(out_bytes))
+                })?;
+                held_pixels = next_pixels;
+                let decoded = DecodedImage::new(prev.spec.clone(), prev.capabilities, data)?;
+                frames.push(ImageFrame::new(decoded).with_delay_ms(cs.delay_ms));
+                continue;
+            }
+        }
         let c_pic = color_dec.decode_sample(
             c_payload,
             cs.desc_idx,

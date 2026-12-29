@@ -3865,20 +3865,40 @@ function buildScoreboardCards(rows, matchups, payload = null) {
   });
 
   // 5. wgpu 51.1 MP
-  const wgRows = byCat("wgpu_tiled").filter((r) => r.engine_id === "libimg-wgpu-tiled");
+  const isWgTiled = (r) =>
+    r.engine_id === "libimg-wgpu-tiled" || r.engine_id === "libimg-wgpu-mega-tiled";
+  const wgRows = byCat("wgpu_tiled").filter(isWgTiled);
   const wgHasCap = wgRows.some((r) => r.vram_cap_bytes);
   const wgFb = !wgHasCap
     ? findPriorSotaRun(payload, activeRunId, (rs) =>
-        rs.some((r) => r.category === "wgpu_tiled" && r.engine_id === "libimg-wgpu-tiled" && r.vram_cap_bytes)
+        rs.some((r) => r.category === "wgpu_tiled" && isWgTiled(r) && r.vram_cap_bytes)
       )
     : null;
   const wgCapRows = wgFb
-    ? wgFb.rows.filter((r) => r.category === "wgpu_tiled" && r.engine_id === "libimg-wgpu-tiled")
+    ? wgFb.rows.filter((r) => r.category === "wgpu_tiled" && isWgTiled(r))
     : wgRows;
   const maxVram = wgCapRows.reduce((acc, r) => Math.max(acc, Number(r.peak_vram_bytes) || 0), 0);
   const seams = wgRows.map((r) => r.seam_max_err).filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
   const maxSeam = seams.length ? Math.max(...seams.map(Number)) : null;
   const allUnderCap = wgCapRows.length > 0 && wgCapRows.every((r) => !r.vram_cap_bytes || (r.peak_vram_bytes || 0) <= r.vram_cap_bytes);
+  const wgslCount = !wgRows.length
+    ? null
+    : wgRows.some(
+          (r) =>
+            r.engine_id === "libimg-wgpu-mega-tiled" ||
+            String(r.workload_id || "").startsWith("synth_mega_")
+        )
+      ? 34
+      : wgRows.some(
+            (r) =>
+              r.workload_id === "synth_cube_lut" ||
+              r.workload_id === "synth_icc_softproof" ||
+              r.workload_id === "synth_sharpen"
+          )
+        ? 32
+        : wgRows.some((r) => String(r.workload_id || "").startsWith("synth_xtrans_"))
+          ? 29
+          : 24;
   cards.push({
     cat: "wgpu_tiled",
     badge: wgFb
@@ -3896,7 +3916,7 @@ function buildScoreboardCards(rows, matchups, payload = null) {
     footLTitle: wgFb
       ? `Active run ${activeRunId} recorded ${wgRows.length} synthetic wgpu pipelines; 51.1 MP capped VRAM shown from preserved ${wgFb.runId} (${wgFb.sha8}).`
       : null,
-    footR: "34 WGSL →",
+    footR: wgslCount !== null ? `${wgslCount} WGSL →` : "WGSL →",
   });
 
   // 6. Burst HDR

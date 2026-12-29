@@ -59,11 +59,16 @@ use avis::{
 };
 pub(crate) use encode::encode_avif_frames_with_budget;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use encode::encode_avif_with_xmp_and_budget;
+pub use encode::{
+    AvifBandExecutor, AvifBandSlot, AvifBandTask, AvifEncodeExec, AvifTileGrid,
+    encode_avif_with_bands, encode_avif_with_simd,
+};
 pub use encode::{
     encode_avif, encode_avif_frames, encode_avif_frames_with_options, encode_avif_with_budget,
     encode_avif_with_gain_map, encode_avif_with_options,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use encode::{encode_avif_frames_with_bands, encode_avif_with_xmp_and_budget};
 #[cfg(test)]
 use meta::parse_avif_container;
 use meta::{
@@ -290,6 +295,34 @@ pub(crate) fn decode_avif_frames_with_simd(
     budget: &ResourceBudget,
     simd_enabled: bool,
 ) -> ImgResult<ImageSequence> {
+    decode_avif_frames_impl(
+        src,
+        budget,
+        simd_enabled,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_avif_frames_with_bands(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &crate::sequence::SequenceBandExecutor<'_>)>,
+) -> ImgResult<ImageSequence> {
+    decode_avif_frames_impl(src, budget, simd_enabled, parallel)
+}
+
+fn decode_avif_frames_impl(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    #[cfg(not(target_arch = "wasm32"))] parallel: Option<(
+        usize,
+        &crate::sequence::SequenceBandExecutor<'_>,
+    )>,
+) -> ImgResult<ImageSequence> {
     let _ = preflight_avif_input(src, budget)?;
     let container = parse_avif_container_parts(src, budget)?;
     let is_seq_brand = has_avis_brand(src);
@@ -304,7 +337,21 @@ pub(crate) fn decode_avif_frames_with_simd(
             .iter()
             .any(|t| matches!(t.handler_type.as_ref(), Some(b"pict" | b"vide")));
         if has_visual || is_seq_brand || !has_still {
-            return decode_avis_tracks(src, &moov, budget, None, simd_enabled);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return avis::decode_avis_tracks_with_bands(
+                    src,
+                    &moov,
+                    budget,
+                    None,
+                    simd_enabled,
+                    parallel,
+                );
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return decode_avis_tracks(src, &moov, budget, None, simd_enabled);
+            }
         }
     }
     if let Some(ref meta) = container.meta

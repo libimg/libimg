@@ -62,6 +62,39 @@ impl<'a> LiveBudget<'a> {
         self.total
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(in crate::avif_codec) fn live(&self) -> u64 {
+        self.live
+    }
+
+    /// Merge a completed parallel worker's retained live capacity and cumulative
+    /// allocations into this tracker after verifying both budget caps.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::avif_codec) fn merge_worker(
+        &mut self,
+        kept_live: u64,
+        worker_total: u64,
+    ) -> ImgResult<()> {
+        let next_live = self.live.checked_add(kept_live).ok_or_else(|| {
+            ImgError::overflow("avif_live_bytes", Some(self.live), Some(kept_live))
+        })?;
+        self.budget.check_alloc_bytes(next_live)?;
+        let next_total = self.total.checked_add(worker_total).ok_or_else(|| {
+            ImgError::overflow("avif_total_bytes", Some(self.total), Some(worker_total))
+        })?;
+        if next_total > self.budget.max_total_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::TotalBytes,
+                self.budget.max_total_bytes,
+                next_total,
+            ));
+        }
+        self.live = next_live;
+        self.total = next_total;
+        Ok(())
+    }
+
     #[inline]
     pub(in crate::avif_codec) fn remaining(&self) -> u64 {
         let rem_live = self.budget.max_live_bytes.saturating_sub(self.live);

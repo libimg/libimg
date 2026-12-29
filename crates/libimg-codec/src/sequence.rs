@@ -212,6 +212,10 @@ pub fn decode_frames_with_simd(
     budget.check_bytes_read(src.len() as u64)?;
     let container = sniff_container(src);
     if let Some(fmt) = resolve_container_format(container, src) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(res) = dispatch_decode_sequence_fast(fmt, src, budget, simd_enabled, None) {
+            return res;
+        }
         return fmt
             .as_descriptor()
             .decode_sequence(src, budget, simd_enabled);
@@ -468,6 +472,10 @@ pub fn encode_frames_with_budget(
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
     validate_encode_sequence(sequence, budget)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(res) = dispatch_encode_sequence_fast(sequence, format, budget, false, None) {
+        return res;
+    }
     format
         .as_descriptor()
         .encode_sequence_validated(sequence, budget)
@@ -537,4 +545,201 @@ impl<S: ByteSource + ?Sized> ByteSource for BorrowSource<'_, S> {
     fn as_slice(&self) -> Option<&[u8]> {
         self.0.as_slice()
     }
+}
+
+/// Opaque per-frame output slot passed through [`SequenceBandExecutor`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct SequenceBandSlot {
+    #[cfg(any(feature = "webp", feature = "gif", feature = "avif"))]
+    pub(crate) bytes: Vec<u8>,
+    #[cfg(feature = "avif")]
+    pub(crate) aux: Vec<u8>,
+    #[cfg(feature = "avif")]
+    pub(crate) frame: Option<ImageFrame>,
+    #[cfg(feature = "avif")]
+    pub(crate) meta: [u8; 24],
+    #[cfg(any(feature = "webp", feature = "avif"))]
+    pub(crate) flag: bool,
+    #[cfg(feature = "avif")]
+    pub(crate) total_bytes: u64,
+    #[cfg(any(feature = "webp", feature = "gif", feature = "avif"))]
+    pub(crate) budget_hit: bool,
+    #[cfg(not(any(feature = "webp", feature = "gif", feature = "avif")))]
+    _private: (),
+}
+
+/// Fallible per-band worker closure invoked by [`SequenceBandExecutor`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type SequenceBandTask<'a> =
+    dyn Fn(usize, &mut [SequenceBandSlot]) -> ImgResult<()> + Send + Sync + 'a;
+
+/// Zero-dependency parallel frame dispatcher for [`decode_frames_with_bands`]
+/// and [`encode_frames_with_bands`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type SequenceBandExecutor<'a> =
+    dyn Fn(&mut [&mut [SequenceBandSlot]], &SequenceBandTask<'_>) -> ImgResult<()> + Sync + 'a;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_decode_sequence_fast(
+    fmt: CodecFormat,
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &SequenceBandExecutor<'_>)>,
+) -> Option<ImgResult<ImageSequence>> {
+    let _ = (src, budget, simd_enabled, parallel);
+    match fmt {
+        #[cfg(feature = "webp")]
+        CodecFormat::Webp => Some(crate::webp_codec::decode_webp_sequence_with_bands(
+            src,
+            budget,
+            simd_enabled,
+            parallel,
+        )),
+        #[cfg(feature = "gif")]
+        CodecFormat::Gif => Some(crate::gif_codec::decode_gif_sequence_with_simd(
+            src,
+            budget,
+            simd_enabled,
+        )),
+        #[cfg(feature = "avif")]
+        CodecFormat::Avif => Some(crate::avif_codec::decode_avif_frames_with_bands(
+            src,
+            budget,
+            simd_enabled,
+            parallel,
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_encode_sequence_fast(
+    sequence: &ImageSequence,
+    fmt: CodecFormat,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &SequenceBandExecutor<'_>)>,
+) -> Option<ImgResult<Vec<u8>>> {
+    let _ = (sequence, budget, simd_enabled, parallel);
+    match fmt {
+        #[cfg(feature = "webp")]
+        CodecFormat::Webp => Some(crate::webp_codec::encode_webp_frames_with_bands(
+            sequence,
+            budget,
+            simd_enabled,
+            parallel,
+        )),
+        #[cfg(feature = "gif")]
+        CodecFormat::Gif => Some(crate::gif_codec::encode_gif_sequence_with_bands(
+            sequence,
+            budget,
+            simd_enabled,
+            parallel,
+        )),
+        #[cfg(feature = "avif")]
+        CodecFormat::Avif => Some(crate::avif_codec::encode_avif_frames_with_bands(
+            sequence,
+            budget,
+            simd_enabled,
+            parallel,
+        )),
+        _ => None,
+    }
+}
+
+/// Decode all frames or pages of a supported multi-frame container under
+/// `budget`, forwarding `simd_enabled` and dispatching eligible independent
+/// frames (animated WebP `ANMF` payloads and self-contained all-intra AVIF
+/// `avis` keyframes) through `parallel`.
+///
+/// Output is bit-exact with [`decode_frames`] and [`decode_frames_with_simd`].
+/// Falls back to sequential decoding when `budget` cannot fit concurrent worker
+/// frames or when `avis` samples are not self-contained keyframes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_frames_with_bands(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &SequenceBandExecutor<'_>)>,
+) -> ImgResult<ImageSequence> {
+    budget.validate()?;
+    if src.is_empty() {
+        return Err(ImgError::malformed("empty input buffer", Some(0)));
+    }
+    budget.check_bytes_read(src.len() as u64)?;
+    let container = sniff_container(src);
+    if let Some(fmt) = resolve_container_format(container, src) {
+        if let Some(res) = dispatch_decode_sequence_fast(fmt, src, budget, simd_enabled, parallel) {
+            return res;
+        }
+        return fmt
+            .as_descriptor()
+            .decode_sequence(src, budget, simd_enabled);
+    }
+    Err(ImgError::unsupported(
+        format!(
+            "multi-frame decode_frames does not support container {container:?} (or its codec feature is disabled)"
+        ),
+        Some(0),
+    ))
+}
+
+/// Same as [`encode_frames_with_budget`], forwarding `simd_enabled` to
+/// sequence encoders (AVIF `avis` AV1 SIMD encoding and SIMD inter-frame
+/// diffing when `libimg-codec/simd` is enabled). Output is bit-exact with
+/// [`encode_frames_with_budget`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_frames_with_simd(
+    sequence: &ImageSequence,
+    format: CodecFormat,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<Vec<u8>> {
+    encode_frames_with_bands(sequence, format, budget, simd_enabled, None)
+}
+
+/// Same as [`encode_frames_with_simd`], dispatching eligible independent
+/// frames (animated WebP `VP8L`, GIF quantization/LZW, and all-intra AVIF
+/// `avis`) through `parallel` under split [`ResourceBudget`] caps with
+/// sequential fallback. Output is bit-exact with [`encode_frames_with_budget`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_frames_with_bands(
+    sequence: &ImageSequence,
+    format: CodecFormat,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &SequenceBandExecutor<'_>)>,
+) -> ImgResult<Vec<u8>> {
+    validate_encode_sequence(sequence, budget)?;
+    if let Some(res) =
+        dispatch_encode_sequence_fast(sequence, format, budget, simd_enabled, parallel)
+    {
+        return res;
+    }
+    format
+        .as_descriptor()
+        .encode_sequence_validated(sequence, budget)
+}
+
+/// Fast byte-equality check for inter-frame duplicate detection, using
+/// `libimg_simd::rgba_diff_bounds_u8` on 4-byte-chunked buffers when enabled.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "webp", feature = "gif", feature = "avif")
+))]
+#[inline]
+pub(crate) fn frame_bytes_equal(a: &[u8], b: &[u8], simd_enabled: bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg(feature = "simd")]
+    if simd_enabled {
+        let (ac, ar) = a.as_chunks::<4>();
+        let (bc, br) = b.as_chunks::<4>();
+        return libimg_simd::rgba_diff_bounds_u8(ac, bc).is_none() && ar == br;
+    }
+    let _ = simd_enabled;
+    a == b
 }

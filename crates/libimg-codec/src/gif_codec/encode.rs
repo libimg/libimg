@@ -637,3 +637,59 @@ fn encode_lzw_subblocks(
     writer.write_code(eoi_code, code_size)?;
     writer.finish()
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+impl GifWriter {
+    pub(super) fn byte_len(&self) -> usize {
+        self.out.buf.len()
+    }
+
+    pub(super) fn append_raw(&mut self, bytes: &[u8]) -> ImgResult<()> {
+        self.out.extend(bytes)
+    }
+
+    pub(super) fn repeat_range(&mut self, start: usize, end: usize) -> ImgResult<()> {
+        let len = end - start;
+        let needed = self.out.buf.len().saturating_add(len);
+        if let Some(limit) = self.out.limit
+            && (needed as u64) > limit
+        {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                limit,
+                needed as u64,
+            ));
+        }
+        if needed > self.out.buf.capacity() && self.out.buf.try_reserve(len).is_err() {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                self.out.limit.unwrap_or((needed as u64).saturating_sub(1)),
+                needed as u64,
+            ));
+        }
+        self.out.buf.extend_from_within(start..end);
+        Ok(())
+    }
+
+    pub(super) fn encode_frame_standalone(
+        frame: &EncodedGifFrame<'_>,
+        limit: Option<u64>,
+    ) -> ImgResult<Vec<u8>> {
+        let mut lzw_hash = Vec::new();
+        if lzw_hash.try_reserve_exact(LZW_HASH_SLOTS).is_err() {
+            return Err(ImgError::overflow(
+                "gif_lzw_hash_alloc",
+                Some(LZW_HASH_SLOTS as u64),
+                None,
+            ));
+        }
+        lzw_hash.resize(LZW_HASH_SLOTS, 0);
+        let mut w = Self {
+            out: BoundedOut::new(limit),
+            lzw_hash,
+        };
+        w.write_frame(frame)?;
+        Ok(w.out.buf)
+    }
+}

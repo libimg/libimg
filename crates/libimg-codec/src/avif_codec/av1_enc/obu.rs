@@ -168,6 +168,18 @@ pub(super) struct TileLayout {
 
 impl TileLayout {
     pub(super) fn compute(width: u32, height: u32) -> ImgResult<Self> {
+        Self::compute_with_hint(width, height, 0, 0)
+    }
+
+    /// Compute a uniform AV1 §5.9.15 tile grid honoring requested
+    /// `(req_cols_log2, req_rows_log2)` clamped into the normative
+    /// `[min_log2, max_log2]` bounds and `MAX_TILE_WIDTH` / `MAX_TILE_AREA`.
+    pub(super) fn compute_with_hint(
+        width: u32,
+        height: u32,
+        req_cols_log2: usize,
+        req_rows_log2: usize,
+    ) -> ImgResult<Self> {
         // AV1 §5.9.9 `compute_image_size`.
         let mi_cols = 2 * ((width as usize + 7) >> 3);
         let mi_rows = 2 * ((height as usize + 7) >> 3);
@@ -183,7 +195,11 @@ impl TileLayout {
         })?;
         let min_log2_tiles = min_log2_tile_cols.max(tile_log2(max_tile_area_sb, sb_area));
 
-        let mut tile_cols_log2 = min_log2_tile_cols;
+        let mut tile_cols_log2 = if min_log2_tile_cols <= max_log2_tile_cols {
+            req_cols_log2.clamp(min_log2_tile_cols, max_log2_tile_cols)
+        } else {
+            min_log2_tile_cols
+        };
         while tile_cols_log2 < max_log2_tile_cols
             && min_log2_tiles.saturating_sub(tile_cols_log2) > max_log2_tile_rows
         {
@@ -191,7 +207,11 @@ impl TileLayout {
         }
         let tile_width_sb = sb_cols.div_ceil(1usize << tile_cols_log2);
         let min_log2_tile_rows = min_log2_tiles.saturating_sub(tile_cols_log2);
-        let mut tile_rows_log2 = min_log2_tile_rows;
+        let mut tile_rows_log2 = if min_log2_tile_rows <= max_log2_tile_rows {
+            req_rows_log2.clamp(min_log2_tile_rows, max_log2_tile_rows)
+        } else {
+            min_log2_tile_rows
+        };
         while tile_rows_log2 < max_log2_tile_rows
             && tile_width_sb.saturating_mul(sb_rows.div_ceil(1usize << tile_rows_log2))
                 > max_tile_area_sb

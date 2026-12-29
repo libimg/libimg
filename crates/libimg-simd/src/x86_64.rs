@@ -17303,3 +17303,1686 @@ pub(crate) mod enc_kernels {
         best_f
     }
 }
+
+pub(crate) mod av1_enc_seq_kernels {
+    use core::arch::x86_64::*;
+
+    use crate::scalar::{
+        self, av1_adst_out_idx, av1_adst8_fwd_stages, av1_adst8_inv_stages, av1_adst16_fwd_stages,
+        av1_adst16_inv_stages, av1_brev, av1_cos128, av1_dct_fwd_stages, av1_dct_inv_stages,
+        av1_enc_tx_valid, av1_quant_valid, av1_recip_div_u32, av1_rect_fits, av1_sin128,
+        av1_yuv420_pair_width,
+    };
+    use crate::{Av1QuantParams, Av1RgbToYuvParams, Av1Tx1d};
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn transpose_4x4_i32(r: [__m128i; 4]) -> [__m128i; 4] {
+        let t0 = _mm_unpacklo_epi32(r[0], r[1]);
+        let t1 = _mm_unpackhi_epi32(r[0], r[1]);
+        let t2 = _mm_unpacklo_epi32(r[2], r[3]);
+        let t3 = _mm_unpackhi_epi32(r[2], r[3]);
+        [
+            _mm_unpacklo_epi64(t0, t2),
+            _mm_unpackhi_epi64(t0, t2),
+            _mm_unpacklo_epi64(t1, t3),
+            _mm_unpackhi_epi64(t1, t3),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn transpose_8x8_i32(r: [__m256i; 8]) -> [__m256i; 8] {
+        let p = r.map(|v| _mm256_castsi256_ps(v));
+        super::codec_kernels::transpose_8x8_ps(p).map(|v| _mm256_castps_si256(v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn round2_12_x4(v: __m128i) -> __m128i {
+        _mm_srai_epi32::<12>(_mm_add_epi32(v, _mm_set1_epi32(2048)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn round2_12_x8(v: __m256i) -> __m256i {
+        _mm256_srai_epi32::<12>(_mm256_add_epi32(v, _mm256_set1_epi32(2048)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn round2_x8<const S: i32>(v: __m256i) -> __m256i {
+        if S == 0 {
+            v
+        } else {
+            _mm256_srai_epi32::<S>(_mm256_add_epi32(v, _mm256_set1_epi32(1 << (S - 1))))
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn oor_x4(v: __m128i, lo: __m128i, hi: __m128i) -> __m128i {
+        _mm_or_si128(_mm_cmpgt_epi32(lo, v), _mm_cmpgt_epi32(v, hi))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn oor_x8(v: __m256i, lo: __m256i, hi: __m256i) -> __m256i {
+        _mm256_or_si256(_mm256_cmpgt_epi32(lo, v), _mm256_cmpgt_epi32(v, hi))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clamp_x4(v: __m128i, lo: __m128i, hi: __m128i) -> __m128i {
+        _mm_min_epi32(_mm_max_epi32(v, lo), hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clamp_x8(v: __m256i, lo: __m256i, hi: __m256i) -> __m256i {
+        _mm256_min_epi32(_mm256_max_epi32(v, lo), hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rot_fwd_x4(t: &mut [__m128i; 4], a: usize, b: usize, angle: i32, flip: bool) {
+        let (ta, tb) = if flip { (t[b], t[a]) } else { (t[a], t[b]) };
+        let c = _mm_set1_epi32(i32::from(av1_cos128(-angle)));
+        let sn = _mm_set1_epi32(i32::from(av1_sin128(-angle)));
+        t[a] = round2_12_x4(_mm_sub_epi32(
+            _mm_mullo_epi32(ta, c),
+            _mm_mullo_epi32(tb, sn),
+        ));
+        t[b] = round2_12_x4(_mm_add_epi32(
+            _mm_mullo_epi32(ta, sn),
+            _mm_mullo_epi32(tb, c),
+        ));
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn had_fwd_x4(t: &mut [__m128i; 4], a: usize, b: usize, flip: bool) {
+        let (ia, ib) = if flip { (b, a) } else { (a, b) };
+        let (x, y) = (t[ia], t[ib]);
+        t[ia] = _mm_add_epi32(x, y);
+        t[ib] = _mm_sub_epi32(x, y);
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rot_fwd_x8(t: &mut [__m256i], a: usize, b: usize, angle: i32, flip: bool) {
+        let (ta, tb) = if flip { (t[b], t[a]) } else { (t[a], t[b]) };
+        let c = _mm256_set1_epi32(i32::from(av1_cos128(-angle)));
+        let sn = _mm256_set1_epi32(i32::from(av1_sin128(-angle)));
+        t[a] = round2_12_x8(_mm256_sub_epi32(
+            _mm256_mullo_epi32(ta, c),
+            _mm256_mullo_epi32(tb, sn),
+        ));
+        t[b] = round2_12_x8(_mm256_add_epi32(
+            _mm256_mullo_epi32(ta, sn),
+            _mm256_mullo_epi32(tb, c),
+        ));
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn had_fwd_x8(t: &mut [__m256i], a: usize, b: usize, flip: bool) {
+        let (ia, ib) = if flip { (b, a) } else { (a, b) };
+        let (x, y) = (t[ia], t[ib]);
+        t[ia] = _mm256_add_epi32(x, y);
+        t[ib] = _mm256_sub_epi32(x, y);
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rot_inv_x4(
+        t: &mut [__m128i; 4],
+        a: usize,
+        b: usize,
+        angle: i32,
+        flip: bool,
+        (lo, hi): (__m128i, __m128i),
+        ovf: &mut __m128i,
+    ) {
+        let (ta, tb) = (t[a], t[b]);
+        let c = _mm_set1_epi32(i32::from(av1_cos128(angle)));
+        let sn = _mm_set1_epi32(i32::from(av1_sin128(angle)));
+        let x = round2_12_x4(_mm_sub_epi32(
+            _mm_mullo_epi32(ta, c),
+            _mm_mullo_epi32(tb, sn),
+        ));
+        let y = round2_12_x4(_mm_add_epi32(
+            _mm_mullo_epi32(ta, sn),
+            _mm_mullo_epi32(tb, c),
+        ));
+        *ovf = _mm_or_si128(*ovf, _mm_or_si128(oor_x4(x, lo, hi), oor_x4(y, lo, hi)));
+        let xc = clamp_x4(x, lo, hi);
+        let yc = clamp_x4(y, lo, hi);
+        if flip {
+            t[a] = yc;
+            t[b] = xc;
+        } else {
+            t[a] = xc;
+            t[b] = yc;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn had_inv_x4(
+        t: &mut [__m128i; 4],
+        a: usize,
+        b: usize,
+        flip: bool,
+        (lo, hi): (__m128i, __m128i),
+    ) {
+        let (ia, ib) = if flip { (b, a) } else { (a, b) };
+        let (x, y) = (t[ia], t[ib]);
+        t[ia] = clamp_x4(_mm_add_epi32(x, y), lo, hi);
+        t[ib] = clamp_x4(_mm_sub_epi32(x, y), lo, hi);
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rot_inv_x8(
+        t: &mut [__m256i],
+        a: usize,
+        b: usize,
+        angle: i32,
+        flip: bool,
+        (lo, hi): (__m256i, __m256i),
+        ovf: &mut __m256i,
+    ) {
+        let (ta, tb) = (t[a], t[b]);
+        let c = _mm256_set1_epi32(i32::from(av1_cos128(angle)));
+        let sn = _mm256_set1_epi32(i32::from(av1_sin128(angle)));
+        let x = round2_12_x8(_mm256_sub_epi32(
+            _mm256_mullo_epi32(ta, c),
+            _mm256_mullo_epi32(tb, sn),
+        ));
+        let y = round2_12_x8(_mm256_add_epi32(
+            _mm256_mullo_epi32(ta, sn),
+            _mm256_mullo_epi32(tb, c),
+        ));
+        *ovf = _mm256_or_si256(*ovf, _mm256_or_si256(oor_x8(x, lo, hi), oor_x8(y, lo, hi)));
+        let xc = clamp_x8(x, lo, hi);
+        let yc = clamp_x8(y, lo, hi);
+        if flip {
+            t[a] = yc;
+            t[b] = xc;
+        } else {
+            t[a] = xc;
+            t[b] = yc;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn had_inv_x8(t: &mut [__m256i], a: usize, b: usize, flip: bool, (lo, hi): (__m256i, __m256i)) {
+        let (ia, ib) = if flip { (b, a) } else { (a, b) };
+        let (x, y) = (t[ia], t[ib]);
+        t[ia] = clamp_x8(_mm256_add_epi32(x, y), lo, hi);
+        t[ib] = clamp_x8(_mm256_sub_epi32(x, y), lo, hi);
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fwd_1d_4x4(t: &mut [__m128i; 4], kind: Av1Tx1d) {
+        match kind {
+            Av1Tx1d::Dct => {
+                av1_dct_fwd_stages!(
+                    2usize,
+                    |a, b, ang, fl| rot_fwd_x4(t, a, b, ang, fl),
+                    |a, b, fl| had_fwd_x4(t, a, b, fl)
+                );
+                t.swap(1, 2);
+            }
+            Av1Tx1d::Adst => {
+                let [x0, x1, x2, x3] = *t;
+                let s0 = _mm_add_epi32(x0, x3);
+                let s1 = _mm_add_epi32(x1, x3);
+                let s3 = _mm_sub_epi32(_mm_add_epi32(x0, x1), x3);
+                let c1 = _mm_set1_epi32(1321);
+                let c2 = _mm_set1_epi32(2482);
+                let c3 = _mm_set1_epi32(3344);
+                let c4 = _mm_set1_epi32(3803);
+                let c3x2 = _mm_mullo_epi32(c3, x2);
+                t[0] = round2_12_x4(_mm_add_epi32(
+                    _mm_add_epi32(_mm_mullo_epi32(c1, s0), _mm_mullo_epi32(c2, s1)),
+                    c3x2,
+                ));
+                t[1] = round2_12_x4(_mm_mullo_epi32(c3, s3));
+                t[2] = round2_12_x4(_mm_sub_epi32(
+                    _mm_sub_epi32(_mm_mullo_epi32(c4, s0), _mm_mullo_epi32(c1, s1)),
+                    c3x2,
+                ));
+                t[3] = round2_12_x4(_mm_add_epi32(
+                    _mm_sub_epi32(_mm_mullo_epi32(c2, s0), _mm_mullo_epi32(c4, s1)),
+                    c3x2,
+                ));
+            }
+            Av1Tx1d::Idtx => {
+                let k = _mm_set1_epi32(5793);
+                for v in t.iter_mut() {
+                    *v = round2_12_x4(_mm_mullo_epi32(*v, k));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn inv_1d_4x4(t: &mut [__m128i; 4], kind: Av1Tx1d, range_bits: u32, ovf: &mut __m128i) {
+        let lo = _mm_set1_epi32(-(1i32 << (range_bits - 1)));
+        let hi = _mm_set1_epi32((1i32 << (range_bits - 1)) - 1);
+        match kind {
+            Av1Tx1d::Dct => {
+                t.swap(1, 2);
+                av1_dct_inv_stages!(
+                    2usize,
+                    |a, b, ang, fl| rot_inv_x4(t, a, b, ang, fl, (lo, hi), ovf),
+                    |a, b, fl| had_inv_x4(t, a, b, fl, (lo, hi))
+                );
+            }
+            Av1Tx1d::Adst => {
+                let [t0, t1, t2, t3] = *t;
+                let c1 = _mm_set1_epi32(1321);
+                let c2 = _mm_set1_epi32(2482);
+                let c3 = _mm_set1_epi32(3344);
+                let c4 = _mm_set1_epi32(3803);
+                let s0a = _mm_mullo_epi32(c1, t0);
+                let s1a = _mm_mullo_epi32(c2, t0);
+                let s3 = _mm_mullo_epi32(c3, t1);
+                let s3a = _mm_mullo_epi32(c4, t2);
+                let s4 = _mm_mullo_epi32(c1, t2);
+                let s5 = _mm_mullo_epi32(c2, t3);
+                let s6 = _mm_mullo_epi32(c4, t3);
+                let a7 = _mm_sub_epi32(t0, t2);
+                let b7 = _mm_add_epi32(a7, t3);
+                let s0b = _mm_add_epi32(s0a, s3a);
+                let s1b = _mm_sub_epi32(s1a, s4);
+                let s2 = _mm_mullo_epi32(c3, b7);
+                let s0 = _mm_add_epi32(s0b, s5);
+                let s1 = _mm_sub_epi32(s1b, s6);
+                let x0 = _mm_add_epi32(s0, s3);
+                let x1 = _mm_add_epi32(s1, s3);
+                let x2 = s2;
+                let x3a = _mm_add_epi32(s0, s1);
+                let lo1 = _mm_set1_epi32(-(1i32 << range_bits));
+                let hi1 = _mm_set1_epi32((1i32 << range_bits) - 1);
+                let lo12 = _mm_set1_epi32(-(1i32 << (range_bits + 11)));
+                let hi12 = _mm_set1_epi32((1i32 << (range_bits + 11)) - 1);
+                let mut o = _mm_or_si128(oor_x4(a7, lo1, hi1), oor_x4(b7, lo, hi));
+                // Clamp `x3a` after checking so `x3 = x3a - s3` cannot wrap `i32` at `r = 18`.
+                let x3a_c = clamp_x4(x3a, lo12, hi12);
+                let x3 = _mm_sub_epi32(x3a_c, s3);
+                let mut mn = s0a;
+                let mut mx = s0a;
+                for v in [
+                    s1a, s3, s3a, s4, s5, s6, s0b, s1b, s2, s0, s1, x0, x1, x3a, x3,
+                ] {
+                    mn = _mm_min_epi32(mn, v);
+                    mx = _mm_max_epi32(mx, v);
+                }
+                o = _mm_or_si128(
+                    o,
+                    _mm_or_si128(_mm_cmpgt_epi32(lo12, mn), _mm_cmpgt_epi32(mx, hi12)),
+                );
+                *ovf = _mm_or_si128(*ovf, o);
+                t[0] = round2_12_x4(x0);
+                t[1] = round2_12_x4(x1);
+                t[2] = round2_12_x4(x2);
+                t[3] = round2_12_x4(x3);
+            }
+            Av1Tx1d::Idtx => {
+                let k = _mm_set1_epi32(5793);
+                for v in t.iter_mut() {
+                    *v = round2_12_x4(_mm_mullo_epi32(*v, k));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idtx_1d_x8<const LN: usize, const N: usize>(t: &mut [__m256i; N]) {
+        if LN == 3 {
+            for v in t.iter_mut() {
+                *v = _mm256_slli_epi32::<1>(*v);
+            }
+        } else if LN == 4 {
+            let k = _mm256_set1_epi32(11_586);
+            for v in t.iter_mut() {
+                *v = round2_12_x8(_mm256_mullo_epi32(*v, k));
+            }
+        } else {
+            for v in t.iter_mut() {
+                *v = _mm256_slli_epi32::<2>(*v);
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fwd_1d_x8<const LN: usize, const N: usize>(t: &mut [__m256i; N], kind: Av1Tx1d) {
+        match kind {
+            Av1Tx1d::Dct => {
+                av1_dct_fwd_stages!(
+                    LN,
+                    |a, b, ang, fl| rot_fwd_x8(t, a, b, ang, fl),
+                    |a, b, fl| had_fwd_x8(t, a, b, fl)
+                );
+                let cp = *t;
+                for (i, slot) in t.iter_mut().enumerate() {
+                    *slot = cp[av1_brev(LN, i)];
+                }
+            }
+            Av1Tx1d::Adst => {
+                let z = _mm256_setzero_si256();
+                let mut cp = [z; N];
+                for (i, &v) in t.iter().enumerate() {
+                    cp[av1_adst_out_idx(LN, i)] = if (i & 1) != 0 {
+                        _mm256_sub_epi32(z, v)
+                    } else {
+                        v
+                    };
+                }
+                if LN == 3 {
+                    av1_adst8_fwd_stages!(
+                        |a, b, ang, fl| rot_fwd_x8(&mut cp, a, b, ang, fl),
+                        |a, b, fl| had_fwd_x8(&mut cp, a, b, fl)
+                    );
+                } else {
+                    av1_adst16_fwd_stages!(
+                        |a, b, ang, fl| rot_fwd_x8(&mut cp, a, b, ang, fl),
+                        |a, b, fl| had_fwd_x8(&mut cp, a, b, fl)
+                    );
+                }
+                for (i, &v) in cp.iter().enumerate() {
+                    let idx = if (i & 1) != 0 { i - 1 } else { N - i - 1 };
+                    t[idx] = v;
+                }
+            }
+            Av1Tx1d::Idtx => idtx_1d_x8::<LN, N>(t),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn inv_1d_x8<const LN: usize, const N: usize>(
+        t: &mut [__m256i; N],
+        kind: Av1Tx1d,
+        lim: (__m256i, __m256i),
+        ovf: &mut __m256i,
+    ) {
+        match kind {
+            Av1Tx1d::Dct => {
+                let cp = *t;
+                for (i, slot) in t.iter_mut().enumerate() {
+                    *slot = cp[av1_brev(LN, i)];
+                }
+                av1_dct_inv_stages!(
+                    LN,
+                    |a, b, ang, fl| rot_inv_x8(t, a, b, ang, fl, lim, ovf),
+                    |a, b, fl| had_inv_x8(t, a, b, fl, lim)
+                );
+            }
+            Av1Tx1d::Adst => {
+                let cp = *t;
+                for (i, slot) in t.iter_mut().enumerate() {
+                    let idx = if (i & 1) != 0 { i - 1 } else { N - i - 1 };
+                    *slot = cp[idx];
+                }
+                if LN == 3 {
+                    av1_adst8_inv_stages!(
+                        |a, b, ang, fl| rot_inv_x8(t, a, b, ang, fl, lim, ovf),
+                        |a, b, fl| had_inv_x8(t, a, b, fl, lim)
+                    );
+                } else {
+                    av1_adst16_inv_stages!(
+                        |a, b, ang, fl| rot_inv_x8(t, a, b, ang, fl, lim, ovf),
+                        |a, b, fl| had_inv_x8(t, a, b, fl, lim)
+                    );
+                }
+                let cp2 = *t;
+                let z = _mm256_setzero_si256();
+                for (i, slot) in t.iter_mut().enumerate() {
+                    let v = cp2[av1_adst_out_idx(LN, i)];
+                    *slot = if (i & 1) != 0 {
+                        _mm256_sub_epi32(z, v)
+                    } else {
+                        v
+                    };
+                }
+            }
+            Av1Tx1d::Idtx => idtx_1d_x8::<LN, N>(t),
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn fwd_tx_large<const LN: usize, const N: usize, const MID: i32, const POST: i32>(
+        res: &[i32],
+        coeff: &mut [i32],
+        col_kind: Av1Tx1d,
+        row_kind: Av1Tx1d,
+        dq_lim: i32,
+        in_lim: i32,
+    ) -> bool {
+        let z = _mm256_setzero_si256();
+        let in_lo = _mm256_set1_epi32(-in_lim);
+        let in_hi = _mm256_set1_epi32(in_lim);
+        let mut oob = z;
+        let rp = res.as_ptr();
+        let cp = coeff.as_mut_ptr();
+        let mut c0 = 0usize;
+        while c0 < N {
+            let mut t = [z; N];
+            for (r, slot) in t.iter_mut().enumerate() {
+                // SAFETY: caller validated `res.len() >= N * N`; `r < N`, `c0 + 8 <= N`.
+                let v = unsafe { _mm256_loadu_si256(rp.add(r * N + c0).cast()) };
+                oob = _mm256_or_si256(oob, oor_x8(v, in_lo, in_hi));
+                *slot = _mm256_slli_epi32::<2>(v);
+            }
+            if _mm256_testz_si256(oob, oob) == 0 {
+                return false;
+            }
+            fwd_1d_x8::<LN, N>(&mut t, col_kind);
+            for (r, &v) in t.iter().enumerate() {
+                // SAFETY: caller validated `coeff.len() >= N * N`; `r < N`, `c0 + 8 <= N`.
+                unsafe { _mm256_storeu_si256(cp.add(r * N + c0).cast(), round2_x8::<MID>(v)) };
+            }
+            c0 += 8;
+        }
+        let dq_lo = _mm256_set1_epi32(-dq_lim);
+        let dq_hi = _mm256_set1_epi32(dq_lim - 1);
+        let mut r0 = 0usize;
+        while r0 < N {
+            let mut t = [z; N];
+            let mut k = 0usize;
+            while k < N {
+                let mut blk = [z; 8];
+                for (i, slot) in blk.iter_mut().enumerate() {
+                    // SAFETY: `r0 + i < N` and `k + 8 <= N` within `coeff[..N * N]`.
+                    *slot = unsafe { _mm256_loadu_si256(cp.add((r0 + i) * N + k).cast()) };
+                }
+                t[k..k + 8].copy_from_slice(&transpose_8x8_i32(blk));
+                k += 8;
+            }
+            fwd_1d_x8::<LN, N>(&mut t, row_kind);
+            let mut k = 0usize;
+            while k < N {
+                let mut blk = [z; 8];
+                for (i, slot) in blk.iter_mut().enumerate() {
+                    *slot = clamp_x8(round2_x8::<POST>(t[k + i]), dq_lo, dq_hi);
+                }
+                let tr = transpose_8x8_i32(blk);
+                for (i, &v) in tr.iter().enumerate() {
+                    // SAFETY: `r0 + i < N` and `k + 8 <= N` within `coeff[..N * N]`.
+                    unsafe { _mm256_storeu_si256(cp.add((r0 + i) * N + k).cast(), v) };
+                }
+                k += 8;
+            }
+            r0 += 8;
+        }
+        true
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_fwd_tx_2d(
+        res: &[i32],
+        coeff: &mut [i32],
+        log2_n: u8,
+        col_kind: Av1Tx1d,
+        row_kind: Av1Tx1d,
+        bit_depth: u8,
+    ) {
+        if !av1_enc_tx_valid(
+            log2_n,
+            col_kind,
+            row_kind,
+            bit_depth,
+            res.len(),
+            coeff.len(),
+        ) {
+            return;
+        }
+        let dq_lim = 1i32 << (7 + u32::from(bit_depth));
+        let ok = match log2_n {
+            2 => {
+                let in_lo = _mm_set1_epi32(-1023);
+                let in_hi = _mm_set1_epi32(1023);
+                let mut oob = _mm_setzero_si128();
+                let mut t = [_mm_setzero_si128(); 4];
+                for (r, slot) in t.iter_mut().enumerate() {
+                    // SAFETY: `res.len() >= 16`; `r * 4 + 4 <= 16`.
+                    let v = unsafe { _mm_loadu_si128(res.as_ptr().add(r * 4).cast()) };
+                    oob = _mm_or_si128(oob, oor_x4(v, in_lo, in_hi));
+                    *slot = _mm_slli_epi32::<2>(v);
+                }
+                if _mm_testz_si128(oob, oob) != 0 {
+                    fwd_1d_4x4(&mut t, col_kind);
+                    t = transpose_4x4_i32(t);
+                    fwd_1d_4x4(&mut t, row_kind);
+                    let dq_lo = _mm_set1_epi32(-dq_lim);
+                    let dq_hi = _mm_set1_epi32(dq_lim - 1);
+                    t = transpose_4x4_i32(t.map(|v| clamp_x4(v, dq_lo, dq_hi)));
+                    for (r, &v) in t.iter().enumerate() {
+                        // SAFETY: `coeff.len() >= 16`; `r * 4 + 4 <= 16`.
+                        unsafe { _mm_storeu_si128(coeff.as_mut_ptr().add(r * 4).cast(), v) };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            3 => {
+                let z = _mm256_setzero_si256();
+                let in_lo = _mm256_set1_epi32(-1023);
+                let in_hi = _mm256_set1_epi32(1023);
+                let mut oob = z;
+                let mut t = [z; 8];
+                for (r, slot) in t.iter_mut().enumerate() {
+                    // SAFETY: `res.len() >= 64`; `r * 8 + 8 <= 64`.
+                    let v = unsafe { _mm256_loadu_si256(res.as_ptr().add(r * 8).cast()) };
+                    oob = _mm256_or_si256(oob, oor_x8(v, in_lo, in_hi));
+                    *slot = _mm256_slli_epi32::<2>(v);
+                }
+                if _mm256_testz_si256(oob, oob) != 0 {
+                    fwd_1d_x8::<3, 8>(&mut t, col_kind);
+                    t = transpose_8x8_i32(t.map(|v| round2_x8::<1>(v)));
+                    fwd_1d_x8::<3, 8>(&mut t, row_kind);
+                    let dq_lo = _mm256_set1_epi32(-dq_lim);
+                    let dq_hi = _mm256_set1_epi32(dq_lim - 1);
+                    t = transpose_8x8_i32(t.map(|v| clamp_x8(v, dq_lo, dq_hi)));
+                    for (r, &v) in t.iter().enumerate() {
+                        // SAFETY: `coeff.len() >= 64`; `r * 8 + 8 <= 64`.
+                        unsafe { _mm256_storeu_si256(coeff.as_mut_ptr().add(r * 8).cast(), v) };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            4 => fwd_tx_large::<4, 16, 2, 0>(res, coeff, col_kind, row_kind, dq_lim, 1023),
+            _ => fwd_tx_large::<5, 32, 2, 2>(res, coeff, col_kind, row_kind, dq_lim, 1000),
+        };
+        if !ok {
+            scalar::av1_fwd_tx_2d(res, coeff, log2_n, col_kind, row_kind, bit_depth);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn inv_tx_large<const LN: usize, const N: usize, const RS: i32>(
+        dequant: &[i32],
+        res_out: &mut [i32],
+        col_kind: Av1Tx1d,
+        row_kind: Av1Tx1d,
+        row_r: u32,
+    ) -> bool {
+        let z = _mm256_setzero_si256();
+        let row_lim = (
+            _mm256_set1_epi32(-(1i32 << (row_r - 1))),
+            _mm256_set1_epi32((1i32 << (row_r - 1)) - 1),
+        );
+        let col_lim = (_mm256_set1_epi32(-32_768), _mm256_set1_epi32(32_767));
+        let mut ovf = z;
+        let dp = dequant.as_ptr();
+        let op = res_out.as_mut_ptr();
+        let mut r0 = 0usize;
+        while r0 < N {
+            let mut t = [z; N];
+            let mut any = z;
+            let mut k = 0usize;
+            while k < N {
+                let mut blk = [z; 8];
+                for (i, slot) in blk.iter_mut().enumerate() {
+                    // SAFETY: caller validated `dequant.len() >= N * N`; `r0 + i < N`, `k + 8 <= N`.
+                    let v = unsafe { _mm256_loadu_si256(dp.add((r0 + i) * N + k).cast()) };
+                    any = _mm256_or_si256(any, v);
+                    ovf = _mm256_or_si256(ovf, oor_x8(v, row_lim.0, row_lim.1));
+                    *slot = clamp_x8(v, row_lim.0, row_lim.1);
+                }
+                t[k..k + 8].copy_from_slice(&transpose_8x8_i32(blk));
+                k += 8;
+            }
+            if _mm256_testz_si256(any, any) != 0 {
+                // SAFETY: `r0 + 8 <= N`, so `8 * N` `i32`s from `op.add(r0 * N)` lie in `res_out`.
+                unsafe { core::ptr::write_bytes(op.add(r0 * N), 0, 8 * N) };
+                r0 += 8;
+                continue;
+            }
+            inv_1d_x8::<LN, N>(&mut t, row_kind, row_lim, &mut ovf);
+            if _mm256_testz_si256(ovf, ovf) == 0 {
+                return false;
+            }
+            let mut k = 0usize;
+            while k < N {
+                let mut blk = [z; 8];
+                for (i, slot) in blk.iter_mut().enumerate() {
+                    *slot = clamp_x8(round2_x8::<RS>(t[k + i]), col_lim.0, col_lim.1);
+                }
+                let tr = transpose_8x8_i32(blk);
+                for (i, &v) in tr.iter().enumerate() {
+                    // SAFETY: caller validated `res_out.len() >= N * N`; `r0 + i < N`, `k + 8 <= N`.
+                    unsafe { _mm256_storeu_si256(op.add((r0 + i) * N + k).cast(), v) };
+                }
+                k += 8;
+            }
+            r0 += 8;
+        }
+        let mut c0 = 0usize;
+        while c0 < N {
+            let mut t = [z; N];
+            let mut any = z;
+            for (r, slot) in t.iter_mut().enumerate() {
+                // SAFETY: `r < N` and `c0 + 8 <= N` within `res_out[..N * N]`.
+                let v = unsafe { _mm256_loadu_si256(op.add(r * N + c0).cast()) };
+                any = _mm256_or_si256(any, v);
+                *slot = v;
+            }
+            if _mm256_testz_si256(any, any) != 0 {
+                c0 += 8;
+                continue;
+            }
+            inv_1d_x8::<LN, N>(&mut t, col_kind, col_lim, &mut ovf);
+            if _mm256_testz_si256(ovf, ovf) == 0 {
+                return false;
+            }
+            for (r, &v) in t.iter().enumerate() {
+                // SAFETY: `r < N` and `c0 + 8 <= N` within `res_out[..N * N]`.
+                unsafe { _mm256_storeu_si256(op.add(r * N + c0).cast(), round2_x8::<4>(v)) };
+            }
+            c0 += 8;
+        }
+        true
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_inv_tx_2d_checked(
+        dequant: &[i32],
+        res_out: &mut [i32],
+        log2_n: u8,
+        col_kind: Av1Tx1d,
+        row_kind: Av1Tx1d,
+        bit_depth: u8,
+    ) -> bool {
+        if !av1_enc_tx_valid(
+            log2_n,
+            col_kind,
+            row_kind,
+            bit_depth,
+            dequant.len(),
+            res_out.len(),
+        ) {
+            return false;
+        }
+        if bit_depth > 10 {
+            return scalar::av1_inv_tx_2d_checked(
+                dequant, res_out, log2_n, col_kind, row_kind, bit_depth,
+            );
+        }
+        let row_r = u32::from(bit_depth) + 8;
+        let ok = match log2_n {
+            2 => {
+                let z = _mm_setzero_si128();
+                let rlo = _mm_set1_epi32(-(1i32 << (row_r - 1)));
+                let rhi = _mm_set1_epi32((1i32 << (row_r - 1)) - 1);
+                let clo = _mm_set1_epi32(-32_768);
+                let chi = _mm_set1_epi32(32_767);
+                let mut ovf = z;
+                let mut t = [z; 4];
+                for (r, slot) in t.iter_mut().enumerate() {
+                    // SAFETY: `dequant.len() >= 16`; `r * 4 + 4 <= 16`.
+                    let v = unsafe { _mm_loadu_si128(dequant.as_ptr().add(r * 4).cast()) };
+                    ovf = _mm_or_si128(ovf, oor_x4(v, rlo, rhi));
+                    *slot = clamp_x4(v, rlo, rhi);
+                }
+                t = transpose_4x4_i32(t);
+                inv_1d_4x4(&mut t, row_kind, row_r, &mut ovf);
+                t = transpose_4x4_i32(t.map(|v| clamp_x4(v, clo, chi)));
+                inv_1d_4x4(&mut t, col_kind, 16, &mut ovf);
+                if _mm_testz_si128(ovf, ovf) != 0 {
+                    let b = _mm_set1_epi32(8);
+                    for (r, &v) in t.iter().enumerate() {
+                        let out = _mm_srai_epi32::<4>(_mm_add_epi32(v, b));
+                        // SAFETY: `res_out.len() >= 16`; `r * 4 + 4 <= 16`.
+                        unsafe { _mm_storeu_si128(res_out.as_mut_ptr().add(r * 4).cast(), out) };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            3 => {
+                let z = _mm256_setzero_si256();
+                let row_lim = (
+                    _mm256_set1_epi32(-(1i32 << (row_r - 1))),
+                    _mm256_set1_epi32((1i32 << (row_r - 1)) - 1),
+                );
+                let col_lim = (_mm256_set1_epi32(-32_768), _mm256_set1_epi32(32_767));
+                let mut ovf = z;
+                let mut t = [z; 8];
+                for (r, slot) in t.iter_mut().enumerate() {
+                    // SAFETY: `dequant.len() >= 64`; `r * 8 + 8 <= 64`.
+                    let v = unsafe { _mm256_loadu_si256(dequant.as_ptr().add(r * 8).cast()) };
+                    ovf = _mm256_or_si256(ovf, oor_x8(v, row_lim.0, row_lim.1));
+                    *slot = clamp_x8(v, row_lim.0, row_lim.1);
+                }
+                t = transpose_8x8_i32(t);
+                inv_1d_x8::<3, 8>(&mut t, row_kind, row_lim, &mut ovf);
+                t = transpose_8x8_i32(t.map(|v| clamp_x8(round2_x8::<1>(v), col_lim.0, col_lim.1)));
+                inv_1d_x8::<3, 8>(&mut t, col_kind, col_lim, &mut ovf);
+                if _mm256_testz_si256(ovf, ovf) != 0 {
+                    for (r, &v) in t.iter().enumerate() {
+                        // SAFETY: `res_out.len() >= 64`; `r * 8 + 8 <= 64`.
+                        unsafe {
+                            _mm256_storeu_si256(
+                                res_out.as_mut_ptr().add(r * 8).cast(),
+                                round2_x8::<4>(v),
+                            )
+                        };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            4 => inv_tx_large::<4, 16, 2>(dequant, res_out, col_kind, row_kind, row_r),
+            _ => inv_tx_large::<5, 32, 2>(dequant, res_out, col_kind, row_kind, row_r),
+        };
+        if ok {
+            true
+        } else {
+            scalar::av1_inv_tx_2d_checked(dequant, res_out, log2_n, col_kind, row_kind, bit_depth)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hmax_i32_x8(v: __m256i) -> i32 {
+        let m4 = _mm_max_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let m2 = _mm_max_epi32(m4, _mm_srli_si128::<8>(m4));
+        let m1 = _mm_max_epi32(m2, _mm_srli_si128::<4>(m2));
+        _mm_cvtsi128_si32(m1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hsum_u32_x8(v: __m256i) -> u64 {
+        let z = _mm256_setzero_si256();
+        let s = _mm256_add_epi64(_mm256_unpacklo_epi32(v, z), _mm256_unpackhi_epi32(v, z));
+        hsum_u64_x4(s)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hsum_u64_x4(v: __m256i) -> u64 {
+        let s2 = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let s1 = _mm_add_epi64(s2, _mm_srli_si128::<8>(s2));
+        _mm_cvtsi128_si64(s1) as u64
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_quantize_block(
+        coeff: &[i32],
+        quant: &mut [i32],
+        iscan: &[u16],
+        p: &Av1QuantParams,
+    ) -> usize {
+        let count = coeff.len().min(quant.len()).min(iscan.len());
+        if count == 0 || !av1_quant_valid(p) {
+            return 0;
+        }
+        if count < 8 || p.ac_q > 65_535 || p.dc_q > 65_535 {
+            return scalar::av1_quantize_block(coeff, quant, iscan, p);
+        }
+        let denom = p.dq_denom;
+        let dq_hi = (1i32 << (7 + u32::from(p.bit_depth))) - 1;
+        let max_prod = (dq_hi * denom).min(0x00FF_FFFF);
+        let max_q_dc = (max_prod / p.dc_q).min(0x000F_FFFF);
+        let max_q_ac = (max_prod / p.ac_q).min(0x000F_FFFF);
+        let dc_bias = (p.dc_q * p.round_num_dc) >> 3;
+        let ac_bias = (p.ac_q * p.round_num_ac) >> 3;
+
+        let z = _mm256_setzero_si256();
+        let one = _mm256_set1_epi32(1);
+        let lim_lo = _mm256_set1_epi32(-(1 << 28));
+        let lim_hi = _mm256_set1_epi32(1 << 28);
+        let v_bias = _mm256_set1_epi32(ac_bias);
+        let v_qm1 = _mm256_set1_epi32(p.ac_q - 1);
+        let v_max_q = _mm256_set1_epi32(max_q_ac);
+        let skip_lane0 = _mm256_setr_epi32(0, -1, -1, -1, -1, -1, -1, -1);
+        let ac_u = p.ac_q as u32;
+        let recip = av1_recip_div_u32(ac_u);
+        let (v_mul, v_sh) = match recip {
+            Some((mul, k)) => (_mm256_set1_epi32(mul as i32), _mm_cvtsi32_si128(k as i32)),
+            None => (z, _mm_cvtsi32_si128(ac_u.trailing_zeros() as i32)),
+        };
+        let is_pow2 = recip.is_none();
+        let mut max_eob = z;
+        let mut i = 0usize;
+        let cp = coeff.as_ptr();
+        let qp = quant.as_mut_ptr();
+        let ip = iscan.as_ptr();
+        while i + 8 <= count {
+            // SAFETY: `i + 8 <= count <= coeff.len()`.
+            let c = unsafe { _mm256_loadu_si256(cp.add(i).cast()) };
+            if _mm256_testz_si256(oor_x8(c, lim_lo, lim_hi), _mm256_set1_epi32(-1)) == 0 {
+                return scalar::av1_quantize_block(coeff, quant, iscan, p);
+            }
+            let a = _mm256_abs_epi32(c);
+            let ad = if denom == 2 {
+                _mm256_slli_epi32::<1>(a)
+            } else {
+                a
+            };
+            let num = _mm256_add_epi32(ad, v_bias);
+            let nz = _mm256_cmpgt_epi32(num, v_qm1);
+            if _mm256_testz_si256(nz, nz) != 0 {
+                // SAFETY: `i + 8 <= count <= quant.len()`.
+                unsafe { _mm256_storeu_si256(qp.add(i).cast(), z) };
+                i += 8;
+                continue;
+            }
+            let q_raw = if is_pow2 {
+                _mm256_srl_epi32(num, v_sh)
+            } else {
+                let ev = _mm256_srli_epi64::<32>(_mm256_mul_epu32(num, v_mul));
+                let od = _mm256_mul_epu32(_mm256_srli_epi64::<32>(num), v_mul);
+                let hi = _mm256_blend_epi32::<0xAA>(ev, od);
+                _mm256_srl_epi32(hi, v_sh)
+            };
+            let q = _mm256_min_epi32(q_raw, v_max_q);
+            let neg = _mm256_srai_epi32::<31>(c);
+            let qs = _mm256_sub_epi32(_mm256_xor_si256(q, neg), neg);
+            // SAFETY: `i + 8 <= count <= quant.len()`.
+            unsafe { _mm256_storeu_si256(qp.add(i).cast(), qs) };
+            let mut q_nz = _mm256_cmpgt_epi32(q, z);
+            if i == 0 {
+                q_nz = _mm256_and_si256(q_nz, skip_lane0);
+            }
+            // SAFETY: `i + 8 <= count <= iscan.len()`.
+            let sc = unsafe { _mm256_cvtepu16_epi32(_mm_loadu_si128(ip.add(i).cast())) };
+            max_eob = _mm256_max_epi32(max_eob, _mm256_and_si256(_mm256_add_epi32(sc, one), q_nz));
+            i += 8;
+        }
+        let mut eob = hmax_i32_x8(max_eob) as usize;
+        let c0 = coeff[0];
+        let a0 = i64::from(c0.unsigned_abs()) * i64::from(denom);
+        let q0 = ((a0 + i64::from(dc_bias)) / i64::from(p.dc_q)).min(i64::from(max_q_dc)) as i32;
+        quant[0] = if c0 < 0 { -q0 } else { q0 };
+        if q0 != 0 {
+            eob = eob.max(usize::from(iscan[0]) + 1);
+        }
+        while i < count {
+            let c = coeff[i];
+            let a = i64::from(c.unsigned_abs()) * i64::from(denom);
+            let q = ((a + i64::from(ac_bias)) / i64::from(p.ac_q)).min(i64::from(max_q_ac)) as i32;
+            quant[i] = if c < 0 { -q } else { q };
+            if q != 0 {
+                eob = eob.max(usize::from(iscan[i]) + 1);
+            }
+            i += 1;
+        }
+        eob
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+        if n == 0
+            || !av1_rect_fits(src.len(), src_stride, n, n)
+            || n.checked_mul(n).is_none_or(|c| pred.len() < c)
+        {
+            return 0;
+        }
+        if n > 256 {
+            return scalar::av1_sad_u16(src, src_stride, pred, n);
+        }
+        let sp = src.as_ptr();
+        let pp = pred.as_ptr();
+        let z = _mm256_setzero_si256();
+        let mut acc = z;
+        if n == 4 {
+            let z4 = _mm_setzero_si128();
+            let mut a4 = z4;
+            for r in 0..4 {
+                // SAFETY: `av1_rect_fits` and `pred.len() >= 16` verified above.
+                let (s, p) = unsafe {
+                    (
+                        _mm_loadl_epi64(sp.add(r * src_stride).cast()),
+                        _mm_loadl_epi64(pp.add(r * 4).cast()),
+                    )
+                };
+                let d = _mm_sub_epi16(_mm_max_epu16(s, p), _mm_min_epu16(s, p));
+                a4 = _mm_add_epi32(a4, _mm_cvtepu16_epi32(d));
+            }
+            let s2 = _mm_add_epi32(a4, _mm_srli_si128::<8>(a4));
+            let s1 = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
+            return u64::from(_mm_cvtsi128_si32(s1) as u32);
+        }
+        if n == 8 {
+            for r in 0..8 {
+                // SAFETY: `av1_rect_fits` and `pred.len() >= 64` verified above.
+                let (s, p) = unsafe {
+                    (
+                        _mm_loadu_si128(sp.add(r * src_stride).cast()),
+                        _mm_loadu_si128(pp.add(r * 8).cast()),
+                    )
+                };
+                let d = _mm_sub_epi16(_mm_max_epu16(s, p), _mm_min_epu16(s, p));
+                acc = _mm256_add_epi32(acc, _mm256_cvtepu16_epi32(d));
+            }
+            return hsum_u32_x8(acc);
+        }
+        let mut tail = 0u64;
+        for r in 0..n {
+            let sr = r * src_stride;
+            let pr = r * n;
+            let mut c = 0usize;
+            while c + 16 <= n {
+                // SAFETY: `r < n`, `c + 16 <= n` within validated `src` and `pred`.
+                let (s, p) = unsafe {
+                    (
+                        _mm256_loadu_si256(sp.add(sr + c).cast()),
+                        _mm256_loadu_si256(pp.add(pr + c).cast()),
+                    )
+                };
+                let d = _mm256_sub_epi16(_mm256_max_epu16(s, p), _mm256_min_epu16(s, p));
+                acc = _mm256_add_epi32(acc, _mm256_unpacklo_epi16(d, z));
+                acc = _mm256_add_epi32(acc, _mm256_unpackhi_epi16(d, z));
+                c += 16;
+            }
+            while c < n {
+                tail += u64::from(src[sr + c].abs_diff(pred[pr + c]));
+                c += 1;
+            }
+        }
+        hsum_u32_x8(acc) + tail
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_satd_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+        if n == 0
+            || (n & 3) != 0
+            || !av1_rect_fits(src.len(), src_stride, n, n)
+            || n.checked_mul(n).is_none_or(|c| pred.len() < c)
+        {
+            return 0;
+        }
+        if n > 256 {
+            return scalar::av1_satd_u16(src, src_stride, pred, n);
+        }
+        let sp = src.as_ptr();
+        let pp = pred.as_ptr();
+        let mut total = 0u64;
+        let mut by = 0usize;
+        while by < n {
+            let mut acc = _mm256_setzero_si256();
+            let mut bx = 0usize;
+            while bx + 8 <= n {
+                let mut d = [_mm256_setzero_si256(); 4];
+                for (r, slot) in d.iter_mut().enumerate() {
+                    // SAFETY: `by + r < n` and `bx + 8 <= n` within validated `src` and `pred`.
+                    let (s, p) = unsafe {
+                        (
+                            _mm_loadu_si128(sp.add((by + r) * src_stride + bx).cast()),
+                            _mm_loadu_si128(pp.add((by + r) * n + bx).cast()),
+                        )
+                    };
+                    *slot = _mm256_sub_epi32(_mm256_cvtepu16_epi32(s), _mm256_cvtepu16_epi32(p));
+                }
+                let s0 = _mm256_add_epi32(d[0], d[1]);
+                let s1 = _mm256_sub_epi32(d[0], d[1]);
+                let s2 = _mm256_add_epi32(d[2], d[3]);
+                let s3 = _mm256_sub_epi32(d[2], d[3]);
+                let v0 = _mm256_add_epi32(s0, s2);
+                let v1 = _mm256_sub_epi32(s0, s2);
+                let v2 = _mm256_add_epi32(s1, s3);
+                let v3 = _mm256_sub_epi32(s1, s3);
+                let t0 = _mm256_unpacklo_epi32(v0, v1);
+                let t1 = _mm256_unpackhi_epi32(v0, v1);
+                let t2 = _mm256_unpacklo_epi32(v2, v3);
+                let t3 = _mm256_unpackhi_epi32(v2, v3);
+                let c0 = _mm256_unpacklo_epi64(t0, t2);
+                let c1 = _mm256_unpackhi_epi64(t0, t2);
+                let c2 = _mm256_unpacklo_epi64(t1, t3);
+                let c3 = _mm256_unpackhi_epi64(t1, t3);
+                let h0 = _mm256_add_epi32(c0, c1);
+                let h1 = _mm256_sub_epi32(c0, c1);
+                let h2 = _mm256_add_epi32(c2, c3);
+                let h3 = _mm256_sub_epi32(c2, c3);
+                let a0 = _mm256_add_epi32(
+                    _mm256_abs_epi32(_mm256_add_epi32(h0, h2)),
+                    _mm256_abs_epi32(_mm256_sub_epi32(h0, h2)),
+                );
+                let a1 = _mm256_add_epi32(
+                    _mm256_abs_epi32(_mm256_add_epi32(h1, h3)),
+                    _mm256_abs_epi32(_mm256_sub_epi32(h1, h3)),
+                );
+                acc = _mm256_add_epi32(acc, _mm256_add_epi32(a0, a1));
+                bx += 8;
+            }
+            if bx < n {
+                let mut d = [_mm_setzero_si128(); 4];
+                for (r, slot) in d.iter_mut().enumerate() {
+                    // SAFETY: `n` is a multiple of 4, so `bx + 4 <= n` and `by + r < n`.
+                    let (s, p) = unsafe {
+                        (
+                            _mm_loadl_epi64(sp.add((by + r) * src_stride + bx).cast()),
+                            _mm_loadl_epi64(pp.add((by + r) * n + bx).cast()),
+                        )
+                    };
+                    *slot = _mm_sub_epi32(_mm_cvtepu16_epi32(s), _mm_cvtepu16_epi32(p));
+                }
+                let s0 = _mm_add_epi32(d[0], d[1]);
+                let s1 = _mm_sub_epi32(d[0], d[1]);
+                let s2 = _mm_add_epi32(d[2], d[3]);
+                let s3 = _mm_sub_epi32(d[2], d[3]);
+                let c = transpose_4x4_i32([
+                    _mm_add_epi32(s0, s2),
+                    _mm_sub_epi32(s0, s2),
+                    _mm_add_epi32(s1, s3),
+                    _mm_sub_epi32(s1, s3),
+                ]);
+                let h0 = _mm_add_epi32(c[0], c[1]);
+                let h1 = _mm_sub_epi32(c[0], c[1]);
+                let h2 = _mm_add_epi32(c[2], c[3]);
+                let h3 = _mm_sub_epi32(c[2], c[3]);
+                let sum = _mm_add_epi32(
+                    _mm_add_epi32(
+                        _mm_abs_epi32(_mm_add_epi32(h0, h2)),
+                        _mm_abs_epi32(_mm_sub_epi32(h0, h2)),
+                    ),
+                    _mm_add_epi32(
+                        _mm_abs_epi32(_mm_add_epi32(h1, h3)),
+                        _mm_abs_epi32(_mm_sub_epi32(h1, h3)),
+                    ),
+                );
+                acc = _mm256_add_epi32(acc, _mm256_zextsi128_si256(sum));
+            }
+            total += hsum_u32_x8(acc);
+            by += 4;
+        }
+        (total + 1) >> 1
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_sse_i32(a: &[i32], b: &[i32]) -> u64 {
+        let n = a.len().min(b.len());
+        let (ac, ar) = a[..n].as_chunks::<8>();
+        let (bc, br) = b[..n].as_chunks::<8>();
+        let mut acc = _mm256_setzero_si256();
+        for (x8, y8) in ac.iter().zip(bc.iter()) {
+            // SAFETY: `x8` and `y8` are 8-element `i32` arrays (32 bytes each).
+            let (x, y) = unsafe {
+                (
+                    _mm256_loadu_si256(x8.as_ptr().cast()),
+                    _mm256_loadu_si256(y8.as_ptr().cast()),
+                )
+            };
+            let d = _mm256_sub_epi32(_mm256_max_epi32(x, y), _mm256_min_epi32(x, y));
+            let dh = _mm256_srli_epi64::<32>(d);
+            acc = _mm256_add_epi64(acc, _mm256_mul_epu32(d, d));
+            acc = _mm256_add_epi64(acc, _mm256_mul_epu32(dh, dh));
+        }
+        hsum_u64_x4(acc).wrapping_add(scalar::av1_sse_i32(ar, br))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn clamp_round_u8x8(v: __m256) -> __m128i {
+        // `_mm256_max_ps(NaN, 0.0)` returns `0.0`, matching `NaN.clamp(0.0, 255.0) as u8 == 0`.
+        let c = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(255.0));
+        let ti = _mm256_cvttps_epi32(c);
+        let frac = _mm256_sub_ps(c, _mm256_cvtepi32_ps(ti));
+        let ge = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(frac, _mm256_set1_ps(0.5)));
+        let ri = _mm256_sub_epi32(ti, ge);
+        let p16 = _mm_packus_epi32(
+            _mm256_castsi256_si128(ri),
+            _mm256_extracti128_si256::<1>(ri),
+        );
+        _mm_packus_epi16(p16, p16)
+    }
+
+    /// Load 8 RGB8 pixels (24 bytes) starting at `ptr` into `(r, g, b)` `i32` lanes.
+    ///
+    /// # Safety
+    /// At least 24 bytes starting at `ptr` must be valid for reads.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_rgb8_x8(ptr: *const u8) -> (__m256i, __m256i, __m256i) {
+        // SAFETY: caller guarantees 24 readable bytes; `0..16` and `8..24` stay in bounds.
+        let (lo, hi_raw) = unsafe {
+            (
+                _mm_loadu_si128(ptr.cast()),
+                _mm_loadu_si128(ptr.add(8).cast()),
+            )
+        };
+        let hi = _mm_srli_si128::<4>(hi_raw);
+        let m_r = _mm_setr_epi8(0, -1, -1, -1, 3, -1, -1, -1, 6, -1, -1, -1, 9, -1, -1, -1);
+        let m_g = _mm_setr_epi8(1, -1, -1, -1, 4, -1, -1, -1, 7, -1, -1, -1, 10, -1, -1, -1);
+        let m_b = _mm_setr_epi8(2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1);
+        (
+            _mm256_set_m128i(_mm_shuffle_epi8(hi, m_r), _mm_shuffle_epi8(lo, m_r)),
+            _mm256_set_m128i(_mm_shuffle_epi8(hi, m_g), _mm_shuffle_epi8(lo, m_g)),
+            _mm256_set_m128i(_mm_shuffle_epi8(hi, m_b), _mm_shuffle_epi8(lo, m_b)),
+        )
+    }
+
+    /// Load 8 RGBA8 pixels (32 bytes) starting at `ptr` into `(r, g, b, a)` `i32` lanes.
+    ///
+    /// # Safety
+    /// At least 32 bytes starting at `ptr` must be valid for reads.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_rgba8_x8(ptr: *const u8) -> (__m256i, __m256i, __m256i, __m256i) {
+        // SAFETY: caller guarantees 32 readable bytes.
+        let v = unsafe { _mm256_loadu_si256(ptr.cast()) };
+        let ff = _mm256_set1_epi32(0xFF);
+        (
+            _mm256_and_si256(v, ff),
+            _mm256_and_si256(_mm256_srli_epi32::<8>(v), ff),
+            _mm256_and_si256(_mm256_srli_epi32::<16>(v), ff),
+            _mm256_srli_epi32::<24>(v),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn eval_y_ps(r: __m256, g: __m256, b: __m256, kr: __m256, kg: __m256, kb: __m256) -> __m256 {
+        _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(kr, r), _mm256_mul_ps(kg, g)),
+            _mm256_mul_ps(kb, b),
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_rgb8_to_yuv444_row(
+        src: &[u8],
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        p: &Av1RgbToYuvParams,
+    ) {
+        let ch = usize::from(p.channels);
+        if ch != 3 && ch != 4 {
+            return;
+        }
+        let n = (src.len() / ch).min(y.len()).min(u.len()).min(v.len());
+        let kr = _mm256_set1_ps(p.kr);
+        let kg = _mm256_set1_ps(p.kg);
+        let kb = _mm256_set1_ps(p.kb);
+        let cbd = _mm256_set1_ps(p.cb_denom);
+        let crd = _mm256_set1_ps(p.cr_denom);
+        let mid = _mm256_set1_ps(p.c_mid);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `(i + 8) * ch <= src.len()`.
+            let (ri, gi, bi) = unsafe {
+                let ptr = src.as_ptr().add(i * ch);
+                if ch == 3 {
+                    load_rgb8_x8(ptr)
+                } else {
+                    let (r, g, b, _) = load_rgba8_x8(ptr);
+                    (r, g, b)
+                }
+            };
+            let rf = _mm256_cvtepi32_ps(ri);
+            let gf = _mm256_cvtepi32_ps(gi);
+            let bf = _mm256_cvtepi32_ps(bi);
+            let yf = eval_y_ps(rf, gf, bf, kr, kg, kb);
+            let cb = _mm256_add_ps(_mm256_div_ps(_mm256_sub_ps(bf, yf), cbd), mid);
+            let cr = _mm256_add_ps(_mm256_div_ps(_mm256_sub_ps(rf, yf), crd), mid);
+            // SAFETY: `i + 8 <= n <= min(y.len(), u.len(), v.len())`.
+            unsafe {
+                _mm_storel_epi64(y.as_mut_ptr().add(i).cast(), clamp_round_u8x8(yf));
+                _mm_storel_epi64(u.as_mut_ptr().add(i).cast(), clamp_round_u8x8(cb));
+                _mm_storel_epi64(v.as_mut_ptr().add(i).cast(), clamp_round_u8x8(cr));
+            }
+            i += 8;
+        }
+        if i < n {
+            scalar::av1_rgb8_to_yuv444_row(
+                &src[i * ch..n * ch],
+                &mut y[i..n],
+                &mut u[i..n],
+                &mut v[i..n],
+                p,
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pair_sum_x16(lo: __m256i, hi: __m256i) -> __m256i {
+        _mm256_permute4x64_epi64::<0xD8>(_mm256_hadd_epi32(lo, hi))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn av1_rgb8_to_yuv420_pair(
+        row0: &[u8],
+        row1: &[u8],
+        y0: &mut [u8],
+        y1: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        p: &Av1RgbToYuvParams,
+    ) {
+        let ch = usize::from(p.channels);
+        if ch != 3 && ch != 4 {
+            return;
+        }
+        let w = av1_yuv420_pair_width(
+            row0.len(),
+            row1.len(),
+            y0.len(),
+            y1.len(),
+            u.len(),
+            v.len(),
+            ch,
+        );
+        let kr = _mm256_set1_ps(p.kr);
+        let kg = _mm256_set1_ps(p.kg);
+        let kb = _mm256_set1_ps(p.kb);
+        let cbd = _mm256_set1_ps(p.cb_denom);
+        let crd = _mm256_set1_ps(p.cr_denom);
+        let mid = _mm256_set1_ps(p.c_mid);
+        let qtr = _mm256_set1_ps(0.25);
+        let z = _mm256_setzero_si256();
+        let weight_alpha = ch == 4 && p.weight_alpha;
+        let mut x = 0usize;
+        while x + 16 <= w {
+            let mut has_zero_a = false;
+            // SAFETY: `(x + 16) * ch <= min(row0.len(), row1.len())`.
+            let (r0l, g0l, b0l, r0h, g0h, b0h, r1l, g1l, b1l, r1h, g1h, b1h) = unsafe {
+                let p0 = row0.as_ptr().add(x * ch);
+                let p1 = row1.as_ptr().add(x * ch);
+                if ch == 3 {
+                    let (a, b, c) = load_rgb8_x8(p0);
+                    let (d, e, f) = load_rgb8_x8(p0.add(24));
+                    let (g, h, i) = load_rgb8_x8(p1);
+                    let (j, k, l) = load_rgb8_x8(p1.add(24));
+                    (a, b, c, d, e, f, g, h, i, j, k, l)
+                } else {
+                    let (a, b, c, a0) = load_rgba8_x8(p0);
+                    let (d, e, f, a1) = load_rgba8_x8(p0.add(32));
+                    let (g, h, i, a2) = load_rgba8_x8(p1);
+                    let (j, k, l, a3) = load_rgba8_x8(p1.add(32));
+                    if weight_alpha {
+                        let min_a =
+                            _mm256_min_epi32(_mm256_min_epi32(a0, a1), _mm256_min_epi32(a2, a3));
+                        let za = _mm256_cmpeq_epi32(min_a, z);
+                        has_zero_a = _mm256_testz_si256(za, za) == 0;
+                    }
+                    (a, b, c, d, e, f, g, h, i, j, k, l)
+                }
+            };
+            let cx = x >> 1;
+            if has_zero_a {
+                scalar::av1_rgb8_to_yuv420_pair(
+                    &row0[x * 4..(x + 16) * 4],
+                    &row1[x * 4..(x + 16) * 4],
+                    &mut y0[x..x + 16],
+                    &mut y1[x..x + 16],
+                    &mut u[cx..cx + 8],
+                    &mut v[cx..cx + 8],
+                    p,
+                );
+                x += 16;
+                continue;
+            }
+            let y0l = clamp_round_u8x8(eval_y_ps(
+                _mm256_cvtepi32_ps(r0l),
+                _mm256_cvtepi32_ps(g0l),
+                _mm256_cvtepi32_ps(b0l),
+                kr,
+                kg,
+                kb,
+            ));
+            let y0h = clamp_round_u8x8(eval_y_ps(
+                _mm256_cvtepi32_ps(r0h),
+                _mm256_cvtepi32_ps(g0h),
+                _mm256_cvtepi32_ps(b0h),
+                kr,
+                kg,
+                kb,
+            ));
+            let y1l = clamp_round_u8x8(eval_y_ps(
+                _mm256_cvtepi32_ps(r1l),
+                _mm256_cvtepi32_ps(g1l),
+                _mm256_cvtepi32_ps(b1l),
+                kr,
+                kg,
+                kb,
+            ));
+            let y1h = clamp_round_u8x8(eval_y_ps(
+                _mm256_cvtepi32_ps(r1h),
+                _mm256_cvtepi32_ps(g1h),
+                _mm256_cvtepi32_ps(b1h),
+                kr,
+                kg,
+                kb,
+            ));
+            let sr = pair_sum_x16(_mm256_add_epi32(r0l, r1l), _mm256_add_epi32(r0h, r1h));
+            let sg = pair_sum_x16(_mm256_add_epi32(g0l, g1l), _mm256_add_epi32(g0h, g1h));
+            let sb = pair_sum_x16(_mm256_add_epi32(b0l, b1l), _mm256_add_epi32(b0h, b1h));
+            let rf = _mm256_mul_ps(_mm256_cvtepi32_ps(sr), qtr);
+            let gf = _mm256_mul_ps(_mm256_cvtepi32_ps(sg), qtr);
+            let bf = _mm256_mul_ps(_mm256_cvtepi32_ps(sb), qtr);
+            let yf = eval_y_ps(rf, gf, bf, kr, kg, kb);
+            let cb = _mm256_add_ps(_mm256_div_ps(_mm256_sub_ps(bf, yf), cbd), mid);
+            let cr = _mm256_add_ps(_mm256_div_ps(_mm256_sub_ps(rf, yf), crd), mid);
+            // SAFETY: `x + 16 <= w <= min(y0.len(), y1.len())` and `cx + 8 <= min(u.len(), v.len())`.
+            unsafe {
+                _mm_storel_epi64(y0.as_mut_ptr().add(x).cast(), y0l);
+                _mm_storel_epi64(y0.as_mut_ptr().add(x + 8).cast(), y0h);
+                _mm_storel_epi64(y1.as_mut_ptr().add(x).cast(), y1l);
+                _mm_storel_epi64(y1.as_mut_ptr().add(x + 8).cast(), y1h);
+                _mm_storel_epi64(u.as_mut_ptr().add(cx).cast(), clamp_round_u8x8(cb));
+                _mm_storel_epi64(v.as_mut_ptr().add(cx).cast(), clamp_round_u8x8(cr));
+            }
+            x += 16;
+        }
+        if x < w {
+            let cx = x >> 1;
+            let uv_w = w.div_ceil(2);
+            scalar::av1_rgb8_to_yuv420_pair(
+                &row0[x * ch..w * ch],
+                &row1[x * ch..w * ch],
+                &mut y0[x..w],
+                &mut y1[x..w],
+                &mut u[cx..uv_w],
+                &mut v[cx..uv_w],
+                p,
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn div255_round_x8(x: __m256i) -> __m256i {
+        let t = _mm256_add_epi32(x, _mm256_set1_epi32(127));
+        _mm256_srli_epi32::<8>(_mm256_add_epi32(
+            _mm256_add_epi32(t, _mm256_set1_epi32(1)),
+            _mm256_srli_epi32::<8>(t),
+        ))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn rgba_blend_over_u8(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+        let n = dst.len().min(src.len());
+        let (dc, dr) = dst[..n].as_chunks_mut::<8>();
+        let (sc, sr) = src[..n].as_chunks::<8>();
+        let z = _mm256_setzero_si256();
+        let one = _mm256_set1_epi32(1);
+        let c255 = _mm256_set1_epi32(255);
+        for (d8, s8) in dc.iter_mut().zip(sc.iter()) {
+            // SAFETY: `s8` is 8 x `[u8; 4]` = 32 bytes; unaligned load.
+            let sv = unsafe { _mm256_loadu_si256(s8.as_ptr().cast()) };
+            let sa = _mm256_srli_epi32::<24>(sv);
+            if _mm256_testz_si256(sa, sa) != 0 {
+                continue;
+            }
+            let sa_op = _mm256_cmpeq_epi32(sa, c255);
+            if _mm256_movemask_epi8(sa_op) == -1 {
+                // SAFETY: `d8` is 32 writable bytes; unaligned store.
+                unsafe { _mm256_storeu_si256(d8.as_mut_ptr().cast(), sv) };
+                continue;
+            }
+            // SAFETY: `d8` is 32 readable bytes; unaligned load.
+            let dv = unsafe { _mm256_loadu_si256(d8.as_ptr().cast()) };
+            let sa_z = _mm256_cmpeq_epi32(sa, z);
+            let da = _mm256_srli_epi32::<24>(dv);
+            let da_z = _mm256_cmpeq_epi32(da, z);
+            let copy_src = _mm256_or_si256(sa_op, da_z);
+            let trivial = _mm256_or_si256(sa_z, copy_src);
+            if _mm256_movemask_epi8(trivial) == -1 {
+                let out = _mm256_blendv_epi8(sv, dv, sa_z);
+                // SAFETY: `d8` is 32 writable bytes; unaligned store.
+                unsafe { _mm256_storeu_si256(d8.as_mut_ptr().cast(), out) };
+                continue;
+            }
+            let inv_sa = _mm256_sub_epi32(c255, sa);
+            let sr_c = _mm256_and_si256(sv, c255);
+            let sg_c = _mm256_and_si256(_mm256_srli_epi32::<8>(sv), c255);
+            let sb_c = _mm256_and_si256(_mm256_srli_epi32::<16>(sv), c255);
+            let dr_c = _mm256_and_si256(dv, c255);
+            let dg_c = _mm256_and_si256(_mm256_srli_epi32::<8>(dv), c255);
+            let db_c = _mm256_and_si256(_mm256_srli_epi32::<16>(dv), c255);
+            let da_op = _mm256_cmpeq_epi32(da, c255);
+            let blended = if _mm256_movemask_epi8(da_op) == -1 {
+                let or_c = div255_round_x8(_mm256_add_epi32(
+                    _mm256_mullo_epi32(sr_c, sa),
+                    _mm256_mullo_epi32(dr_c, inv_sa),
+                ));
+                let og_c = div255_round_x8(_mm256_add_epi32(
+                    _mm256_mullo_epi32(sg_c, sa),
+                    _mm256_mullo_epi32(dg_c, inv_sa),
+                ));
+                let ob_c = div255_round_x8(_mm256_add_epi32(
+                    _mm256_mullo_epi32(sb_c, sa),
+                    _mm256_mullo_epi32(db_c, inv_sa),
+                ));
+                _mm256_or_si256(
+                    _mm256_or_si256(or_c, _mm256_slli_epi32::<8>(og_c)),
+                    _mm256_or_si256(_mm256_slli_epi32::<16>(ob_c), _mm256_slli_epi32::<24>(c255)),
+                )
+            } else {
+                // `num <= 16_613_887 < 2^24` and `den <= 65_025 < 131_072 = 1 / (0.5 ulp(255))`,
+                // so exact IEEE-754 `f32` division + truncation equals integer `num / den`.
+                let sa_255 = _mm256_mullo_epi32(sa, c255);
+                let da_inv = _mm256_mullo_epi32(da, inv_sa);
+                let out_a_255 = _mm256_add_epi32(sa_255, da_inv);
+                let half = _mm256_srli_epi32::<1>(out_a_255);
+                let den_f = _mm256_cvtepi32_ps(_mm256_max_epi32(out_a_255, one));
+                let ch_div = |sc_v: __m256i, dc_v: __m256i| {
+                    let num = _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_mullo_epi32(sc_v, sa_255),
+                            _mm256_mullo_epi32(dc_v, da_inv),
+                        ),
+                        half,
+                    );
+                    _mm256_cvttps_epi32(_mm256_div_ps(_mm256_cvtepi32_ps(num), den_f))
+                };
+                let or_c = ch_div(sr_c, dr_c);
+                let og_c = ch_div(sg_c, dg_c);
+                let ob_c = ch_div(sb_c, db_c);
+                let oa_c = div255_round_x8(out_a_255);
+                let packed = _mm256_or_si256(
+                    _mm256_or_si256(or_c, _mm256_slli_epi32::<8>(og_c)),
+                    _mm256_or_si256(_mm256_slli_epi32::<16>(ob_c), _mm256_slli_epi32::<24>(oa_c)),
+                );
+                _mm256_blendv_epi8(packed, sv, copy_src)
+            };
+            let out = _mm256_blendv_epi8(blended, dv, sa_z);
+            // SAFETY: `d8` is 32 writable bytes; unaligned store.
+            unsafe { _mm256_storeu_si256(d8.as_mut_ptr().cast(), out) };
+        }
+        if !dr.is_empty() {
+            scalar::rgba_blend_over_u8(dr, sr);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn rgba_diff_bounds_u8(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<(usize, usize)> {
+        let n = a.len().min(b.len());
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut i = 0usize;
+        let mut first = None;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`, so 32 bytes from `ap.add(i)` and `bp.add(i)` are readable.
+            let (va, vb) = unsafe {
+                (
+                    _mm256_loadu_si256(ap.add(i).cast()),
+                    _mm256_loadu_si256(bp.add(i).cast()),
+                )
+            };
+            let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(va, vb))) as u32;
+            let neq = (!eq) & 0xFF;
+            if neq != 0 {
+                first = Some(i + neq.trailing_zeros() as usize);
+                break;
+            }
+            i += 8;
+        }
+        let first = match first {
+            Some(f) => f,
+            None => (i..n).find(|&k| a[k] != b[k])?,
+        };
+        let mut end = n;
+        while end >= first + 8 {
+            let base = end - 8;
+            // SAFETY: `base + 8 == end <= n`, so 32 bytes are readable.
+            let (va, vb) = unsafe {
+                (
+                    _mm256_loadu_si256(ap.add(base).cast()),
+                    _mm256_loadu_si256(bp.add(base).cast()),
+                )
+            };
+            let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(va, vb))) as u32;
+            let neq = (!eq) & 0xFF;
+            if neq != 0 {
+                return Some((first, base + (32 - neq.leading_zeros() as usize)));
+            }
+            end = base;
+        }
+        let last = (first..end).rfind(|&k| a[k] != b[k]).unwrap_or(first);
+        Some((first, last + 1))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn rgba_to_rgb_copy(src: &[[u8; 4]], dst: &mut [u8]) {
+        let n = src.len().min(dst.len() / 3);
+        let shuf = _mm256_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12,
+            13, 14, -1, -1, -1, -1,
+        );
+        let perm = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`, so 32 src bytes and 24 dst bytes are in bounds.
+            unsafe {
+                let v = _mm256_loadu_si256(sp.add(i).cast());
+                let p = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v, shuf), perm);
+                let out = dp.add(i * 3);
+                _mm_storeu_si128(out.cast(), _mm256_castsi256_si128(p));
+                _mm_storel_epi64(out.add(16).cast(), _mm256_extracti128_si256::<1>(p));
+            }
+            i += 8;
+        }
+        if i < n {
+            scalar::rgba_to_rgb_copy(&src[i..n], &mut dst[i * 3..n * 3]);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn gif_composite_indexed_row(
+        dst: &mut [[u8; 4]],
+        indices: &[u8],
+        lut: &[[u8; 4]; 256],
+        transparent: Option<u8>,
+    ) {
+        let n = dst.len().min(indices.len());
+        let skip = transparent.filter(|&t| lut[usize::from(t)][3] == 0);
+        let z = _mm256_setzero_si256();
+        let a_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+        let lut_aligned = (lut.as_ptr() as usize) & 3 == 0;
+        let dp = dst.as_mut_ptr();
+        let ip = indices.as_ptr();
+        let mut i = 0usize;
+        if let Some(t) = skip {
+            let vt32 = _mm256_set1_epi8(t as i8);
+            let vt8 = _mm_set1_epi8(t as i8);
+            while i + 8 <= n {
+                if i + 32 <= n {
+                    // SAFETY: `i + 32 <= n <= indices.len()`.
+                    let idx32 = unsafe { _mm256_loadu_si256(ip.add(i).cast()) };
+                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(idx32, vt32)) == -1 {
+                        i += 32;
+                        continue;
+                    }
+                }
+                // SAFETY: `i + 8 <= n <= indices.len()`.
+                let idx8 = unsafe { _mm_loadl_epi64(ip.add(i).cast()) };
+                if (_mm_movemask_epi8(_mm_cmpeq_epi8(idx8, vt8)) & 0xFF) == 0xFF {
+                    i += 8;
+                    continue;
+                }
+                let px = gather_lut_x8(indices, i, idx8, lut, lut_aligned);
+                let is_zero_a = _mm256_cmpeq_epi32(_mm256_and_si256(px, a_mask), z);
+                let mask = _mm256_movemask_epi8(is_zero_a);
+                if mask == 0 {
+                    // SAFETY: `i + 8 <= n <= dst.len()`.
+                    unsafe { _mm256_storeu_si256(dp.add(i).cast(), px) };
+                } else if mask != -1 {
+                    // SAFETY: `i + 8 <= n <= dst.len()`.
+                    unsafe {
+                        let cur = _mm256_loadu_si256(dp.add(i).cast());
+                        _mm256_storeu_si256(
+                            dp.add(i).cast(),
+                            _mm256_blendv_epi8(px, cur, is_zero_a),
+                        );
+                    }
+                }
+                i += 8;
+            }
+        } else {
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n <= indices.len()`.
+                let idx8 = unsafe { _mm_loadl_epi64(ip.add(i).cast()) };
+                let px = gather_lut_x8(indices, i, idx8, lut, lut_aligned);
+                let is_zero_a = _mm256_cmpeq_epi32(_mm256_and_si256(px, a_mask), z);
+                let mask = _mm256_movemask_epi8(is_zero_a);
+                if mask == 0 {
+                    // SAFETY: `i + 8 <= n <= dst.len()`.
+                    unsafe { _mm256_storeu_si256(dp.add(i).cast(), px) };
+                } else if mask != -1 {
+                    // SAFETY: `i + 8 <= n <= dst.len()`.
+                    unsafe {
+                        let cur = _mm256_loadu_si256(dp.add(i).cast());
+                        _mm256_storeu_si256(
+                            dp.add(i).cast(),
+                            _mm256_blendv_epi8(px, cur, is_zero_a),
+                        );
+                    }
+                }
+                i += 8;
+            }
+        }
+        if i < n {
+            scalar::gif_composite_indexed_row(&mut dst[i..n], &indices[i..n], lut, skip);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn gather_lut_x8(
+        indices: &[u8],
+        i: usize,
+        idx8: __m128i,
+        lut: &[[u8; 4]; 256],
+        lut_aligned: bool,
+    ) -> __m256i {
+        if lut_aligned {
+            let vi = _mm256_cvtepu8_epi32(idx8);
+            // SAFETY: `lut` has 256 4-byte entries, is 4-byte aligned, and every lane of `vi` is in `0..=255`.
+            unsafe { _mm256_i32gather_epi32::<4>(lut.as_ptr().cast::<i32>(), vi) }
+        } else {
+            let s = &indices[i..i + 8];
+            _mm256_setr_epi32(
+                i32::from_ne_bytes(lut[usize::from(s[0])]),
+                i32::from_ne_bytes(lut[usize::from(s[1])]),
+                i32::from_ne_bytes(lut[usize::from(s[2])]),
+                i32::from_ne_bytes(lut[usize::from(s[3])]),
+                i32::from_ne_bytes(lut[usize::from(s[4])]),
+                i32::from_ne_bytes(lut[usize::from(s[5])]),
+                i32::from_ne_bytes(lut[usize::from(s[6])]),
+                i32::from_ne_bytes(lut[usize::from(s[7])]),
+            )
+        }
+    }
+}
