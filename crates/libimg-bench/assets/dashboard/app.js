@@ -3695,7 +3695,9 @@ function makeQualityBadges(r) {
 function findPriorSotaRun(payload, activeRunId, predicate) {
   if (!payload || !payload.sotaByRunId) return null;
   const entries = [...payload.sotaByRunId.entries()];
-  for (let i = entries.length - 1; i >= 0; i--) {
+  const activeIdx = entries.findIndex(([rid]) => rid === activeRunId);
+  const startIdx = activeIdx >= 0 ? activeIdx - 1 : entries.length - 1;
+  for (let i = startIdx; i >= 0; i--) {
     const [rid, rList] = entries[i];
     if (rid === activeRunId || !rList.length) continue;
     if (predicate(rList)) {

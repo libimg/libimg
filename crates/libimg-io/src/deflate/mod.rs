@@ -6,7 +6,10 @@
 
 mod checksum;
 mod decode;
+#[cfg(target_arch = "wasm32")]
 mod encode;
+#[cfg(not(target_arch = "wasm32"))]
+mod encode_fast;
 
 use std::fmt;
 
@@ -15,7 +18,10 @@ pub use decode::{
     Decompressor, decompress_deflate_bounded, decompress_zlib_bounded, decompress_zlib_into,
     decompress_zlib_with_budget,
 };
+#[cfg(target_arch = "wasm32")]
 pub use encode::{CompressionLevel, Encoder, compress_deflate, compress_zlib};
+#[cfg(not(target_arch = "wasm32"))]
+pub use encode_fast::{CompressionLevel, Encoder, compress_deflate, compress_zlib};
 
 /// Maximum DEFLATE backward-reference sliding-window size in bytes (32 KiB, RFC 1951 §3.2.5).
 pub const MAX_WINDOW_SIZE: usize = 32 * 1024;

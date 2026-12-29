@@ -1118,3 +1118,480 @@ fn jxl_epf_row_f32_parity_edges() {
     );
     assert!(d0_full.iter().all(|&v| v == 99.0));
 }
+
+fn next_splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn jpeg_encode_kernels_bit_exact_parity() {
+    let mut rng = 0x2026_1229_0001u64;
+
+    // 4:4:4 8x8 and 4:2:0 16x16 across RGB/RGBA, exact-tight & padded strides, extremes, and no-ops.
+    for ch in [3usize, 4] {
+        for pad in [0usize, 1, 7, 19] {
+            let stride8 = 8 * ch + pad;
+            let len8 = 7 * stride8 + 8 * ch;
+            for case in 0..32 {
+                let mut src = vec![0u8; len8];
+                for b in &mut src {
+                    *b = match case {
+                        0 => 0,
+                        1 => 255,
+                        2 => 128,
+                        3 => {
+                            if (next_splitmix(&mut rng) & 1) == 0 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
+                        _ => next_splitmix(&mut rng) as u8,
+                    };
+                }
+                let (mut y_s, mut cb_s, mut cr_s) = ([0x55i16; 64], [0x55; 64], [0x55; 64]);
+                let (mut y_r, mut cb_r, mut cr_r) = (y_s, cb_s, cr_s);
+                libimg_simd::jpeg_rgb_to_ycbcr_444_8x8(
+                    &src, stride8, ch, &mut y_s, &mut cb_s, &mut cr_s,
+                );
+                scalar::jpeg_rgb_to_ycbcr_444_8x8(
+                    &src, stride8, ch, &mut y_r, &mut cb_r, &mut cr_r,
+                );
+                assert_eq!(
+                    (y_s, cb_s, cr_s),
+                    (y_r, cb_r, cr_r),
+                    "444 ch={ch} pad={pad} case={case}"
+                );
+            }
+
+            let stride16 = 16 * ch + pad;
+            let len16 = 15 * stride16 + 16 * ch;
+            for case in 0..32 {
+                let mut src = vec![0u8; len16];
+                for b in &mut src {
+                    *b = match case {
+                        0 => 0,
+                        1 => 255,
+                        2 => 128,
+                        3 => {
+                            if (next_splitmix(&mut rng) & 1) == 0 {
+                                0
+                            } else {
+                                255
+                            }
+                        }
+                        _ => next_splitmix(&mut rng) as u8,
+                    };
+                }
+                let (mut y_s, mut cb_s, mut cr_s) = ([[0x55i16; 64]; 4], [0x55; 64], [0x55; 64]);
+                let (mut y_r, mut cb_r, mut cr_r) = (y_s, cb_s, cr_s);
+                libimg_simd::jpeg_rgb_to_ycbcr_420_16x16(
+                    &src, stride16, ch, &mut y_s, &mut cb_s, &mut cr_s,
+                );
+                scalar::jpeg_rgb_to_ycbcr_420_16x16(
+                    &src, stride16, ch, &mut y_r, &mut cb_r, &mut cr_r,
+                );
+                assert_eq!(
+                    (y_s, cb_s, cr_s),
+                    (y_r, cb_r, cr_r),
+                    "420 ch={ch} pad={pad} case={case}"
+                );
+            }
+        }
+    }
+
+    // Invalid bounds/channels/overflowing stride are strict no-ops.
+    let (mut y8, mut cb8, mut cr8) = ([77i16; 64], [77; 64], [77; 64]);
+    libimg_simd::jpeg_rgb_to_ycbcr_444_8x8(
+        &[0u8; 8 * 8 * 3 - 1],
+        24,
+        3,
+        &mut y8,
+        &mut cb8,
+        &mut cr8,
+    );
+    libimg_simd::jpeg_rgb_to_ycbcr_444_8x8(&[0u8; 256], 23, 3, &mut y8, &mut cb8, &mut cr8);
+    libimg_simd::jpeg_rgb_to_ycbcr_444_8x8(&[0u8; 256], 24, 2, &mut y8, &mut cb8, &mut cr8);
+    libimg_simd::jpeg_rgb_to_ycbcr_444_8x8(&[0u8; 256], usize::MAX, 3, &mut y8, &mut cb8, &mut cr8);
+    assert_eq!((y8, cb8, cr8), ([77; 64], [77; 64], [77; 64]));
+    let mut y16 = [[77i16; 64]; 4];
+    libimg_simd::jpeg_rgb_to_ycbcr_420_16x16(
+        &[0u8; 16 * 16 * 3 - 1],
+        48,
+        3,
+        &mut y16,
+        &mut cb8,
+        &mut cr8,
+    );
+    libimg_simd::jpeg_rgb_to_ycbcr_420_16x16(&[0u8; 1024], 64, 5, &mut y16, &mut cb8, &mut cr8);
+    assert_eq!(y16, [[77; 64]; 4]);
+
+    // FDCT + quantize + zigzag + nonzero mask: zeros, DC-only, impulses, i16::MIN/MAX, qt=0/1/255/rand.
+    let mut qtables = vec![[0u8; 64], [1u8; 64], [16u8; 64], [255u8; 64]];
+    for _ in 0..8 {
+        let mut q = [0u8; 64];
+        for v in &mut q {
+            *v = next_splitmix(&mut rng) as u8;
+        }
+        qtables.push(q);
+    }
+    for (qi, raw_q) in qtables.iter().enumerate() {
+        let qt = libimg_simd::JpegQuantTable::from_qtable(raw_q);
+        for case in 0..200 {
+            let mut blk = [0i16; 64];
+            match case {
+                0 => {}
+                1 => blk.fill(-2048),
+                2 => blk.fill(2032),
+                3 => blk.fill(i16::MIN),
+                4 => blk.fill(i16::MAX),
+                5 => {
+                    for (i, v) in blk.iter_mut().enumerate() {
+                        *v = if ((i ^ (i >> 3)) & 1) == 0 {
+                            i16::MAX
+                        } else {
+                            i16::MIN
+                        };
+                    }
+                }
+                6..=69 => blk[case - 6] = 1600,
+                70..=130 => {
+                    for v in &mut blk {
+                        *v = ((next_splitmix(&mut rng) % 4096) as i32 - 2048) as i16;
+                    }
+                }
+                _ => {
+                    for v in &mut blk {
+                        *v = next_splitmix(&mut rng) as i16;
+                    }
+                }
+            }
+            let mut out_s = [0x3333i16; 64];
+            let mut out_r = [0x4444i16; 64];
+            let m_s = libimg_simd::jpeg_fdct_quant_8x8(&blk, &qt, &mut out_s);
+            let m_r = scalar::jpeg_fdct_quant_8x8(&blk, &qt, &mut out_r);
+            assert_eq!(out_s, out_r, "fdct qi={qi} case={case}");
+            assert_eq!(m_s, m_r, "fdct mask qi={qi} case={case}");
+            assert!((-1024..=1023).contains(&out_s[0]));
+            assert!(out_s[1..].iter().all(|&c| (-1023..=1023).contains(&c)));
+            for (k, &c) in out_s.iter().enumerate() {
+                assert_eq!((m_s >> k) & 1 != 0, c != 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn vp8_encode_kernels_bit_exact_parity() {
+    let mut rng = 0x2026_1229_0002u64;
+
+    // RGB/RGBA -> BT.601 limited-range YUV420 16x16.
+    for ch in [3usize, 4] {
+        for pad in [0usize, 3, 11] {
+            let stride = 16 * ch + pad;
+            let len = 15 * stride + 16 * ch;
+            for case in 0..24 {
+                let mut src = vec![0u8; len];
+                for b in &mut src {
+                    *b = match case {
+                        0 => 0,
+                        1 => 255,
+                        2 => 128,
+                        _ => next_splitmix(&mut rng) as u8,
+                    };
+                }
+                let (mut ys, mut us, mut vs) =
+                    ([SENTINEL_U8; 256], [SENTINEL_U8; 64], [SENTINEL_U8; 64]);
+                let (mut yr, mut ur, mut vr) = (ys, us, vs);
+                libimg_simd::vp8_rgb_to_yuv420_16x16(&src, stride, ch, &mut ys, &mut us, &mut vs);
+                scalar::vp8_rgb_to_yuv420_16x16(&src, stride, ch, &mut yr, &mut ur, &mut vr);
+                assert_eq!(
+                    (ys, us, vs),
+                    (yr, ur, vr),
+                    "yuv420 ch={ch} pad={pad} case={case}"
+                );
+                assert!(ys.iter().all(|&v| (16..=235).contains(&v)));
+                assert!(us.iter().chain(vs.iter()).all(|&v| (16..=240).contains(&v)));
+            }
+        }
+    }
+    let (mut ys, mut us, mut vs) = ([SENTINEL_U8; 256], [SENTINEL_U8; 64], [SENTINEL_U8; 64]);
+    libimg_simd::vp8_rgb_to_yuv420_16x16(&[0u8; 16 * 16 * 4 - 1], 64, 4, &mut ys, &mut us, &mut vs);
+    assert_eq!(ys, [SENTINEL_U8; 256]);
+
+    // Intra 16x16 SAD picker (including exact ties, all 4 winners, and max SAD = 65280).
+    let mut seen_modes = [false; 4];
+    for case in 0..128 {
+        let mut src = [0u8; 256];
+        let mut top = [0u8; 16];
+        let mut left = [0u8; 16];
+        let (tl, dc) = match case {
+            0 => {
+                // Exact 4-way tie -> DC (0).
+                src.fill(100);
+                top.fill(100);
+                left.fill(100);
+                (100u8, 100u8)
+            }
+            1 => {
+                // Max SAD = 256 * 255 = 65280.
+                src.fill(0);
+                top.fill(255);
+                left.fill(255);
+                (255u8, 255u8)
+            }
+            2 => {
+                // Exact V winner.
+                for (c, t) in top.iter_mut().enumerate() {
+                    *t = (c * 17) as u8;
+                }
+                for r in 0..16 {
+                    src[r * 16..r * 16 + 16].copy_from_slice(&top);
+                }
+                left.fill(200);
+                (10u8, 128u8)
+            }
+            3 => {
+                // Exact H winner.
+                for (r, l) in left.iter_mut().enumerate() {
+                    *l = (r * 17) as u8;
+                    src[r * 16..r * 16 + 16].fill(*l);
+                }
+                top.fill(200);
+                (10u8, 128u8)
+            }
+            4 => {
+                // Exact TM winner with clamping.
+                for i in 0..16 {
+                    top[i] = (i * 15) as u8;
+                    left[i] = (i * 15) as u8;
+                }
+                for r in 0..16 {
+                    for c in 0..16 {
+                        src[r * 16 + c] =
+                            (i32::from(left[r]) + i32::from(top[c]) - 100).clamp(0, 255) as u8;
+                    }
+                }
+                (100u8, 128u8)
+            }
+            _ => {
+                for b in &mut src {
+                    *b = next_splitmix(&mut rng) as u8;
+                }
+                for b in &mut top {
+                    *b = next_splitmix(&mut rng) as u8;
+                }
+                for b in &mut left {
+                    *b = next_splitmix(&mut rng) as u8;
+                }
+                (next_splitmix(&mut rng) as u8, next_splitmix(&mut rng) as u8)
+            }
+        };
+        let (mut ps, mut pr) = ([SENTINEL_U8; 256], [SENTINEL_U8; 256]);
+        let rs = libimg_simd::vp8_pick_intra16_sad(&src, &top, &left, tl, dc, &mut ps);
+        let rr = scalar::vp8_pick_intra16_sad(&src, &top, &left, tl, dc, &mut pr);
+        assert_eq!(rs, rr, "intra16 case={case}");
+        assert_eq!(ps, pr, "intra16 pred case={case}");
+        seen_modes[usize::from(rs.0)] = true;
+    }
+    assert_eq!(seen_modes, [true; 4]);
+
+    // FDCT 4x4 (single + 16x16), including full ±255 extremes (tests i16 32648 bound).
+    for case in 0..64 {
+        let mut src = [0u8; 256];
+        let mut pred = [0u8; 256];
+        match case {
+            0 => {
+                src.fill(255);
+                pred.fill(0);
+            }
+            1 => {
+                src.fill(0);
+                pred.fill(255);
+            }
+            2 => {
+                for i in 0..256 {
+                    src[i] = if (i & 1) == 0 { 255 } else { 0 };
+                    pred[i] = 255 - src[i];
+                }
+            }
+            _ => {
+                for i in 0..256 {
+                    src[i] = next_splitmix(&mut rng) as u8;
+                    pred[i] = next_splitmix(&mut rng) as u8;
+                }
+            }
+        }
+        let mut os = [[0x1234i16; 16]; 16];
+        let mut or = [[0x5678i16; 16]; 16];
+        libimg_simd::vp8_fdct_4x4_16x16(&src, &pred, &mut os);
+        scalar::vp8_fdct_4x4_16x16(&src, &pred, &mut or);
+        assert_eq!(os, or, "fdct16 case={case}");
+        for by in 0..4 {
+            for bx in 0..4 {
+                let off = by * 64 + bx * 4;
+                let mut single = [0x1111i16; 16];
+                libimg_simd::vp8_fdct_4x4(&src[off..], 16, &pred[off..], 16, &mut single);
+                assert_eq!(single, or[by * 4 + bx]);
+            }
+        }
+    }
+    let mut noop = [42i16; 16];
+    libimg_simd::vp8_fdct_4x4(&[0u8; 15], 4, &[0u8; 16], 4, &mut noop);
+    libimg_simd::vp8_fdct_4x4(&[0u8; 16], 3, &[0u8; 16], 4, &mut noop);
+    assert_eq!(noop, [42; 16]);
+
+    // FWHT 4x4 (including i16::MIN / i16::MAX).
+    for case in 0..64 {
+        let mut inp = [0i16; 16];
+        match case {
+            0 => inp.fill(i16::MIN),
+            1 => inp.fill(i16::MAX),
+            2 => inp.fill(8),
+            _ => {
+                for v in &mut inp {
+                    *v = next_splitmix(&mut rng) as i16;
+                }
+            }
+        }
+        let (mut os, mut or) = ([0i32; 16], [0i32; 16]);
+        libimg_simd::vp8_fwht_4x4(&inp, &mut os);
+        scalar::vp8_fwht_4x4(&inp, &mut or);
+        assert_eq!(os, or, "fwht case={case}");
+    }
+
+    // Quantize 4x4 (including q=0/1/4/440/65535, i16::MIN/MAX -> 0x8000_FF00 u32 boundary).
+    for (dq, aq, db, ab) in [
+        (0u16, 0u16, 0u8, 0u8),
+        (1, 1, 255, 255),
+        (4, 4, 128, 96),
+        (12, 28, 112, 88),
+        (132, 440, 128, 64),
+        (u16::MAX, u16::MAX, 255, 0),
+    ] {
+        let qp = libimg_simd::Vp8QuantParams::new(dq, aq, db, ab);
+        for skip_dc in [false, true] {
+            for case in 0..48 {
+                let mut c = [0i16; 16];
+                match case {
+                    0 => {}
+                    1 => c.fill(i16::MIN),
+                    2 => c.fill(i16::MAX),
+                    3 => c[0] = -1000,
+                    _ => {
+                        for v in &mut c {
+                            *v = next_splitmix(&mut rng) as i16;
+                        }
+                    }
+                }
+                let (mut ls, mut lr) = ([99i16; 16], [88i16; 16]);
+                let (mut ds, mut dr) = ([99i32; 16], [88i32; 16]);
+                let ms = libimg_simd::vp8_quantize_4x4(&c, &qp, skip_dc, &mut ls, &mut ds);
+                let mr = scalar::vp8_quantize_4x4(&c, &qp, skip_dc, &mut lr, &mut dr);
+                assert_eq!(
+                    (ms, ls, ds),
+                    (mr, lr, dr),
+                    "q=({dq},{aq}) skip={skip_dc} case={case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn png_filter_row_adaptive_bit_exact_parity() {
+    let mut rng = 0x2026_1229_0003u64;
+    let mut seen = [false; 5];
+
+    for &len in &[
+        0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 65, 2047, 2048, 2049, 4111,
+    ] {
+        for &bpp in &[0usize, 1, 2, 3, 4, 6, 8, 16, 100] {
+            for mode in 0..7 {
+                let mut row = vec![0u8; len];
+                let mut prev = vec![0u8; len];
+                match mode {
+                    0 => {} // all zero -> None (0), tie-break
+                    1 => {
+                        // -128i8 (0x80) everywhere (tests unsigned_abs == 128 & NEON batch overflow)
+                        row.fill(0x80);
+                        prev.fill(0);
+                    }
+                    2 => {
+                        // Constant horizontal -> Sub (1)
+                        row.fill(90);
+                        prev.fill(200);
+                    }
+                    3 => {
+                        // Identical to prev -> Up (2)
+                        for i in 0..len {
+                            let v = next_splitmix(&mut rng) as u8;
+                            row[i] = v;
+                            prev[i] = v;
+                        }
+                    }
+                    4 => {
+                        // Exact Avg (3)
+                        let step = bpp.max(1);
+                        for i in 0..len {
+                            prev[i] = next_splitmix(&mut rng) as u8;
+                            let a = if i >= step { row[i - step] } else { 0 };
+                            row[i] = ((u16::from(a) + u16::from(prev[i])) >> 1) as u8;
+                        }
+                    }
+                    5 => {
+                        // Smooth 2D ramp -> Paeth (4)
+                        for i in 0..len {
+                            prev[i] = (i.wrapping_mul(3) + 10) as u8;
+                            row[i] = if i % 13 < 6 {
+                                prev[i].wrapping_add(1)
+                            } else {
+                                (i.wrapping_mul(3) + 50) as u8
+                            };
+                        }
+                    }
+                    _ => {
+                        for i in 0..len {
+                            row[i] = next_splitmix(&mut rng) as u8;
+                            prev[i] = next_splitmix(&mut rng) as u8;
+                        }
+                    }
+                }
+                for has_prev in [false, true] {
+                    let p = has_prev.then_some(prev.as_slice());
+                    let mut os = vec![SENTINEL_U8; len + 3];
+                    let mut or = vec![SENTINEL_U8; len + 3];
+                    let fs = libimg_simd::png_filter_row_adaptive(&row, p, bpp, &mut os);
+                    let fr = scalar::png_filter_row_adaptive(&row, p, bpp, &mut or);
+                    assert_eq!(fs, fr, "len={len} bpp={bpp} mode={mode} prev={has_prev}");
+                    assert_eq!(
+                        os, or,
+                        "out len={len} bpp={bpp} mode={mode} prev={has_prev}"
+                    );
+                    if fs == 0 {
+                        assert!(os.iter().all(|&b| b == SENTINEL_U8));
+                    }
+                    seen[usize::from(fs)] = true;
+                }
+            }
+        }
+    }
+    assert_eq!(seen, [true; 5]);
+
+    // Short `out` returns 0 untouched; short `prev` is ignored.
+    let row = vec![100u8; 64];
+    let mut short_out = vec![SENTINEL_U8; 63];
+    assert_eq!(
+        libimg_simd::png_filter_row_adaptive(&row, None, 3, &mut short_out),
+        0
+    );
+    assert!(short_out.iter().all(|&b| b == SENTINEL_U8));
+    let (mut os, mut or) = (vec![SENTINEL_U8; 64], vec![SENTINEL_U8; 64]);
+    let fs = libimg_simd::png_filter_row_adaptive(&row, Some(&[100u8; 63]), 3, &mut os);
+    let fr = scalar::png_filter_row_adaptive(&row, Some(&[100u8; 63]), 3, &mut or);
+    assert_eq!((fs, os), (fr, or));
+}

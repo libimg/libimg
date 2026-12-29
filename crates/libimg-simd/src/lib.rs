@@ -3604,6 +3604,387 @@ pub fn jxl_epf_row_f32(
     scalar::jxl_epf_row_f32(src, dst, sigma_row, params);
 }
 
+// ============================================================================
+// JPEG, WebP VP8, and PNG encode kernels (bit-exact scalar / AVX2 / NEON)
+// ============================================================================
+
+/// Precomputed, guaranteed-finite transposed AAN inverse quantization table for
+/// [`jpeg_fdct_quant_8x8`], constructed from an ITU-T T.81 natural-order `8×8` quantization table.
+///
+/// Any zero entry in `qt` is clamped to `1` so every reciprocal is strictly finite and
+/// `|dct * inv_q_t| <= 16_400` for all `i16` Q4 inputs (preventing `NaN`, `Inf`, and `i32`
+/// conversion overflow by construction).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JpegQuantTable {
+    pub(crate) inv_q_t: [f32; 64],
+}
+
+impl JpegQuantTable {
+    /// Build a transposed AAN inverse quantization table for Q4 (`1/16` LSB) level-shifted `i16`
+    /// blocks from a natural-order (`row * 8 + col`) 8-bit JPEG quantization table.
+    pub fn from_qtable(qt: &[u8; 64]) -> Self {
+        let mut inv_q_t = [0.0f32; 64];
+        for u in 0..8 {
+            for v in 0..8 {
+                let q = f64::from(qt[v * 8 + u].max(1));
+                inv_q_t[u * 8 + v] = (1.0
+                    / (q * scalar::JPEG_AAN_SCALE[u] * scalar::JPEG_AAN_SCALE[v] * 128.0))
+                    as f32;
+            }
+        }
+        Self { inv_q_t }
+    }
+}
+
+/// Precomputed integer reciprocal-multiply quantization parameters for [`vp8_quantize_4x4`].
+///
+/// Uses Q16 fixed-point reciprocals (`iq = ((1 << 16) + q / 2) / q.max(1)`) and deadzone rounding
+/// biases (`bias_q16 = (bias_256.min(255) << 16) >> 8`), guaranteeing zero `u32` overflow for all
+/// `i16` coefficients (`32_768 * 65_536 + 65_280 < u32::MAX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vp8QuantParams {
+    pub(crate) dc_q: u16,
+    pub(crate) ac_q: u16,
+    pub(crate) dc_iq: u32,
+    pub(crate) ac_iq: u32,
+    pub(crate) dc_bias: u32,
+    pub(crate) ac_bias: u32,
+}
+
+impl Vp8QuantParams {
+    /// Construct quantization parameters from RFC 6386 DC/AC step sizes (clamped to `>= 1`) and
+    /// fractional rounding biases in `0..=255` (units of `1/256` of a quantization step; `128` is
+    /// half-step rounding, smaller values widen the zero deadzone).
+    pub const fn new(dc_q: u16, ac_q: u16, dc_bias_256: u8, ac_bias_256: u8) -> Self {
+        let dq = if dc_q == 0 { 1 } else { dc_q };
+        let aq = if ac_q == 0 { 1 } else { ac_q };
+        let dq32 = dq as u32;
+        let aq32 = aq as u32;
+        Self {
+            dc_q: dq,
+            ac_q: aq,
+            dc_iq: ((1u32 << 16) + (dq32 >> 1)) / dq32,
+            ac_iq: ((1u32 << 16) + (aq32 >> 1)) / aq32,
+            dc_bias: (dc_bias_256 as u32) << 8,
+            ac_bias: (ac_bias_256 as u32) << 8,
+        }
+    }
+}
+
+/// Convert an `8×8` interleaved RGB (`channels == 3`) or RGBA (`channels == 4`, alpha ignored)
+/// block into ITU-T T.871 level-shifted Q4 (`1/16` LSB) `i16` `Y`, `Cb`, and `Cr` blocks using
+/// exact 15-bit fixed-point arithmetic.
+///
+/// No-op when `channels` is not `3` or `4`, `stride < 8 * channels`, or `src` is shorter than
+/// `7 * stride + 8 * channels`. Matches [`scalar::jpeg_rgb_to_ycbcr_444_8x8`] bit-for-bit.
+#[inline]
+pub fn jpeg_rgb_to_ycbcr_444_8x8(
+    src: &[u8],
+    stride: usize,
+    channels: usize,
+    y: &mut [i16; 64],
+    cb: &mut [i16; 64],
+    cr: &mut [i16; 64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::enc_kernels::jpeg_rgb_to_ycbcr_444_8x8(src, stride, channels, y, cb, cr)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::enc_kernels::jpeg_rgb_to_ycbcr_444_8x8(src, stride, channels, y, cb, cr)
+            };
+            return;
+        }
+    }
+    scalar::jpeg_rgb_to_ycbcr_444_8x8(src, stride, channels, y, cb, cr);
+}
+
+/// Convert a `16×16` interleaved RGB (`channels == 3`) or RGBA (`channels == 4`, alpha ignored)
+/// MCU into four `8×8` level-shifted Q4 `Y` blocks (`[TL, TR, BL, BR]`) and `2×2` box-averaged
+/// `8×8` Q4 `Cb`/`Cr` blocks using exact 15-bit ITU-T T.871 fixed-point arithmetic.
+///
+/// No-op when `channels` is not `3` or `4`, `stride < 16 * channels`, or `src` is shorter than
+/// `15 * stride + 16 * channels`. Matches [`scalar::jpeg_rgb_to_ycbcr_420_16x16`] bit-for-bit.
+#[inline]
+pub fn jpeg_rgb_to_ycbcr_420_16x16(
+    src: &[u8],
+    stride: usize,
+    channels: usize,
+    y: &mut [[i16; 64]; 4],
+    cb: &mut [i16; 64],
+    cr: &mut [i16; 64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::enc_kernels::jpeg_rgb_to_ycbcr_420_16x16(src, stride, channels, y, cb, cr)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::enc_kernels::jpeg_rgb_to_ycbcr_420_16x16(src, stride, channels, y, cb, cr)
+            };
+            return;
+        }
+    }
+    scalar::jpeg_rgb_to_ycbcr_420_16x16(src, stride, channels, y, cb, cr);
+}
+
+/// FMA-free `8×8` Arai–Agui–Nakajima (1988) `f32` forward DCT-II (column pass then row pass),
+/// round-ties-to-even quantization, baseline clamping (DC `[-1024, 1023]`, AC `[-1023, 1023]`),
+/// and ITU-T T.81 zigzag reorder on a Q4 `i16` block.
+///
+/// Returns a 64-bit mask where bit `k` is set iff `out_zz[k] != 0`. Matches
+/// [`scalar::jpeg_fdct_quant_8x8`] bit-for-bit.
+#[inline]
+pub fn jpeg_fdct_quant_8x8(block: &[i16; 64], qt: &JpegQuantTable, out_zz: &mut [i16; 64]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::enc_kernels::jpeg_fdct_quant_8x8(block, qt, out_zz) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::enc_kernels::jpeg_fdct_quant_8x8(block, qt, out_zz) };
+        }
+    }
+    scalar::jpeg_fdct_quant_8x8(block, qt, out_zz)
+}
+
+/// Convert a `16×16` interleaved RGB (`channels == 3`) or RGBA (`channels == 4`, alpha ignored)
+/// macroblock into ITU-R BT.601 limited-range YUV420 (`Y` in `16..=235`, `2×2`-averaged `U`/`V`
+/// in `16..=240`) using exact 15-bit fixed-point arithmetic for RFC 6386 VP8 encoding.
+///
+/// No-op when `channels` is not `3` or `4`, `stride < 16 * channels`, or `src` is shorter than
+/// `15 * stride + 16 * channels`. Matches [`scalar::vp8_rgb_to_yuv420_16x16`] bit-for-bit.
+#[inline]
+pub fn vp8_rgb_to_yuv420_16x16(
+    src: &[u8],
+    stride: usize,
+    channels: usize,
+    y: &mut [u8; 256],
+    u: &mut [u8; 64],
+    v: &mut [u8; 64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::enc_kernels::vp8_rgb_to_yuv420_16x16(src, stride, channels, y, u, v) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::enc_kernels::vp8_rgb_to_yuv420_16x16(src, stride, channels, y, u, v)
+            };
+            return;
+        }
+    }
+    scalar::vp8_rgb_to_yuv420_16x16(src, stride, channels, y, u, v);
+}
+
+/// Evaluate all four RFC 6386 §12.2 `16×16` intra prediction modes (`0 = DC`, `1 = V`, `2 = H`,
+/// `3 = TM`) against `src` by sum of absolute differences (SAD), breaking ties toward the lowest
+/// mode index, write the winning prediction into `best_pred`, and return `(mode, sad)`.
+///
+/// Matches [`scalar::vp8_pick_intra16_sad`] bit-for-bit.
+#[inline]
+pub fn vp8_pick_intra16_sad(
+    src: &[u8; 256],
+    top: &[u8; 16],
+    left: &[u8; 16],
+    top_left: u8,
+    dc: u8,
+    best_pred: &mut [u8; 256],
+) -> (u8, u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::enc_kernels::vp8_pick_intra16_sad(src, top, left, top_left, dc, best_pred)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::enc_kernels::vp8_pick_intra16_sad(src, top, left, top_left, dc, best_pred)
+            };
+        }
+    }
+    scalar::vp8_pick_intra16_sad(src, top, left, top_left, dc, best_pred)
+}
+
+/// Compute the integer `4×4` forward DCT (inverse of RFC 6386 §14.4 IDCT, column pass then row
+/// pass) of the residual `src - pred` into natural-order `out`.
+///
+/// No-op when either stride is `< 4` or either slice is shorter than `3 * stride + 4`. Matches
+/// [`scalar::vp8_fdct_4x4`] bit-for-bit.
+#[inline]
+pub fn vp8_fdct_4x4(
+    src: &[u8],
+    src_stride: usize,
+    pred: &[u8],
+    pred_stride: usize,
+    out: &mut [i16; 16],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::enc_kernels::vp8_fdct_4x4(src, src_stride, pred, pred_stride, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::enc_kernels::vp8_fdct_4x4(src, src_stride, pred, pred_stride, out) };
+            return;
+        }
+    }
+    scalar::vp8_fdct_4x4(src, src_stride, pred, pred_stride, out);
+}
+
+/// Compute all sixteen `4×4` forward DCTs (in raster subblock order `by * 4 + bx`) of the
+/// `16×16` residual `src - pred`, matching sixteen calls to [`vp8_fdct_4x4`] and
+/// [`scalar::vp8_fdct_4x4_16x16`] bit-for-bit.
+#[inline]
+pub fn vp8_fdct_4x4_16x16(src: &[u8; 256], pred: &[u8; 256], out: &mut [[i16; 16]; 16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::enc_kernels::vp8_fdct_4x4_16x16(src, pred, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::enc_kernels::vp8_fdct_4x4_16x16(src, pred, out) };
+            return;
+        }
+    }
+    scalar::vp8_fdct_4x4_16x16(src, pred, out);
+}
+
+/// Compute the integer `4×4` forward Walsh–Hadamard transform (inverse of RFC 6386 §14.3 IWHT)
+/// over sixteen Y2 DC coefficients into `out`, matching [`scalar::vp8_fwht_4x4`] bit-for-bit.
+#[inline]
+pub fn vp8_fwht_4x4(input: &[i16; 16], out: &mut [i32; 16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::enc_kernels::vp8_fwht_4x4(input, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::enc_kernels::vp8_fwht_4x4(input, out) };
+            return;
+        }
+    }
+    scalar::vp8_fwht_4x4(input, out);
+}
+
+/// Quantize and dequantize one natural-order `4×4` VP8 coefficient block using `q`, clamping
+/// quantized magnitudes to `2047`, writing RFC 6386 zigzag-ordered levels to `levels_zz` and
+/// natural-order reconstructed coefficients to `dequant`.
+///
+/// When `skip_dc` is `true`, `levels_zz[0]` and `dequant[0]` are set to `0` and bit `0` of the
+/// returned mask is cleared. Returns a 16-bit mask where bit `k` is set iff `levels_zz[k] != 0`.
+/// Matches [`scalar::vp8_quantize_4x4`] bit-for-bit.
+#[inline]
+pub fn vp8_quantize_4x4(
+    coeffs: &[i16; 16],
+    q: &Vp8QuantParams,
+    skip_dc: bool,
+    levels_zz: &mut [i16; 16],
+    dequant: &mut [i32; 16],
+) -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe {
+                x86_64::enc_kernels::vp8_quantize_4x4(coeffs, q, skip_dc, levels_zz, dequant)
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe {
+                aarch64::enc_kernels::vp8_quantize_4x4(coeffs, q, skip_dc, levels_zz, dequant)
+            };
+        }
+    }
+    scalar::vp8_quantize_4x4(coeffs, q, skip_dc, levels_zz, dequant)
+}
+
+/// Select the ISO/IEC 15948 PNG row filter (`0 = None`, `1 = Sub`, `2 = Up`, `3 = Avg`,
+/// `4 = Paeth`) minimizing the sum of absolute signed residuals (`(b as i8).unsigned_abs()`),
+/// breaking ties toward the lowest filter index.
+///
+/// When `0` is returned, `out` is untouched and the caller emits `row` directly; otherwise
+/// `out[..row.len()]` holds the filtered scanline. Returns `0` when `row` is empty, `bpp == 0`,
+/// or `out.len() < row.len()`; ignores `prev` when `prev.len() < row.len()`. Matches
+/// [`scalar::png_filter_row_adaptive`] bit-for-bit.
+#[inline]
+pub fn png_filter_row_adaptive(row: &[u8], prev: Option<&[u8]>, bpp: usize, out: &mut [u8]) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::enc_kernels::png_filter_row_adaptive(row, prev, bpp, out) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::enc_kernels::png_filter_row_adaptive(row, prev, bpp, out) };
+        }
+    }
+    scalar::png_filter_row_adaptive(row, prev, bpp, out)
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

@@ -5423,3 +5423,568 @@ pub fn jxl_epf_row_f32(
         }
     }
 }
+
+// ============================================================================
+// JPEG, WebP VP8, and PNG encode scalar reference kernels
+// ============================================================================
+
+/// Arai–Agui–Nakajima (1988) 1D output scale factors: `1.0` for `k = 0`,
+/// `cos(k * pi / 16) * sqrt(2)` for `k = 1..=7`.
+pub(crate) const JPEG_AAN_SCALE: [f64; 8] = [
+    1.0,
+    1.387_039_845_322_147_5,
+    1.306_562_964_876_376_6,
+    1.175_875_602_419_358_8,
+    1.0,
+    0.785_694_958_387_102_3,
+    0.541_196_100_146_197_1,
+    0.275_899_379_282_943_1,
+];
+
+pub(crate) const JPEG_AAN_C4: f32 = core::f32::consts::FRAC_1_SQRT_2;
+pub(crate) const JPEG_AAN_C6: f32 = 0.382_683_43;
+pub(crate) const JPEG_AAN_C2_M_C6: f32 = 0.541_196_1;
+pub(crate) const JPEG_AAN_C2_P_C6: f32 = 1.306_563;
+
+/// ITU-T T.81 Figure A.6 zigzag scan in natural `row * 8 + col` order.
+#[rustfmt::skip]
+const JPEG_ZIGZAG: [u8; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Maps transposed index `u * 8 + v` to ITU-T T.81 zigzag index `zi` (`JPEG_ZIGZAG[zi] = v*8+u`).
+pub(crate) const JPEG_INV_ZIGZAG_T: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut zi = 0usize;
+    while zi < 64 {
+        let ri = JPEG_ZIGZAG[zi] as usize;
+        let v = ri >> 3;
+        let u = ri & 7;
+        t[u * 8 + v] = zi as u8;
+        zi += 1;
+    }
+    t
+};
+
+/// RFC 6386 §13.3 4×4 zigzag scan in natural `row * 4 + col` order.
+pub(crate) const VP8_ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+/// `round(sqrt(2) * cos(pi / 8) * 16384)` and `round(sqrt(2) * sin(pi / 8) * 16384)`.
+pub(crate) const VP8_FDCT_C: i32 = 21_407;
+pub(crate) const VP8_FDCT_S: i32 = 8_867;
+
+#[inline]
+pub(crate) fn enc_rect_valid(len: usize, stride: usize, row_bytes: usize, rows: usize) -> bool {
+    if stride < row_bytes || rows == 0 {
+        return false;
+    }
+    (rows - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(row_bytes))
+        .is_some_and(|need| len >= need)
+}
+
+#[inline]
+fn jpeg_y_q4(r: i32, g: i32, b: i32) -> i16 {
+    (((9_798 * r + 19_235 * g + 3_735 * b + 1_024) >> 11) - 2_048) as i16
+}
+
+/// Scalar reference for [`crate::jpeg_rgb_to_ycbcr_444_8x8`].
+pub fn jpeg_rgb_to_ycbcr_444_8x8(
+    src: &[u8],
+    stride: usize,
+    channels: usize,
+    y: &mut [i16; 64],
+    cb: &mut [i16; 64],
+    cr: &mut [i16; 64],
+) {
+    if (channels != 3 && channels != 4) || !enc_rect_valid(src.len(), stride, 8 * channels, 8) {
+        return;
+    }
+    for py in 0..8 {
+        let row = &src[py * stride..py * stride + 8 * channels];
+        for px in 0..8 {
+            let off = px * channels;
+            let r = i32::from(row[off]);
+            let g = i32::from(row[off + 1]);
+            let b = i32::from(row[off + 2]);
+            let idx = py * 8 + px;
+            y[idx] = jpeg_y_q4(r, g, b);
+            cb[idx] = ((-5_529 * r - 10_855 * g + 16_384 * b + 1_024) >> 11) as i16;
+            cr[idx] = ((16_384 * r - 13_720 * g - 2_664 * b + 1_024) >> 11) as i16;
+        }
+    }
+}
+
+/// Scalar reference for [`crate::jpeg_rgb_to_ycbcr_420_16x16`].
+pub fn jpeg_rgb_to_ycbcr_420_16x16(
+    src: &[u8],
+    stride: usize,
+    channels: usize,
+    y: &mut [[i16; 64]; 4],
+    cb: &mut [i16; 64],
+    cr: &mut [i16; 64],
+) {
+    if (channels != 3 && channels != 4) || !enc_rect_valid(src.len(), stride, 16 * channels, 16) {
+        return;
+    }
+    for cy in 0..8 {
+        let r0 = &src[(cy * 2) * stride..(cy * 2) * stride + 16 * channels];
+        let r1 = &src[(cy * 2 + 1) * stride..(cy * 2 + 1) * stride + 16 * channels];
+        let by = cy >> 2;
+        let ly = (cy & 3) * 2;
+        for cx in 0..8 {
+            let o0 = (cx * 2) * channels;
+            let o1 = o0 + channels;
+            let (r00, g00, b00) = (
+                i32::from(r0[o0]),
+                i32::from(r0[o0 + 1]),
+                i32::from(r0[o0 + 2]),
+            );
+            let (r01, g01, b01) = (
+                i32::from(r0[o1]),
+                i32::from(r0[o1 + 1]),
+                i32::from(r0[o1 + 2]),
+            );
+            let (r10, g10, b10) = (
+                i32::from(r1[o0]),
+                i32::from(r1[o0 + 1]),
+                i32::from(r1[o0 + 2]),
+            );
+            let (r11, g11, b11) = (
+                i32::from(r1[o1]),
+                i32::from(r1[o1 + 1]),
+                i32::from(r1[o1 + 2]),
+            );
+            let bx = cx >> 2;
+            let lx = (cx & 3) * 2;
+            let blk = &mut y[by * 2 + bx];
+            blk[ly * 8 + lx] = jpeg_y_q4(r00, g00, b00);
+            blk[ly * 8 + lx + 1] = jpeg_y_q4(r01, g01, b01);
+            blk[(ly + 1) * 8 + lx] = jpeg_y_q4(r10, g10, b10);
+            blk[(ly + 1) * 8 + lx + 1] = jpeg_y_q4(r11, g11, b11);
+            let rs = r00 + r01 + r10 + r11;
+            let gs = g00 + g01 + g10 + g11;
+            let bs = b00 + b01 + b10 + b11;
+            cb[cy * 8 + cx] = ((-5_529 * rs - 10_855 * gs + 16_384 * bs + 4_096) >> 13) as i16;
+            cr[cy * 8 + cx] = ((16_384 * rs - 13_720 * gs - 2_664 * bs + 4_096) >> 13) as i16;
+        }
+    }
+}
+
+#[inline]
+fn jpeg_aan_1d_f32(x: [f32; 8]) -> [f32; 8] {
+    let t0 = x[0] + x[7];
+    let t7 = x[0] - x[7];
+    let t1 = x[1] + x[6];
+    let t6 = x[1] - x[6];
+    let t2 = x[2] + x[5];
+    let t5 = x[2] - x[5];
+    let t3 = x[3] + x[4];
+    let t4 = x[3] - x[4];
+
+    let t10 = t0 + t3;
+    let t13 = t0 - t3;
+    let t11 = t1 + t2;
+    let t12 = t1 - t2;
+    let y0 = t10 + t11;
+    let y4 = t10 - t11;
+    let z1 = (t12 + t13) * JPEG_AAN_C4;
+    let y2 = t13 + z1;
+    let y6 = t13 - z1;
+
+    let t10o = t4 + t5;
+    let t11o = t5 + t6;
+    let t12o = t6 + t7;
+    let z5 = (t10o - t12o) * JPEG_AAN_C6;
+    let z2 = JPEG_AAN_C2_M_C6 * t10o + z5;
+    let z4 = JPEG_AAN_C2_P_C6 * t12o + z5;
+    let z3 = t11o * JPEG_AAN_C4;
+    let z11 = t7 + z3;
+    let z13 = t7 - z3;
+    [y0, z11 + z4, y2, z13 - z2, y4, z13 + z2, y6, z11 - z4]
+}
+
+/// Scalar reference for [`crate::jpeg_fdct_quant_8x8`].
+pub fn jpeg_fdct_quant_8x8(
+    block: &[i16; 64],
+    qt: &crate::JpegQuantTable,
+    out_zz: &mut [i16; 64],
+) -> u64 {
+    let mut col = [[0.0f32; 8]; 8];
+    for x in 0..8 {
+        let c = jpeg_aan_1d_f32([
+            f32::from(block[x]),
+            f32::from(block[8 + x]),
+            f32::from(block[16 + x]),
+            f32::from(block[24 + x]),
+            f32::from(block[32 + x]),
+            f32::from(block[40 + x]),
+            f32::from(block[48 + x]),
+            f32::from(block[56 + x]),
+        ]);
+        for v in 0..8 {
+            col[v][x] = c[v];
+        }
+    }
+    let mut mask = 0u64;
+    for (v, row) in col.iter().enumerate() {
+        let r = jpeg_aan_1d_f32(*row);
+        for (u, &val) in r.iter().enumerate() {
+            let ti = u * 8 + v;
+            let qv = (val * qt.inv_q_t[ti]).round_ties_even() as i32;
+            let lo = if ti == 0 { -1024 } else { -1023 };
+            let clamped = qv.clamp(lo, 1023) as i16;
+            let zi = usize::from(JPEG_INV_ZIGZAG_T[ti]);
+            out_zz[zi] = clamped;
+            if clamped != 0 {
+                mask |= 1u64 << zi;
+            }
+        }
+    }
+    mask
+}
+
+#[inline]
+fn vp8_y_u8(r: i32, g: i32, b: i32) -> u8 {
+    ((8_414 * r + 16_519 * g + 3_208 * b + (16 << 15) + 16_384) >> 15) as u8
+}
+
+/// Scalar reference for [`crate::vp8_rgb_to_yuv420_16x16`].
+pub fn vp8_rgb_to_yuv420_16x16(
+    src: &[u8],
+    stride: usize,
+    channels: usize,
+    y: &mut [u8; 256],
+    u: &mut [u8; 64],
+    v: &mut [u8; 64],
+) {
+    if (channels != 3 && channels != 4) || !enc_rect_valid(src.len(), stride, 16 * channels, 16) {
+        return;
+    }
+    for cy in 0..8 {
+        let r0 = &src[(cy * 2) * stride..(cy * 2) * stride + 16 * channels];
+        let r1 = &src[(cy * 2 + 1) * stride..(cy * 2 + 1) * stride + 16 * channels];
+        let y0 = cy * 32;
+        let y1 = y0 + 16;
+        for cx in 0..8 {
+            let o0 = (cx * 2) * channels;
+            let o1 = o0 + channels;
+            let (r00, g00, b00) = (
+                i32::from(r0[o0]),
+                i32::from(r0[o0 + 1]),
+                i32::from(r0[o0 + 2]),
+            );
+            let (r01, g01, b01) = (
+                i32::from(r0[o1]),
+                i32::from(r0[o1 + 1]),
+                i32::from(r0[o1 + 2]),
+            );
+            let (r10, g10, b10) = (
+                i32::from(r1[o0]),
+                i32::from(r1[o0 + 1]),
+                i32::from(r1[o0 + 2]),
+            );
+            let (r11, g11, b11) = (
+                i32::from(r1[o1]),
+                i32::from(r1[o1 + 1]),
+                i32::from(r1[o1 + 2]),
+            );
+            y[y0 + cx * 2] = vp8_y_u8(r00, g00, b00);
+            y[y0 + cx * 2 + 1] = vp8_y_u8(r01, g01, b01);
+            y[y1 + cx * 2] = vp8_y_u8(r10, g10, b10);
+            y[y1 + cx * 2 + 1] = vp8_y_u8(r11, g11, b11);
+            let rs = r00 + r01 + r10 + r11;
+            let gs = g00 + g01 + g10 + g11;
+            let bs = b00 + b01 + b10 + b11;
+            u[cy * 8 + cx] =
+                ((-4_857 * rs - 9_535 * gs + 14_392 * bs + (128 << 17) + 65_536) >> 17) as u8;
+            v[cy * 8 + cx] =
+                ((14_392 * rs - 12_052 * gs - 2_340 * bs + (128 << 17) + 65_536) >> 17) as u8;
+        }
+    }
+}
+
+/// Scalar reference for [`crate::vp8_pick_intra16_sad`].
+pub fn vp8_pick_intra16_sad(
+    src: &[u8; 256],
+    top: &[u8; 16],
+    left: &[u8; 16],
+    top_left: u8,
+    dc: u8,
+    best_pred: &mut [u8; 256],
+) -> (u8, u32) {
+    let mut sads = [0u32; 4];
+    let tl = i32::from(top_left);
+    for r in 0..16 {
+        let lv = left[r];
+        let lr = i32::from(lv) - tl;
+        let srow = &src[r * 16..r * 16 + 16];
+        for c in 0..16 {
+            let s = srow[c];
+            let tv = top[c];
+            let tm = (lr + i32::from(tv)).clamp(0, 255) as u8;
+            sads[0] += u32::from(s.abs_diff(dc));
+            sads[1] += u32::from(s.abs_diff(tv));
+            sads[2] += u32::from(s.abs_diff(lv));
+            sads[3] += u32::from(s.abs_diff(tm));
+        }
+    }
+    let mut best_mode = 0u8;
+    let mut best_sad = sads[0];
+    for (m, &sad) in sads.iter().enumerate().skip(1) {
+        if sad < best_sad {
+            best_sad = sad;
+            best_mode = m as u8;
+        }
+    }
+    match best_mode {
+        0 => best_pred.fill(dc),
+        1 => {
+            for r in 0..16 {
+                best_pred[r * 16..r * 16 + 16].copy_from_slice(top);
+            }
+        }
+        2 => {
+            for (r, &lv) in left.iter().enumerate() {
+                best_pred[r * 16..r * 16 + 16].fill(lv);
+            }
+        }
+        _ => {
+            for (r, &lv) in left.iter().enumerate() {
+                let lr = i32::from(lv) - tl;
+                let drow = &mut best_pred[r * 16..r * 16 + 16];
+                for (d, &tv) in drow.iter_mut().zip(top.iter()) {
+                    *d = (lr + i32::from(tv)).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+    (best_mode, best_sad)
+}
+
+/// Scalar reference for [`crate::vp8_fdct_4x4`].
+pub fn vp8_fdct_4x4(
+    src: &[u8],
+    src_stride: usize,
+    pred: &[u8],
+    pred_stride: usize,
+    out: &mut [i16; 16],
+) {
+    if !enc_rect_valid(src.len(), src_stride, 4, 4)
+        || !enc_rect_valid(pred.len(), pred_stride, 4, 4)
+    {
+        return;
+    }
+    let mut tmp = [0i32; 16];
+    for c in 0..4 {
+        let d0 = i32::from(src[c]) - i32::from(pred[c]);
+        let d1 = i32::from(src[src_stride + c]) - i32::from(pred[pred_stride + c]);
+        let d2 = i32::from(src[2 * src_stride + c]) - i32::from(pred[2 * pred_stride + c]);
+        let d3 = i32::from(src[3 * src_stride + c]) - i32::from(pred[3 * pred_stride + c]);
+        let a0 = d0 + d3;
+        let a1 = d1 + d2;
+        let a2 = d1 - d2;
+        let a3 = d0 - d3;
+        tmp[c] = (a0 + a1) << 3;
+        tmp[4 + c] = (a3 * VP8_FDCT_C + a2 * VP8_FDCT_S + 1_024) >> 11;
+        tmp[8 + c] = (a0 - a1) << 3;
+        tmp[12 + c] = (a3 * VP8_FDCT_S - a2 * VP8_FDCT_C + 1_024) >> 11;
+    }
+    for r in 0..4 {
+        let b = r * 4;
+        let b0 = tmp[b] + tmp[b + 3];
+        let b1 = tmp[b + 1] + tmp[b + 2];
+        let b2 = tmp[b + 1] - tmp[b + 2];
+        let b3 = tmp[b] - tmp[b + 3];
+        out[b] = ((b0 + b1 + 8) >> 4) as i16;
+        out[b + 1] = ((b3 * VP8_FDCT_C + b2 * VP8_FDCT_S + 131_072) >> 18) as i16;
+        out[b + 2] = ((b0 - b1 + 8) >> 4) as i16;
+        out[b + 3] = ((b3 * VP8_FDCT_S - b2 * VP8_FDCT_C + 131_072) >> 18) as i16;
+    }
+}
+
+/// Scalar reference for [`crate::vp8_fdct_4x4_16x16`].
+pub fn vp8_fdct_4x4_16x16(src: &[u8; 256], pred: &[u8; 256], out: &mut [[i16; 16]; 16]) {
+    for by in 0..4 {
+        for bx in 0..4 {
+            let off = by * 64 + bx * 4;
+            vp8_fdct_4x4(&src[off..], 16, &pred[off..], 16, &mut out[by * 4 + bx]);
+        }
+    }
+}
+
+/// Scalar reference for [`crate::vp8_fwht_4x4`].
+pub fn vp8_fwht_4x4(input: &[i16; 16], out: &mut [i32; 16]) {
+    let mut tmp = [0i32; 16];
+    for i in 0..4 {
+        let x0 = i32::from(input[i]);
+        let x1 = i32::from(input[i + 4]);
+        let x2 = i32::from(input[i + 8]);
+        let x3 = i32::from(input[i + 12]);
+        let a0 = x0 + x3;
+        let a1 = x1 + x2;
+        let a2 = x1 - x2;
+        let a3 = x0 - x3;
+        tmp[i] = a0 + a1;
+        tmp[i + 4] = a3 + a2;
+        tmp[i + 8] = a0 - a1;
+        tmp[i + 12] = a3 - a2;
+    }
+    for r in 0..4 {
+        let b = r * 4;
+        let a0 = tmp[b] + tmp[b + 3];
+        let a1 = tmp[b + 1] + tmp[b + 2];
+        let a2 = tmp[b + 1] - tmp[b + 2];
+        let a3 = tmp[b] - tmp[b + 3];
+        out[b] = (a0 + a1 + 1) >> 1;
+        out[b + 1] = (a3 + a2 + 1) >> 1;
+        out[b + 2] = (a0 - a1 + 1) >> 1;
+        out[b + 3] = (a3 - a2 + 1) >> 1;
+    }
+}
+
+/// Scalar reference for [`crate::vp8_quantize_4x4`].
+pub fn vp8_quantize_4x4(
+    coeffs: &[i16; 16],
+    q: &crate::Vp8QuantParams,
+    skip_dc: bool,
+    levels_zz: &mut [i16; 16],
+    dequant: &mut [i32; 16],
+) -> u16 {
+    let mut levels = [0i16; 16];
+    for i in 0..16 {
+        if i == 0 && skip_dc {
+            dequant[0] = 0;
+            continue;
+        }
+        let (qv, iq, bias) = if i == 0 {
+            (i32::from(q.dc_q), q.dc_iq, q.dc_bias)
+        } else {
+            (i32::from(q.ac_q), q.ac_iq, q.ac_bias)
+        };
+        let c = i32::from(coeffs[i]);
+        let abs = c.unsigned_abs();
+        let mag = ((abs * iq + bias) >> 16).min(2_047) as i32;
+        let signed = if c < 0 { -mag } else { mag };
+        levels[i] = signed as i16;
+        dequant[i] = signed * qv;
+    }
+    let mut mask = 0u16;
+    for (zi, &ri) in VP8_ZIGZAG.iter().enumerate() {
+        let lv = levels[usize::from(ri)];
+        levels_zz[zi] = lv;
+        if lv != 0 {
+            mask |= 1u16 << zi;
+        }
+    }
+    mask
+}
+
+/// Scalar reference for [`crate::png_filter_row_adaptive`].
+pub fn png_filter_row_adaptive(row: &[u8], prev: Option<&[u8]>, bpp: usize, out: &mut [u8]) -> u8 {
+    let n = row.len();
+    if n == 0 || bpp == 0 || out.len() < n {
+        return 0;
+    }
+    let prev = prev.filter(|p| p.len() >= n);
+    let head = bpp.min(n);
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    if let Some(pr) = prev {
+        let mut s2 = 0u64;
+        let mut s3 = 0u64;
+        let mut s4 = 0u64;
+        for i in 0..head {
+            let x = row[i];
+            let b = pr[i];
+            let ax = u64::from((x as i8).unsigned_abs());
+            let au = u64::from((x.wrapping_sub(b) as i8).unsigned_abs());
+            s0 += ax;
+            s1 += ax;
+            s2 += au;
+            s3 += u64::from((x.wrapping_sub(b >> 1) as i8).unsigned_abs());
+            s4 += au;
+        }
+        for i in head..n {
+            let x = row[i];
+            let a = row[i - bpp];
+            let b = pr[i];
+            let c = pr[i - bpp];
+            let avg = ((u16::from(a) + u16::from(b)) >> 1) as u8;
+            s0 += u64::from((x as i8).unsigned_abs());
+            s1 += u64::from((x.wrapping_sub(a) as i8).unsigned_abs());
+            s2 += u64::from((x.wrapping_sub(b) as i8).unsigned_abs());
+            s3 += u64::from((x.wrapping_sub(avg) as i8).unsigned_abs());
+            s4 += u64::from((x.wrapping_sub(paeth_predict(a, b, c)) as i8).unsigned_abs());
+        }
+        let scores = [s0, s1, s2, s3, s4];
+        let mut best_f = 0u8;
+        let mut best_s = s0;
+        for (f, &s) in scores.iter().enumerate().skip(1) {
+            if s < best_s {
+                best_s = s;
+                best_f = f as u8;
+            }
+        }
+        match best_f {
+            0 => {}
+            1 => {
+                out[..head].copy_from_slice(&row[..head]);
+                for i in head..n {
+                    out[i] = row[i].wrapping_sub(row[i - bpp]);
+                }
+            }
+            2 => {
+                for i in 0..n {
+                    out[i] = row[i].wrapping_sub(pr[i]);
+                }
+            }
+            3 => {
+                for i in 0..head {
+                    out[i] = row[i].wrapping_sub(pr[i] >> 1);
+                }
+                for i in head..n {
+                    let avg = ((u16::from(row[i - bpp]) + u16::from(pr[i])) >> 1) as u8;
+                    out[i] = row[i].wrapping_sub(avg);
+                }
+            }
+            _ => {
+                for i in 0..head {
+                    out[i] = row[i].wrapping_sub(pr[i]);
+                }
+                for i in head..n {
+                    out[i] = row[i].wrapping_sub(paeth_predict(row[i - bpp], pr[i], pr[i - bpp]));
+                }
+            }
+        }
+        best_f
+    } else {
+        for &x in &row[..head] {
+            let ax = u64::from((x as i8).unsigned_abs());
+            s0 += ax;
+            s1 += ax;
+        }
+        for i in head..n {
+            let x = row[i];
+            s0 += u64::from((x as i8).unsigned_abs());
+            s1 += u64::from((x.wrapping_sub(row[i - bpp]) as i8).unsigned_abs());
+        }
+        if s1 < s0 {
+            out[..head].copy_from_slice(&row[..head]);
+            for i in head..n {
+                out[i] = row[i].wrapping_sub(row[i - bpp]);
+            }
+            1
+        } else {
+            0
+        }
+    }
+}

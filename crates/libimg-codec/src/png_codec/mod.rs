@@ -1284,3 +1284,10 @@ fn inflate_png_iccp_payload(
         )),
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers in `minimal` and
+// `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+mod encode_fast;
+#[cfg(not(target_arch = "wasm32"))]
+pub use encode_fast::encode_png_with_simd;

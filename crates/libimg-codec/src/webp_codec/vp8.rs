@@ -20,7 +20,7 @@ const SINPI8SQRT2: i32 = 35_468;
 const IDCT_I32_SAFE_MAX: u32 = 10_000;
 const MAX_PARTITIONS: usize = 8;
 const MAX_SEGMENTS: usize = 4;
-const MB_SCRATCH_STRIDE: usize = 24;
+pub(super) const MB_SCRATCH_STRIDE: usize = 24;
 
 // RFC 6386 §11.3 `intra_bmode` enum ordering (matches `KF_BMODE_PROB` indices).
 const B_DC_PRED: u8 = 0;
@@ -55,7 +55,7 @@ impl MbMode {
     }
 }
 
-const VP8_NORM_SHIFT: [u8; 256] = {
+pub(super) const VP8_NORM_SHIFT: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut i = 1usize;
     while i < 256 {
@@ -65,7 +65,7 @@ const VP8_NORM_SHIFT: [u8; 256] = {
     t
 };
 
-const VP8_NORM_RM1: [u8; 256] = {
+pub(super) const VP8_NORM_RM1: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut i = 1usize;
     while i < 256 {
@@ -973,7 +973,7 @@ fn decode_block_inner<const FAST: bool>(
 /// 4x4 inverse Walsh-Hadamard transform for the Y2 DC block (RFC 6386 §14.3).
 /// Max `|input[k]| <= 2114 * 440 = 930_160`, so `|a2| <= 14_882_560 << i32::MAX`.
 #[inline]
-fn iwht_4x4(input: &[i32; 16], output: &mut [i32; 16]) {
+pub(super) fn iwht_4x4(input: &[i32; 16], output: &mut [i32; 16]) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let a1 = input[i] + input[i + 12];
@@ -1004,7 +1004,7 @@ fn clamp_u8(v: i32) -> u8 {
 }
 
 #[inline]
-fn idct_4x4_dc_add(dst: &mut [u8], stride: usize, dc: i32) {
+pub(super) fn idct_4x4_dc_add(dst: &mut [u8], stride: usize, dc: i32) {
     let add = (dc + 4) >> 3;
     if add == 0 {
         return;
@@ -1020,7 +1020,7 @@ fn idct_4x4_dc_add(dst: &mut [u8], stride: usize, dc: i32) {
 
 /// 4x4 inverse DCT and add (RFC 6386 §14.4), safe for `|coeffs[k]| <= IDCT_I32_SAFE_MAX`.
 #[inline]
-fn idct_4x4_add_i32(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
+pub(super) fn idct_4x4_add_i32(dst: &mut [u8], stride: usize, coeffs: &[i32; 16]) {
     let mut tmp = [0i32; 16];
     for i in 0..4 {
         let c0 = coeffs[i];
@@ -1140,7 +1140,7 @@ fn avg3(a: u8, b: u8, c: u8) -> u8 {
 /// Predict one 4x4 luma subblock inside the `17 x MB_SCRATCH_STRIDE` scratch buffer
 /// (RFC 6386 §12.3). `off` points to `(1 + by*4, 1 + bx*4)`.
 #[inline]
-fn predict_4x4(buf: &mut [u8; 17 * MB_SCRATCH_STRIDE], off: usize, mode: u8) {
+pub(super) fn predict_4x4(buf: &mut [u8; 17 * MB_SCRATCH_STRIDE], off: usize, mode: u8) {
     const S: usize = MB_SCRATCH_STRIDE;
     let a_off = off - S;
     let tl = buf[a_off - 1];

@@ -906,6 +906,24 @@ impl ImgContext {
 
     /// Encode a [`DecodedImage`] using `format`.
     pub fn encode_bytes(&self, image: &DecodedImage, format: CodecFormat) -> ImgResult<Vec<u8>> {
+        #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+        if format == CodecFormat::Jpeg && self.simd_enabled() {
+            return libimg_codec::encode_jpeg_with_simd(
+                &image.spec,
+                &image.data,
+                libimg_codec::JpegEncodeOptions::default(),
+                image
+                    .gain_map
+                    .as_ref()
+                    .filter(|gm| gm.image_format == libimg_codec::GainMapImageFormat::Jpeg),
+                &self.budget,
+                true,
+            );
+        }
+        #[cfg(all(feature = "png", not(target_arch = "wasm32")))]
+        if format == CodecFormat::Png && self.simd_enabled() {
+            return libimg_codec::encode_png_with_simd(&image.spec, &image.data, true);
+        }
         encode_format_with_budget(image, format, &self.budget)
     }
 
@@ -1850,6 +1868,52 @@ impl ImgContext {
             self.simd_enabled(),
             executor.max_workers(),
             Some(&run),
+        )
+    }
+
+    /// Encode a baseline JPEG under `self.budget`, honoring [`Self::simd_enabled`] and
+    /// dispatching eligible MCU-row bands through `executor` (e.g. [`SequentialExecutor`] or
+    /// `RayonExecutor` under `feature = "parallel"`). Output is bit-exact with single-threaded
+    /// [`libimg_codec::encode_jpeg_with_budget`].
+    #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+    pub fn encode_jpeg_with<E: TileExecutor + ?Sized>(
+        &self,
+        image: &DecodedImage,
+        opts: libimg_codec::JpegEncodeOptions,
+        executor: &E,
+    ) -> ImgResult<Vec<u8>> {
+        let run = |bands: &mut [&mut [libimg_codec::JpegBandSlot]],
+                   task: &libimg_codec::JpegBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_codec::encode_jpeg_with_bands(
+            &image.spec,
+            &image.data,
+            opts,
+            image
+                .gain_map
+                .as_ref()
+                .filter(|gm| gm.image_format == libimg_codec::GainMapImageFormat::Jpeg),
+            &self.budget,
+            self.simd_enabled(),
+            Some((executor.max_workers(), &run)),
+        )
+    }
+
+    /// Encode a lossy WebP (`VP8 `, plus lossless `ALPH` when alpha is present) under
+    /// `self.budget`, honoring [`Self::simd_enabled`]. Output is bit-exact between safe and SIMD.
+    #[cfg(all(feature = "webp", not(target_arch = "wasm32")))]
+    pub fn encode_webp_lossy(
+        &self,
+        image: &DecodedImage,
+        opts: libimg_codec::WebpLossyOptions,
+    ) -> ImgResult<Vec<u8>> {
+        libimg_codec::encode_webp_lossy_with_simd(
+            &image.spec,
+            &image.data,
+            opts,
+            &self.budget,
+            self.simd_enabled(),
         )
     }
 }

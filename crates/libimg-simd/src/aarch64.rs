@@ -7716,3 +7716,933 @@ pub(crate) mod jxl_kernels {
         }
     }
 }
+
+pub(crate) mod enc_kernels {
+    use core::arch::aarch64::*;
+
+    use super::{paeth_u8x8, transpose_4x4_f32};
+    use crate::scalar::{
+        JPEG_AAN_C2_M_C6, JPEG_AAN_C2_P_C6, JPEG_AAN_C4, JPEG_AAN_C6, JPEG_INV_ZIGZAG_T,
+        VP8_FDCT_C, VP8_FDCT_S, VP8_ZIGZAG, enc_rect_valid, paeth_predict,
+    };
+    use crate::{JpegQuantTable, Vp8QuantParams};
+
+    /// Load 8 interleaved RGB (`CH == 3`, 24 B) or RGBA (`CH == 4`, 32 B) pixels as `(r, g, b)`.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` is valid for reading `8 * CH` bytes and `CH` is `3` or `4`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_rgb8<const CH: usize>(ptr: *const u8) -> (uint8x8_t, uint8x8_t, uint8x8_t) {
+        if CH == 3 {
+            // SAFETY: `vld3_u8` reads exactly 24 bytes from `ptr`.
+            let v = unsafe { vld3_u8(ptr) };
+            (v.0, v.1, v.2)
+        } else {
+            // SAFETY: `vld4_u8` reads exactly 32 bytes from `ptr`.
+            let v = unsafe { vld4_u8(ptr) };
+            (v.0, v.1, v.2)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn dot_s16x8<const SHIFT: i32>(
+        r: int16x8_t,
+        g: int16x8_t,
+        b: int16x8_t,
+        c: (i16, i16, i16),
+        bias: i32,
+    ) -> int16x8_t {
+        let bv = vdupq_n_s32(bias);
+        let lo = vmlal_n_s16(
+            vmlal_n_s16(vmlal_n_s16(bv, vget_low_s16(r), c.0), vget_low_s16(g), c.1),
+            vget_low_s16(b),
+            c.2,
+        );
+        let hi = vmlal_n_s16(
+            vmlal_n_s16(
+                vmlal_n_s16(bv, vget_high_s16(r), c.0),
+                vget_high_s16(g),
+                c.1,
+            ),
+            vget_high_s16(b),
+            c.2,
+        );
+        vcombine_s16(
+            vqmovn_s32(vshrq_n_s32::<SHIFT>(lo)),
+            vqmovn_s32(vshrq_n_s32::<SHIFT>(hi)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn widen_s16(x: uint8x8_t) -> int16x8_t {
+        vreinterpretq_s16_u16(vmovl_u8(x))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn sum_2x2_s16(a0l: uint8x8_t, a1l: uint8x8_t, a0r: uint8x8_t, a1r: uint8x8_t) -> int16x8_t {
+        let vl = vaddl_u8(a0l, a1l);
+        let vr = vaddl_u8(a0r, a1r);
+        vreinterpretq_s16_u16(vpaddq_u16(vl, vr))
+    }
+
+    #[target_feature(enable = "neon")]
+    fn jpeg_444_inner<const CH: usize>(
+        src: &[u8],
+        stride: usize,
+        y: &mut [i16; 64],
+        cb: &mut [i16; 64],
+        cr: &mut [i16; 64],
+    ) {
+        let sp = src.as_ptr();
+        let yp = y.as_mut_ptr();
+        let cbp = cb.as_mut_ptr();
+        let crp = cr.as_mut_ptr();
+        for py in 0..8 {
+            // SAFETY: Caller verified `enc_rect_valid(src.len(), stride, 8 * CH, 8)`.
+            let (ru, gu, bu) = unsafe { load_rgb8::<CH>(sp.add(py * stride)) };
+            let (r, g, b) = (widen_s16(ru), widen_s16(gu), widen_s16(bu));
+            let yv = dot_s16x8::<11>(r, g, b, (9_798, 19_235, 3_735), 1_024 - (2_048 << 11));
+            let cbv = dot_s16x8::<11>(r, g, b, (-5_529, -10_855, 16_384), 1_024);
+            let crv = dot_s16x8::<11>(r, g, b, (16_384, -13_720, -2_664), 1_024);
+            // SAFETY: `py * 8 + 8 <= 64` for all three `[i16; 64]` outputs.
+            unsafe {
+                vst1q_s16(yp.add(py * 8), yv);
+                vst1q_s16(cbp.add(py * 8), cbv);
+                vst1q_s16(crp.add(py * 8), crv);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn jpeg_rgb_to_ycbcr_444_8x8(
+        src: &[u8],
+        stride: usize,
+        channels: usize,
+        y: &mut [i16; 64],
+        cb: &mut [i16; 64],
+        cr: &mut [i16; 64],
+    ) {
+        if (channels != 3 && channels != 4) || !enc_rect_valid(src.len(), stride, 8 * channels, 8) {
+            return;
+        }
+        if channels == 3 {
+            jpeg_444_inner::<3>(src, stride, y, cb, cr);
+        } else {
+            jpeg_444_inner::<4>(src, stride, y, cb, cr);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn jpeg_420_inner<const CH: usize>(
+        src: &[u8],
+        stride: usize,
+        y: &mut [[i16; 64]; 4],
+        cb: &mut [i16; 64],
+        cr: &mut [i16; 64],
+    ) {
+        let sp = src.as_ptr();
+        let cbp = cb.as_mut_ptr();
+        let crp = cr.as_mut_ptr();
+        let half_row = 8 * CH;
+        let yc = (9_798, 19_235, 3_735);
+        let yb = 1_024 - (2_048 << 11);
+        for cy in 0..8 {
+            let r0_off = (cy * 2) * stride;
+            let r1_off = r0_off + stride;
+            // SAFETY: Caller verified `enc_rect_valid(src.len(), stride, 16 * CH, 16)`.
+            let ((r0l, g0l, b0l), (r0r, g0r, b0r), (r1l, g1l, b1l), (r1r, g1r, b1r)) = unsafe {
+                (
+                    load_rgb8::<CH>(sp.add(r0_off)),
+                    load_rgb8::<CH>(sp.add(r0_off + half_row)),
+                    load_rgb8::<CH>(sp.add(r1_off)),
+                    load_rgb8::<CH>(sp.add(r1_off + half_row)),
+                )
+            };
+            let y0l = dot_s16x8::<11>(widen_s16(r0l), widen_s16(g0l), widen_s16(b0l), yc, yb);
+            let y1l = dot_s16x8::<11>(widen_s16(r1l), widen_s16(g1l), widen_s16(b1l), yc, yb);
+            let y0r = dot_s16x8::<11>(widen_s16(r0r), widen_s16(g0r), widen_s16(b0r), yc, yb);
+            let y1r = dot_s16x8::<11>(widen_s16(r1r), widen_s16(g1r), widen_s16(b1r), yc, yb);
+            let rs = sum_2x2_s16(r0l, r1l, r0r, r1r);
+            let gs = sum_2x2_s16(g0l, g1l, g0r, g1r);
+            let bs = sum_2x2_s16(b0l, b1l, b0r, b1r);
+            let cbv = dot_s16x8::<13>(rs, gs, bs, (-5_529, -10_855, 16_384), 4_096);
+            let crv = dot_s16x8::<13>(rs, gs, bs, (16_384, -13_720, -2_664), 4_096);
+
+            let b_row = (cy >> 2) * 2;
+            let ly = (cy & 3) * 16;
+            let yl_ptr = y[b_row].as_mut_ptr();
+            let yr_ptr = y[b_row + 1].as_mut_ptr();
+            // SAFETY: `ly + 16 <= 64` in each `[i16; 64]` block; `cy * 8 + 8 <= 64` in `cb`/`cr`.
+            unsafe {
+                vst1q_s16(yl_ptr.add(ly), y0l);
+                vst1q_s16(yl_ptr.add(ly + 8), y1l);
+                vst1q_s16(yr_ptr.add(ly), y0r);
+                vst1q_s16(yr_ptr.add(ly + 8), y1r);
+                vst1q_s16(cbp.add(cy * 8), cbv);
+                vst1q_s16(crp.add(cy * 8), crv);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn jpeg_rgb_to_ycbcr_420_16x16(
+        src: &[u8],
+        stride: usize,
+        channels: usize,
+        y: &mut [[i16; 64]; 4],
+        cb: &mut [i16; 64],
+        cr: &mut [i16; 64],
+    ) {
+        if (channels != 3 && channels != 4) || !enc_rect_valid(src.len(), stride, 16 * channels, 16)
+        {
+            return;
+        }
+        if channels == 3 {
+            jpeg_420_inner::<3>(src, stride, y, cb, cr);
+        } else {
+            jpeg_420_inner::<4>(src, stride, y, cb, cr);
+        }
+    }
+
+    /// FMA-free 1D AAN FDCT across 4 `f32` lanes (separate `vmulq_n_f32` + `vaddq_f32`).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn aan_1d_f32x4(x: [float32x4_t; 8]) -> [float32x4_t; 8] {
+        let t0 = vaddq_f32(x[0], x[7]);
+        let t7 = vsubq_f32(x[0], x[7]);
+        let t1 = vaddq_f32(x[1], x[6]);
+        let t6 = vsubq_f32(x[1], x[6]);
+        let t2 = vaddq_f32(x[2], x[5]);
+        let t5 = vsubq_f32(x[2], x[5]);
+        let t3 = vaddq_f32(x[3], x[4]);
+        let t4 = vsubq_f32(x[3], x[4]);
+
+        let t10 = vaddq_f32(t0, t3);
+        let t13 = vsubq_f32(t0, t3);
+        let t11 = vaddq_f32(t1, t2);
+        let t12 = vsubq_f32(t1, t2);
+        let y0 = vaddq_f32(t10, t11);
+        let y4 = vsubq_f32(t10, t11);
+        let z1 = vmulq_n_f32(vaddq_f32(t12, t13), JPEG_AAN_C4);
+        let y2 = vaddq_f32(t13, z1);
+        let y6 = vsubq_f32(t13, z1);
+
+        let t10o = vaddq_f32(t4, t5);
+        let t11o = vaddq_f32(t5, t6);
+        let t12o = vaddq_f32(t6, t7);
+        let z5 = vmulq_n_f32(vsubq_f32(t10o, t12o), JPEG_AAN_C6);
+        let z2 = vaddq_f32(vmulq_n_f32(t10o, JPEG_AAN_C2_M_C6), z5);
+        let z4 = vaddq_f32(vmulq_n_f32(t12o, JPEG_AAN_C2_P_C6), z5);
+        let z3 = vmulq_n_f32(t11o, JPEG_AAN_C4);
+        let z11 = vaddq_f32(t7, z3);
+        let z13 = vsubq_f32(t7, z3);
+        [
+            y0,
+            vaddq_f32(z11, z4),
+            y2,
+            vsubq_f32(z13, z2),
+            y4,
+            vaddq_f32(z13, z2),
+            y6,
+            vsubq_f32(z11, z4),
+        ]
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn jpeg_fdct_quant_8x8(
+        block: &[i16; 64],
+        qt: &JpegQuantTable,
+        out_zz: &mut [i16; 64],
+    ) -> u64 {
+        let bp = block.as_ptr();
+        let mut r_lo = [vdupq_n_f32(0.0); 8];
+        let mut r_hi = [vdupq_n_f32(0.0); 8];
+        for r in 0..8 {
+            // SAFETY: `r * 8 + 8 <= 64` in `block`.
+            let v = unsafe { vld1q_s16(bp.add(r * 8)) };
+            r_lo[r] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v)));
+            r_hi[r] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v)));
+        }
+        let c_lo = aan_1d_f32x4(r_lo);
+        let c_hi = aan_1d_f32x4(r_hi);
+
+        let tl = transpose_4x4_f32([c_lo[0], c_lo[1], c_lo[2], c_lo[3]]);
+        let bl = transpose_4x4_f32([c_lo[4], c_lo[5], c_lo[6], c_lo[7]]);
+        let tr = transpose_4x4_f32([c_hi[0], c_hi[1], c_hi[2], c_hi[3]]);
+        let br = transpose_4x4_f32([c_hi[4], c_hi[5], c_hi[6], c_hi[7]]);
+
+        let d_lo = aan_1d_f32x4([tl[0], tl[1], tl[2], tl[3], tr[0], tr[1], tr[2], tr[3]]);
+        let d_hi = aan_1d_f32x4([bl[0], bl[1], bl[2], bl[3], br[0], br[1], br[2], br[3]]);
+
+        let hi = vdupq_n_s16(1023);
+        let lo_ac = vdupq_n_s16(-1023);
+        let lo_dc = vsetq_lane_s16::<0>(-1024, lo_ac);
+        let qp = qt.inv_q_t.as_ptr();
+        let mut raw = [0i16; 64];
+        let rp = raw.as_mut_ptr();
+        let bit_weights: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        // SAFETY: `bit_weights` is 8 bytes.
+        let bw = unsafe { vld1_u8(bit_weights.as_ptr()) };
+        let mut raw_nz = 0u64;
+        for u in 0..8 {
+            // SAFETY: `u * 8 + 8 <= 64` in `qt.inv_q_t` and `raw`.
+            let (iq_l, iq_h) = unsafe { (vld1q_f32(qp.add(u * 8)), vld1q_f32(qp.add(u * 8 + 4))) };
+            let ql = vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(d_lo[u], iq_l)));
+            let qh = vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(d_hi[u], iq_h)));
+            let lo = if u == 0 { lo_dc } else { lo_ac };
+            let packed = vmaxq_s16(vminq_s16(vcombine_s16(ql, qh), hi), lo);
+            // SAFETY: `u * 8 + 8 <= 64` in `raw`.
+            unsafe { vst1q_s16(rp.add(u * 8), packed) };
+            let nz = vmvn_u8(vmovn_u16(vceqzq_s16(packed)));
+            let byte_mask = vaddv_u8(vand_u8(nz, bw));
+            raw_nz |= u64::from(byte_mask) << (u * 8);
+        }
+
+        out_zz.fill(0);
+        if raw_nz == 0 {
+            return 0;
+        }
+        if raw_nz == 1 {
+            out_zz[0] = raw[0];
+            return 1;
+        }
+        let mut zz_mask = 0u64;
+        while raw_nz != 0 {
+            let ti = raw_nz.trailing_zeros() as usize;
+            raw_nz &= raw_nz - 1;
+            let zi = usize::from(JPEG_INV_ZIGZAG_T[ti]);
+            out_zz[zi] = raw[ti];
+            zz_mask |= 1u64 << zi;
+        }
+        zz_mask
+    }
+
+    #[target_feature(enable = "neon")]
+    fn vp8_yuv420_inner<const CH: usize>(
+        src: &[u8],
+        stride: usize,
+        y: &mut [u8; 256],
+        u: &mut [u8; 64],
+        v: &mut [u8; 64],
+    ) {
+        let sp = src.as_ptr();
+        let yp = y.as_mut_ptr();
+        let up = u.as_mut_ptr();
+        let vp = v.as_mut_ptr();
+        let half_row = 8 * CH;
+        let yc = (8_414, 16_519, 3_208);
+        let yb = (16 << 15) + 16_384;
+        let cb = (128 << 17) + 65_536;
+        for cy in 0..8 {
+            let r0_off = (cy * 2) * stride;
+            let r1_off = r0_off + stride;
+            // SAFETY: Caller verified `enc_rect_valid(src.len(), stride, 16 * CH, 16)`.
+            let ((r0l, g0l, b0l), (r0r, g0r, b0r), (r1l, g1l, b1l), (r1r, g1r, b1r)) = unsafe {
+                (
+                    load_rgb8::<CH>(sp.add(r0_off)),
+                    load_rgb8::<CH>(sp.add(r0_off + half_row)),
+                    load_rgb8::<CH>(sp.add(r1_off)),
+                    load_rgb8::<CH>(sp.add(r1_off + half_row)),
+                )
+            };
+            let y0l = vqmovun_s16(dot_s16x8::<15>(
+                widen_s16(r0l),
+                widen_s16(g0l),
+                widen_s16(b0l),
+                yc,
+                yb,
+            ));
+            let y0r = vqmovun_s16(dot_s16x8::<15>(
+                widen_s16(r0r),
+                widen_s16(g0r),
+                widen_s16(b0r),
+                yc,
+                yb,
+            ));
+            let y1l = vqmovun_s16(dot_s16x8::<15>(
+                widen_s16(r1l),
+                widen_s16(g1l),
+                widen_s16(b1l),
+                yc,
+                yb,
+            ));
+            let y1r = vqmovun_s16(dot_s16x8::<15>(
+                widen_s16(r1r),
+                widen_s16(g1r),
+                widen_s16(b1r),
+                yc,
+                yb,
+            ));
+            let rs = sum_2x2_s16(r0l, r1l, r0r, r1r);
+            let gs = sum_2x2_s16(g0l, g1l, g0r, g1r);
+            let bs = sum_2x2_s16(b0l, b1l, b0r, b1r);
+            let uv = vqmovun_s16(dot_s16x8::<17>(rs, gs, bs, (-4_857, -9_535, 14_392), cb));
+            let vv = vqmovun_s16(dot_s16x8::<17>(rs, gs, bs, (14_392, -12_052, -2_340), cb));
+            // SAFETY: `cy * 32 + 32 <= 256` for `y`; `cy * 8 + 8 <= 64` for `u` and `v`.
+            unsafe {
+                vst1q_u8(yp.add(cy * 32), vcombine_u8(y0l, y0r));
+                vst1q_u8(yp.add(cy * 32 + 16), vcombine_u8(y1l, y1r));
+                vst1_u8(up.add(cy * 8), uv);
+                vst1_u8(vp.add(cy * 8), vv);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn vp8_rgb_to_yuv420_16x16(
+        src: &[u8],
+        stride: usize,
+        channels: usize,
+        y: &mut [u8; 256],
+        u: &mut [u8; 64],
+        v: &mut [u8; 64],
+    ) {
+        if (channels != 3 && channels != 4) || !enc_rect_valid(src.len(), stride, 16 * channels, 16)
+        {
+            return;
+        }
+        if channels == 3 {
+            vp8_yuv420_inner::<3>(src, stride, y, u, v);
+        } else {
+            vp8_yuv420_inner::<4>(src, stride, y, u, v);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn sad_acc_u16(acc: uint16x8_t, a: uint8x16_t, b: uint8x16_t) -> uint16x8_t {
+        vabal_high_u8(vabal_u8(acc, vget_low_u8(a), vget_low_u8(b)), a, b)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn vp8_pick_intra16_sad(
+        src: &[u8; 256],
+        top: &[u8; 16],
+        left: &[u8; 16],
+        top_left: u8,
+        dc: u8,
+        best_pred: &mut [u8; 256],
+    ) -> (u8, u32) {
+        // SAFETY: `top` is 16 bytes.
+        let top_v = unsafe { vld1q_u8(top.as_ptr()) };
+        let top_lo = widen_s16(vget_low_u8(top_v));
+        let top_hi = widen_s16(vget_high_u8(top_v));
+        let dc_v = vdupq_n_u8(dc);
+        let tl = i16::from(top_left);
+        // Each `u16` lane sums at most `16 * 2 * 255 = 8_160 <= u16::MAX`.
+        let mut acc_dc = vdupq_n_u16(0);
+        let mut acc_v = vdupq_n_u16(0);
+        let mut acc_h = vdupq_n_u16(0);
+        let mut acc_tm = vdupq_n_u16(0);
+        let sp = src.as_ptr();
+        let dp = best_pred.as_mut_ptr();
+        for (r, &lv) in left.iter().enumerate() {
+            // SAFETY: `r * 16 + 16 <= 256` for `src` and `best_pred`.
+            let s = unsafe { vld1q_u8(sp.add(r * 16)) };
+            let hv = vdupq_n_u8(lv);
+            let lr = vdupq_n_s16(i16::from(lv) - tl);
+            let tm = vcombine_u8(
+                vqmovun_s16(vaddq_s16(top_lo, lr)),
+                vqmovun_s16(vaddq_s16(top_hi, lr)),
+            );
+            // SAFETY: `r * 16 + 16 <= 256`.
+            unsafe { vst1q_u8(dp.add(r * 16), tm) };
+            acc_dc = sad_acc_u16(acc_dc, s, dc_v);
+            acc_v = sad_acc_u16(acc_v, s, top_v);
+            acc_h = sad_acc_u16(acc_h, s, hv);
+            acc_tm = sad_acc_u16(acc_tm, s, tm);
+        }
+        let sads = [
+            vaddlvq_u16(acc_dc),
+            vaddlvq_u16(acc_v),
+            vaddlvq_u16(acc_h),
+            vaddlvq_u16(acc_tm),
+        ];
+        let mut best_mode = 0u8;
+        let mut best_sad = sads[0];
+        for (m, &sad) in sads.iter().enumerate().skip(1) {
+            if sad < best_sad {
+                best_sad = sad;
+                best_mode = m as u8;
+            }
+        }
+        match best_mode {
+            0 => best_pred.fill(dc),
+            1 => {
+                for r in 0..16 {
+                    // SAFETY: `r * 16 + 16 <= 256`.
+                    unsafe { vst1q_u8(dp.add(r * 16), top_v) };
+                }
+            }
+            2 => {
+                for (r, &lv) in left.iter().enumerate() {
+                    // SAFETY: `r * 16 + 16 <= 256`.
+                    unsafe { vst1q_u8(dp.add(r * 16), vdupq_n_u8(lv)) };
+                }
+            }
+            _ => {}
+        }
+        (best_mode, best_sad)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn transpose_4x4_s32(r: [int32x4_t; 4]) -> [int32x4_t; 4] {
+        let t0 = vtrn1q_s32(r[0], r[1]);
+        let t1 = vtrn2q_s32(r[0], r[1]);
+        let t2 = vtrn1q_s32(r[2], r[3]);
+        let t3 = vtrn2q_s32(r[2], r[3]);
+        [
+            vreinterpretq_s32_s64(vtrn1q_s64(
+                vreinterpretq_s64_s32(t0),
+                vreinterpretq_s64_s32(t2),
+            )),
+            vreinterpretq_s32_s64(vtrn1q_s64(
+                vreinterpretq_s64_s32(t1),
+                vreinterpretq_s64_s32(t3),
+            )),
+            vreinterpretq_s32_s64(vtrn2q_s64(
+                vreinterpretq_s64_s32(t0),
+                vreinterpretq_s64_s32(t2),
+            )),
+            vreinterpretq_s32_s64(vtrn2q_s64(
+                vreinterpretq_s64_s32(t1),
+                vreinterpretq_s64_s32(t3),
+            )),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn fdct_4x4_from_diff(d: [int32x4_t; 4], out: &mut [i16; 16]) {
+        let a0 = vaddq_s32(d[0], d[3]);
+        let a1 = vaddq_s32(d[1], d[2]);
+        let a2 = vsubq_s32(d[1], d[2]);
+        let a3 = vsubq_s32(d[0], d[3]);
+        let r1 = vdupq_n_s32(1_024);
+        let t0 = vshlq_n_s32::<3>(vaddq_s32(a0, a1));
+        let t2 = vshlq_n_s32::<3>(vsubq_s32(a0, a1));
+        let t1 = vshrq_n_s32::<11>(vmlaq_n_s32(vmlaq_n_s32(r1, a3, VP8_FDCT_C), a2, VP8_FDCT_S));
+        let t3 = vshrq_n_s32::<11>(vmlsq_n_s32(vmlaq_n_s32(r1, a3, VP8_FDCT_S), a2, VP8_FDCT_C));
+
+        let [x0, x1, x2, x3] = transpose_4x4_s32([t0, t1, t2, t3]);
+        let b0 = vaddq_s32(x0, x3);
+        let b1 = vaddq_s32(x1, x2);
+        let b2 = vsubq_s32(x1, x2);
+        let b3 = vsubq_s32(x0, x3);
+        let r_ev = vdupq_n_s32(8);
+        let r_od = vdupq_n_s32(131_072);
+        let c0 = vshrq_n_s32::<4>(vaddq_s32(vaddq_s32(b0, b1), r_ev));
+        let c2 = vshrq_n_s32::<4>(vaddq_s32(vsubq_s32(b0, b1), r_ev));
+        let c1 = vshrq_n_s32::<18>(vmlaq_n_s32(
+            vmlaq_n_s32(r_od, b3, VP8_FDCT_C),
+            b2,
+            VP8_FDCT_S,
+        ));
+        let c3 = vshrq_n_s32::<18>(vmlsq_n_s32(
+            vmlaq_n_s32(r_od, b3, VP8_FDCT_S),
+            b2,
+            VP8_FDCT_C,
+        ));
+
+        let [o0, o1, o2, o3] = transpose_4x4_s32([c0, c1, c2, c3]);
+        let op = out.as_mut_ptr();
+        // SAFETY: `out` has 16 `i16`s.
+        unsafe {
+            vst1q_s16(op, vcombine_s16(vmovn_s32(o0), vmovn_s32(o1)));
+            vst1q_s16(op.add(8), vcombine_s16(vmovn_s32(o2), vmovn_s32(o3)));
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn vp8_fdct_4x4(
+        src: &[u8],
+        src_stride: usize,
+        pred: &[u8],
+        pred_stride: usize,
+        out: &mut [i16; 16],
+    ) {
+        if !enc_rect_valid(src.len(), src_stride, 4, 4)
+            || !enc_rect_valid(pred.len(), pred_stride, 4, 4)
+        {
+            return;
+        }
+        let mut d = [vdupq_n_s32(0); 4];
+        for (r, slot) in d.iter_mut().enumerate() {
+            let so = r * src_stride;
+            let po = r * pred_stride;
+            let sw = u32::from_le_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
+            let pw = u32::from_le_bytes([pred[po], pred[po + 1], pred[po + 2], pred[po + 3]]);
+            let sv = vreinterpret_u8_u32(vdup_n_u32(sw));
+            let pv = vreinterpret_u8_u32(vdup_n_u32(pw));
+            let diff16 = vreinterpretq_s16_u16(vsubl_u8(sv, pv));
+            *slot = vmovl_s16(vget_low_s16(diff16));
+        }
+        fdct_4x4_from_diff(d, out);
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn vp8_fdct_4x4_16x16(src: &[u8; 256], pred: &[u8; 256], out: &mut [[i16; 16]; 16]) {
+        let sp = src.as_ptr();
+        let pp = pred.as_ptr();
+        for by in 0..4 {
+            let base = by * 64;
+            let mut d_lo = [vdupq_n_s16(0); 4];
+            let mut d_hi = [vdupq_n_s16(0); 4];
+            for r in 0..4 {
+                // SAFETY: `base + r * 16 + 16 <= 256`.
+                let (s, p) = unsafe {
+                    (
+                        vld1q_u8(sp.add(base + r * 16)),
+                        vld1q_u8(pp.add(base + r * 16)),
+                    )
+                };
+                d_lo[r] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s), vget_low_u8(p)));
+                d_hi[r] = vreinterpretq_s16_u16(vsubl_high_u8(s, p));
+            }
+            let ob = by * 4;
+            fdct_4x4_from_diff(d_lo.map(|v| vmovl_s16(vget_low_s16(v))), &mut out[ob]);
+            fdct_4x4_from_diff(d_lo.map(|v| vmovl_s16(vget_high_s16(v))), &mut out[ob + 1]);
+            fdct_4x4_from_diff(d_hi.map(|v| vmovl_s16(vget_low_s16(v))), &mut out[ob + 2]);
+            fdct_4x4_from_diff(d_hi.map(|v| vmovl_s16(vget_high_s16(v))), &mut out[ob + 3]);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn vp8_fwht_4x4(input: &[i16; 16], out: &mut [i32; 16]) {
+        let ip = input.as_ptr();
+        // SAFETY: `input` has 16 `i16`s.
+        let (lo, hi) = unsafe { (vld1q_s16(ip), vld1q_s16(ip.add(8))) };
+        let x0 = vmovl_s16(vget_low_s16(lo));
+        let x1 = vmovl_s16(vget_high_s16(lo));
+        let x2 = vmovl_s16(vget_low_s16(hi));
+        let x3 = vmovl_s16(vget_high_s16(hi));
+        let a0 = vaddq_s32(x0, x3);
+        let a1 = vaddq_s32(x1, x2);
+        let a2 = vsubq_s32(x1, x2);
+        let a3 = vsubq_s32(x0, x3);
+        let [y0, y1, y2, y3] = transpose_4x4_s32([
+            vaddq_s32(a0, a1),
+            vaddq_s32(a3, a2),
+            vsubq_s32(a0, a1),
+            vsubq_s32(a3, a2),
+        ]);
+        let b0 = vaddq_s32(y0, y3);
+        let b1 = vaddq_s32(y1, y2);
+        let b2 = vsubq_s32(y1, y2);
+        let b3 = vsubq_s32(y0, y3);
+        let [o0, o1, o2, o3] = transpose_4x4_s32([
+            vrshrq_n_s32::<1>(vaddq_s32(b0, b1)),
+            vrshrq_n_s32::<1>(vaddq_s32(b3, b2)),
+            vrshrq_n_s32::<1>(vsubq_s32(b0, b1)),
+            vrshrq_n_s32::<1>(vsubq_s32(b3, b2)),
+        ]);
+        let op = out.as_mut_ptr();
+        // SAFETY: `out` has 16 `i32`s.
+        unsafe {
+            vst1q_s32(op, o0);
+            vst1q_s32(op.add(4), o1);
+            vst1q_s32(op.add(8), o2);
+            vst1q_s32(op.add(12), o3);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn vp8_quantize_4x4(
+        coeffs: &[i16; 16],
+        q: &Vp8QuantParams,
+        skip_dc: bool,
+        levels_zz: &mut [i16; 16],
+        dequant: &mut [i32; 16],
+    ) -> u16 {
+        let cp = coeffs.as_ptr();
+        // SAFETY: `coeffs` has 16 `i16`s.
+        let (in_lo, in_hi) = unsafe { (vld1q_s16(cp), vld1q_s16(cp.add(8))) };
+        let cs = [
+            vmovl_s16(vget_low_s16(in_lo)),
+            vmovl_s16(vget_high_s16(in_lo)),
+            vmovl_s16(vget_low_s16(in_hi)),
+            vmovl_s16(vget_high_s16(in_hi)),
+        ];
+        let iq_ac = vdupq_n_u32(q.ac_iq);
+        let bias_ac = vdupq_n_u32(q.ac_bias);
+        let q_ac = vdupq_n_s32(i32::from(q.ac_q));
+        let (dc_iq, dc_bias, dc_q) = if skip_dc {
+            (0u32, 0u32, 0i32)
+        } else {
+            (q.dc_iq, q.dc_bias, i32::from(q.dc_q))
+        };
+        let iq0 = vsetq_lane_u32::<0>(dc_iq, iq_ac);
+        let bias0 = vsetq_lane_u32::<0>(dc_bias, bias_ac);
+        let q0 = vsetq_lane_s32::<0>(dc_q, q_ac);
+        let max_lv = vdupq_n_u32(2_047);
+
+        let mut levels = [0i16; 16];
+        let lp = levels.as_mut_ptr();
+        let dp = dequant.as_mut_ptr();
+        let mut any = vdupq_n_u32(0);
+        for (k, &c) in cs.iter().enumerate() {
+            let (iq, bias, qv) = if k == 0 {
+                (iq0, bias0, q0)
+            } else {
+                (iq_ac, bias_ac, q_ac)
+            };
+            let abs = vreinterpretq_u32_s32(vabsq_s32(c));
+            let mag = vminq_u32(vshrq_n_u32::<16>(vmlaq_u32(bias, abs, iq)), max_lv);
+            any = vorrq_u32(any, mag);
+            let mag_s = vreinterpretq_s32_u32(mag);
+            let signed = vbslq_s32(vcltzq_s32(c), vnegq_s32(mag_s), mag_s);
+            // SAFETY: `k * 4 + 4 <= 16` in `levels` and `dequant`.
+            unsafe {
+                vst1_s16(lp.add(k * 4), vmovn_s32(signed));
+                vst1q_s32(dp.add(k * 4), vmulq_s32(signed, qv));
+            }
+        }
+        if vmaxvq_u32(any) == 0 {
+            levels_zz.fill(0);
+            return 0;
+        }
+        let mut mask = 0u16;
+        for (zi, &ri) in VP8_ZIGZAG.iter().enumerate() {
+            let lv = levels[usize::from(ri)];
+            levels_zz[zi] = lv;
+            mask |= u16::from(lv != 0) << zi;
+        }
+        mask
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn abs_i8_u8(v: uint8x16_t) -> uint8x16_t {
+        // `vabsq_s8(-128) == -128 == 0x80u8`, matching `i8::unsigned_abs`.
+        vreinterpretq_u8_s8(vabsq_s8(vreinterpretq_s8_u8(v)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn paeth_u8x16(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+        vcombine_u8(
+            paeth_u8x8(vget_low_u8(a), vget_low_u8(b), vget_low_u8(c)),
+            paeth_u8x8(vget_high_u8(a), vget_high_u8(b), vget_high_u8(c)),
+        )
+    }
+
+    #[target_feature(enable = "neon")]
+    fn apply_sub(row: &[u8], bpp: usize, out: &mut [u8]) {
+        let n = row.len();
+        let head = bpp.min(n);
+        out[..head].copy_from_slice(&row[..head]);
+        let rp = row.as_ptr();
+        let op = out.as_mut_ptr();
+        let mut i = head;
+        while i + 16 <= n {
+            // SAFETY: `i >= head == bpp` and `i + 16 <= n <= out.len()`.
+            unsafe {
+                vst1q_u8(
+                    op.add(i),
+                    vsubq_u8(vld1q_u8(rp.add(i)), vld1q_u8(rp.add(i - bpp))),
+                );
+            }
+            i += 16;
+        }
+        while i < n {
+            out[i] = row[i].wrapping_sub(row[i - bpp]);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn png_filter_row_adaptive(
+        row: &[u8],
+        prev: Option<&[u8]>,
+        bpp: usize,
+        out: &mut [u8],
+    ) -> u8 {
+        let n = row.len();
+        if n == 0 || bpp == 0 || out.len() < n {
+            return 0;
+        }
+        let prev = prev.filter(|p| p.len() >= n);
+        let head = bpp.min(n);
+        let rp = row.as_ptr();
+
+        let Some(pr) = prev else {
+            let mut s0 = 0u64;
+            let mut s1 = 0u64;
+            for &x in &row[..head] {
+                let ax = u64::from((x as i8).unsigned_abs());
+                s0 += ax;
+                s1 += ax;
+            }
+            let mut i = head;
+            while i + 16 <= n {
+                // Batch up to 128 blocks: `128 * 2 * 128 = 32_768 <= u16::MAX` per lane.
+                let batch_end = (i + 128 * 16).min(n);
+                let mut a0 = vdupq_n_u16(0);
+                let mut a1 = vdupq_n_u16(0);
+                while i + 16 <= batch_end {
+                    // SAFETY: `i >= head == bpp` and `i + 16 <= batch_end <= n`.
+                    let (x, a) = unsafe { (vld1q_u8(rp.add(i)), vld1q_u8(rp.add(i - bpp))) };
+                    a0 = vpadalq_u8(a0, abs_i8_u8(x));
+                    a1 = vpadalq_u8(a1, abs_i8_u8(vsubq_u8(x, a)));
+                    i += 16;
+                }
+                s0 += u64::from(vaddlvq_u16(a0));
+                s1 += u64::from(vaddlvq_u16(a1));
+            }
+            while i < n {
+                let x = row[i];
+                s0 += u64::from((x as i8).unsigned_abs());
+                s1 += u64::from((x.wrapping_sub(row[i - bpp]) as i8).unsigned_abs());
+                i += 1;
+            }
+            return if s1 < s0 {
+                apply_sub(row, bpp, out);
+                1
+            } else {
+                0
+            };
+        };
+
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        let mut s2 = 0u64;
+        let mut s3 = 0u64;
+        let mut s4 = 0u64;
+        for i in 0..head {
+            let x = row[i];
+            let b = pr[i];
+            let ax = u64::from((x as i8).unsigned_abs());
+            let au = u64::from((x.wrapping_sub(b) as i8).unsigned_abs());
+            s0 += ax;
+            s1 += ax;
+            s2 += au;
+            s3 += u64::from((x.wrapping_sub(b >> 1) as i8).unsigned_abs());
+            s4 += au;
+        }
+        let pp = pr.as_ptr();
+        let mut i = head;
+        while i + 16 <= n {
+            // Batch up to 128 blocks: `128 * 2 * 128 = 32_768 <= u16::MAX` per lane.
+            let batch_end = (i + 128 * 16).min(n);
+            let mut a0 = vdupq_n_u16(0);
+            let mut a1 = vdupq_n_u16(0);
+            let mut a2 = vdupq_n_u16(0);
+            let mut a3 = vdupq_n_u16(0);
+            let mut a4 = vdupq_n_u16(0);
+            while i + 16 <= batch_end {
+                // SAFETY: `i >= head == bpp` and `i + 16 <= batch_end <= n <= pr.len()`.
+                let (x, a, b, c) = unsafe {
+                    (
+                        vld1q_u8(rp.add(i)),
+                        vld1q_u8(rp.add(i - bpp)),
+                        vld1q_u8(pp.add(i)),
+                        vld1q_u8(pp.add(i - bpp)),
+                    )
+                };
+                a0 = vpadalq_u8(a0, abs_i8_u8(x));
+                a1 = vpadalq_u8(a1, abs_i8_u8(vsubq_u8(x, a)));
+                a2 = vpadalq_u8(a2, abs_i8_u8(vsubq_u8(x, b)));
+                a3 = vpadalq_u8(a3, abs_i8_u8(vsubq_u8(x, vhaddq_u8(a, b))));
+                a4 = vpadalq_u8(a4, abs_i8_u8(vsubq_u8(x, paeth_u8x16(a, b, c))));
+                i += 16;
+            }
+            s0 += u64::from(vaddlvq_u16(a0));
+            s1 += u64::from(vaddlvq_u16(a1));
+            s2 += u64::from(vaddlvq_u16(a2));
+            s3 += u64::from(vaddlvq_u16(a3));
+            s4 += u64::from(vaddlvq_u16(a4));
+        }
+        while i < n {
+            let x = row[i];
+            let a = row[i - bpp];
+            let b = pr[i];
+            let c = pr[i - bpp];
+            let avg = ((u16::from(a) + u16::from(b)) >> 1) as u8;
+            s0 += u64::from((x as i8).unsigned_abs());
+            s1 += u64::from((x.wrapping_sub(a) as i8).unsigned_abs());
+            s2 += u64::from((x.wrapping_sub(b) as i8).unsigned_abs());
+            s3 += u64::from((x.wrapping_sub(avg) as i8).unsigned_abs());
+            s4 += u64::from((x.wrapping_sub(paeth_predict(a, b, c)) as i8).unsigned_abs());
+            i += 1;
+        }
+        let scores = [s0, s1, s2, s3, s4];
+        let mut best_f = 0u8;
+        let mut best_s = s0;
+        for (f, &s) in scores.iter().enumerate().skip(1) {
+            if s < best_s {
+                best_s = s;
+                best_f = f as u8;
+            }
+        }
+        let op = out.as_mut_ptr();
+        match best_f {
+            0 => {}
+            1 => apply_sub(row, bpp, out),
+            2 => {
+                let mut j = 0usize;
+                while j + 16 <= n {
+                    // SAFETY: `j + 16 <= n <= pr.len()` and `n <= out.len()`.
+                    unsafe {
+                        vst1q_u8(
+                            op.add(j),
+                            vsubq_u8(vld1q_u8(rp.add(j)), vld1q_u8(pp.add(j))),
+                        );
+                    }
+                    j += 16;
+                }
+                while j < n {
+                    out[j] = row[j].wrapping_sub(pr[j]);
+                    j += 1;
+                }
+            }
+            3 => {
+                for j in 0..head {
+                    out[j] = row[j].wrapping_sub(pr[j] >> 1);
+                }
+                let mut j = head;
+                while j + 16 <= n {
+                    // SAFETY: `j >= head == bpp` and `j + 16 <= n <= pr.len()`, `n <= out.len()`.
+                    unsafe {
+                        let x = vld1q_u8(rp.add(j));
+                        let a = vld1q_u8(rp.add(j - bpp));
+                        let b = vld1q_u8(pp.add(j));
+                        vst1q_u8(op.add(j), vsubq_u8(x, vhaddq_u8(a, b)));
+                    }
+                    j += 16;
+                }
+                while j < n {
+                    let avg = ((u16::from(row[j - bpp]) + u16::from(pr[j])) >> 1) as u8;
+                    out[j] = row[j].wrapping_sub(avg);
+                    j += 1;
+                }
+            }
+            _ => {
+                for j in 0..head {
+                    out[j] = row[j].wrapping_sub(pr[j]);
+                }
+                let mut j = head;
+                while j + 16 <= n {
+                    // SAFETY: `j >= head == bpp` and `j + 16 <= n <= pr.len()`, `n <= out.len()`.
+                    unsafe {
+                        let x = vld1q_u8(rp.add(j));
+                        let a = vld1q_u8(rp.add(j - bpp));
+                        let b = vld1q_u8(pp.add(j));
+                        let c = vld1q_u8(pp.add(j - bpp));
+                        vst1q_u8(op.add(j), vsubq_u8(x, paeth_u8x16(a, b, c)));
+                    }
+                    j += 16;
+                }
+                while j < n {
+                    out[j] = row[j].wrapping_sub(paeth_predict(row[j - bpp], pr[j], pr[j - bpp]));
+                    j += 1;
+                }
+            }
+        }
+        best_f
+    }
+}

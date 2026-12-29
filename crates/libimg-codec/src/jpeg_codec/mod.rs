@@ -513,13 +513,13 @@ fn write_app_segment(out: &mut Vec<u8>, marker: u8, prefix: &[u8], body: &[u8]) 
     out.extend_from_slice(body);
 }
 
-#[cfg(feature = "jpeg_encode")]
+#[cfg(all(feature = "jpeg_encode", target_arch = "wasm32"))]
 pub use encoder::{
     JpegEncodeOptions, JpegSubsampling, encode_jpeg, encode_jpeg_with_budget,
     encode_jpeg_with_options,
 };
 
-#[cfg(feature = "jpeg_encode")]
+#[cfg(all(feature = "jpeg_encode", any(target_arch = "wasm32", test)))]
 mod encoder {
     //! Clean-room ITU-T T.81 baseline sequential DCT (`SOF0`, 8-bit) JPEG encoder with
     //! ITU-T T.871 (JFIF 1.01) `APP0` header and Annex K quantization/Huffman tables.
@@ -1781,3 +1781,12 @@ fn apply_jpeg_orientation(img: &mut DecodedImage, budget: &ResourceBudget) -> Im
     img.capabilities.min_working_set_bytes = img.spec.row_bytes()? as u64;
     Ok(())
 }
+
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+mod encode_fast;
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+pub use encode_fast::{
+    JpegBandExecutor, JpegBandSlot, JpegBandTask, JpegEncodeOptions, JpegSubsampling, encode_jpeg,
+    encode_jpeg_with_bands, encode_jpeg_with_budget, encode_jpeg_with_options,
+    encode_jpeg_with_simd,
+};

@@ -1457,3 +1457,12 @@ fn write_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
         out.push(0);
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers in `minimal` and
+// `web_default` builds remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+mod vp8_enc;
+#[cfg(not(target_arch = "wasm32"))]
+pub use vp8_enc::{
+    WebpLossyOptions, encode_webp_lossy, encode_webp_lossy_with_budget, encode_webp_lossy_with_simd,
+};

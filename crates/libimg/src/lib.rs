@@ -1302,13 +1302,23 @@ pub use libimg_ops::{
 };
 
 // M22 Wave 2 re-exports (appended at EOF to preserve wasm32 line numbers).
+#[cfg(all(feature = "png", not(target_arch = "wasm32")))]
+pub use libimg_codec::encode_png_with_simd;
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_codec::{
     ContainerMetadata, ExifGps, ExifSummary, MetadataProbeOptions, XmpSummary, parse_exif_summary,
     parse_xmp_summary, probe_container_metadata, probe_container_metadata_bytes,
 };
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+pub use libimg_codec::{
+    JpegBandExecutor, JpegBandSlot, JpegBandTask, encode_jpeg_with_bands, encode_jpeg_with_simd,
+};
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
 pub use libimg_codec::{JxlBandExecutor, JxlBandTask, decode_jxl_with_bands, decode_jxl_with_simd};
+#[cfg(all(feature = "webp", not(target_arch = "wasm32")))]
+pub use libimg_codec::{
+    WebpLossyOptions, encode_webp_lossy, encode_webp_lossy_with_budget, encode_webp_lossy_with_simd,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_core::{
     ColorLabelEntry, ColorLabelMap, KeywordBridgeReport, KeywordDelimiter, KeywordDiagnostic,

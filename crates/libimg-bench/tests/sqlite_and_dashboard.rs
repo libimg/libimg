@@ -917,6 +917,50 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             "app.js missing expected function {fn_name}"
         );
     }
+    // `findPriorSotaRun` must scan strictly backward from `activeIdx - 1` so selecting an
+    // older run (e.g. M22 after M23 is ingested) never picks a newer run as a "prior run".
+    let fp_start = js_body
+        .find("function findPriorSotaRun(")
+        .expect("findPriorSotaRun missing");
+    let fp_end = js_body[fp_start..]
+        .find("\nfunction ")
+        .map(|o| fp_start + o)
+        .expect("findPriorSotaRun terminator missing");
+    let fp_src = &js_body[fp_start..fp_end];
+    assert!(
+        fp_src.contains("const activeIdx = entries.findIndex(([rid]) => rid === activeRunId);")
+            && fp_src
+                .contains("const startIdx = activeIdx >= 0 ? activeIdx - 1 : entries.length - 1;")
+            && fp_src.contains("for (let i = startIdx; i >= 0; i--)"),
+        "findPriorSotaRun must scan backward from activeIdx - 1:\n{fp_src}"
+    );
+    if let Ok(out) = std::process::Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            r#"{fp_src}
+const assert = require("node:assert/strict");
+const m = new Map([
+  ["m20", [{{ git_sha: "aaaa00001111", category: "raw" }}]],
+  ["m21", [{{ git_sha: "365acf2534a2", category: "raw" }}]],
+  ["m22", [{{ git_sha: "cb2b72597142", category: "codec" }}]],
+  ["m23", [{{ git_sha: "deadbeef9999", category: "raw" }}]],
+]);
+const hasRaw = (rs) => rs.some((r) => r.category === "raw");
+assert.equal(findPriorSotaRun({{ sotaByRunId: m }}, "m22", hasRaw)?.runId, "m21");
+assert.equal(findPriorSotaRun({{ sotaByRunId: m }}, "m21", hasRaw)?.runId, "m20");
+assert.equal(findPriorSotaRun({{ sotaByRunId: m }}, "m20", hasRaw), null);
+assert.equal(findPriorSotaRun({{ sotaByRunId: m }}, "m23", hasRaw)?.runId, "m21");
+assert.equal(findPriorSotaRun({{ sotaByRunId: m }}, null, hasRaw)?.runId, "m23");
+"#
+        ))
+        .output()
+    {
+        assert!(
+            out.status.success(),
+            "findPriorSotaRun node check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     let mut r_data = agent.get(&format!("{base}data.json")).call().unwrap();
     assert_eq!(r_data.status().as_u16(), 200);
