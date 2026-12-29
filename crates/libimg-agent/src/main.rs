@@ -4,17 +4,22 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, error::ErrorKind};
+use clap::{ArgAction, Args, Parser, Subcommand, error::ErrorKind};
 use libimg_agent::{
-    AgentContext, AgentError, AgentProbeOptions, AgentResult, BudgetOverrides,
-    DEFAULT_BRACKET_MIN_EV_SPAN, DEFAULT_BURST_MAX_GAP_S, DEFAULT_BURST_MAX_HAMMING,
-    DEFAULT_CULL_TARGET_EDGE, DagDocument, DagMetadataPolicy, DagSrcsetSpec, ExportColorSpace,
-    ExportManifest, MAX_DAG_FILE_BYTES, ProbeOptions, convert_path, diff_paths, dry_run_path,
-    export_srcset_path, preview_path, probe_path_with_options, run_dag_path, run_mcp_stdio,
+    AgentContext, AgentError, AgentProbeOptions, AgentResult, ApplyModeArg, ApplyStyleRequest,
+    BudgetOverrides, DEFAULT_BRACKET_MIN_EV_SPAN, DEFAULT_BURST_MAX_GAP_S,
+    DEFAULT_BURST_MAX_HAMMING, DEFAULT_CULL_TARGET_EDGE, DagDocument, DagMetadataPolicy,
+    DagSrcsetSpec, ExportColorSpace, ExportManifest, FitStylePair, FitStyleRequest,
+    GeometryBorderArg, GeometryFilterArg, GeometrySpec, MAX_DAG_FILE_BYTES, ProbeOptions,
+    StyleOverrides, StyleProfileFormat, apply_style_path, convert_path, diff_paths, dry_run_path,
+    export_srcset_path, fit_style_paths, geometry_path, parse_anchor_cli, parse_crop_cli,
+    parse_homography_cli, parse_output_size_cli, parse_pair_f64_cli, preview_path,
+    probe_path_with_options, run_dag_path, run_mcp_stdio,
     schema::{build_ops_catalog, build_registry_json_schema},
     stream_agent_probe_paths,
 };
 use libimg_core::BudgetKind;
+use libimg_ops::DEFAULT_FIT_LUT_SIZE;
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
@@ -229,8 +234,224 @@ enum Commands {
         #[arg(long, default_value_t = 0.0)]
         abs_tol: f64,
     },
-    /// Run JSON-RPC 2.0 MCP stdio server exposing probe, ops, plan, run, convert, preview, and diff
+    /// Fit a pure-image 6-stage StyleProfile (TOML/JSON) and optional residual `.cube` 3D LUT from 1..=64 aligned (RAW, target) pairs
+    #[command(name = "fit-style")]
+    FitStyle(Box<FitStyleCliArgs>),
+    /// Apply an optional StyleProfile (TOML/JSON), `.cube` LUT, editorial overrides, and geometry/crop to one RAW or decoded image
+    #[command(name = "apply-style")]
+    ApplyStyle(Box<ApplyStyleCliArgs>),
+    /// Apply a single-pass composed radial distortion, keystone, homography, rotate, scale, auto-crop, and crop transform to one image
+    Geometry(Box<GeometryCmdArgs>),
+    /// Run JSON-RPC 2.0 MCP stdio server exposing probe, ops, plan, run, convert, preview, diff, fit_style, apply_style, and geometry
     Mcp,
+}
+
+#[derive(Debug, Args)]
+struct FitStyleCliArgs {
+    /// Aligned `(RAW, target)` exemplar pair; repeat for multi-pair fits (1..=64 pairs)
+    #[arg(
+        long = "pair",
+        num_args = 2,
+        value_names = ["RAW", "TARGET"],
+        action = ArgAction::Append,
+        required = true
+    )]
+    pairs: Vec<PathBuf>,
+    /// Output StyleProfile path (`.toml` or `.json`)
+    #[arg(long, short = 'o')]
+    output: PathBuf,
+    /// Explicit StyleProfile serialization format (inferred from `--output` extension if omitted)
+    #[arg(long = "profile-format", value_enum)]
+    profile_format: Option<StyleProfileFormat>,
+    /// Optional output path for the SHA-256-linked Stage 4 residual 3D `.cube` LUT
+    #[arg(long)]
+    cube: Option<PathBuf>,
+    /// Optional Stage 1 binary Adobe `.dcp` sensor profile to apply and embed
+    #[arg(long)]
+    dcp: Option<PathBuf>,
+    /// Optional registered camera profile ID override
+    #[arg(long = "camera-profile")]
+    camera_profile: Option<String>,
+    /// Optional human-readable profile name
+    #[arg(long)]
+    name: Option<String>,
+    /// Residual 3D LUT axis size (17..=65)
+    #[arg(long = "lut-size", default_value_t = DEFAULT_FIT_LUT_SIZE)]
+    lut_size: usize,
+    /// Skip fitting Stages 3, 5, and 6 (vignette, halation, clarity, sharpen, grain)
+    #[arg(long = "no-spatial", default_value_t = false)]
+    no_spatial: bool,
+    /// Deterministic PRNG seed recorded on a fitted Stage 6 grain stage
+    #[arg(long = "grain-seed", default_value_t = 0)]
+    grain_seed: u32,
+    /// Override default Stage 2 adaptation mode (default: scene-adaptive for 1 pair, static for 2+)
+    #[arg(long, value_enum)]
+    mode: Option<ApplyModeArg>,
+}
+
+#[derive(Debug, Args)]
+struct ApplyStyleCliArgs {
+    /// Input RAW/DNG or decoded image path
+    input: PathBuf,
+    /// Output image path (must be distinct from input)
+    #[arg(long, short = 'o')]
+    output: PathBuf,
+    /// Output codec format override (inferred from `--output` extension if omitted)
+    #[arg(long = "out-format")]
+    out_format: Option<String>,
+    /// Optional `.toml` or `.json` StyleProfile path (omit for standalone edits)
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Optional explicit `.cube` 3D LUT path (overrides `profile.residual_lut_path`)
+    #[arg(long)]
+    cube: Option<PathBuf>,
+    /// Optional Stage 1 binary `.dcp` sensor profile override (RAW/DNG inputs only)
+    #[arg(long)]
+    dcp: Option<PathBuf>,
+    /// Optional registered camera profile ID override (RAW/DNG inputs only)
+    #[arg(long = "camera-profile")]
+    camera_profile: Option<String>,
+    /// Override Stage 2 adaptation mode (`static`, `highlights-only`, `scene-adaptive`)
+    #[arg(long, value_enum)]
+    mode: Option<ApplyModeArg>,
+    /// Additive exposure adjustment in stops (`[-16, 16]`)
+    #[arg(long, allow_negative_numbers = true)]
+    ev: Option<f32>,
+    /// Additive white-balance temperature shift in Kelvin (`[-8000, 8000]`; positive warms)
+    #[arg(long = "wb-temp", allow_negative_numbers = true)]
+    wb_temp: Option<f32>,
+    /// Additive white-balance green-magenta tint shift (`[-250, 250]`; positive shifts magenta)
+    #[arg(long = "wb-tint", allow_negative_numbers = true)]
+    wb_tint: Option<f32>,
+    /// Stage 3a radial vignette `k2` override (`[-2, 2]`; negative darkens corners, `0` disables)
+    #[arg(long, allow_negative_numbers = true)]
+    vignette: Option<f32>,
+    /// Stage 3b halation strength override (`[0, 2]`; `0` disables bloom & halation)
+    #[arg(long, allow_negative_numbers = true)]
+    halation: Option<f32>,
+    /// Stage 5a edge-preserving clarity amount override (`[-1, 2]`; `0` disables)
+    #[arg(long, allow_negative_numbers = true)]
+    clarity: Option<f32>,
+    /// Stage 5b sharpening/acutance amount override (`[-1, 3]`; `0` disables)
+    #[arg(long, allow_negative_numbers = true)]
+    sharpen: Option<f32>,
+    /// Stage 6 deterministic film-grain strength override (`[0, 1]`; `0` disables)
+    #[arg(long, allow_negative_numbers = true)]
+    grain: Option<f32>,
+    /// Deterministic Stage 6 film-grain PRNG seed override
+    #[arg(long = "grain-seed")]
+    grain_seed: Option<u32>,
+    #[command(flatten)]
+    geometry: GeometryCliArgs,
+}
+
+#[derive(Debug, Args)]
+struct GeometryCmdArgs {
+    /// Input image path
+    input: PathBuf,
+    /// Output image path (must be distinct from input)
+    #[arg(long, short = 'o')]
+    output: PathBuf,
+    /// Output codec format override (inferred from `--output` extension if omitted)
+    #[arg(long = "out-format")]
+    out_format: Option<String>,
+    #[command(flatten)]
+    geometry: GeometryCliArgs,
+}
+
+#[derive(Debug, Args)]
+struct GeometryCliArgs {
+    /// Vertical keystone tilt correction in degrees (`[-60, 60]`)
+    #[arg(long = "keystone-v", allow_negative_numbers = true)]
+    keystone_v: Option<f64>,
+    /// Horizontal keystone tilt correction in degrees (`[-60, 60]`)
+    #[arg(long = "keystone-h", allow_negative_numbers = true)]
+    keystone_h: Option<f64>,
+    /// Normalized keystone focal length (`[0.25, 16]`, default `1.0`)
+    #[arg(long, allow_negative_numbers = true)]
+    focal: Option<f64>,
+    /// Row-major 3x3 forward homography (`h00,h01,h02,h10,h11,h12,h20,h21,h22`)
+    #[arg(long, allow_hyphen_values = true)]
+    homography: Option<String>,
+    /// Clockwise straighten/rotation angle in degrees (`[-360, 360]`)
+    #[arg(long, allow_negative_numbers = true)]
+    rotate: Option<f64>,
+    /// Uniform zoom factor around canvas center (`[0.05, 20]`, default `1.0`)
+    #[arg(long, allow_negative_numbers = true)]
+    scale: Option<f64>,
+    /// Brown-Conrady radial distortion coefficient `k1` (`[-2, 2]`)
+    #[arg(long, allow_negative_numbers = true)]
+    k1: Option<f64>,
+    /// Brown-Conrady radial distortion coefficient `k2` (`[-2, 2]`)
+    #[arg(long, allow_negative_numbers = true)]
+    k2: Option<f64>,
+    /// Normalized radial distortion center `cx,cy` in `[0, 1]` (default `0.5,0.5`)
+    #[arg(long = "distortion-center", allow_hyphen_values = true)]
+    distortion_center: Option<String>,
+    /// Destination canvas size `WxH` in pixels before cropping
+    #[arg(long = "output-size")]
+    output_size: Option<String>,
+    /// Automatically crop to an inscribed rectangle containing only valid source pixels
+    #[arg(long = "auto-crop", default_value_t = false)]
+    auto_crop: bool,
+    /// Editorial crop: pixel `x,y,w,h` or normalized `norm:x,y,w,h` (mutually exclusive with `--aspect`)
+    #[arg(long, allow_hyphen_values = true)]
+    crop: Option<String>,
+    /// Aspect-ratio crop `W:H` (e.g. `4:5`, `16:9`; mutually exclusive with `--crop`)
+    #[arg(long)]
+    aspect: Option<String>,
+    /// Aspect-crop anchor: `ax,ay` in `[0, 1]` or `center|top|bottom|left|right|top-left|top-right|bottom-left|bottom-right`
+    #[arg(long, allow_hyphen_values = true)]
+    anchor: Option<String>,
+    /// Aspect-crop frame-fraction offset `ox,oy` in `[-1, 1]` (requires `--aspect`)
+    #[arg(long, allow_hyphen_values = true)]
+    offset: Option<String>,
+    /// Resampling kernel (default: `bicubic`)
+    #[arg(long, value_enum)]
+    filter: Option<GeometryFilterArg>,
+    /// Boundary fill policy (default: `zero`)
+    #[arg(long, value_enum)]
+    border: Option<GeometryBorderArg>,
+}
+
+impl GeometryCliArgs {
+    fn into_spec(self) -> AgentResult<GeometrySpec> {
+        Ok(GeometrySpec {
+            keystone_v: self.keystone_v,
+            keystone_h: self.keystone_h,
+            focal: self.focal,
+            homography: self
+                .homography
+                .as_deref()
+                .map(parse_homography_cli)
+                .transpose()?,
+            rotate_deg: self.rotate,
+            scale: self.scale,
+            k1: self.k1,
+            k2: self.k2,
+            distortion_center: self
+                .distortion_center
+                .as_deref()
+                .map(|s| parse_pair_f64_cli(s, "distortion-center"))
+                .transpose()?,
+            output_size: self
+                .output_size
+                .as_deref()
+                .map(parse_output_size_cli)
+                .transpose()?,
+            auto_crop: self.auto_crop,
+            crop: self.crop.as_deref().map(parse_crop_cli).transpose()?,
+            aspect: self.aspect,
+            anchor: self.anchor.as_deref().map(parse_anchor_cli).transpose()?,
+            offset: self
+                .offset
+                .as_deref()
+                .map(|s| parse_pair_f64_cli(s, "offset"))
+                .transpose()?,
+            filter: self.filter,
+            border: self.border,
+        })
+    }
 }
 
 fn main() -> ExitCode {
@@ -674,6 +895,113 @@ fn run_cli(cli: Cli, out_fmt: OutputMode) -> AgentResult<u8> {
                     report.max_abs,
                     report.rmse,
                     report.mismatches,
+                )
+            })?;
+            Ok(0)
+        }
+        Commands::FitStyle(args) => {
+            if !args.pairs.len().is_multiple_of(2) {
+                return Err(AgentError::invalid_input(
+                    "each `--pair` requires exactly two paths: `<RAW> <TARGET>`",
+                    None,
+                ));
+            }
+            let mut pairs = Vec::new();
+            let mut iter = args.pairs.into_iter();
+            while let (Some(raw), Some(target)) = (iter.next(), iter.next()) {
+                pairs.push(FitStylePair { raw, target });
+            }
+            let req = FitStyleRequest {
+                pairs,
+                output: args.output,
+                profile_format: args.profile_format,
+                cube: args.cube,
+                dcp: args.dcp,
+                camera_profile: args.camera_profile,
+                name: args.name,
+                lut_size: args.lut_size,
+                fit_spatial: !args.no_spatial,
+                grain_seed: args.grain_seed,
+                mode: args.mode,
+            };
+            let report = fit_style_paths(&req, &ctx)?;
+            emit_report(&report, out_fmt, || {
+                format!(
+                    "fit-style ({} pair(s)) -> {} (mean_de2000={:.4}, p95={:.4}, psnr={:?}, ev={:+.3}, {} ms)",
+                    report.pair_count,
+                    report.profile_path,
+                    report.mean_de2000,
+                    report.p95_de2000,
+                    report.psnr_db,
+                    report.learned_ev_delta,
+                    report.elapsed_ms,
+                )
+            })?;
+            Ok(0)
+        }
+        Commands::ApplyStyle(args) => {
+            let geometry = args.geometry.into_spec()?;
+            let req = ApplyStyleRequest {
+                input: args.input,
+                output: args.output,
+                out_format: args.out_format,
+                profile: args.profile,
+                cube: args.cube,
+                dcp: args.dcp,
+                camera_profile: args.camera_profile,
+                mode: args.mode,
+                overrides: StyleOverrides {
+                    ev: args.ev,
+                    wb_temp: args.wb_temp,
+                    wb_tint: args.wb_tint,
+                    vignette: args.vignette,
+                    halation: args.halation,
+                    clarity: args.clarity,
+                    sharpen: args.sharpen,
+                    grain: args.grain,
+                    grain_seed: args.grain_seed,
+                },
+                geometry,
+            };
+            let report = apply_style_path(&req, &ctx)?;
+            emit_report(&report, out_fmt, || {
+                format!(
+                    "apply-style {}x{} -> {}x{} {} ({}) -> {} ({} bytes, ev={:+.3}, {} ms)",
+                    report.input_width,
+                    report.input_height,
+                    report.output_width,
+                    report.output_height,
+                    report.output_format,
+                    report.output_transfer,
+                    report.output_path,
+                    report.output_bytes,
+                    report.applied_ev_delta,
+                    report.elapsed_ms,
+                )
+            })?;
+            Ok(0)
+        }
+        Commands::Geometry(args) => {
+            let spec = args.geometry.into_spec()?;
+            let report = geometry_path(
+                &args.input,
+                &args.output,
+                args.out_format.as_deref(),
+                &spec,
+                &ctx,
+            )?;
+            emit_report(&report, out_fmt, || {
+                format!(
+                    "geometry {}x{} -> {}x{} {} -> {} ({} bytes, identity_warp={}, {} ms)",
+                    report.input_spec.width,
+                    report.input_spec.height,
+                    report.output_spec.width,
+                    report.output_spec.height,
+                    report.output_format,
+                    report.output_path,
+                    report.output_bytes,
+                    report.plan.is_identity_warp,
+                    report.elapsed_ms,
                 )
             })?;
             Ok(0)

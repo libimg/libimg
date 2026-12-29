@@ -23,9 +23,11 @@ Mudroom**:
 | Codecs, RAW unpack/demosaic, `SmartRAW`, `ImageStore` tile/mip pyramids, `libimg-wgpu` tiled GPU compute | `libimg` | Pure-image, `ResourceBudget`-enforced, Safe/SIMD/GPU parity. |
 | EXIF/IPTC/XMP packet parsing & lossless-passthrough serialization | `libimg` | Pure byte/DOM transform; no filesystem watcher or DB. |
 | Programmatic cull metrics (sharpness, clipping, blur, perceptual hash), `LookProfile` math solver & outlier score | `libimg` | Deterministic, pure-image, zero ML weights or LLM calls. |
+| 6-stage `StyleProfile` fit/apply (`T1` `.dcp`, adaptive RAW tone/highlight recovery, vignette/halation, `T2` 1D tone curve + `.cube` 3D LUT, clarity/sharpen, grain), single-pass editorial geometry/crop, `compose_contact_sheet`, single-image CLI/MCP & `SKILL.md` | `libimg` | Strictly pure-image & single-image (`1..=64` exemplar fit, 1-image apply/geometry); zero batch workflow state. |
 | ICC/CICP color management, soft-proofing, resampling, output sharpening, multi-format encoding | `libimg` | Linear-light, reproducible, one color engine. |
 | Concrete cloud/NAS transports (S3, GCS, SMB, SFTP), retry/resume journals, rename/path templates | **Mudroom** | Implements `libimg-io` traits. |
 | Catalog DB (SQLite `WAL` + `FTS5`), `.xmp` sidecar sync, `blake3` asset identity, collections, virtual copies | **Mudroom** | Zero catalog state inside `libimg`. |
+| Multi-photo 4-tier batch stylistic orchestration (parallel proxy fan-out, scene/lighting clustering, contact-sheet review loops, outlier triage, `.mudroom.toml` / catalog override sidecars) | **Mudroom** | Orchestrates `libimg` / `libimg-agent` pure-image primitives; never lives inside `libimg` crates. |
 | Bidirectional 3rd-party catalog adapters (Lightroom, Photo Mechanic, Capture One, darktable, digiKam, Apple Photos) | **Mudroom** | Specified in [`ADAPTERS.md`](ADAPTERS.md). |
 | UI, keyboard culling loop, agent orchestration/prompts, book layout (PDF/pagination), web gallery HTML/hosting | **Mudroom** | Calls `libimg` / `libimg-agent` APIs. |
 
@@ -173,6 +175,71 @@ photos that are too different instead of mangling them.
     parametric `SmartRAW` adjustments stored in `.xmp` sidecars (no baked
     pixels, instant re-solving when a `LookProfile` changes).
 
+#### 4-Tier Batch Stylistic Editing Workflow (Mudroom-Orchestrated)
+
+**Goal:** Scale `libimg`'s pure-image 6-stage `StyleProfile` matching and
+single-pass editorial geometry/crop operations cleanly to **hundreds of culled
+RAWs** while keeping all multi-photo orchestration, clustering, review loops,
+and override persistence strictly inside **Mudroom** (never inside `libimg` or
+`libimg-agent` crates).
+
+- **Tier 1 — Exemplar `StyleProfile` Fit & Parallel Deterministic First Pass:**
+  - Fit one (or more) 6-stage `StyleProfile` recipes (`.toml`/`.json` + optional
+    SHA-256-linked residual `.cube` 3D LUT) from `1..N` user-picked aligned
+    `(RAW, target JPEG)` exemplars via `libimg fit-style` /
+    `fit_style_from_raw_pairs` (zero-shot single-pair `SceneAdaptive` default,
+    or multi-pair `Static` sweep; optional Stage 1 `T1` `.dcp`).
+  - Mudroom's bounded worker pool then runs the fitted 6-stage `StyleProfile` +
+    scene-adaptive RAW edits across all culled RAWs in parallel via `libimg`
+    (`develop_raw_with_style` / `libimg apply-style`), emitting fast
+    `512–1024 px` proxy previews plus compact per-photo diagnostics:
+    `highlight_clip_%`, `shadow_clip_%`, `wb_shift`, `estimated_tilt_deg`,
+    `exif_timestamp`, and `luma_hist` (sourcing `HeadroomStats`,
+    `StyleApplyReport`, `compute_cull_telemetry`, and EXIF from `libimg`, with
+    `estimated_tilt_deg` computed as a Mudroom-side horizon/edge heuristic).
+- **Tier 2 — Scene / Burst Clustering + Contact-Sheet Review ("Edit 1 Hero → Propagate to Scene"):**
+  - Mudroom groups shoots of hundreds of photos into `~15–30` lighting/location
+    scene clusters using EXIF timestamp gaps, capture metadata/burst IDs, and
+    lighting/luminance histogram similarity (assigning per-cluster
+    `StyleProfile`s when a shoot spans distinct lighting setups).
+  - For each cluster, Mudroom renders numbered `4×4` / `5×4` contact-sheet
+    mosaics by calling `libimg`'s pure-image `compose_contact_sheet` primitive,
+    enabling single-call visual review (human or agent) or 1-hero-per-scene
+    tweaking.
+  - Approved per-scene `StyleProfile` selection and WB/exposure/highlight/style
+    deltas are propagated by Mudroom across every member of the cluster and
+    re-applied individually through `libimg`.
+- **Tier 3 — Outlier-Only Bespoke Visual-Loop Editorial Refinement (~5–10% of photos):**
+  - Mudroom auto-flags only photos exceeding configurable diagnostic thresholds
+    (e.g., `highlight_clip_% > 2%`, `|estimated_tilt_deg| > 1°` for crooked
+    horizons or architectural keystone, `SolveStatus::Outlier`, or explicit
+    hero selects) rather than running an agent over every frame.
+  - For each flagged photo, Mudroom invokes a closed-loop visual review using
+    `libimg-agent` (`apply-style`, `geometry`, `preview`, or MCP `apply_style` /
+    `geometry` / `preview`) guided by the pure-image visual-loop skill
+    ([`skills/libimg-look-match/SKILL.md`](../../skills/libimg-look-match/SKILL.md))
+    to compute per-photo editorial overrides (EV, WB temp/tint,
+    highlight/shadow/mode adjustments, vignette, halation, clarity, sharpen,
+    grain/seed) and single-pass geometry/crop overrides (vertical/horizontal
+    keystone, horizon straighten, `k1`/`k2` radial distortion, `auto_crop`,
+    crop/aspect/anchor/offset).
+- **Tier 4 — Two-Resolution Non-Destructive Persistence & Full-Resolution Export:**
+  - All interactive and agent preview iterations run on fast proxy buffers and
+    write lightweight, non-destructive per-photo override records — persisted
+    by Mudroom in portable `.mudroom.toml` override/collection sidecars (and
+    mirrored in `mudroom:`-namespaced `.xmp` sidecars, indexed in the
+    rebuildable SQLite cache; raw originals are never mutated and zero pixels
+    are baked during iteration).
+  - Crops are stored in resolution-independent form (`CropSpec::Normalized` /
+    `norm:x,y,w,h` or `CropSpec::Aspect` with `anchor`/`offset`, or scaled
+    explicitly from proxy to full-res coordinates) alongside the deterministic
+    `grain_seed`, `StyleProfile` reference, and residual `.cube` digest.
+  - Once review is approved, Mudroom triggers one final parallel
+    full-resolution `libimg` re-render/export pass (directly from each original
+    RAW through `develop_raw_with_style` + `apply_geometry_rgba_f32`, or
+    `libimg apply-style` / `libimg export`), verifying output hashes into the
+    publish manifest.
+
 ### Step 4 — Print, Book & Web Publishing (One Color Engine)
 
 **Goal:** Render directly from the canonical linear `SmartRAW` / `ImageIR`
@@ -245,8 +312,10 @@ lossy intermediate round-trips).
 ## 4. Pure-Image `libimg` Primitives Contract
 
 This table maps every Mudroom requirement to the exact `libimg` crate and
-primitive. All 14 pure-image primitive rows below are now **Existing** (landed
-modularly through M22 without pulling Mudroom catalog/DB state into `libimg`):
+primitive. All 16 pure-image primitive rows below are now **Existing** (the 14
+core rows landed modularly through M22, plus the 6-stage `StyleProfile` and
+single-pass editorial geometry/CLI rows, without pulling Mudroom catalog/DB or
+batch-orchestration state into `libimg`):
 
 | Primitive | Crate | Status | Contract & Target |
 | :--- | :--- | :---: | :--- |
@@ -262,6 +331,8 @@ modularly through M22 without pulling Mudroom catalog/DB state into `libimg`):
 | Programmatic cull telemetry (`focus`, `blur`, `clipping`, `pHash`, `noise`) | `libimg-ops`, `libimg` | Existing | Deterministic `compute_cull_telemetry` (global/center/`8×8` Laplacian & Tenengrad, Sobel gradient anisotropy, per-channel clip/crush % & `p1..p99`, 64-bit `pHash`/`dHash` + `cluster_hashes_hamming`, optional flat-patch MAD noise); `ResourceBudget`-bounded. |
 | Contact-sheet / grid tiling & fast shrink-on-load thumbnails | `libimg-ops`, `libimg-codec`, `libimg` | Existing | Clean-room JPEG DCT shrink-on-load `decode_jpeg_scaled` (`JpegScale::{Full, Half, Quarter, Eighth}`: `4×4`/`2×2`/`1×1` DC scaled IDCT, zero full-frame intermediate pixel buffer, optional EXIF orientation) + deterministic `compose_contact_sheet` (`ContactSheetSpec`, `Fit` thumbnails or 1:1 `FocusCrop`, optional border & frame-index badges, per-cell `cell_roi`/`image_roi`/`source_roi` layout metadata); `ResourceBudget`-bounded (non-`wasm32`). |
 | `LookProfile` statistics, deterministic solver & outlier scorer | `libimg-ops`, `libimg` | Existing | `extract_look_profile` / `solve_look_profile` (`OKLab` 9-quantile/chroma/skin-corridor stats, bounded damped Gauss-Newton `EditDelta` solver `< 3 ms` on `256–512 px` proxy, `Matched \| Clamped \| Outlier` + `OutlierReason` codes, `smooth_edit_deltas`) + bounded 1D/3D `.cube` LUT parser (`parse_cube_lut` / `CubeLut`, `LUT_1D_SIZE <= 65536`, `LUT_3D_SIZE <= 128`, `DOMAIN_MIN`/`DOMAIN_MAX`, `NaN`/`Inf` rejection) with tetrahedral/trilinear `apply_cube_lut_rgba_f32` wired into `LookProfile::creative_lut` (`CreativeLutRef`, `apply_look_profile_rgba_f32`, `solve_look_profile_with_lut`). |
+| 6-stage `StyleProfile` fit/apply, `.cube` export & CIEDE2000 | `libimg-ops`, `libimg-raw`, `libimg`, `libimg-agent` | Existing | `fit_sensor_dcp` (`T1` `.dcp`), `fit_style_from_raw_pairs` / `develop_raw_with_style` / `StyleProfile` (TOML/JSON, `AdaptiveApplyMode::{Static, HighlightsOnly, SceneAdaptive}`, `HeadroomStats`, Stage 3 vignette/halation, Stage 4 monotonic `ToneCurve1D` + regularized residual 3D `CubeLut` + `to_cube_bytes_with_options`, Stage 5 clarity/sharpen, Stage 6 deterministic luminance-keyed grain, `SpatialStages::peak_scratch_bytes`), `evaluate_color_match_rgba_f32` (CIEDE2000 + PSNR), plus pure-image `libimg fit-style` / `apply-style` CLI, MCP `fit_style` / `apply_style`, path-free `apply_style` DAG op, and [`skills/libimg-look-match/SKILL.md`](../../skills/libimg-look-match/SKILL.md) (non-`wasm32`). |
+| Single-pass editorial geometry, perspective & crop | `libimg-ops`, `libimg`, `libimg-agent` | Existing | `GeometryTransform` (`RadialDistortion` `k1`/`k2` with monotonic fold-over guard → `Keystone` → `Homography` → `rotate_deg` → `scale`), `0 B`-heap inscribed `compute_auto_crop`, `CropSpec::{Pixels, Normalized, Aspect}`, zero-pixel `plan_geometry`, `apply_geometry_rgba_f32` / `ImgContext::apply_geometry` (`Bilinear`/`Bicubic`/`Lanczos3`, `BorderMode::{Zero, Clamp, Reflect}`), plus `libimg geometry` CLI, MCP `geometry`, and `geometry` DAG op (non-`wasm32`). |
 | ICC v2/v4 soft-proofing, BPC, gamut mask & PPI-tuned sharpening | `libimg-ops`, `libimg-codec`, `libimg` | Existing | `SoftProofTransform` (Perceptual/RelCol/Saturation/AbsCol intents, ISO 18619 BPC, paper-white simulation, RGB/Gray/CMYK-LUT proof profiles, out-of-gamut mask/% & `ΔE*ab`, `convert_to_cmyk_u8`/`convert_to_cmyk_u16` + `proof_icc_profile`) + `sharpen_for_output_rgba_f32` (`Matte`/`Glossy`, PPI & viewing distance) + 8-bit & 16-bit CMYK TIFF encode (`encode_tiff_cmyk_with_budget` / `encode_tiff_with_budget`, `PhotometricInterpretation = 5`, `SamplesPerPixel = 4`, optional `TiffInkSet` tag `332`, PPI resolution, ICC embed, `Uncompressed`/`Lzw`/`Deflate`/`PackBits`). |
 | Multi-format web/HDR export (`JPEG`, `WebP`, `AVIF`, `JXL`, `PNG`, `TIFF`, `EXR`, `ISO 21496-1` gain maps) | `libimg-core`, `libimg-codec`, `libimg`, `libimg-agent` | Existing | Single-decode multi-branch `srcset` DAG fan-out (`libimg.dag@v1` `sinks`/`srcset`, `libimg export`, `export_srcset_path`, `run_dag_source`, `sRGB`/`DisplayP3`/UltraHDR across `JXL`/`AVIF`/`WebP`/`JPEG`, optional 3-channel `multichannel_gain_map` / `--multichannel-gain-map` on `DagExportSink`/`DagSrcsetSpec`/`libimg export`, deterministic `libimg.manifest@v1` JSON/NDJSON manifests with paths, dims, bytes, SHA-256, color space); clean-room `ISO 21496-1` UltraHDR gain-map encode/decode & linear HDR reconstruction (`JPEG` `APP2`/MPF + `hdrgm:` XMP, `AVIF` `ftyp tmap`/`tmap`/`auxl`/`pixi` + ISO/IEC 23008-12 `grpl`/`altr` entity group, `JXL` `jhgm`), OpenEXR `DWAA`/`DWAB`, and SIMD + `ResourceBudget`-capped parallel `PassGroup` JXL VarDCT (`decode_jxl_with_{simd,bands}`, `ImgContext::decode_jxl_with`), plus typed `MetadataPolicy` (`KeepAll`, `WebSafe`, `StripAllExceptColor`), `scrub_exif{,_with_report}`, `scrub_xmp{,_preserving_gain_map}`, `scrub_gain_map`, `apply_metadata_policy`, and `encode_{format,slice}_with_policy` / `ImgContext::{encode_bytes,save,save_as}_with_policy` across JPEG, PNG, WebP, AVIF, JXL, and TIFF (non-`wasm32`). |
 

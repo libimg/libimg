@@ -219,7 +219,8 @@ pub struct AgentContext {
 impl AgentContext {
     /// Construct an [`AgentContext`] from `budget` with built-in codecs, ops, and camera defaults.
     pub fn new(budget: ResourceBudget) -> AgentResult<Self> {
-        let img = ImgContext::new(budget).map_err(AgentError::from)?;
+        let mut img = ImgContext::new(budget).map_err(AgentError::from)?;
+        crate::style::register_agent_style_ops(img.ops_mut())?;
         let cameras = CameraRegistry::with_builtin_defaults().map_err(AgentError::from)?;
         Ok(Self {
             img,

@@ -114,7 +114,7 @@ Start at **Layer 1** for everyday code, step into **Layer 2** for shared budgets
   ```bash
   cargo build --locked --target wasm32-unknown-unknown --profile wasm-release -p libimg-wasm
   ```
-- **Agent CLI & MCP Server ([`crates/libimg-agent`](crates/libimg-agent/Cargo.toml)):** `libimg` binary providing `probe` (incl. `--agent` NDJSON), `ops` (with `--json-schema` Draft 2020-12 schemas), `plan` (zero-pixel `libimg.dag@v1` dry-run), `run`, `export`, `convert`, `preview`, `diff`, and `mcp` (JSON-RPC 2.0 stdio server).
+- **Agent CLI & MCP Server ([`crates/libimg-agent`](crates/libimg-agent/Cargo.toml)):** `libimg` binary providing `probe` (incl. `--agent` NDJSON), `ops` (with `--json-schema` Draft 2020-12 schemas), `plan` (zero-pixel `libimg.dag@v1` dry-run), `run`, `export`, `convert`, `preview`, `diff`, `fit-style`, `apply-style`, `geometry`, and `mcp` (JSON-RPC 2.0 stdio server), plus the pure-image visual-loop skill ([`skills/libimg-look-match/SKILL.md`](skills/libimg-look-match/SKILL.md)).
   ```bash
   cargo run --locked -p libimg-agent -- probe path/to/image.png
   cargo run --locked -p libimg-agent -- ops --json-schema

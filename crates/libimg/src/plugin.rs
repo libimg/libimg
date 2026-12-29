@@ -1029,13 +1029,14 @@ pub fn register_jxl_plugin(
     } else {
         None
     };
-    if let Err(err) = ctx.register_codec_plugin(plugin.codec_info(), plugin.clone()) {
-        #[cfg(feature = "jxl")]
-        if let Some(prev) = replaced_builtin {
-            let _ = ctx.codecs_mut().register(prev);
-        }
-        return Err(err);
+    let reg_result = ctx.register_codec_plugin(plugin.codec_info(), plugin.clone());
+    #[cfg(feature = "jxl")]
+    if reg_result.is_err()
+        && let Some(prev) = replaced_builtin
+    {
+        let _ = ctx.codecs_mut().register(prev);
     }
+    reg_result?;
     Ok(plugin)
 }
 

@@ -258,6 +258,16 @@ fn all_37_op_fixtures() -> Vec<(&'static str, bool, Value)> {
             false,
             json!({ "dst_width": 9, "dst_height": 11, "border": "clamp" }),
         ),
+        (
+            "geometry",
+            false,
+            json!({ "keystone_v": 5.0, "rotate_deg": -2.0, "auto_crop": true, "filter": "bicubic" }),
+        ),
+        (
+            "apply_style",
+            false,
+            json!({ "ev": 0.25, "wb_temp": 300.0, "vignette": -0.15, "grain": 0.02, "grain_seed": 7 }),
+        ),
         ("porter_duff_over", true, json!({ "coverage": 0.75 })),
         ("porter_duff_in", true, json!({ "coverage": 0.5 })),
         ("porter_duff_out", true, json!({ "coverage": 1.0 })),
@@ -297,7 +307,7 @@ fn mcp_every_tool_and_every_registered_op_schema_and_execution() {
     write_image(&in_path, &img, CodecFormat::Png);
     let in_str = in_path.to_str().unwrap();
 
-    // 1. tools/list advertises all 7 MCP tools with valid, self-contained inputSchemas.
+    // 1. tools/list advertises all 10 MCP tools with valid, self-contained inputSchemas.
     let list_resps = mcp_raw_lines(
         &ctx,
         b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
@@ -307,7 +317,18 @@ fn mcp_every_tool_and_every_registered_op_schema_and_execution() {
     let tool_names: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         tool_names,
-        BTreeSet::from(["probe", "ops", "plan", "run", "convert", "preview", "diff"])
+        BTreeSet::from([
+            "probe",
+            "ops",
+            "plan",
+            "run",
+            "convert",
+            "preview",
+            "diff",
+            "fit_style",
+            "apply_style",
+            "geometry",
+        ])
     );
     for t in tools {
         let name = t["name"].as_str().unwrap();
@@ -339,11 +360,11 @@ fn mcp_every_tool_and_every_registered_op_schema_and_execution() {
     let fixtures = all_37_op_fixtures();
     let fixture_ids: BTreeSet<String> =
         fixtures.iter().map(|(id, _, _)| (*id).to_owned()).collect();
-    assert_eq!(catalog_ids.len(), 38);
+    assert_eq!(catalog_ids.len(), 40);
     assert_eq!(catalog_ids, schema_ids);
     assert_eq!(catalog_ids, fixture_ids);
 
-    // 3. Exercise every single one of the 38 ops through MCP plan + run + unknown-param rejection.
+    // 3. Exercise every single one of the 40 ops through MCP plan + run + unknown-param rejection.
     for (op_id, binary, params) in &fixtures {
         let op_schema = &schema_ops[*op_id];
         assert_eq!(op_schema["type"], "object", "{op_id}");
@@ -1554,7 +1575,7 @@ proptest! {
 
     #[test]
     fn prop_mcp_arbitrary_llm_op_params_never_panic_or_exceed_cap(
-        op_idx in 0usize..38,
+        op_idx in 0usize..41,
         params in arb_llm_json_value(),
         binary in any::<bool>(),
         w in prop::sample::select(vec![0u32, 1, 13, 65, u32::MAX]),

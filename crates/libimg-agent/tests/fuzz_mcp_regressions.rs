@@ -34,7 +34,17 @@ const TINY_PPM_B: &[u8] = b"P6\n4 4\n255\n\
 const PATH_FREE_TOOLS: &[&str] = &["ops"];
 /// MCP tools whose filesystem-path arguments are covered by [`scrub_paths`]
 /// (keep aligned with `fuzz/fuzz_targets/fuzz_pipeline_and_agent.rs`).
-const KNOWN_PATH_TAKING_TOOLS: &[&str] = &["probe", "plan", "run", "convert", "preview", "diff"];
+const KNOWN_PATH_TAKING_TOOLS: &[&str] = &[
+    "probe",
+    "plan",
+    "run",
+    "convert",
+    "preview",
+    "diff",
+    "fit_style",
+    "apply_style",
+    "geometry",
+];
 
 fn agent_budget() -> ResourceBudget {
     ResourceBudget {
@@ -63,6 +73,7 @@ struct Sandbox {
     corrupt: PathBuf,
     missing: PathBuf,
     out_ppm: PathBuf,
+    out_cube: PathBuf,
 }
 
 impl Sandbox {
@@ -73,6 +84,7 @@ impl Sandbox {
         let corrupt = dir.path().join("corrupt.bin");
         let missing = dir.path().join("missing.png");
         let out_ppm = dir.path().join("out.ppm");
+        let out_cube = dir.path().join("out.cube");
         std::fs::write(&sample_a, TINY_PPM_A).unwrap();
         std::fs::write(&sample_b, TINY_PPM_B).unwrap();
         std::fs::write(&corrupt, b"\x89PNG\r\n\x1a\nBAD").unwrap();
@@ -83,6 +95,7 @@ impl Sandbox {
             corrupt,
             missing,
             out_ppm,
+            out_cube,
         }
     }
 }
@@ -95,12 +108,33 @@ fn scrub_paths(val: &mut Value, sb: &Sandbox, in_sink: bool) -> bool {
                     "output" if v.is_string() => {
                         *v = Value::String(sb.out_ppm.to_string_lossy().into_owned());
                     }
+                    "cube" if v.is_string() => {
+                        *v = Value::String(sb.out_cube.to_string_lossy().into_owned());
+                    }
                     "path" if v.is_string() => {
                         let p = if in_sink { &sb.out_ppm } else { &sb.sample_a };
                         *v = Value::String(p.to_string_lossy().into_owned());
                     }
-                    "input" | "left" | "right" if v.is_string() => {
+                    "input" | "left" | "right" | "raw" | "target" | "profile" | "dcp"
+                        if v.is_string() =>
+                    {
                         *v = Value::String(sb.sample_a.to_string_lossy().into_owned());
+                    }
+                    "pairs" => {
+                        if let Some(items) = v.as_array_mut() {
+                            items.truncate(2);
+                            for item in items.iter_mut() {
+                                if item.is_object() {
+                                    if !scrub_paths(item, sb, false) {
+                                        return false;
+                                    }
+                                } else {
+                                    *item = Value::Null;
+                                }
+                            }
+                        } else {
+                            *v = Value::Null;
+                        }
                     }
                     "extra_paths" => {
                         if let Some(items) = v.as_array_mut() {
@@ -681,6 +715,47 @@ fn mcp_sandbox_blocks_serde_parser_differentials_and_tracks_tool_list() {
         !r5c[0].to_string().contains(in_s),
         "c5c leaked outside path"
     );
+
+    // c5d: `fit_style` (incl. positional-array `pairs` and `cube`), `apply_style`,
+    // and `geometry` must never read, write, or leak paths outside the sandbox.
+    let out_style_prof = out_dag_seq.with_file_name("escape.toml");
+    let out_style_cube = out_dag_seq.with_file_name("escape.cube");
+    let out_style_img = out_dag_seq.with_file_name("escape_style.ppm");
+    let out_geom_img = out_dag_seq.with_file_name("escape_geom.ppm");
+    for payload in [
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"fit_style","arguments":{{"pairs":[["{in_s}","{in_s}"]],"output":"{}","cube":"{}","dcp":"{in_s}"}}}}}}"#,
+            out_style_prof.display(),
+            out_style_cube.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"fit_style","arguments":{{"pairs":[{{"raw":"{in_s}","target":"{in_s}"}}],"output":"{}","cube":"{}","dcp":"{in_s}"}}}}}}"#,
+            out_style_prof.display(),
+            out_style_cube.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"apply_style","arguments":{{"input":"{in_s}","output":"{}","profile":"{in_s}","cube":"{in_s}","dcp":"{in_s}"}}}}}}"#,
+            out_style_img.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"geometry","arguments":{{"input":"{in_s}","output":"{}","rotate_deg":5.0,"auto_crop":true}}}}}}"#,
+            out_geom_img.display()
+        ),
+    ] {
+        let rs = run_raw_mcp_sandboxed(&ctx, payload.as_bytes(), &sb);
+        assert_eq!(rs.len(), 1);
+        assert!(!rs[0].to_string().contains(in_s), "c5d leaked outside path");
+    }
+    assert!(
+        !out_style_prof.exists(),
+        "c5d profile wrote outside sandbox"
+    );
+    assert!(!out_style_cube.exists(), "c5d cube wrote outside sandbox");
+    assert!(
+        !out_style_img.exists(),
+        "c5d apply_style wrote outside sandbox"
+    );
+    assert!(!out_geom_img.exists(), "c5d geometry wrote outside sandbox");
 
     // c6: positional-array `DagSourceSpec` + `DagSinkSpec` must neither read the
     // 1x1 (14-byte) outside sentinel nor create `out_src_seq.ppm`; output in the

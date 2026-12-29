@@ -182,7 +182,8 @@ pub(crate) fn dry_run_inner(
         input_probe,
     } = resolve_input_model(dag, probed.as_ref())?;
 
-    let stage_summary = compute_stage_summary(&input_spec, &validated, dag, input_path_override)?;
+    let stage_summary =
+        compute_stage_summary(&input_spec, &validated, dag, input_path_override, budget)?;
     let output_spec = stage_summary.output_spec.clone();
 
     let compiled_dag = validated.ir_dag.compile(budget).map_err(AgentError::from)?;
@@ -361,6 +362,7 @@ fn compute_stage_summary(
     validated: &ValidatedDag,
     dag: &DagDocument,
     input_path_override: Option<&Path>,
+    budget: &ResourceBudget,
 ) -> AgentResult<StageSummary> {
     let bpp = u64::try_from(input_spec.format.bytes_per_pixel().unwrap_or(4)).unwrap_or(4);
     let mut node_dims: BTreeMap<String, (u32, u32, u64)> = BTreeMap::new();
@@ -486,6 +488,94 @@ fn compute_stage_summary(
                         u64::MAX
                     });
                 (rw, rh, total_f32, total_f32)
+            }
+            ParsedDagOp::Geometry(tf) => {
+                prev_point_node = None;
+                let (iw, ih, _) = node_dims[&node.inputs[0]];
+                let plan = libimg_ops::plan_geometry(iw, ih, tf, budget)
+                    .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                let (cw, ch) = plan.canvas_dims();
+                peak_w = peak_w.max(cw);
+                peak_h = peak_h.max(ch);
+                peak_px = peak_px.max(u64::from(cw).saturating_mul(u64::from(ch)));
+                let (rw, rh) = plan.output_dims();
+                let src_f32 = u64::from(iw)
+                    .checked_mul(u64::from(ih))
+                    .and_then(|px| px.checked_mul(16))
+                    .unwrap_or_else(|| {
+                        overflowed = true;
+                        u64::MAX
+                    });
+                let dst_f32 = plan.output_bytes();
+                let scratch = plan.scratch_bytes();
+                let dst_raster = u64::from(rw)
+                    .checked_mul(u64::from(rh))
+                    .and_then(|px| px.checked_mul(bpp))
+                    .unwrap_or_else(|| {
+                        overflowed = true;
+                        u64::MAX
+                    });
+                let (extra_live, alloc) =
+                    if plan.is_identity_warp() && plan.output_rect().fits_in(iw, ih) {
+                        let crop_live = src_f32.checked_add(dst_raster).unwrap_or_else(|| {
+                            overflowed = true;
+                            u64::MAX
+                        });
+                        (crop_live, crop_live)
+                    } else {
+                        let exec_live = src_f32
+                            .checked_add(dst_f32)
+                            .and_then(|v| v.checked_add(scratch))
+                            .unwrap_or_else(|| {
+                                overflowed = true;
+                                u64::MAX
+                            });
+                        let pack_live = dst_f32.checked_add(dst_raster).unwrap_or_else(|| {
+                            overflowed = true;
+                            u64::MAX
+                        });
+                        let total = exec_live.checked_add(dst_raster).unwrap_or_else(|| {
+                            overflowed = true;
+                            u64::MAX
+                        });
+                        (exec_live.max(pack_live), total)
+                    };
+                (rw, rh, extra_live, alloc)
+            }
+            ParsedDagOp::ApplyStyle(op) => {
+                prev_point_node = None;
+                let (iw, ih, _) = node_dims[&node.inputs[0]];
+                let px = u64::from(iw).checked_mul(u64::from(ih)).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let src_f32 = px.checked_mul(16).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let scratch = op.peak_scratch_bytes(iw, ih).unwrap_or_else(|_| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let dst_raster = px.checked_mul(bpp).unwrap_or_else(|| {
+                    overflowed = true;
+                    u64::MAX
+                });
+                let extra_live =
+                    src_f32
+                        .checked_add(scratch.max(dst_raster))
+                        .unwrap_or_else(|| {
+                            overflowed = true;
+                            u64::MAX
+                        });
+                let alloc = src_f32
+                    .checked_add(scratch)
+                    .and_then(|v| v.checked_add(dst_raster))
+                    .unwrap_or_else(|| {
+                        overflowed = true;
+                        u64::MAX
+                    });
+                (iw, ih, extra_live, alloc)
             }
             ParsedDagOp::PorterDuff(_, _) => {
                 prev_point_node = None;

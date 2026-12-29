@@ -534,7 +534,7 @@ fn mcp_stdio_in_process_and_subprocess_framing() {
 
     let r_list: Value = serde_json::from_str(lines[2]).expect("list");
     let tools = r_list["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 10);
 
     // Server max_width=32 must reject 48x48 even when caller asks for max_width=999999!
     let r_probe_tight: Value = serde_json::from_str(lines[3]).expect("probe tight");

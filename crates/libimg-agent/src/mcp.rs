@@ -6,6 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use libimg_ops::DEFAULT_FIT_LUT_SIZE;
+
 use crate::config::{AgentContext, BudgetOverrides};
 use crate::dag::{DagDocument, MAX_DAG_FILE_BYTES};
 use crate::diff::diff_paths;
@@ -14,6 +16,10 @@ use crate::planner::dry_run_path;
 use crate::probe::{AgentProbeOptions, ProbeOptions, probe_agent_paths, probe_path_with_options};
 use crate::runner::{MAX_PREVIEW_INLINE_BYTES, convert_path, preview_path, run_dag_path};
 use crate::schema::{build_ops_catalog, build_registry_json_schema};
+use crate::style::{
+    ApplyModeArg, ApplyStyleRequest, FitStylePair, FitStyleRequest, GeometrySpec, StyleOverrides,
+    StyleProfileFormat, apply_style_path, fit_style_paths, geometry_path,
+};
 
 /// Strict upper bound on a single MCP JSON-RPC response line (`256 KiB`).
 pub const MAX_MCP_RESPONSE_BYTES: usize = 256 * 1024;
@@ -168,6 +174,91 @@ struct DiffToolArgs {
     #[serde(flatten)]
     budget: BudgetArgs,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StylePairToolArg {
+    raw: String,
+    target: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct FitStyleToolArgs {
+    pairs: Vec<StylePairToolArg>,
+    output: String,
+    #[serde(default)]
+    profile_format: Option<StyleProfileFormat>,
+    #[serde(default)]
+    cube: Option<String>,
+    #[serde(default)]
+    dcp: Option<String>,
+    #[serde(default)]
+    camera_profile: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_fit_lut_size")]
+    lut_size: usize,
+    #[serde(default = "default_true")]
+    fit_spatial: bool,
+    #[serde(default)]
+    grain_seed: u32,
+    #[serde(default)]
+    mode: Option<ApplyModeArg>,
+    #[serde(flatten)]
+    budget: BudgetArgs,
+}
+
+const fn default_fit_lut_size() -> usize {
+    DEFAULT_FIT_LUT_SIZE
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ApplyStyleToolArgs {
+    input: String,
+    output: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    cube: Option<String>,
+    #[serde(default)]
+    dcp: Option<String>,
+    #[serde(default)]
+    camera_profile: Option<String>,
+    #[serde(default)]
+    mode: Option<ApplyModeArg>,
+    #[serde(flatten)]
+    overrides: StyleOverrides,
+    #[serde(flatten)]
+    geometry: GeometrySpec,
+    #[serde(flatten)]
+    budget: BudgetArgs,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GeometryToolArgs {
+    input: String,
+    output: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(flatten)]
+    geometry: GeometrySpec,
+    #[serde(flatten)]
+    budget: BudgetArgs,
+}
+
+const BUDGET_FIELD_NAMES: &[&str] = &[
+    "max_width",
+    "max_height",
+    "max_mem",
+    "max_bytes_read",
+    "timeout_ms",
+];
 
 #[derive(Debug, Serialize)]
 struct ToolDescriptor {
@@ -470,11 +561,148 @@ fn dispatch_tool(ctx: &AgentContext, name: &str, args: Value) -> AgentResult<Val
             )?;
             to_value("diff", report)
         }
+        "fit_style" => {
+            reject_unknown_tool_keys(
+                "fit_style",
+                &args,
+                &[
+                    &[
+                        "pairs",
+                        "output",
+                        "profile_format",
+                        "cube",
+                        "dcp",
+                        "camera_profile",
+                        "name",
+                        "lut_size",
+                        "fit_spatial",
+                        "grain_seed",
+                        "mode",
+                    ],
+                    BUDGET_FIELD_NAMES,
+                ],
+            )?;
+            if let Some(items) = args.get("pairs").and_then(Value::as_array)
+                && items.iter().any(|item| !item.is_object())
+            {
+                return Err(AgentError::invalid_input(
+                    "each `fit_style` `pairs` entry must be a JSON object `{\"raw\": ..., \"target\": ...}`",
+                    None,
+                ));
+            }
+            let parsed: FitStyleToolArgs = parse_args("fit_style", args)?;
+            let call_ctx = parsed.budget.clamp_into(ctx)?;
+            let req = FitStyleRequest {
+                pairs: parsed
+                    .pairs
+                    .into_iter()
+                    .map(|p| FitStylePair {
+                        raw: PathBuf::from(p.raw),
+                        target: PathBuf::from(p.target),
+                    })
+                    .collect(),
+                output: PathBuf::from(parsed.output),
+                profile_format: parsed.profile_format,
+                cube: parsed.cube.map(PathBuf::from),
+                dcp: parsed.dcp.map(PathBuf::from),
+                camera_profile: parsed.camera_profile,
+                name: parsed.name,
+                lut_size: parsed.lut_size,
+                fit_spatial: parsed.fit_spatial,
+                grain_seed: parsed.grain_seed,
+                mode: parsed.mode,
+            };
+            let report = fit_style_paths(&req, &call_ctx)?;
+            to_value("fit_style", report)
+        }
+        "apply_style" => {
+            reject_unknown_tool_keys(
+                "apply_style",
+                &args,
+                &[
+                    &[
+                        "input",
+                        "output",
+                        "format",
+                        "profile",
+                        "cube",
+                        "dcp",
+                        "camera_profile",
+                        "mode",
+                    ],
+                    StyleOverrides::FIELD_NAMES,
+                    GeometrySpec::FIELD_NAMES,
+                    BUDGET_FIELD_NAMES,
+                ],
+            )?;
+            let parsed: ApplyStyleToolArgs = parse_args("apply_style", args)?;
+            let call_ctx = parsed.budget.clamp_into(ctx)?;
+            let req = ApplyStyleRequest {
+                input: PathBuf::from(parsed.input),
+                output: PathBuf::from(parsed.output),
+                out_format: parsed.format,
+                profile: parsed.profile.map(PathBuf::from),
+                cube: parsed.cube.map(PathBuf::from),
+                dcp: parsed.dcp.map(PathBuf::from),
+                camera_profile: parsed.camera_profile,
+                mode: parsed.mode,
+                overrides: parsed.overrides,
+                geometry: parsed.geometry,
+            };
+            let report = apply_style_path(&req, &call_ctx)?;
+            to_value("apply_style", report)
+        }
+        "geometry" => {
+            reject_unknown_tool_keys(
+                "geometry",
+                &args,
+                &[
+                    &["input", "output", "format"],
+                    GeometrySpec::FIELD_NAMES,
+                    BUDGET_FIELD_NAMES,
+                ],
+            )?;
+            let parsed: GeometryToolArgs = parse_args("geometry", args)?;
+            let call_ctx = parsed.budget.clamp_into(ctx)?;
+            let report = geometry_path(
+                Path::new(&parsed.input),
+                Path::new(&parsed.output),
+                parsed.format.as_deref(),
+                &parsed.geometry,
+                &call_ctx,
+            )?;
+            to_value("geometry", report)
+        }
         unknown => Err(AgentError::unsupported(
             format!("unknown MCP tool `{unknown}`"),
             Some("Call `tools/list` to inspect available tool names.".to_owned()),
         )),
     }
+}
+
+fn reject_unknown_tool_keys(
+    tool: &str,
+    args: &Value,
+    allowed_groups: &[&[&str]],
+) -> AgentResult<()> {
+    let Some(obj) = args.as_object() else {
+        return Err(AgentError::invalid_input(
+            format!("arguments for tool `{tool}` must be a JSON object"),
+            Some("Check `tools/list` inputSchema for required fields and types.".to_owned()),
+        ));
+    };
+    for key in obj.keys() {
+        let ok = allowed_groups
+            .iter()
+            .any(|group| group.contains(&key.as_str()));
+        if !ok {
+            return Err(AgentError::invalid_input(
+                format!("unexpected argument `{key}` for tool `{tool}`"),
+                Some("Check `tools/list` inputSchema for supported argument names.".to_owned()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(tool: &str, args: Value) -> AgentResult<T> {
@@ -581,6 +809,21 @@ fn tool_descriptors() -> Vec<ToolDescriptor> {
             name: "diff",
             description: "Compare two images pixel-by-pixel with exact RGBA SHA-256, max_abs, RMSE, PSNR, and tolerance mismatch count.",
             input_schema: schema_json::<DiffToolArgs>(),
+        },
+        ToolDescriptor {
+            name: "fit_style",
+            description: "Fit a pure-image 6-stage StyleProfile (TOML/JSON) and optional SHA-256-linked residual .cube 3D LUT from 1..=64 aligned (RAW, target) pairs.",
+            input_schema: schema_json::<FitStyleToolArgs>(),
+        },
+        ToolDescriptor {
+            name: "apply_style",
+            description: "Apply an optional StyleProfile (TOML/JSON), optional .cube LUT, per-photo editorial overrides, and optional single-pass geometry/crop to one RAW or decoded image.",
+            input_schema: schema_json::<ApplyStyleToolArgs>(),
+        },
+        ToolDescriptor {
+            name: "geometry",
+            description: "Apply a single-pass composed radial distortion, keystone, homography, rotate, scale, auto-crop, and editorial crop transform to one image.",
+            input_schema: schema_json::<GeometryToolArgs>(),
         },
     ]
 }

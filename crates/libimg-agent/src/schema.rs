@@ -80,6 +80,7 @@ pub fn build_ops_catalog(ctx: &AgentContext, category_filter: Option<&str>) -> O
 pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
     let mut root_defs = serde_json::Map::new();
     let mut ops_schema = ctx.ops().to_json_schema();
+    crate::style::enrich_ops_json_schema(&mut ops_schema, &mut root_defs);
     let mut codecs_schema = codec_registry_to_json_schema(ctx);
     let mut dag_schema =
         serde_json::to_value(schema_for!(DagDocument)).unwrap_or_else(|_| json!({}));
@@ -90,6 +91,13 @@ pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
     let mut export_manifest_schema =
         serde_json::to_value(schema_for!(crate::export::ExportManifest))
             .unwrap_or_else(|_| json!({}));
+    let mut style_fit_schema = serde_json::to_value(schema_for!(crate::style::FitStyleReport))
+        .unwrap_or_else(|_| json!({}));
+    let mut style_apply_schema = serde_json::to_value(schema_for!(crate::style::ApplyStyleReport))
+        .unwrap_or_else(|_| json!({}));
+    let mut geometry_report_schema =
+        serde_json::to_value(schema_for!(crate::style::GeometryReport))
+            .unwrap_or_else(|_| json!({}));
 
     for sub in [
         &mut ops_schema,
@@ -98,6 +106,9 @@ pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
         &mut error_schema,
         &mut agent_probe_schema,
         &mut export_manifest_schema,
+        &mut style_fit_schema,
+        &mut style_apply_schema,
+        &mut geometry_report_schema,
     ] {
         hoist_defs_and_strip_schema(sub, &mut root_defs);
     }
@@ -113,6 +124,9 @@ pub fn build_registry_json_schema(ctx: &AgentContext) -> Value {
             "error": error_schema,
             "agent_probe": agent_probe_schema,
             "export_manifest": export_manifest_schema,
+            "style_fit": style_fit_schema,
+            "style_apply": style_apply_schema,
+            "geometry_report": geometry_report_schema,
         },
         "required": ["ops", "codecs", "dag", "error"],
         "additionalProperties": false

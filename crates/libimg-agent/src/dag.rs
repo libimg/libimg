@@ -9,7 +9,7 @@ use libimg_ir::{
     AlphaPrecision, DagGraph, DagNode, Mask, Op, OpChain, RectU32, StencilMode, StencilSpec,
     difference, dilate, erode, feather_gaussian, from_rect, from_rects, intersect, invert, union,
 };
-use libimg_ops::{BorderMode, PorterDuff, SpatialOp};
+use libimg_ops::{BorderMode, GeometryTransform, PorterDuff, ResampleFilter, SpatialOp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::config::AgentContext;
 use crate::error::{AgentError, AgentResult};
 use crate::export::{DagExportSink, DagSrcsetSpec, ValidatedExportBranch, validate_export_specs};
+use crate::style::{DagApplyStyleOp, GeometrySpec, parse_geometry_dag_params};
 
 /// Canonical DAG document version.
 pub const DAG_SCHEMA_VERSION: &str = "libimg.dag@v1";
@@ -674,7 +675,11 @@ impl DagDocument {
                         ));
                     }
                 }
-                ParsedDagOp::Point(_) | ParsedDagOp::Stencil(_) | ParsedDagOp::Spatial(_) => {
+                ParsedDagOp::Point(_)
+                | ParsedDagOp::Stencil(_)
+                | ParsedDagOp::Spatial(_)
+                | ParsedDagOp::Geometry(_)
+                | ParsedDagOp::ApplyStyle(_) => {
                     if eff_inputs.len() != 1 {
                         return Err(AgentError::schema_invalid(
                             format!(
@@ -717,6 +722,8 @@ pub enum ParsedDagOp {
     Point(Op),
     Stencil(StencilSpec),
     Spatial(SpatialOp),
+    Geometry(Box<GeometryTransform>),
+    ApplyStyle(Box<DagApplyStyleOp>),
     PorterDuff(PorterDuff, f32),
 }
 
@@ -726,6 +733,15 @@ impl ParsedDagOp {
             Self::Point(op) => op.halo_radius(),
             Self::Stencil(spec) => spec.halo_radius(),
             Self::Spatial(sp) => sp.halo_radius(),
+            Self::Geometry(tf) => {
+                let r = match tf.filter {
+                    ResampleFilter::Bilinear => 1,
+                    ResampleFilter::Bicubic => 2,
+                    ResampleFilter::Lanczos3 => 3,
+                };
+                (r, r)
+            }
+            Self::ApplyStyle(_) => (0, 0),
             Self::PorterDuff(pd, _) => pd.halo_radius(),
         }
     }
@@ -780,7 +796,10 @@ fn build_ir_dag(nodes: &[ValidatedDagNode]) -> DagGraph {
                 }
                 dag = dag.push(DagNode::Stencil(spec.clone()));
             }
-            ParsedDagOp::Spatial(_) | ParsedDagOp::PorterDuff(_, _) => {
+            ParsedDagOp::Spatial(_)
+            | ParsedDagOp::Geometry(_)
+            | ParsedDagOp::ApplyStyle(_)
+            | ParsedDagOp::PorterDuff(_, _) => {
                 if let Some(chain) = pending_chain.take() {
                     dag = dag.push(DagNode::OpChain(chain));
                 }
@@ -1073,6 +1092,16 @@ fn parse_node_op(node: &DagNodeSpec) -> AgentResult<ParsedDagOp> {
             };
             ParsedDagOp::Spatial(op)
         }
+        "geometry" => {
+            reject_unknown_keys(id, p, GeometrySpec::FIELD_NAMES)?;
+            let tf = parse_geometry_dag_params(id, p)?;
+            ParsedDagOp::Geometry(Box::new(tf))
+        }
+        "apply_style" => {
+            reject_unknown_keys(id, p, DagApplyStyleOp::FIELD_NAMES)?;
+            let op = DagApplyStyleOp::from_dag_params(id, p)?;
+            ParsedDagOp::ApplyStyle(Box::new(op))
+        }
         "porter_duff_over" => {
             reject_unknown_keys(id, p, &["coverage"])?;
             let coverage = opt_f32(id, p, "coverage")?.unwrap_or(1.0);
@@ -1111,6 +1140,10 @@ fn parse_node_op(node: &DagNodeSpec) -> AgentResult<ParsedDagOp> {
         ParsedDagOp::Spatial(sp) => sp
             .validate()
             .map_err(|e| AgentError::from(e).with_node_id(id)),
+        ParsedDagOp::Geometry(tf) => tf
+            .validate()
+            .map_err(|e| AgentError::from(e).with_node_id(id)),
+        ParsedDagOp::ApplyStyle(_) => Ok(()),
         ParsedDagOp::PorterDuff(_, cov) => {
             if !cov.is_finite() || *cov < 0.0 || *cov > 1.0 {
                 return Err(AgentError::schema_invalid(

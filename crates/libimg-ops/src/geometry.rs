@@ -500,7 +500,7 @@ impl Keystone {
         let f = self.focal * f64::from(width.max(height));
         let (sa, ca) = self.vertical_deg.to_radians().sin_cos();
         let (sb, cb) = self.horizontal_deg.to_radians().sin_cos();
-        // `R_y(beta) * R_x(alpha)` applied to rectified plane `(x, y, 0)` and
+        // `R_y(beta) * R_x(-alpha)` applied to rectified plane `(x, y, 0)` and
         // projected from `(0, 0, -f)` onto `z = 0`, preserving `(0, 0)`.
         let centered = [
             [cb, -sa * sb, 0.0],
@@ -554,7 +554,7 @@ impl Homography {
     /// Return the validated inverse homography (`dst -> src`).
     pub fn inverse(&self) -> ImgResult<Self> {
         let inv = invert_homography_checked(&self.matrix, RAW_HOMOGRAPHY_REL_DET)?;
-        Ok(Self { matrix: inv })
+        Self::new(inv)
     }
 
     /// Compose `self` followed by `next` (`next * self`), validating the result.
@@ -590,7 +590,7 @@ impl Homography {
         let _ = checked_pixel_count(width, height)?;
         let inv = keystone.inverse_matrix(width, height);
         let fwd = invert_homography_checked(&inv, RAW_HOMOGRAPHY_REL_DET)?;
-        Ok(Self { matrix: fwd })
+        Self::new(fwd)
     }
 }
 
@@ -1760,7 +1760,7 @@ impl AutoCropCtx<'_> {
             }
 
             // Exponential + binary shrink keeps worst-case runtime
-            // `O((cw + ch) * log(cw + ch))` even under extreme distortion.
+            // `O((cw + ch) * log^2(cw + ch))` even under extreme distortion.
             if shrink_x {
                 if !left_ok {
                     b.x0 = shrink_inward_up(b.x0, b.x1, |x| self.v_edge_valid_exact(x, b.y0, b.y1));

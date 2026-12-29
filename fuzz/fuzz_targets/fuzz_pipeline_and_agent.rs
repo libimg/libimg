@@ -41,7 +41,17 @@ const PATH_FREE_TOOLS: &[&str] = &["ops"];
 /// MCP tools whose filesystem-path arguments are covered by [`scrub_mcp_paths`].
 /// Any other `tools/call` has its `arguments` cleared fail-closed;
 /// `crates/libimg-agent/tests/fuzz_mcp_regressions.rs` checks `tools/list` parity.
-const KNOWN_PATH_TAKING_TOOLS: &[&str] = &["probe", "plan", "run", "convert", "preview", "diff"];
+const KNOWN_PATH_TAKING_TOOLS: &[&str] = &[
+    "probe",
+    "plan",
+    "run",
+    "convert",
+    "preview",
+    "diff",
+    "fit_style",
+    "apply_style",
+    "geometry",
+];
 
 const DAG_OPS: &[&str] = &[
     "add",
@@ -844,6 +854,7 @@ struct McpSandbox {
     missing: PathBuf,
     out_ppm: PathBuf,
     out_png: PathBuf,
+    out_cube: PathBuf,
 }
 
 impl McpSandbox {
@@ -855,6 +866,7 @@ impl McpSandbox {
         let missing = dir.path().join("missing.png");
         let out_ppm = dir.path().join("out.ppm");
         let out_png = dir.path().join("out.png");
+        let out_cube = dir.path().join("out.cube");
         std::fs::write(&sample_a, TINY_PPM_A).ok()?;
         std::fs::write(&sample_b, TINY_PPM_B).ok()?;
         std::fs::write(&corrupt, b"\x89PNG\r\n\x1a\nBAD").ok()?;
@@ -866,6 +878,7 @@ impl McpSandbox {
             missing,
             out_ppm,
             out_png,
+            out_cube,
         })
     }
 
@@ -895,6 +908,9 @@ fn scrub_mcp_paths(val: &mut Value, sandbox: &McpSandbox, in_sink: bool) -> bool
                     "output" if v.is_string() => {
                         *v = Value::String(sandbox.out_ppm.to_string_lossy().into_owned());
                     }
+                    "cube" if v.is_string() => {
+                        *v = Value::String(sandbox.out_cube.to_string_lossy().into_owned());
+                    }
                     "path" if v.is_string() => {
                         let p = if in_sink {
                             &sandbox.out_ppm
@@ -903,9 +919,27 @@ fn scrub_mcp_paths(val: &mut Value, sandbox: &McpSandbox, in_sink: bool) -> bool
                         };
                         *v = Value::String(p.to_string_lossy().into_owned());
                     }
-                    "input" | "left" | "right" if v.is_string() => {
+                    "input" | "left" | "right" | "raw" | "target" | "profile" | "dcp"
+                        if v.is_string() =>
+                    {
                         let p = sandbox.pick_input(v.as_str().map_or(0, |s| s.len() as u8));
                         *v = Value::String(p.to_string_lossy().into_owned());
+                    }
+                    "pairs" => {
+                        if let Some(items) = v.as_array_mut() {
+                            items.truncate(2);
+                            for item in items.iter_mut() {
+                                if item.is_object() {
+                                    if !scrub_mcp_paths(item, sandbox, false) {
+                                        return false;
+                                    }
+                                } else {
+                                    *item = Value::Null;
+                                }
+                            }
+                        } else {
+                            *v = Value::Null;
+                        }
                     }
                     "extra_paths" => {
                         if let Some(items) = v.as_array_mut() {

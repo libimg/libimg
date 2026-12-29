@@ -1330,3 +1330,59 @@ fn singular_negative_w_oversized_budgets_and_nonfinite_inputs_fail_closed() {
         assert_eq!(p[3], 1.0);
     }
 }
+
+#[test]
+fn homography_inverse_and_from_keystone_always_return_validated_matrices() {
+    // Huge-scale homogeneous matrix has `det = 1e15` (valid forward), so its
+    // inverse has `det = 1e-15 < MIN_HOMOGRAPHY_DET` and must fail closed inside
+    // `inverse()` rather than returning an `Ok` matrix that fails `validate()`.
+    let huge = Homography::new([[1.0e5, 0.0, 0.0], [0.0, 1.0e5, 0.0], [0.0, 0.0, 1.0e5]]).unwrap();
+    assert!(huge.validate().is_ok());
+    assert!(huge.inverse().is_err());
+    assert!(huge.inverse().and_then(|inv| inv.validate()).is_err());
+
+    // Asymmetric `det > 1e12` also fails closed in `inverse()`.
+    let asym = Homography::new([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0e13]]).unwrap();
+    assert!(asym.inverse().is_err());
+
+    // Scales whose inverse satisfies `|det| >= MIN_HOMOGRAPHY_DET` succeed and validate.
+    for s in [1.0e-3, 1.0, 1.0e3] {
+        let h = Homography::new([[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]]).unwrap();
+        let inv = h.inverse().unwrap();
+        assert!(inv.validate().is_ok());
+        assert!(inv.inverse().unwrap().validate().is_ok());
+    }
+
+    // `from_keystone` returns a validated forward homography whose inverse also validates.
+    for (v, h, f, w, ht) in [
+        (0.0, 0.0, DEFAULT_KEYSTONE_FOCAL, 64, 48),
+        (25.0, -18.0, 1.2, 1024, 768),
+        (MAX_KEYSTONE_TILT_DEG, -MAX_KEYSTONE_TILT_DEG, 2.0, 640, 480),
+        (45.0, 45.0, MIN_KEYSTONE_FOCAL, 8, 8),
+        (30.0, -30.0, MAX_KEYSTONE_FOCAL, 4096, 3072),
+    ] {
+        let ks = Keystone {
+            vertical_deg: v,
+            horizontal_deg: h,
+            focal: f,
+        };
+        if let Ok(fwd) = Homography::from_keystone(ks, w, ht) {
+            assert!(fwd.validate().is_ok());
+            if let Ok(inv) = fwd.inverse() {
+                assert!(inv.validate().is_ok());
+            }
+        }
+    }
+    let std_fwd = Homography::from_keystone(
+        Keystone {
+            vertical_deg: 20.0,
+            horizontal_deg: -10.0,
+            focal: 1.0,
+        },
+        640,
+        480,
+    )
+    .unwrap();
+    assert!(std_fwd.validate().is_ok());
+    assert!(std_fwd.inverse().unwrap().validate().is_ok());
+}

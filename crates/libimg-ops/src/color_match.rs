@@ -4559,6 +4559,14 @@ impl SpatialStages {
         Ok(())
     }
 
+    /// Return the exact peak transient heap scratch bytes required to apply
+    /// these validated spatial stages (Stages 3, 5 & 6) in place to a
+    /// `width × height` `RGBA_F32` image.
+    pub fn peak_scratch_bytes(&self, width: u32, height: u32) -> ImgResult<u64> {
+        self.validate()?;
+        spatial_apply_peak_scratch_bytes(width as usize, height as usize, self)
+    }
+
     /// Deterministically combine per-pair fitted [`SpatialStages`] estimates
     /// from a multi-pair calibration sweep, assigning `grain_seed` when grain
     /// is present.
@@ -6338,11 +6346,13 @@ fn fit_halation_inner(
     let t_hi = (peak_ref * 0.95).min(MAX_HALATION_THRESHOLD);
     let mut thresholds = [0.0f32; 4];
     let mut nt = 0usize;
+    let mut prev_t: Option<f32> = None;
     for frac in [0.50f32, 0.65, 0.78, 0.88] {
         let t = (frac * peak_ref).clamp(0.25, t_hi);
-        if nt > 0 && (t - thresholds[nt - 1]).abs() < 0.03 {
+        if prev_t == Some(t) || (nt > 0 && (t - thresholds[nt - 1]).abs() < 0.03) {
             continue;
         }
+        prev_t = Some(t);
         let bright = proxy.s3a.iter().filter(|p| p[3] > t).count();
         let bfrac = (bright as f64) / (pn as f64);
         if bright >= 4 && (0.0005..=0.35).contains(&bfrac) {

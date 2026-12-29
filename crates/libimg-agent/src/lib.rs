@@ -12,6 +12,7 @@ pub mod planner;
 pub mod probe;
 pub mod runner;
 pub mod schema;
+pub mod style;
 
 pub use config::{
     AgentContext, BudgetOverrides, DataFormatConfig, HotConfigBundle, LoadedConfigSummary,
@@ -48,4 +49,15 @@ pub use runner::{
 pub use schema::{
     CodecDescriptorSummary, DRAFT_2020_12_SCHEMA_URI, OpDescriptorSummary, OpsCatalogReport,
     build_ops_catalog, build_registry_json_schema, codec_registry_to_json_schema,
+};
+pub use style::{
+    ActiveStagesSummary, ApplyModeArg, ApplyStyleReport, ApplyStyleRequest, CropRectReport,
+    DEFAULT_OVERRIDE_HALATION_RADIUS, DagApplyStyleOp, DagCropSpec, FitStylePair, FitStyleReport,
+    FitStyleRequest, GeometryBorderArg, GeometryFilterArg, GeometryPlanSummary, GeometryReport,
+    GeometrySpec, HeadroomSummary, MAX_EDITORIAL_EV, MAX_EDITORIAL_WB_TEMP_K,
+    MAX_EDITORIAL_WB_TINT, MAX_ROTATE_DEG, MAX_STYLE_FIT_PAIRS, MAX_STYLE_PROFILE_BYTES,
+    PairFitMetrics, STYLE_APPLY_SCHEMA_VERSION, STYLE_FIT_SCHEMA_VERSION, StyleOverrides,
+    StyleProfileFormat, StyleStagesSummary, apply_style_path, fit_style_paths, geometry_path,
+    parse_anchor_cli, parse_aspect_cli, parse_crop_cli, parse_homography_cli,
+    parse_output_size_cli, parse_pair_f64_cli,
 };

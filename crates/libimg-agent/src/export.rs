@@ -711,7 +711,7 @@ fn derive_stem(explicit: Option<&str>, input_path: Option<&Path>) -> String {
     "image".to_owned()
 }
 
-fn lexical_normalize_path(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut parts: Vec<Component<'_>> = Vec::new();
     for comp in path.components() {

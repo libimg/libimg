@@ -430,6 +430,40 @@ fn run_dag_with_plan<S: ByteSource + ?Sized>(
                         .saturating_add(u64::from(rw) * u64::from(rh));
                     out
                 }
+                ParsedDagOp::Geometry(tf) => {
+                    let in_img = take_input_image(
+                        &node.inputs[0],
+                        &mut source_opt,
+                        &mut source_uses,
+                        &mut node_outputs,
+                        &mut remaining_uses,
+                    )?;
+                    let (out, plan) = ctx
+                        .img()
+                        .apply_geometry(&in_img, tf)
+                        .map_err(|e| AgentError::from(e).with_node_id(&node.id))?;
+                    let (rw, rh) = plan.output_dims();
+                    total_stats.pixels_evaluated = total_stats
+                        .pixels_evaluated
+                        .saturating_add(u64::from(rw) * u64::from(rh));
+                    out
+                }
+                ParsedDagOp::ApplyStyle(op) => {
+                    let in_img = take_input_image(
+                        &node.inputs[0],
+                        &mut source_opt,
+                        &mut source_uses,
+                        &mut node_outputs,
+                        &mut remaining_uses,
+                    )?;
+                    let out = op
+                        .apply_to_image(in_img, ctx.budget())
+                        .map_err(|e| e.with_node_id(&node.id))?;
+                    total_stats.pixels_evaluated = total_stats
+                        .pixels_evaluated
+                        .saturating_add(u64::from(out.spec.width) * u64::from(out.spec.height));
+                    out
+                }
                 ParsedDagOp::PorterDuff(pd, coverage) => {
                     let fg_img = take_input_image(
                         &node.inputs[0],
