@@ -1916,4 +1916,26 @@ impl ImgContext {
             self.simd_enabled(),
         )
     }
+
+    /// Encode a progressive ITU-T T.81 (`SOF2`) JPEG under `self.budget`, honoring
+    /// [`Self::simd_enabled`]. Output is bit-exact with
+    /// [`libimg_codec::encode_jpeg_progressive_with_budget`].
+    #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+    pub fn encode_jpeg_progressive(
+        &self,
+        image: &DecodedImage,
+        opts: libimg_codec::JpegProgressiveOptions,
+    ) -> ImgResult<Vec<u8>> {
+        libimg_codec::encode_jpeg_progressive_with_simd(
+            &image.spec,
+            &image.data,
+            opts,
+            image
+                .gain_map
+                .as_ref()
+                .filter(|gm| gm.image_format == libimg_codec::GainMapImageFormat::Jpeg),
+            &self.budget,
+            self.simd_enabled(),
+        )
+    }
 }

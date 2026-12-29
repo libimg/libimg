@@ -3482,7 +3482,7 @@ function computeSotaMatchups(rows) {
         `jxl-vardct-mp-${thr}t-vs-djxl`,
         "jxl",
         `JXL Multi-MP VarDCT (${thr}T): libimg vs djxl CLI`,
-        `libimg JXL (SIMD ${thr}T)`,
+        `libimg JXL Multi-MP (SIMD ${thr}T)`,
         `${mpOpp[0]?.engine_label || "djxl CLI"} (${thr}T)`,
         "in-proc vs CLI",
         pairByInput(mpLib, mpOpp),

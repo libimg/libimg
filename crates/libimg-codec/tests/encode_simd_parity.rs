@@ -630,4 +630,574 @@ mod png_parity {
         );
         assert_eq!(m_dec.spec.orientation, Some(Orientation::Rotate180));
     }
+
+    #[test]
+    fn png_fast_equal_rows_bands_odd_dims_and_stride7_adversarial() {
+        use super::pf;
+        use libimg_core::{BitDepth, ChannelLayout, SampleType};
+        let budget = ResourceBudget {
+            max_decompressed_ratio: 16_384,
+            ..ResourceBudget::default()
+        };
+        let formats = [
+            PixelFormat::GRAY8,
+            pf(ChannelLayout::GrayAlpha, SampleType::U8, BitDepth::B8),
+            PixelFormat::RGB8,
+            PixelFormat::RGBA8,
+            PixelFormat::GRAY16,
+            pf(ChannelLayout::GrayAlpha, SampleType::U16, BitDepth::B16),
+            pf(ChannelLayout::Rgb, SampleType::U16, BitDepth::B16),
+            PixelFormat::RGBA16,
+        ];
+        for fmt in formats {
+            let bpp = fmt.bytes_per_pixel().unwrap();
+            for (w, h) in [(1u32, 1u32), (13, 7), (65, 33), (257, 49)] {
+                let spec = ImageSpec::new(w, h, fmt).unwrap();
+                let rb = spec.row_bytes().unwrap();
+                for mode in 0..4u8 {
+                    let mut data = vec![0u8; rb * h as usize];
+                    let mut rng = 0x9000 + u64::from(w * 31 + h * 7 + u32::from(mode));
+                    match mode {
+                        // All-zero rows (exercises `row == prev` -> `None` filter 0 tie-break).
+                        0 => {}
+                        // Equal non-zero rows (exercises `row == prev` -> `Up` filter 2 +
+                        // `write_zeros` + U16 pre-swap skip).
+                        1 => {
+                            for y in 0..h as usize {
+                                for x in 0..rb {
+                                    data[y * rb + x] = ((x * 13 + 0x37) & 0xFF) as u8;
+                                }
+                            }
+                        }
+                        // Alternating flat bands and transition rows (exercises `push_data_rle`).
+                        2 => {
+                            for y in 0..h as usize {
+                                let band = (y / 8) as u8;
+                                for x in 0..w as usize {
+                                    let v: u8 = if ((x / 8) as u8 + band) & 1 == 0 {
+                                        0x00
+                                    } else {
+                                        0xAB
+                                    };
+                                    for c in 0..bpp {
+                                        data[y * rb + x * bpp + c] = v.wrapping_add(c as u8);
+                                    }
+                                }
+                            }
+                        }
+                        // High-entropy noise with stride-7 zero bias (exercises sampled hist).
+                        _ => {
+                            for (i, b) in data.iter_mut().enumerate() {
+                                *b = if i % 7 == 0 {
+                                    0
+                                } else {
+                                    (super::splitmix64(&mut rng) >> 24) as u8
+                                };
+                            }
+                        }
+                    }
+                    let std_out = encode_png(&spec, &data).unwrap();
+                    let safe_out = encode_png_with_simd(&spec, &data, false).unwrap();
+                    let simd_out = encode_png_with_simd(&spec, &data, true).unwrap();
+                    assert_eq!(std_out, safe_out, "std!=safe {w}x{h} {fmt:?} m{mode}");
+                    assert_eq!(safe_out, simd_out, "safe!=simd {w}x{h} {fmt:?} m{mode}");
+
+                    let dec = decode_png(&simd_out, &budget).unwrap();
+                    assert_eq!(dec.data, data, "roundtrip {w}x{h} {fmt:?} m{mode}");
+
+                    let decoder = png::Decoder::new(Cursor::new(&simd_out));
+                    let mut reader = decoder.read_info().expect("png oracle header");
+                    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+                    let info = reader.next_frame(&mut buf).expect("png oracle frame");
+                    let got = &mut buf[..info.buffer_size()];
+                    if info.bit_depth == png::BitDepth::Sixteen && cfg!(target_endian = "little") {
+                        for pair in got.as_chunks_mut::<2>().0 {
+                            pair.swap(0, 1);
+                        }
+                    }
+                    assert_eq!(got, data.as_slice(), "oracle {w}x{h} {fmt:?} m{mode}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "jpeg_encode")]
+mod jpeg_progressive_parity {
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use libimg_codec::{
+        GainMap, GainMapImageFormat, GainMapKind, JpegEncodeOptions, JpegProgressiveOptions,
+        JpegSubsampling, check_container_preflight, decode_jpeg, encode_jpeg_progressive,
+        encode_jpeg_progressive_with_budget, encode_jpeg_progressive_with_simd,
+        encode_jpeg_with_budget,
+    };
+    use libimg_core::{
+        BitDepth, BudgetKind, ChannelLayout, ImageSpec, ImgError, Orientation, PixelFormat,
+        ResourceBudget, SampleType,
+    };
+
+    use super::make_pattern_u8;
+
+    struct MarkerStats {
+        sof0: usize,
+        sof2: usize,
+        sos: usize,
+        dri: usize,
+        rst: usize,
+        rst_seen_mask: u8,
+        eoi: usize,
+    }
+
+    fn scan_markers(bytes: &[u8]) -> MarkerStats {
+        assert!(bytes.starts_with(&[0xFF, 0xD8]), "missing SOI");
+        let mut st = MarkerStats {
+            sof0: 0,
+            sof2: 0,
+            sos: 0,
+            dri: 0,
+            rst: 0,
+            rst_seen_mask: 0,
+            eoi: 0,
+        };
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            assert_eq!(bytes[i], 0xFF, "expected marker at {i}");
+            let m = bytes[i + 1];
+            i += 2;
+            match m {
+                0xD9 => {
+                    st.eoi += 1;
+                    assert_eq!(i, bytes.len(), "trailing bytes after EOI");
+                    break;
+                }
+                0xD0..=0xD7 | 0x01 => {}
+                0xDA => {
+                    st.sos += 1;
+                    let len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+                    i += len;
+                    // Scan entropy-coded segment until next non-stuffed, non-RST marker.
+                    while i + 1 < bytes.len() {
+                        if bytes[i] == 0xFF {
+                            let next = bytes[i + 1];
+                            if next == 0x00 {
+                                i += 2;
+                            } else if (0xD0..=0xD7).contains(&next) {
+                                st.rst += 1;
+                                st.rst_seen_mask |= 1 << (next - 0xD0);
+                                i += 2;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                other => {
+                    if other == 0xC0 {
+                        st.sof0 += 1;
+                    } else if other == 0xC2 {
+                        st.sof2 += 1;
+                    } else if other == 0xDD {
+                        st.dri += 1;
+                    }
+                    let len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+                    i += len;
+                }
+            }
+        }
+        st
+    }
+
+    fn zune_decode(bytes: &[u8], gray: bool) -> Vec<u8> {
+        let zopts = if gray {
+            zune_core::options::DecoderOptions::default()
+                .jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma)
+        } else {
+            zune_core::options::DecoderOptions::default()
+        };
+        let mut zdec = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), zopts);
+        zdec.decode().expect("zune-jpeg decode")
+    }
+
+    #[test]
+    fn sof2_matrix_safe_simd_and_sof0_oracle_parity() {
+        let budget = ResourceBudget {
+            max_decompressed_ratio: 16_384,
+            ..ResourceBudget::default()
+        };
+        let dims = [(1u32, 1u32), (7, 13), (17, 19), (257, 131)];
+        let fmts = [
+            (PixelFormat::GRAY8, 1usize),
+            (PixelFormat::RGB8, 3),
+            (PixelFormat::RGBA8, 4),
+        ];
+        for (w, h) in dims {
+            for (fmt, ch) in fmts {
+                let is_gray = fmt == PixelFormat::GRAY8;
+                let subs: &[JpegSubsampling] = if is_gray {
+                    &[JpegSubsampling::S420]
+                } else {
+                    &[JpegSubsampling::S444, JpegSubsampling::S420]
+                };
+                let spec = ImageSpec::new(w, h, fmt).unwrap();
+                for &sub in subs {
+                    for q in [10u8, 85, 95, 100] {
+                        for kind in [0u8, 1, 2, 3] {
+                            if (w, h) == (257, 131)
+                                && (fmt == PixelFormat::RGBA8 || (q == 95 && kind == 2))
+                            {
+                                continue;
+                            }
+                            let data = make_pattern_u8(
+                                w,
+                                h,
+                                ch,
+                                kind,
+                                0x50F2 + u64::from(w * 131 + h * 17 + u32::from(q)),
+                            );
+                            let base_opts = JpegEncodeOptions {
+                                quality: q,
+                                subsampling: sub,
+                            };
+                            let popts = base_opts.progressive();
+                            assert_eq!(popts, JpegProgressiveOptions::from(base_opts));
+
+                            let std_out = encode_jpeg_progressive(&spec, &data, popts).unwrap();
+                            let safe_out = encode_jpeg_progressive_with_simd(
+                                &spec, &data, popts, None, &budget, false,
+                            )
+                            .unwrap();
+                            let simd_out = encode_jpeg_progressive_with_simd(
+                                &spec, &data, popts, None, &budget, true,
+                            )
+                            .unwrap();
+                            assert_eq!(std_out, safe_out);
+                            assert_eq!(
+                                safe_out, simd_out,
+                                "safe!=simd {w}x{h} {fmt:?} {sub:?} q{q} k{kind}"
+                            );
+
+                            let st = scan_markers(&simd_out);
+                            assert_eq!(st.sof0, 0);
+                            assert_eq!(st.sof2, 1);
+                            assert_eq!(st.sos, if is_gray { 6 } else { 10 });
+                            assert_eq!(st.dri, 0);
+                            assert_eq!(st.rst, 0);
+                            assert_eq!(st.eoi, 1);
+
+                            // Progressive SOF2 carries the exact same quantized DCT coefficients
+                            // as baseline SOF0, so every decoder matches its own SOF0 decode.
+                            let sof0 =
+                                encode_jpeg_with_budget(&spec, &data, base_opts, None, &budget)
+                                    .unwrap();
+                            let li_p = decode_jpeg(&simd_out, &budget).unwrap();
+                            let li_b = decode_jpeg(&sof0, &budget).unwrap();
+                            assert_eq!(li_p.dimensions(), (w, h));
+                            assert_eq!(
+                                li_p.data, li_b.data,
+                                "libimg SOF2!=SOF0 {w}x{h} {fmt:?} {sub:?} q{q} k{kind}"
+                            );
+
+                            let z_p = zune_decode(&simd_out, is_gray);
+                            let z_b = zune_decode(&sof0, is_gray);
+                            assert_eq!(
+                                z_p, z_b,
+                                "zune SOF2!=SOF0 {w}x{h} {fmt:?} {sub:?} q{q} k{kind}"
+                            );
+
+                            if fmt == PixelFormat::RGBA8 && q == 85 && kind == 0 {
+                                let rgb_spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+                                let rgb: Vec<u8> = data
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|p| [p[0], p[1], p[2]])
+                                    .collect();
+                                let rgb_out =
+                                    encode_jpeg_progressive(&rgb_spec, &rgb, popts).unwrap();
+                                assert_eq!(simd_out, rgb_out, "RGBA must drop alpha identically");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sof2_restart_intervals_and_wraparound() {
+        let budget = ResourceBudget::default();
+        for (w, h) in [(17u32, 19u32), (65, 49)] {
+            for (fmt, ch, sub) in [
+                (PixelFormat::GRAY8, 1usize, JpegSubsampling::S420),
+                (PixelFormat::RGB8, 3, JpegSubsampling::S444),
+                (PixelFormat::RGB8, 3, JpegSubsampling::S420),
+            ] {
+                let is_gray = fmt == PixelFormat::GRAY8;
+                let spec = ImageSpec::new(w, h, fmt).unwrap();
+                let data = make_pattern_u8(w, h, ch, 0, 0x7777 + u64::from(w));
+                for q in [85u8, 95] {
+                    let ref_bytes = encode_jpeg_progressive(
+                        &spec,
+                        &data,
+                        JpegProgressiveOptions {
+                            quality: q,
+                            subsampling: sub,
+                            restart_interval: 0,
+                        },
+                    )
+                    .unwrap();
+                    let ref_li = decode_jpeg(&ref_bytes, &budget).unwrap().data;
+                    let ref_z = zune_decode(&ref_bytes, is_gray);
+
+                    for ri in [1u16, 2, 3, 7, 16, 65535] {
+                        let opts = JpegProgressiveOptions {
+                            quality: q,
+                            subsampling: sub,
+                            restart_interval: ri,
+                        };
+                        let safe = encode_jpeg_progressive_with_simd(
+                            &spec, &data, opts, None, &budget, false,
+                        )
+                        .unwrap();
+                        let simd = encode_jpeg_progressive_with_simd(
+                            &spec, &data, opts, None, &budget, true,
+                        )
+                        .unwrap();
+                        assert_eq!(safe, simd);
+                        let st = scan_markers(&simd);
+                        assert_eq!(st.sof2, 1);
+                        assert_eq!(st.dri, 1);
+                        if ri == 1 && (w, h) == (65, 49) {
+                            assert_eq!(st.rst_seen_mask, 0xFF, "expected RST0..=RST7 wrap");
+                        }
+                        if ri == 65535 {
+                            assert_eq!(st.rst, 0);
+                        }
+                        assert_eq!(
+                            decode_jpeg(&simd, &budget).unwrap().data,
+                            ref_li,
+                            "libimg rst mismatch {w}x{h} {fmt:?} {sub:?} q{q} ri={ri}"
+                        );
+                        assert_eq!(
+                            zune_decode(&simd, is_gray),
+                            ref_z,
+                            "zune rst mismatch {w}x{h} {fmt:?} {sub:?} q{q} ri={ri}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sof2_long_eobrun_over_32767_and_refine_buffer_flush() {
+        let budget = ResourceBudget {
+            max_decompressed_ratio: 100_000,
+            ..ResourceBudget::default()
+        };
+        // 192 x 176 = 33,792 blocks > MAX_EOBRUN (32,767), forcing EOB14 split in every AC scan.
+        let (w, h) = (1536u32, 1408u32);
+        let spec = ImageSpec::new(w, h, PixelFormat::GRAY8).unwrap();
+        let flat = vec![42u8; (w * h) as usize];
+        for q in [10u8, 100] {
+            let base = JpegEncodeOptions {
+                quality: q,
+                subsampling: JpegSubsampling::S420,
+            };
+            let sof2 = encode_jpeg_progressive_with_simd(
+                &spec,
+                &flat,
+                base.progressive(),
+                None,
+                &budget,
+                true,
+            )
+            .unwrap();
+            let sof0 = encode_jpeg_with_budget(&spec, &flat, base, None, &budget).unwrap();
+            assert!(sof2.len() < sof0.len(), "flat SOF2 should beat SOF0");
+            assert_eq!(
+                decode_jpeg(&sof2, &budget).unwrap().data,
+                decode_jpeg(&sof0, &budget).unwrap().data
+            );
+            assert_eq!(zune_decode(&sof2, true), zune_decode(&sof0, true));
+        }
+
+        // 512 x 512 = 4,096 blocks of strong 0/255 4x4 step (large AC coeffs, no |c|==1/2 in
+        // refinement, forcing `REFINE_CAP_BITS = 2048` buffer flushes inside a single EOBRUN).
+        let (rw, rh) = (512u32, 512u32);
+        let rspec = ImageSpec::new(rw, rh, PixelFormat::GRAY8).unwrap();
+        let mut step = vec![0u8; (rw * rh) as usize];
+        for y in 0..rh as usize {
+            for x in 0..rw as usize {
+                step[y * rw as usize + x] = if ((x & 7) < 4) ^ ((y & 7) < 4) {
+                    255
+                } else {
+                    0
+                };
+            }
+        }
+        for q in [95u8, 100] {
+            let base = JpegEncodeOptions {
+                quality: q,
+                subsampling: JpegSubsampling::S420,
+            };
+            let sof2 = encode_jpeg_progressive_with_simd(
+                &rspec,
+                &step,
+                base.progressive(),
+                None,
+                &budget,
+                true,
+            )
+            .unwrap();
+            let sof0 = encode_jpeg_with_budget(&rspec, &step, base, None, &budget).unwrap();
+            assert_eq!(
+                decode_jpeg(&sof2, &budget).unwrap().data,
+                decode_jpeg(&sof0, &budget).unwrap().data
+            );
+            assert_eq!(zune_decode(&sof2, true), zune_decode(&sof0, true));
+        }
+    }
+
+    #[test]
+    fn sof2_budgets_validation_and_metadata() {
+        let gspec = ImageSpec::new(32, 32, PixelFormat::GRAY8).unwrap();
+        let gdata = make_pattern_u8(32, 32, 1, 0, 1);
+        let cspec = ImageSpec::new(32, 32, PixelFormat::RGB8).unwrap();
+        let cdata = make_pattern_u8(32, 32, 3, 0, 2);
+        let opts = JpegProgressiveOptions::default();
+
+        // max_scans boundary: 6 for gray, 10 for color.
+        let b5 = ResourceBudget {
+            max_scans: 5,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            encode_jpeg_progressive_with_budget(&gspec, &gdata, opts, None, &b5),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::Scans,
+                ..
+            })
+        ));
+        let b6 = ResourceBudget {
+            max_scans: 6,
+            ..ResourceBudget::default()
+        };
+        assert!(encode_jpeg_progressive_with_budget(&gspec, &gdata, opts, None, &b6).is_ok());
+
+        let b9 = ResourceBudget {
+            max_scans: 9,
+            ..ResourceBudget::default()
+        };
+        assert!(matches!(
+            encode_jpeg_progressive_with_budget(&cspec, &cdata, opts, None, &b9),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::Scans,
+                ..
+            })
+        ));
+        let b10 = ResourceBudget {
+            max_scans: 10,
+            ..ResourceBudget::default()
+        };
+        let full = encode_jpeg_progressive_with_budget(&cspec, &cdata, opts, None, &b10).unwrap();
+        let report = check_container_preflight(&full, &b10).unwrap();
+        assert_eq!(report.progressive_scans, 10);
+
+        // Joint coefficient-plane + output live-byte cap (32x32 4:2:0: 16 Y + 4 Cb + 4 Cr = 24 blocks).
+        let coeff_bytes = 24u64 * 136;
+        let exact_joint = coeff_bytes + full.len() as u64;
+        for too_small in [coeff_bytes, coeff_bytes + 200, exact_joint - 1] {
+            let tight = ResourceBudget {
+                max_live_bytes: too_small,
+                max_total_bytes: too_small,
+                ..ResourceBudget::default()
+            };
+            assert!(
+                encode_jpeg_progressive_with_budget(&cspec, &cdata, opts, None, &tight).is_err(),
+                "expected failure at cap={too_small}"
+            );
+        }
+        let exact_b = ResourceBudget {
+            max_live_bytes: exact_joint,
+            max_total_bytes: exact_joint,
+            ..ResourceBudget::default()
+        };
+        assert_eq!(
+            encode_jpeg_progressive_with_budget(&cspec, &cdata, opts, None, &exact_b).unwrap(),
+            full
+        );
+
+        // Validation errors.
+        for bad_q in [0u8, 101] {
+            assert!(
+                encode_jpeg_progressive(
+                    &cspec,
+                    &cdata,
+                    JpegProgressiveOptions {
+                        quality: bad_q,
+                        ..opts
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert!(encode_jpeg_progressive(&cspec, &cdata[..cdata.len() - 1], opts).is_err());
+        let g16 = ImageSpec::new(8, 8, PixelFormat::GRAY16).unwrap();
+        assert!(encode_jpeg_progressive(&g16, &[0u8; 128], opts).is_err());
+        let planar = ImageSpec::new(
+            8,
+            8,
+            PixelFormat {
+                layout: ChannelLayout::Rgb,
+                sample_type: SampleType::U8,
+                bit_depth: BitDepth::B8,
+                is_planar: true,
+            },
+        )
+        .unwrap();
+        assert!(encode_jpeg_progressive(&planar, &[0u8; 192], opts).is_err());
+        let wide = ImageSpec::new(65_536, 1, PixelFormat::GRAY8).unwrap();
+        assert!(encode_jpeg_progressive(&wide, &[0u8; 65_536], opts).is_err());
+
+        let bad_gm = GainMap {
+            kind: GainMapKind::Iso21496,
+            image_format: GainMapImageFormat::Av1,
+            image_data: Arc::from([1u8, 2, 3].as_slice()),
+            width: Some(8),
+            height: Some(8),
+            iso_21496: None,
+            xmp: None,
+            primary_xmp: None,
+            av1c: None,
+        };
+        assert!(matches!(
+            encode_jpeg_progressive_with_budget(
+                &cspec,
+                &cdata,
+                opts,
+                Some(&bad_gm),
+                &ResourceBudget::default(),
+            ),
+            Err(ImgError::UnsupportedFeature { .. })
+        ));
+
+        // ICC + Orientation preservation on SOF2.
+        let mut mspec = cspec;
+        let mut icc = vec![0u8; 128];
+        icc[0..4].copy_from_slice(&128u32.to_be_bytes());
+        icc[36..40].copy_from_slice(b"acsp");
+        mspec.color.icc_profile = Some(Arc::from(icc.as_slice()));
+        mspec.orientation = Some(Orientation::Rotate90);
+        let mout = encode_jpeg_progressive(&mspec, &cdata, opts).unwrap();
+        let mst = scan_markers(&mout);
+        assert_eq!((mst.sof2, mst.sos, mst.eoi), (1, 10, 1));
+        let mdec = decode_jpeg(&mout, &ResourceBudget::default()).unwrap();
+        assert_eq!(mdec.spec.color.icc_profile.as_deref(), Some(icc.as_slice()));
+        assert_eq!(mdec.spec.orientation, Some(Orientation::Rotate90));
+    }
 }

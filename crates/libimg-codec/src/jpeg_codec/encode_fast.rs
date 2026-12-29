@@ -17,8 +17,8 @@ use super::{
 use crate::exif::{JPEG_EXIF_PREFIX, strip_exif_prefix};
 use crate::gainmap::{GainMap, GainMapImageFormat, parse_iso_21496_1};
 
-/// Maximum dimension representable in an ITU-T T.81 `SOF0` 16-bit `X`/`Y` field.
-const JPEG_MAX_DIMENSION: u32 = u16::MAX as u32;
+/// Maximum dimension representable in an ITU-T T.81 `SOF0`/`SOF2` 16-bit `X`/`Y` field.
+pub(super) const JPEG_MAX_DIMENSION: u32 = u16::MAX as u32;
 
 /// Exact non-entropy framing bytes for single-component (`4:0:0`) baseline JPEG:
 /// `SOI(2) + APP0(18) + DQT(69) + SOF0(13) + DHT_DC(33) + DHT_AC(183) + SOS(10) + EOI(2)`.
@@ -29,7 +29,7 @@ const GRAY_FRAMING_BYTES: u64 = 330;
 const COLOR_FRAMING_BYTES: u64 = 625;
 
 /// JFIF 1.01 `APP0` payload (no density units, 1:1 aspect ratio, no thumbnail).
-const JFIF_APP0_PAYLOAD: &[u8; 14] = b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+pub(super) const JFIF_APP0_PAYLOAD: &[u8; 14] = b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00";
 
 /// Minimum total MCUs before dispatching parallel band encoding.
 const MIN_PARALLEL_MCUS: usize = 64;
@@ -101,6 +101,21 @@ impl Default for JpegEncodeOptions {
         Self {
             quality: 85,
             subsampling: JpegSubsampling::S420,
+        }
+    }
+}
+
+impl JpegEncodeOptions {
+    /// Convert these baseline options into progressive (`SOF2`) [`super::JpegProgressiveOptions`]
+    /// with `restart_interval = 0`.
+    ///
+    /// Available on non-`wasm32` targets only (`#[cfg(not(target_arch = "wasm32"))]`).
+    #[must_use]
+    pub const fn progressive(self) -> super::JpegProgressiveOptions {
+        super::JpegProgressiveOptions {
+            quality: self.quality,
+            subsampling: self.subsampling,
+            restart_interval: 0,
         }
     }
 }
@@ -411,7 +426,7 @@ pub fn encode_jpeg_with_bands(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ScanMode {
+pub(super) enum ScanMode {
     Gray,
     S444,
     S420,
@@ -426,15 +441,15 @@ struct HeaderSpec<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Raster<'a> {
-    data: &'a [u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-    channels: usize,
+pub(super) struct Raster<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) stride: usize,
+    pub(super) channels: usize,
 }
 
-struct FastCompTables {
+pub(super) struct FastCompTables {
     inv_q_t: [f32; 64],
     #[cfg(feature = "simd")]
     simd_qt: libimg_simd::JpegQuantTable,
@@ -461,17 +476,17 @@ impl FastCompTables {
     }
 }
 
-struct ScanJob<'a> {
-    raster: Raster<'a>,
-    mode: ScanMode,
-    luma: &'a FastCompTables,
-    chroma: &'a FastCompTables,
-    use_simd: bool,
+pub(super) struct ScanJob<'a> {
+    pub(super) raster: Raster<'a>,
+    pub(super) mode: ScanMode,
+    pub(super) luma: &'a FastCompTables,
+    pub(super) chroma: &'a FastCompTables,
+    pub(super) use_simd: bool,
 }
 
 impl ScanJob<'_> {
     #[inline]
-    fn mcu_grid(&self) -> (usize, usize) {
+    pub(super) fn mcu_grid(&self) -> (usize, usize) {
         let step = if self.mode == ScanMode::S420 { 16 } else { 8 };
         (
             self.raster.width.div_ceil(step),
@@ -489,7 +504,17 @@ impl ScanJob<'_> {
     }
 }
 
-fn alloc_vec_cap(cap: u64, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
+pub(super) fn make_comp_tables(
+    quality: u8,
+) -> ([u8; 64], FastCompTables, [u8; 64], FastCompTables) {
+    let luma_qt = scale_qtable(&ANNEX_K_LUMA_QTABLE, quality);
+    let luma = FastCompTables::new(&luma_qt, &LUMA_DC_LUT, &LUMA_AC_LUT);
+    let chroma_qt = scale_qtable(&ANNEX_K_CHROMA_QTABLE, quality);
+    let chroma = FastCompTables::new(&chroma_qt, &CHROMA_DC_LUT, &CHROMA_AC_LUT);
+    (luma_qt, luma, chroma_qt, chroma)
+}
+
+pub(super) fn alloc_vec_cap(cap: u64, budget: &ResourceBudget) -> ImgResult<Vec<u8>> {
     let cap_usize = usize::try_from(cap)
         .map_err(|_| ImgError::overflow("jpeg_encode_init_usize", Some(cap), None))?;
     let mut v = Vec::new();
@@ -845,14 +870,14 @@ impl<const STUFF: bool> BitSink for FastBitWriter<'_, STUFF> {
     }
 }
 
-struct McuScratch {
+pub(super) struct McuScratch {
     y: [[i16; 64]; 4],
     cb: [i16; 64],
     cr: [i16; 64],
 }
 
 impl McuScratch {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             y: [[0; 64]; 4],
             cb: [0; 64],
@@ -966,7 +991,7 @@ fn emit_mcu_blocks<S: BitSink>(
 }
 
 #[inline(always)]
-fn quantize_mcu(
+pub(super) fn quantize_mcu(
     job: &ScanJob<'_>,
     mx: usize,
     my: usize,
@@ -1267,7 +1292,7 @@ fn fdct_quant(
 }
 
 #[inline(always)]
-fn coeff_bits(v: i32) -> (u32, u32) {
+pub(super) fn coeff_bits(v: i32) -> (u32, u32) {
     debug_assert!(v != 0 && (-2047..=2047).contains(&v));
     let sign = v >> 31;
     let abs = ((v ^ sign) - sign) as u32;
@@ -1340,7 +1365,7 @@ fn encode_block_huff<S: BitSink>(
     Ok(())
 }
 
-struct FastBitWriter<'a, const STUFF: bool> {
+pub(super) struct FastBitWriter<'a, const STUFF: bool> {
     out: &'a mut Vec<u8>,
     budget: &'a ResourceBudget,
     acc: u64,
@@ -1348,7 +1373,7 @@ struct FastBitWriter<'a, const STUFF: bool> {
 }
 
 impl<'a, const STUFF: bool> FastBitWriter<'a, STUFF> {
-    fn new(out: &'a mut Vec<u8>, budget: &'a ResourceBudget) -> Self {
+    pub(super) fn new(out: &'a mut Vec<u8>, budget: &'a ResourceBudget) -> Self {
         Self {
             out,
             budget,
@@ -1431,7 +1456,7 @@ impl<'a, const STUFF: bool> FastBitWriter<'a, STUFF> {
     }
 
     #[inline(always)]
-    fn write_bits(&mut self, code: u32, len: u32) -> ImgResult<()> {
+    pub(super) fn write_bits(&mut self, code: u32, len: u32) -> ImgResult<()> {
         debug_assert!((1..=32).contains(&len));
         self.acc = (self.acc << len) | u64::from(code);
         self.bits += len;
@@ -1442,9 +1467,9 @@ impl<'a, const STUFF: bool> FastBitWriter<'a, STUFF> {
         Ok(())
     }
 
-    /// Flush remaining buffered bytes, pad any trailing partial byte with `1`-bits
-    /// (ITU-T T.81 F.1.2.3, stuffing `0xFF` -> `0xFF 0x00`), and append `EOI` (`0xFF 0xD9`).
-    fn finish_eoi(&mut self) -> ImgResult<()> {
+    /// Flush remaining buffered bytes and pad any trailing partial byte with `1`-bits
+    /// (ITU-T T.81 F.1.2.3, stuffing `0xFF` -> `0xFF 0x00`).
+    pub(super) fn flush_scan(&mut self) -> ImgResult<()> {
         let rem = self.bits & 7;
         if rem != 0 {
             let pad = 8 - rem;
@@ -1459,12 +1484,34 @@ impl<'a, const STUFF: bool> FastBitWriter<'a, STUFF> {
                 self.push_raw_byte(0x00)?;
             }
         }
+        self.acc = 0;
+        Ok(())
+    }
+
+    /// Flush the current entropy segment and emit an unstuffed marker `0xFF, marker`.
+    pub(super) fn emit_marker(&mut self, marker: u8) -> ImgResult<()> {
+        self.flush_scan()?;
         self.push_raw_byte(0xFF)?;
-        self.push_raw_byte(0xD9)
+        self.push_raw_byte(marker)
+    }
+
+    /// Reserve `additional` raw bytes under `self.budget` (caller must have `bits == 0`).
+    pub(super) fn reserve_raw(&mut self, additional: usize) -> ImgResult<&mut Vec<u8>> {
+        debug_assert_eq!(self.bits, 0);
+        if self.out.capacity() - self.out.len() < additional {
+            self.grow(additional)?;
+        }
+        Ok(self.out)
+    }
+
+    /// Flush remaining buffered bytes, pad any trailing partial byte with `1`-bits
+    /// (ITU-T T.81 F.1.2.3, stuffing `0xFF` -> `0xFF 0x00`), and append `EOI` (`0xFF 0xD9`).
+    fn finish_eoi(&mut self) -> ImgResult<()> {
+        self.emit_marker(0xD9)
     }
 }
 
-fn precheck_metadata(
+pub(super) fn precheck_metadata(
     icc: Option<&[u8]>,
     exif: Option<&[u8]>,
     has_exif: bool,
@@ -1524,16 +1571,22 @@ fn precheck_metadata(
     budget.check_metadata_bytes(pre_meta)
 }
 
-fn write_dqt(out: &mut Vec<u8>, dest: u8, qt: &[u8; 64]) {
+pub(super) fn write_dqt(out: &mut Vec<u8>, dest: u8, qt: &[u8; 64]) {
     out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, dest]);
     for &ri in &ZIGZAG {
         out.push(qt[ri]);
     }
 }
 
-fn write_sof0(out: &mut Vec<u8>, width: u16, height: u16, comps: &[(u8, u8, u8)]) {
+pub(super) fn write_sof(
+    out: &mut Vec<u8>,
+    marker: u8,
+    width: u16,
+    height: u16,
+    comps: &[(u8, u8, u8)],
+) {
     let seg_len = (8 + 3 * comps.len()) as u16;
-    out.extend_from_slice(&[0xFF, 0xC0]);
+    out.extend_from_slice(&[0xFF, marker]);
     out.extend_from_slice(&seg_len.to_be_bytes());
     out.push(8);
     out.extend_from_slice(&height.to_be_bytes());
@@ -1544,7 +1597,11 @@ fn write_sof0(out: &mut Vec<u8>, width: u16, height: u16, comps: &[(u8, u8, u8)]
     }
 }
 
-fn write_dht(out: &mut Vec<u8>, class: u8, dest: u8, bits: &[u8; 16], vals: &[u8]) {
+fn write_sof0(out: &mut Vec<u8>, width: u16, height: u16, comps: &[(u8, u8, u8)]) {
+    write_sof(out, 0xC0, width, height, comps);
+}
+
+pub(super) fn write_dht(out: &mut Vec<u8>, class: u8, dest: u8, bits: &[u8; 16], vals: &[u8]) {
     let seg_len = (2 + 1 + 16 + vals.len()) as u16;
     out.extend_from_slice(&[0xFF, 0xC4]);
     out.extend_from_slice(&seg_len.to_be_bytes());
@@ -1553,7 +1610,14 @@ fn write_dht(out: &mut Vec<u8>, class: u8, dest: u8, bits: &[u8; 16], vals: &[u8
     out.extend_from_slice(vals);
 }
 
-fn write_sos(out: &mut Vec<u8>, comps: &[(u8, u8)]) {
+pub(super) fn write_sos_params(
+    out: &mut Vec<u8>,
+    comps: &[(u8, u8)],
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+) {
     let seg_len = (6 + 2 * comps.len()) as u16;
     out.extend_from_slice(&[0xFF, 0xDA]);
     out.extend_from_slice(&seg_len.to_be_bytes());
@@ -1561,7 +1625,11 @@ fn write_sos(out: &mut Vec<u8>, comps: &[(u8, u8)]) {
     for &(id, td_ta) in comps {
         out.extend_from_slice(&[id, td_ta]);
     }
-    out.extend_from_slice(&[0, 63, 0]);
+    out.extend_from_slice(&[ss, se, (ah << 4) | al]);
+}
+
+fn write_sos(out: &mut Vec<u8>, comps: &[(u8, u8)]) {
+    write_sos_params(out, comps, 0, 63, 0, 0);
 }
 
 fn scale_qtable(base: &[u8; 64], quality: u8) -> [u8; 64] {
@@ -1575,7 +1643,7 @@ fn scale_qtable(base: &[u8; 64], quality: u8) -> [u8; 64] {
     out
 }
 
-const fn build_packed_huff_lut(bits: &[u8; 16], vals: &[u8]) -> [u32; 256] {
+pub(super) const fn build_packed_huff_lut(bits: &[u8; 16], vals: &[u8]) -> [u32; 256] {
     let mut lut = [0u32; 256];
     let mut code = 0u32;
     let mut vi = 0usize;

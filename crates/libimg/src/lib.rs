@@ -1311,7 +1311,9 @@ pub use libimg_codec::{
 };
 #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
 pub use libimg_codec::{
-    JpegBandExecutor, JpegBandSlot, JpegBandTask, encode_jpeg_with_bands, encode_jpeg_with_simd,
+    JpegBandExecutor, JpegBandSlot, JpegBandTask, JpegProgressiveOptions, encode_jpeg_progressive,
+    encode_jpeg_progressive_with_budget, encode_jpeg_progressive_with_simd, encode_jpeg_with_bands,
+    encode_jpeg_with_simd,
 };
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
 pub use libimg_codec::{JxlBandExecutor, JxlBandTask, decode_jxl_with_bands, decode_jxl_with_simd};

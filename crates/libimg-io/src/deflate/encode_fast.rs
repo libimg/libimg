@@ -2,10 +2,11 @@
 //!
 //! Uses a compact match-sequence list (avoiding per-literal token storage and branching),
 //! 4-way literal histograms (avoiding store-to-load forwarding stalls on skewed residuals),
-//! 4-byte hash + inline RLE + adaptive miss-stepping with backward match extension in
+//! 8-byte inline RLE + L1-resident adaptive 8-byte hash probing with backward match extension
+//! (plus `O(1)` zero-run accumulation via [`Encoder::write_zeros`]) in
 //! [`CompressionLevel::Fast`], hash chains with lazy matching in [`CompressionLevel::Default`]
-//! and [`CompressionLevel::Best`], and a branchless 64-bit unrolled Huffman bitwriter under
-//! `#![forbid(unsafe_code)]`.
+//! and [`CompressionLevel::Best`], and a tree-combined branchless 64-bit unrolled Huffman
+//! bitwriter under `#![forbid(unsafe_code)]`.
 
 use super::{
     Adler32, CODE_LENGTH_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, MAX_BITS,
@@ -15,10 +16,28 @@ use super::{
 /// Maximum uncompressed bytes per emitted DEFLATE block (fits a single stored block `u16`).
 const BLOCK_SIZE: usize = 65_535;
 const MIN_MATCH: usize = 3;
-const FAST_MIN_MATCH: usize = 4;
+const FAST_MIN_MATCH: usize = 8;
 const MAX_MATCH: usize = 258;
 const HASH_BITS: usize = 14;
 const HASH_SIZE: usize = 1 << HASH_BITS;
+/// L1D-resident (16 KiB) hash table used by [`CompressionLevel::Fast`] 8-byte probing.
+const FAST_HASH_BITS: usize = 12;
+const FAST_HASH_SIZE: usize = 1 << FAST_HASH_BITS;
+/// Consecutive 8-byte hash misses before [`CompressionLevel::Fast`] enters RLE-first mode
+/// (probing the hash table after every `FAST_RLE_PROBE_WORDS * 8` skipped bytes).
+const FAST_RLE_MISS_THRESHOLD: usize = 32;
+const FAST_RLE_PROBE_WORDS: usize = 16;
+/// Minimum `write_zeros` run length that engages the `O(1)` zero-run accumulator.
+const ZERO_RUN_MIN: usize = 64;
+/// Maximum uncompressed bytes buffered in one `O(1)` zero-run dynamic Huffman block.
+const ZERO_BLOCK_MAX_RAW: usize = 2 * 1024 * 1024;
+/// Maximum inline slice absorbed via RLE into an open zero-run block without forcing a flush.
+const ZERO_INLINE_MAX: usize = 4096;
+/// Maximum pending literal bytes between RLE spans before flushing back to normal `Fast` mode.
+const ZERO_MAX_PENDING_LITS: usize = 16_384;
+const ZERO_MAX_TOTAL_LITS: usize = 65_536;
+/// Minimum `Fast` block length to use stride-7 (`gcd(7, 24) = 1`) sampled literal histograms.
+const FAST_SAMPLE_MIN_BLOCK: usize = 8192;
 const WINDOW_MASK: usize = MAX_WINDOW_SIZE - 1;
 const REBASE_THRESHOLD: u32 = 0xC000_0000;
 const MAX_LITLEN_SYMS: usize = 286;
@@ -31,7 +50,7 @@ const MAX_CODELEN_BITS: usize = 7;
 pub enum CompressionLevel {
     /// Uncompressed RFC 1951 stored blocks (`BTYPE = 0`).
     None,
-    /// Fast greedy LZ77 with 4-byte hash lookup, inline RLE, adaptive miss skipping, and
+    /// Fast greedy LZ77 with 8-byte inline RLE, L1-resident adaptive 8-byte hash probing, and
     /// best-of-3 block selection.
     Fast,
     /// Balanced LZ77 with short hash chains, lazy matching, and best-of-3 block selection.
@@ -92,8 +111,156 @@ struct MatchSeq {
     len_m3: u8,
 }
 
+/// One short literal run followed by `zero_len >= 3` repeated bytes at `dist = 1`.
+#[derive(Clone, Copy)]
+struct ZeroSpan {
+    lit_len: u16,
+    zero_len: u32,
+}
+
+/// `O(1)` accumulator for long `0x00` runs interspersed with short literal/RLE slices
+/// (e.g. identical PNG scanlines encoded as `[filter_byte, 0x00; row_bytes]` and sparse
+/// transition rows between flat bands).
+struct ZeroRunBuf {
+    active: bool,
+    lits: Vec<u8>,
+    spans: Vec<ZeroSpan>,
+    lit_freqs: [u32; MAX_LITLEN_SYMS],
+    dist0_freq: u32,
+    pending_lits: usize,
+    raw_len: usize,
+    last_byte: Option<u8>,
+}
+
+impl ZeroRunBuf {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            lits: Vec::new(),
+            spans: Vec::new(),
+            lit_freqs: [0; MAX_LITLEN_SYMS],
+            dist0_freq: 0,
+            pending_lits: 0,
+            raw_len: 0,
+            last_byte: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = false;
+        self.lits.clear();
+        self.spans.clear();
+        self.lit_freqs.fill(0);
+        self.dist0_freq = 0;
+        self.pending_lits = 0;
+        self.raw_len = 0;
+        self.last_byte = None;
+    }
+
+    #[inline]
+    fn push_lits(&mut self, data: &[u8]) {
+        self.lits.extend_from_slice(data);
+        for &b in data {
+            self.lit_freqs[usize::from(b)] += 1;
+        }
+        self.pending_lits += data.len();
+        self.raw_len += data.len();
+        if let Some(&last) = data.last() {
+            self.last_byte = Some(last);
+        }
+    }
+
+    #[inline]
+    fn push_repeat(&mut self, byte: u8, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.last_byte != Some(byte) {
+            self.lits.push(byte);
+            self.lit_freqs[usize::from(byte)] += 1;
+            self.pending_lits += 1;
+            self.raw_len += 1;
+            self.last_byte = Some(byte);
+            count -= 1;
+        }
+        if count < MIN_MATCH {
+            for _ in 0..count {
+                self.lits.push(byte);
+            }
+            self.lit_freqs[usize::from(byte)] += count as u32;
+            self.pending_lits += count;
+            self.raw_len += count;
+            return;
+        }
+        let z = count as u32;
+        let (n258, t1, t2) = split_zero_run(z);
+        self.lit_freqs[285] += n258;
+        let mut matches = n258;
+        if t1 != 0 {
+            self.lit_freqs[257 + usize::from(LEN_CODE[usize::from(t1 - 3)])] += 1;
+            matches += 1;
+        }
+        if t2 != 0 {
+            self.lit_freqs[257 + usize::from(LEN_CODE[usize::from(t2 - 3)])] += 1;
+            matches += 1;
+        }
+        self.dist0_freq += matches;
+        self.spans.push(ZeroSpan {
+            lit_len: self.pending_lits as u16,
+            zero_len: z,
+        });
+        self.pending_lits = 0;
+        self.raw_len += count;
+    }
+
+    /// Absorb a short slice (`<= ZERO_INLINE_MAX`) directly using 8-byte `dist = 1` RLE so
+    /// alternating flat/transition rows (e.g. checkerboards or UI bands) stay in one block.
+    fn push_data_rle(&mut self, data: &[u8]) {
+        let mut anchor = 0usize;
+        let mut pos = 0usize;
+        let end = data.len();
+        while pos + 8 <= end {
+            let cur = read_u64(data, pos);
+            if cur == cur.rotate_left(8) {
+                let byte = cur as u8;
+                let mut mpos = pos;
+                while mpos > anchor && data[mpos - 1] == byte {
+                    mpos -= 1;
+                }
+                if mpos > anchor {
+                    self.push_lits(&data[anchor..mpos]);
+                }
+                let run = (pos + 8 - mpos) + const_run_len(data, pos + 8, end, byte);
+                self.push_repeat(byte, run);
+                pos = mpos + run;
+                anchor = pos;
+            } else {
+                pos += 8;
+            }
+        }
+        if anchor < end {
+            self.push_lits(&data[anchor..end]);
+        }
+    }
+}
+
+/// Split `z >= 3` into `n258` full 258-byte matches plus up to two tail matches in `3..=257`.
+#[inline(always)]
+fn split_zero_run(z: u32) -> (u32, u16, u16) {
+    debug_assert!(z >= 3);
+    let q = z / 258;
+    let r = z % 258;
+    match r {
+        0 => (q, 0, 0),
+        1 => (q - 1, 256, 3),
+        2 => (q - 1, 257, 3),
+        _ => (q, r as u16, 0),
+    }
+}
+
 struct BitWriter {
     out: Vec<u8>,
+    len: usize,
     buf: u64,
     nbits: u32,
 }
@@ -102,9 +269,63 @@ impl BitWriter {
     fn new() -> Self {
         Self {
             out: Vec::new(),
+            len: 0,
             buf: 0,
             nbits: 0,
         }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.out[..self.len]
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        self.out.truncate(self.len);
+        self.len = 0;
+        std::mem::take(&mut self.out)
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        self.out.truncate(self.len);
+        self.out
+    }
+
+    #[inline(always)]
+    fn ensure_spare(&mut self, add: usize) {
+        let need = self.len + add;
+        if need > self.out.len() {
+            let cap = need.max(self.out.len().saturating_mul(2).min(need + 65_536));
+            self.out.resize(cap, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        if self.len == self.out.len() {
+            self.out.push(b);
+        } else {
+            self.out[self.len] = b;
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, data: &[u8]) {
+        let end = self.len + data.len();
+        if end <= self.out.len() {
+            self.out[self.len..end].copy_from_slice(data);
+        } else {
+            let in_place = self.out.len() - self.len;
+            self.out[self.len..].copy_from_slice(&data[..in_place]);
+            self.out.extend_from_slice(&data[in_place..]);
+        }
+        self.len = end;
     }
 
     #[inline(always)]
@@ -112,7 +333,7 @@ impl BitWriter {
         self.buf |= u64::from(bits) << self.nbits;
         self.nbits += count;
         if self.nbits >= 32 {
-            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.push_slice(&(self.buf as u32).to_le_bytes());
             self.buf >>= 32;
             self.nbits -= 32;
         }
@@ -120,7 +341,7 @@ impl BitWriter {
 
     fn flush_whole_bytes(&mut self) {
         while self.nbits >= 8 {
-            self.out.push(self.buf as u8);
+            self.push_byte(self.buf as u8);
             self.buf >>= 8;
             self.nbits -= 8;
         }
@@ -129,7 +350,7 @@ impl BitWriter {
     fn align_to_byte(&mut self) {
         self.flush_whole_bytes();
         if self.nbits > 0 {
-            self.out.push(self.buf as u8);
+            self.push_byte(self.buf as u8);
             self.buf = 0;
             self.nbits = 0;
         }
@@ -140,9 +361,9 @@ impl BitWriter {
         self.write_bits(u32::from(is_final), 3);
         self.align_to_byte();
         let len = data.len() as u16;
-        self.out.extend_from_slice(&len.to_le_bytes());
-        self.out.extend_from_slice(&(!len).to_le_bytes());
-        self.out.extend_from_slice(data);
+        self.push_slice(&len.to_le_bytes());
+        self.push_slice(&(!len).to_le_bytes());
+        self.push_slice(data);
     }
 }
 
@@ -159,18 +380,41 @@ fn is_const_byte(slice: &[u8], byte: u8) -> bool {
 }
 
 #[inline(always)]
-fn read_u32(window: &[u8], pos: usize) -> u32 {
-    u32::from_le_bytes([
-        window[pos],
-        window[pos + 1],
-        window[pos + 2],
-        window[pos + 3],
-    ])
+fn read_u64(window: &[u8], pos: usize) -> u64 {
+    let s = &window[pos..pos + 8];
+    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
 }
 
 #[inline(always)]
-fn hash4(v: u32) -> usize {
-    (v.wrapping_mul(0x1E35_A7BD) >> (32 - HASH_BITS)) as usize
+fn hash8(v: u64) -> usize {
+    (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - FAST_HASH_BITS)) as usize
+}
+
+#[inline(always)]
+fn const_run_len(w: &[u8], mut pos: usize, end: usize, byte: u8) -> usize {
+    let pat = u64::from(byte) * 0x0101_0101_0101_0101;
+    let start = pos;
+    while pos + 32 <= end {
+        let d0 = read_u64(w, pos) ^ pat;
+        let d1 = read_u64(w, pos + 8) ^ pat;
+        let d2 = read_u64(w, pos + 16) ^ pat;
+        let d3 = read_u64(w, pos + 24) ^ pat;
+        if (d0 | d1 | d2 | d3) != 0 {
+            break;
+        }
+        pos += 32;
+    }
+    while pos + 8 <= end {
+        let diff = read_u64(w, pos) ^ pat;
+        if diff != 0 {
+            return pos - start + (diff.trailing_zeros() as usize >> 3);
+        }
+        pos += 8;
+    }
+    while pos < end && w[pos] == byte {
+        pos += 1;
+    }
+    pos - start
 }
 
 #[inline(always)]
@@ -476,6 +720,32 @@ fn count_hist4(bytes: &[u8], h: &mut [[u32; 256]; 4]) {
     }
 }
 
+/// Sample 1 in 7 literal bytes into 4 independent histograms. Because `gcd(7, 24) == 1`, this
+/// visits every byte phase uniformly across interleaved `bpp` in `{1, 2, 3, 4, 6, 8}` (including
+/// MSB/LSB alternation in 16-bit PNG scanlines).
+#[inline(always)]
+fn count_hist_sampled7(bytes: &[u8], h: &mut [[u32; 256]; 4]) {
+    let (chunks, rem) = bytes.as_chunks::<28>();
+    for c in chunks {
+        h[0][usize::from(c[0])] += 1;
+        h[1][usize::from(c[7])] += 1;
+        h[2][usize::from(c[14])] += 1;
+        h[3][usize::from(c[21])] += 1;
+    }
+    if let Some(&b) = rem.first() {
+        h[0][usize::from(b)] += 1;
+        if let Some(&b) = rem.get(7) {
+            h[1][usize::from(b)] += 1;
+            if let Some(&b) = rem.get(14) {
+                h[2][usize::from(b)] += 1;
+                if let Some(&b) = rem.get(21) {
+                    h[3][usize::from(b)] += 1;
+                }
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn flush_u64(dst: &mut [u8], wp: &mut usize, buf: &mut u64, nbits: &mut u32) {
     dst[*wp..*wp + 8].copy_from_slice(&buf.to_le_bytes());
@@ -488,7 +758,8 @@ fn flush_u64(dst: &mut [u8], wp: &mut usize, buf: &mut u64, nbits: &mut u32) {
 #[inline(always)]
 fn emit_literals<const FOUR_AT_ONCE: bool>(
     lits: &[u8],
-    lit_pack: &[u32; 256],
+    lit_codes: &[u16; 256],
+    lit_lens: &[u8; 256],
     dst: &mut [u8],
     wp: &mut usize,
     buf: &mut u64,
@@ -498,21 +769,28 @@ fn emit_literals<const FOUR_AT_ONCE: bool>(
     let mut n = *nbits;
     let mut p = *wp;
     if FOUR_AT_ONCE {
-        // Precondition: `max_lit_len <= 14`, so `7 + 4 * 14 = 63 < 64` bits (shift <= 56).
+        // Precondition: `max_lit_len <= 14`, so `c01`/`c23 <= 28` bits (fit in `u32`),
+        // `c0123 <= 56` bits, and `7 + 56 = 63 < 64` bits (shift <= 56).
+        // Separate `u16`/`u8` tables (768 B in L1D) drop mask/shift unpacking, and
+        // tree-combining reduces the loop-carried `(b, n)` dependency to one merge per 4 bytes.
         let (chunks, rem) = lits.as_chunks::<4>();
         for c in chunks {
-            let t0 = lit_pack[usize::from(c[0])];
-            let t1 = lit_pack[usize::from(c[1])];
-            let t2 = lit_pack[usize::from(c[2])];
-            let t3 = lit_pack[usize::from(c[3])];
-            b |= u64::from(t0 & 0xFFFF) << n;
-            n += t0 >> 16;
-            b |= u64::from(t1 & 0xFFFF) << n;
-            n += t1 >> 16;
-            b |= u64::from(t2 & 0xFFFF) << n;
-            n += t2 >> 16;
-            b |= u64::from(t3 & 0xFFFF) << n;
-            n += t3 >> 16;
+            let (i0, i1, i2, i3) = (
+                usize::from(c[0]),
+                usize::from(c[1]),
+                usize::from(c[2]),
+                usize::from(c[3]),
+            );
+            let l0 = u32::from(lit_lens[i0]);
+            let l1 = u32::from(lit_lens[i1]);
+            let l2 = u32::from(lit_lens[i2]);
+            let l3 = u32::from(lit_lens[i3]);
+            let c01 = u32::from(lit_codes[i0]) | (u32::from(lit_codes[i1]) << l0);
+            let c23 = u32::from(lit_codes[i2]) | (u32::from(lit_codes[i3]) << l2);
+            let l01 = l0 + l1;
+            let c0123 = u64::from(c01) | (u64::from(c23) << l01);
+            b |= c0123 << n;
+            n += l01 + l2 + l3;
             dst[p..p + 8].copy_from_slice(&b.to_le_bytes());
             let bytes = n >> 3;
             p += bytes as usize;
@@ -521,9 +799,9 @@ fn emit_literals<const FOUR_AT_ONCE: bool>(
         }
         if !rem.is_empty() {
             for &ch in rem {
-                let t = lit_pack[usize::from(ch)];
-                b |= u64::from(t & 0xFFFF) << n;
-                n += t >> 16;
+                let i = usize::from(ch);
+                b |= u64::from(lit_codes[i]) << n;
+                n += u32::from(lit_lens[i]);
             }
             flush_u64(dst, &mut p, &mut b, &mut n);
         }
@@ -531,15 +809,13 @@ fn emit_literals<const FOUR_AT_ONCE: bool>(
         // `max_lit_len <= 15`, so `7 + 3 * 15 = 52 < 64` bits (shift <= 48).
         let (chunks, rem) = lits.as_chunks::<3>();
         for c in chunks {
-            let t0 = lit_pack[usize::from(c[0])];
-            let t1 = lit_pack[usize::from(c[1])];
-            let t2 = lit_pack[usize::from(c[2])];
-            b |= u64::from(t0 & 0xFFFF) << n;
-            n += t0 >> 16;
-            b |= u64::from(t1 & 0xFFFF) << n;
-            n += t1 >> 16;
-            b |= u64::from(t2 & 0xFFFF) << n;
-            n += t2 >> 16;
+            let (i0, i1, i2) = (usize::from(c[0]), usize::from(c[1]), usize::from(c[2]));
+            b |= u64::from(lit_codes[i0]) << n;
+            n += u32::from(lit_lens[i0]);
+            b |= u64::from(lit_codes[i1]) << n;
+            n += u32::from(lit_lens[i1]);
+            b |= u64::from(lit_codes[i2]) << n;
+            n += u32::from(lit_lens[i2]);
             dst[p..p + 8].copy_from_slice(&b.to_le_bytes());
             let bytes = n >> 3;
             p += bytes as usize;
@@ -548,9 +824,9 @@ fn emit_literals<const FOUR_AT_ONCE: bool>(
         }
         if !rem.is_empty() {
             for &ch in rem {
-                let t = lit_pack[usize::from(ch)];
-                b |= u64::from(t & 0xFFFF) << n;
-                n += t >> 16;
+                let i = usize::from(ch);
+                b |= u64::from(lit_codes[i]) << n;
+                n += u32::from(lit_lens[i]);
             }
             flush_u64(dst, &mut p, &mut b, &mut n);
         }
@@ -567,10 +843,15 @@ struct CodeTables<'a> {
     dist_lens: &'a [u8],
 }
 
-fn emit_sequences_inner<const FOUR_AT_ONCE: bool>(
+struct LitLut {
+    codes: [u16; 256],
+    lens: [u8; 256],
+}
+
+fn emit_sequences_inner<const FOUR_AT_ONCE: bool, const RLE_ONLY: bool>(
     raw: &[u8],
     seqs: &[MatchSeq],
-    lit_pack: &[u32; 256],
+    lit: &LitLut,
     len_pack: &[u32; 256],
     tbl: &CodeTables<'_>,
     dst: &mut [u8],
@@ -583,7 +864,8 @@ fn emit_sequences_inner<const FOUR_AT_ONCE: bool>(
         if ll != 0 {
             emit_literals::<FOUR_AT_ONCE>(
                 &raw[rp..rp + ll],
-                lit_pack,
+                &lit.codes,
+                &lit.lens,
                 dst,
                 &mut wp,
                 &mut buf,
@@ -591,31 +873,86 @@ fn emit_sequences_inner<const FOUR_AT_ONCE: bool>(
             );
             rp += ll;
         }
-        // Full match: len_code (<=15) + len_extra (<=5) + dist_code (<=15) + dist_extra (<=13)
-        // = <= 48 bits; with `nbits <= 7`, total <= 55 < 64 bits (single branchless flush).
-        let lp = len_pack[usize::from(seq.len_m3)];
-        buf |= u64::from(lp & 0x00FF_FFFF) << nbits;
-        nbits += lp >> 24;
+        if RLE_ONLY {
+            // `len_pack` already embeds `dist = 1` (`dist_code = 0`, 0 extra bits):
+            // `clen (<=15) + elen (<=5) + d0_len (<=5) <= 25` bits; `7 + 25 = 32 < 64`.
+            let lp = len_pack[usize::from(seq.len_m3)];
+            buf |= u64::from(lp & 0x01FF_FFFF) << nbits;
+            nbits += lp >> 25;
+        } else {
+            // Full match: len_code (<=15) + len_extra (<=5) + dist_code (<=15) + dist_extra (<=13)
+            // = <= 48 bits; with `nbits <= 7`, total <= 55 < 64 bits (single branchless flush).
+            let lp = len_pack[usize::from(seq.len_m3)];
+            buf |= u64::from(lp & 0x01FF_FFFF) << nbits;
+            nbits += lp >> 25;
 
-        let dc = dist_code(seq.dist_m1);
-        buf |= u64::from(tbl.dist_codes[dc]) << nbits;
-        nbits += u32::from(tbl.dist_lens[dc]);
-        let dextra = u32::from(DIST_EXTRA[dc]);
-        if dextra > 0 {
-            let extra = u32::from(seq.dist_m1 + 1 - DIST_BASE[dc]);
-            buf |= u64::from(extra) << nbits;
-            nbits += dextra;
+            let dc = dist_code(seq.dist_m1);
+            buf |= u64::from(tbl.dist_codes[dc]) << nbits;
+            nbits += u32::from(tbl.dist_lens[dc]);
+            let dextra = u32::from(DIST_EXTRA[dc]);
+            if dextra > 0 {
+                let extra = u32::from(seq.dist_m1 + 1 - DIST_BASE[dc]);
+                buf |= u64::from(extra) << nbits;
+                nbits += dextra;
+            }
         }
         flush_u64(dst, &mut wp, &mut buf, &mut nbits);
         rp += usize::from(seq.len_m3) + MIN_MATCH;
     }
     if rp < raw.len() {
-        emit_literals::<FOUR_AT_ONCE>(&raw[rp..], lit_pack, dst, &mut wp, &mut buf, &mut nbits);
+        emit_literals::<FOUR_AT_ONCE>(
+            &raw[rp..],
+            &lit.codes,
+            &lit.lens,
+            dst,
+            &mut wp,
+            &mut buf,
+            &mut nbits,
+        );
     }
     buf |= u64::from(tbl.lit_codes[256]) << nbits;
     nbits += u32::from(tbl.lit_lens[256]);
     flush_u64(dst, &mut wp, &mut buf, &mut nbits);
     *state = (wp, buf, nbits);
+}
+
+fn pack_lit_and_len(
+    tbl: &CodeTables<'_>,
+    has_matches: bool,
+    rle_only: bool,
+) -> (LitLut, [u32; 256], u8) {
+    let mut lit = LitLut {
+        codes: [0; 256],
+        lens: [0; 256],
+    };
+    lit.codes.copy_from_slice(&tbl.lit_codes[..256]);
+    lit.lens.copy_from_slice(&tbl.lit_lens[..256]);
+    let mut max_lit_len = 0u8;
+    for &l in &lit.lens {
+        if l > max_lit_len {
+            max_lit_len = l;
+        }
+    }
+    let mut len_pack = [0u32; 256];
+    if has_matches {
+        let (d0_code, d0_len) = if rle_only {
+            (u32::from(tbl.dist_codes[0]), u32::from(tbl.dist_lens[0]))
+        } else {
+            (0, 0)
+        };
+        for (off, slot) in len_pack.iter_mut().enumerate() {
+            let lc = usize::from(LEN_CODE[off]);
+            let sym = 257 + lc;
+            let clen = u32::from(tbl.lit_lens[sym]);
+            let cbits = u32::from(tbl.lit_codes[sym]);
+            let elen = u32::from(LEN_EXTRA[lc]);
+            let ebits = u32::from((off + MIN_MATCH) as u16 - LEN_BASE[lc]);
+            let le_len = clen + elen;
+            let bits = cbits | (ebits << clen) | (d0_code << le_len);
+            *slot = bits | ((le_len + d0_len) << 25);
+        }
+    }
+    (lit, len_pack, max_lit_len)
 }
 
 fn emit_sequences(
@@ -624,71 +961,154 @@ fn emit_sequences(
     seqs: &[MatchSeq],
     tbl: &CodeTables<'_>,
     max_body_bits: u64,
+    rle_only: bool,
 ) {
-    let mut lit_pack = [0u32; 256];
-    let mut max_lit_len = 0u8;
-    for (i, slot) in lit_pack.iter_mut().enumerate() {
-        let l = tbl.lit_lens[i];
-        if l > max_lit_len {
-            max_lit_len = l;
-        }
-        *slot = u32::from(tbl.lit_codes[i]) | (u32::from(l) << 16);
-    }
-    let mut len_pack = [0u32; 256];
-    if !seqs.is_empty() {
-        for (off, slot) in len_pack.iter_mut().enumerate() {
-            let lc = usize::from(LEN_CODE[off]);
-            let sym = 257 + lc;
-            let clen = u32::from(tbl.lit_lens[sym]);
-            let cbits = u32::from(tbl.lit_codes[sym]);
-            let elen = u32::from(LEN_EXTRA[lc]);
-            let ebits = u32::from((off + MIN_MATCH) as u16 - LEN_BASE[lc]);
-            *slot = (cbits | (ebits << clen)) | ((clen + elen) << 24);
-        }
-    }
-
+    let (lit_pack, len_pack, max_lit_len) = pack_lit_and_len(tbl, !seqs.is_empty(), rle_only);
     bw.flush_whole_bytes();
     let max_add = (max_body_bits as usize / 8) + 32;
-    let start_len = bw.out.len();
-    bw.out.resize(start_len + max_add, 0);
+    bw.ensure_spare(max_add);
+    let start_len = bw.len;
+    let dst = &mut bw.out[start_len..];
     let mut state = (0usize, bw.buf, bw.nbits);
-    if max_lit_len <= 14 {
-        emit_sequences_inner::<true>(
-            raw,
-            seqs,
-            &lit_pack,
-            &len_pack,
-            tbl,
-            &mut bw.out[start_len..],
-            &mut state,
-        );
-    } else {
-        emit_sequences_inner::<false>(
-            raw,
-            seqs,
-            &lit_pack,
-            &len_pack,
-            tbl,
-            &mut bw.out[start_len..],
-            &mut state,
-        );
+    match (max_lit_len <= 14, rle_only) {
+        (true, true) => emit_sequences_inner::<true, true>(
+            raw, seqs, &lit_pack, &len_pack, tbl, dst, &mut state,
+        ),
+        (true, false) => emit_sequences_inner::<true, false>(
+            raw, seqs, &lit_pack, &len_pack, tbl, dst, &mut state,
+        ),
+        (false, true) => emit_sequences_inner::<false, true>(
+            raw, seqs, &lit_pack, &len_pack, tbl, dst, &mut state,
+        ),
+        (false, false) => emit_sequences_inner::<false, false>(
+            raw, seqs, &lit_pack, &len_pack, tbl, dst, &mut state,
+        ),
     }
-    bw.out.truncate(start_len + state.0);
+    bw.len = start_len + state.0;
     bw.buf = state.1;
     bw.nbits = state.2;
 }
 
+fn emit_zero_spans(
+    bw: &mut BitWriter,
+    lits: &[u8],
+    spans: &[ZeroSpan],
+    tbl: &CodeTables<'_>,
+    max_body_bits: u64,
+) {
+    let (lit_pack, len_pack, max_lit_len) = pack_lit_and_len(tbl, !spans.is_empty(), true);
+    debug_assert!(max_lit_len <= 14);
+    bw.flush_whole_bytes();
+    let max_add = (max_body_bits as usize / 8) + 32;
+    bw.ensure_spare(max_add);
+    let start_len = bw.len;
+    let dst = &mut bw.out[start_len..];
+    let mut wp = 0usize;
+    let mut buf = bw.buf;
+    let mut nbits = bw.nbits;
+    let mut lp_pos = 0usize;
+
+    let full_pack = len_pack[255];
+    let full_code = u64::from(full_pack & 0x01FF_FFFF);
+    let full_len = full_pack >> 25;
+    // Pack up to 4 full `(258, dist=1)` tokens per flush when `full_len <= 14` (`7 + 56 = 63`).
+    let can_quad = full_len > 0 && full_len <= 14;
+    let quad_code = if can_quad {
+        let pair = full_code | (full_code << full_len);
+        pair | (pair << (full_len * 2))
+    } else {
+        0
+    };
+    let quad_len = full_len * 4;
+
+    for &sp in spans {
+        let ll = usize::from(sp.lit_len);
+        if ll != 0 {
+            emit_literals::<true>(
+                &lits[lp_pos..lp_pos + ll],
+                &lit_pack.codes,
+                &lit_pack.lens,
+                dst,
+                &mut wp,
+                &mut buf,
+                &mut nbits,
+            );
+            lp_pos += ll;
+        }
+        let (mut n258, t1, t2) = split_zero_run(sp.zero_len);
+        if can_quad {
+            while n258 >= 4 {
+                buf |= quad_code << nbits;
+                nbits += quad_len;
+                flush_u64(dst, &mut wp, &mut buf, &mut nbits);
+                n258 -= 4;
+            }
+        }
+        while n258 > 0 {
+            buf |= full_code << nbits;
+            nbits += full_len;
+            flush_u64(dst, &mut wp, &mut buf, &mut nbits);
+            n258 -= 1;
+        }
+        if t1 != 0 {
+            let tp = len_pack[usize::from(t1 - 3)];
+            buf |= u64::from(tp & 0x01FF_FFFF) << nbits;
+            nbits += tp >> 25;
+            flush_u64(dst, &mut wp, &mut buf, &mut nbits);
+        }
+        if t2 != 0 {
+            let tp = len_pack[usize::from(t2 - 3)];
+            buf |= u64::from(tp & 0x01FF_FFFF) << nbits;
+            nbits += tp >> 25;
+            flush_u64(dst, &mut wp, &mut buf, &mut nbits);
+        }
+    }
+    if lp_pos < lits.len() {
+        emit_literals::<true>(
+            &lits[lp_pos..],
+            &lit_pack.codes,
+            &lit_pack.lens,
+            dst,
+            &mut wp,
+            &mut buf,
+            &mut nbits,
+        );
+    }
+    buf |= u64::from(tbl.lit_codes[256]) << nbits;
+    nbits += u32::from(tbl.lit_lens[256]);
+    flush_u64(dst, &mut wp, &mut buf, &mut nbits);
+    bw.len = start_len + wp;
+    bw.buf = buf;
+    bw.nbits = nbits;
+}
+
+enum BlockPayload<'a> {
+    Raw {
+        raw: &'a [u8],
+        seqs: &'a [MatchSeq],
+        sampled: bool,
+    },
+    ZeroRuns {
+        lits: &'a [u8],
+        spans: &'a [ZeroSpan],
+    },
+}
+
 fn emit_best_block(
     bw: &mut BitWriter,
-    raw: &[u8],
-    seqs: &[MatchSeq],
+    payload: BlockPayload<'_>,
     lit_freqs: &[u32; MAX_LITLEN_SYMS],
     dist_freqs: &[u32; MAX_DIST_SYMS],
     max_lit_bits: usize,
     is_final: bool,
 ) {
-    let align_pad = (8 - ((bw.nbits + 3) & 7)) & 7;
-    let stored_bits = 3 + u64::from(align_pad) + 32 + (raw.len() as u64) * 8;
+    let stored_bits = match payload {
+        BlockPayload::Raw { raw, .. } => {
+            let align_pad = (8 - ((bw.nbits + 3) & 7)) & 7;
+            3 + u64::from(align_pad) + 32 + (raw.len() as u64) * 8
+        }
+        BlockPayload::ZeroRuns { .. } => u64::MAX,
+    };
 
     let mut extra_bits = 0u64;
     for (lc, &f) in lit_freqs[257..].iter().enumerate() {
@@ -751,8 +1171,31 @@ fn emit_best_block(
         dyn_bits += u64::from(f) * u64::from(dist_lens[dc]);
     }
 
-    if stored_bits <= fixed_bits && stored_bits <= dyn_bits {
+    let rle_only = hdist == 1;
+    // When literal frequencies are sampled, `dyn_bits`/`fixed_bits` are estimates: reserve the
+    // strict worst-case body bound (for `rle_only` with `max_lit_bits <= 14`, literals <= 14 bits
+    // and `dist = 1` matches cover >= 3 bytes in <= 25 bits => <= 14 bits/byte, staying under
+    // 128 KiB for a 64 KiB block; otherwise literals <= 15 bits and matches <= 48 bits for >= 3
+    // bytes => <= 16 bits/byte, plus EOB) and roll back to a stored block if emission grows.
+    let saved = (bw.len, bw.buf, bw.nbits);
+    let bpb = if rle_only && max_lit_bits <= 14 {
+        14u64
+    } else {
+        16u64
+    };
+    let body_bound = |est: u64, raw_len: usize, sampled: bool| -> u64 {
+        if sampled {
+            (raw_len as u64) * bpb + 64
+        } else {
+            est
+        }
+    };
+    if let BlockPayload::Raw { raw, .. } = payload
+        && stored_bits <= fixed_bits
+        && stored_bits <= dyn_bits
+    {
         bw.write_stored_block(raw, is_final);
+        return;
     } else if fixed_bits <= dyn_bits {
         let mut flit_lens = [0u8; 288];
         for (sym, slot) in flit_lens.iter_mut().enumerate() {
@@ -771,7 +1214,15 @@ fn emit_best_block(
             dist_codes: &fdist_codes,
             dist_lens: &fdist_lens,
         };
-        emit_sequences(bw, raw, seqs, &tbl, fixed_bits);
+        match payload {
+            BlockPayload::Raw { raw, seqs, sampled } => {
+                let bound = body_bound(fixed_bits, raw.len(), sampled);
+                emit_sequences(bw, raw, seqs, &tbl, bound, rle_only);
+            }
+            BlockPayload::ZeroRuns { lits, spans } => {
+                emit_zero_spans(bw, lits, spans, &tbl, fixed_bits);
+            }
+        }
     } else {
         let mut cl_codes = [0u16; MAX_CODELEN_SYMS];
         let mut lit_codes = [0u16; MAX_LITLEN_SYMS];
@@ -800,7 +1251,28 @@ fn emit_best_block(
             dist_codes: &dist_codes,
             dist_lens: &dist_lens,
         };
-        emit_sequences(bw, raw, seqs, &tbl, dyn_bits);
+        match payload {
+            BlockPayload::Raw { raw, seqs, sampled } => {
+                let bound = body_bound(dyn_bits, raw.len(), sampled);
+                emit_sequences(bw, raw, seqs, &tbl, bound, rle_only);
+            }
+            BlockPayload::ZeroRuns { lits, spans } => {
+                emit_zero_spans(bw, lits, spans, &tbl, dyn_bits);
+            }
+        }
+    }
+    if let BlockPayload::Raw {
+        raw, sampled: true, ..
+    } = payload
+    {
+        let emitted_bits =
+            ((bw.len - saved.0) as u64) * 8 + u64::from(bw.nbits) - u64::from(saved.2);
+        if emitted_bits > stored_bits {
+            bw.len = saved.0;
+            bw.buf = saved.1;
+            bw.nbits = saved.2;
+            bw.write_stored_block(raw, is_final);
+        }
     }
 }
 
@@ -825,9 +1297,11 @@ pub struct Encoder {
     window: Vec<u8>,
     block_start: usize,
     base_pos: u32,
+    fast_hash_miss: usize,
     head: Vec<u32>,
     prev: Vec<u32>,
     seqs: Vec<MatchSeq>,
+    zbuf: ZeroRunBuf,
 }
 
 impl Encoder {
@@ -844,11 +1318,13 @@ impl Encoder {
     fn new_with_mode(zlib: bool, level: CompressionLevel) -> Self {
         let mut bw = BitWriter::new();
         if zlib {
-            bw.out.extend_from_slice(&zlib_header(level));
+            bw.push_slice(&zlib_header(level));
         }
+        // `Fast` allocates its 16 KiB `head` lazily on the first block that probes the hash table
+        // so tiny or pure-zero streams avoid unnecessary allocation and zeroing.
         let (head, prev) = match level.params() {
             None => (Vec::new(), Vec::new()),
-            Some(p) if p.max_chain == 1 => (vec![0u32; HASH_SIZE], Vec::new()),
+            Some(p) if p.max_chain == 1 => (Vec::new(), Vec::new()),
             Some(_) => (vec![0u32; HASH_SIZE], vec![0u32; MAX_WINDOW_SIZE]),
         };
         Self {
@@ -861,9 +1337,11 @@ impl Encoder {
             window: Vec::new(),
             block_start: 0,
             base_pos: 1,
+            fast_hash_miss: 0,
             head,
             prev,
             seqs: Vec::new(),
+            zbuf: ZeroRunBuf::new(),
         }
     }
 
@@ -876,42 +1354,46 @@ impl Encoder {
 
     /// Reset the encoder to start a fresh stream, retaining allocated scratch buffers.
     pub fn reset(&mut self) {
-        self.bw.out.clear();
+        self.bw.clear();
         self.bw.buf = 0;
         self.bw.nbits = 0;
         if self.zlib {
-            self.bw.out.extend_from_slice(&zlib_header(self.level));
+            self.bw.push_slice(&zlib_header(self.level));
         }
         self.adler.reset();
         self.total_in = 0;
         self.window.clear();
         self.block_start = 0;
         self.base_pos = 1;
+        self.fast_hash_miss = 0;
         self.head.fill(0);
         self.prev.fill(0);
         self.seqs.clear();
+        if self.zbuf.active {
+            self.zbuf.clear();
+        }
     }
 
-    /// Total uncompressed bytes passed to [`Self::write`].
+    /// Total uncompressed bytes passed to [`Self::write`] and [`Self::write_zeros`].
     pub const fn total_in(&self) -> u64 {
         self.total_in
     }
 
     /// Borrow the compressed bytes emitted so far.
     pub fn output(&self) -> &[u8] {
-        &self.bw.out
+        self.bw.as_slice()
     }
 
     /// Drain and return all compressed bytes emitted so far.
     pub fn take_output(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.bw.out)
+        self.bw.take()
     }
 
     /// Clear all compressed bytes emitted so far while retaining the output buffer capacity.
     ///
     /// Available on non-`wasm32` targets only (`#[cfg(not(target_arch = "wasm32"))]`).
     pub fn clear_output(&mut self) {
-        self.bw.out.clear();
+        self.bw.clear();
     }
 
     /// Append uncompressed `data` to the stream, emitting full 64 KiB blocks as needed.
@@ -920,9 +1402,32 @@ impl Encoder {
             return;
         }
         if self.zlib {
-            self.adler.update_with_simd(data, self.simd);
+            if data.len() == 1 {
+                self.adler.update_byte(data[0]);
+            } else {
+                self.adler.update_with_simd(data, self.simd);
+            }
         }
         self.total_in = self.total_in.saturating_add(data.len() as u64);
+
+        if self.zbuf.active {
+            if data.len() <= ZERO_INLINE_MAX
+                && self.zbuf.pending_lits + data.len() <= ZERO_MAX_PENDING_LITS
+                && self.zbuf.lits.len() + data.len() <= ZERO_MAX_TOTAL_LITS
+                && self.zbuf.raw_len + data.len() <= ZERO_BLOCK_MAX_RAW
+                && (data.len() <= 16
+                    || self.zbuf.raw_len < 8192
+                    || self.zbuf.lits.len() * 2 <= self.zbuf.raw_len)
+            {
+                if data.len() <= 16 {
+                    self.zbuf.push_lits(data);
+                } else {
+                    self.zbuf.push_data_rle(data);
+                }
+                return;
+            }
+            self.flush_zero_block(false);
+        }
 
         while !data.is_empty() {
             let pending = self.window.len() - self.block_start;
@@ -936,10 +1441,72 @@ impl Encoder {
         }
     }
 
+    /// Append `count` consecutive `0x00` bytes to the stream.
+    ///
+    /// Under [`CompressionLevel::Fast`], runs of `>= 64` zeros (or any run while a zero-run block
+    /// is already open) update Adler-32 and record `dist = 1` RLE spans in `O(1)` time without
+    /// materializing or copying zero bytes into the sliding window. Decompressed output is
+    /// identical to calling [`Self::write`] with `count` zero bytes (wire framing may differ).
+    ///
+    /// Available on non-`wasm32` targets only (`#[cfg(not(target_arch = "wasm32"))]`).
+    pub fn write_zeros(&mut self, mut count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.level != CompressionLevel::Fast || (!self.zbuf.active && count < ZERO_RUN_MIN) {
+            const ZEROS: [u8; 256] = [0u8; 256];
+            while count > 0 {
+                let take = count.min(ZEROS.len());
+                self.write(&ZEROS[..take]);
+                count -= take;
+            }
+            return;
+        }
+
+        if !self.zbuf.active {
+            if self.window.len() - self.block_start > ZERO_INLINE_MAX {
+                self.flush_block(false);
+            }
+            if self.window.len() > self.block_start {
+                self.zbuf.push_data_rle(&self.window[self.block_start..]);
+            }
+            self.discard_window();
+            self.zbuf.active = true;
+        }
+
+        if self.zlib {
+            self.adler.update_zeros(count);
+        }
+        self.total_in = self.total_in.saturating_add(count as u64);
+
+        while count > 0 {
+            let room = ZERO_BLOCK_MAX_RAW.saturating_sub(self.zbuf.raw_len);
+            if room == 0 {
+                self.flush_zero_block(false);
+                self.zbuf.active = true;
+                continue;
+            }
+            let take = count.min(room);
+            self.zbuf.push_repeat(0, take);
+            count -= take;
+            if self.zbuf.raw_len >= ZERO_BLOCK_MAX_RAW
+                || self.zbuf.lits.len() >= ZERO_MAX_TOTAL_LITS
+                || self.zbuf.pending_lits > ZERO_MAX_PENDING_LITS
+            {
+                self.flush_zero_block(false);
+                if count > 0 {
+                    self.zbuf.active = true;
+                }
+            }
+        }
+    }
+
     /// Flush all pending input and emit a byte-aligned empty stored block (`00 00 ff ff`)
     /// so a streaming decoder can immediately recover every byte written so far.
     pub fn flush_sync(&mut self) {
-        if self.window.len() > self.block_start {
+        if self.zbuf.active {
+            self.flush_zero_block(false);
+        } else if self.window.len() > self.block_start {
             self.flush_block(false);
         }
         self.bw.write_stored_block(&[], false);
@@ -948,14 +1515,57 @@ impl Encoder {
     /// Finish the stream, emit the final DEFLATE block (and zlib Adler-32 trailer if
     /// enabled), and return the remaining buffered compressed bytes.
     pub fn finish(mut self) -> Vec<u8> {
-        self.flush_block(true);
+        if self.zbuf.active {
+            self.flush_zero_block(true);
+        } else {
+            self.flush_block(true);
+        }
         self.bw.align_to_byte();
         if self.zlib {
-            self.bw
-                .out
-                .extend_from_slice(&self.adler.finalize().to_be_bytes());
+            self.bw.push_slice(&self.adler.finalize().to_be_bytes());
         }
-        self.bw.out
+        self.bw.into_vec()
+    }
+
+    /// Drop buffered `Fast` window history and invalidate every prior `head` entry in `O(1)`.
+    fn discard_window(&mut self) {
+        let old_len = self.window.len() as u32;
+        self.window.clear();
+        self.block_start = 0;
+        if let Some(next) = self.base_pos.checked_add(old_len.saturating_add(1))
+            && next < REBASE_THRESHOLD
+        {
+            self.base_pos = next;
+        } else {
+            self.base_pos = 1;
+            self.head.fill(0);
+        }
+    }
+
+    fn flush_zero_block(&mut self, is_final: bool) {
+        if self.zbuf.raw_len == 0 {
+            self.zbuf.clear();
+            if is_final {
+                self.bw.write_bits(1 | (1 << 1), 3);
+                self.bw.write_bits(0, 7);
+            }
+            return;
+        }
+        self.zbuf.lit_freqs[256] = 1;
+        let mut dist_freqs = [0u32; MAX_DIST_SYMS];
+        dist_freqs[0] = self.zbuf.dist0_freq;
+        emit_best_block(
+            &mut self.bw,
+            BlockPayload::ZeroRuns {
+                lits: &self.zbuf.lits,
+                spans: &self.zbuf.spans,
+            },
+            &self.zbuf.lit_freqs,
+            &dist_freqs,
+            14,
+            is_final,
+        );
+        self.zbuf.clear();
     }
 
     #[inline(always)]
@@ -1030,53 +1640,102 @@ impl Encoder {
         end: usize,
         lit_freqs: &mut [u32; MAX_LITLEN_SYMS],
         dist_freqs: &mut [u32; MAX_DIST_SYMS],
-    ) {
+    ) -> bool {
+        if self.head.len() < FAST_HASH_SIZE {
+            self.head.resize(FAST_HASH_SIZE, 0);
+        }
         let w = self.window.as_slice();
-        let head = self.head.as_mut_slice();
+        let head = &mut self.head[..FAST_HASH_SIZE];
         let base_pos = self.base_pos;
+        let sampled = end - start >= FAST_SAMPLE_MIN_BLOCK;
         let mut hist = [[0u32; 256]; 4];
         let mut anchor = start;
         let mut pos = start;
-        let mut miss = 0usize;
+        let mut miss = self.fast_hash_miss;
+        let mut probe_cd = FAST_RLE_PROBE_WORDS;
+        let mut total_lits = 0usize;
 
         while pos + FAST_MIN_MATCH <= end {
-            let cur = read_u32(w, pos);
-            let abs = base_pos + pos as u32;
+            // In RLE-first mode, advance 32 bytes (4 x u64) per iteration while no 8-byte word is
+            // constant and no periodic hash probe is due.
+            if miss >= FAST_RLE_MISS_THRESHOLD && probe_cd >= 4 {
+                while probe_cd >= 4 && pos + 32 <= end {
+                    let w0 = read_u64(w, pos);
+                    let w1 = read_u64(w, pos + 8);
+                    let w2 = read_u64(w, pos + 16);
+                    let w3 = read_u64(w, pos + 24);
+                    if (w0 == w0.rotate_left(8))
+                        | (w1 == w1.rotate_left(8))
+                        | (w2 == w2.rotate_left(8))
+                        | (w3 == w3.rotate_left(8))
+                    {
+                        if w0 != w0.rotate_left(8) {
+                            if w1 == w1.rotate_left(8) {
+                                pos += 8;
+                                probe_cd -= 1;
+                            } else if w2 == w2.rotate_left(8) {
+                                pos += 16;
+                                probe_cd -= 2;
+                            } else {
+                                pos += 24;
+                                probe_cd -= 3;
+                            }
+                        }
+                        break;
+                    }
+                    pos += 32;
+                    probe_cd -= 4;
+                }
+                if pos + FAST_MIN_MATCH > end {
+                    break;
+                }
+            }
+
+            let cur = read_u64(w, pos);
             let mut mpos = pos;
             let mut cpos;
             let mlen;
 
-            // Fast inline RLE check (4 identical bytes) avoids hash-table stalls on flat runs.
-            if cur == cur.rotate_left(8) && pos > 0 && w[pos - 1] == cur as u8 {
-                cpos = pos - 1;
-                while mpos > anchor && cpos > 0 && w[mpos - 1] == w[cpos - 1] {
+            // Fast inline 8-byte RLE check catches constant runs without touching the hash table.
+            if cur == cur.rotate_left(8) {
+                let byte = cur as u8;
+                while mpos > anchor && w[mpos - 1] == byte {
                     mpos -= 1;
-                    cpos -= 1;
                 }
-                mlen = match_length_from(w, cpos, mpos, pos - mpos + 4, end - mpos);
-                // Short 4-5 byte runs of a dominant symbol (e.g. filtered PNG zeros) typically
-                // cost fewer bits as Huffman literals than as a length+distance pair.
-                if mlen < 6 {
-                    let step = (1 + (miss >> 3)).min(16);
-                    miss += 1;
-                    pos += step;
-                    continue;
+                if mpos == 0 || w[mpos - 1] != byte {
+                    // Emit the first byte of the run as a literal so `dist = 1` stays valid.
+                    mpos += 1;
                 }
+                cpos = mpos - 1;
+                mlen = (pos + FAST_MIN_MATCH - mpos)
+                    + const_run_len(w, pos + FAST_MIN_MATCH, end, byte);
             } else {
-                let h = hash4(cur);
+                if miss >= FAST_RLE_MISS_THRESHOLD {
+                    if probe_cd > 0 {
+                        probe_cd -= 1;
+                        pos += FAST_MIN_MATCH;
+                        continue;
+                    }
+                    probe_cd = FAST_RLE_PROBE_WORDS;
+                }
+                let abs = base_pos + pos as u32;
+                let h = hash8(cur);
                 let cand = head[h];
                 head[h] = abs;
                 let min_abs = abs.saturating_sub(MAX_WINDOW_SIZE as u32).max(base_pos);
+                let step = if miss >= FAST_RLE_MISS_THRESHOLD {
+                    FAST_MIN_MATCH
+                } else {
+                    1 + (miss >> 2)
+                };
                 if cand < min_abs {
-                    let step = (1 + (miss >> 3)).min(16);
-                    miss += 1;
+                    miss = (miss + 1).min(FAST_RLE_MISS_THRESHOLD);
                     pos += step;
                     continue;
                 }
                 cpos = (cand - base_pos) as usize;
-                if read_u32(w, cpos) != cur {
-                    let step = (1 + (miss >> 3)).min(16);
-                    miss += 1;
+                if read_u64(w, cpos) != cur {
+                    miss = (miss + 1).min(FAST_RLE_MISS_THRESHOLD);
                     pos += step;
                     continue;
                 }
@@ -1084,30 +1743,38 @@ impl Encoder {
                     mpos -= 1;
                     cpos -= 1;
                 }
-                mlen = match_length_from(w, cpos, mpos, pos - mpos + 4, end - mpos);
+                mlen = match_length_from(w, cpos, mpos, pos - mpos + FAST_MIN_MATCH, end - mpos);
                 let dist = mpos - cpos;
-                // Skip short/distant matches that cost more bits than skewed literals and
-                // otherwise defeat adaptive miss skipping on noisy filtered residuals.
-                if mlen < 5 || (mlen == 5 && dist > 64) || (mlen < 8 && dist > 512) {
-                    let step = (1 + (miss >> 3)).min(16);
-                    miss += 1;
+                if mlen < 12 && dist > 512 {
+                    miss = (miss + 1).min(FAST_RLE_MISS_THRESHOLD);
                     pos += step;
+                    continue;
+                }
+                if miss >= FAST_RLE_MISS_THRESHOLD && mlen < 16 {
+                    pos += FAST_MIN_MATCH;
                     continue;
                 }
             }
 
             let dist_m1 = (mpos - cpos - 1) as u16;
-            // Only reset miss-skipping on sustained structured matches so brief zero runs inside
-            // noisy filtered image rows do not force byte-by-byte re-hashing.
-            if (dist_m1 > 0 && mlen >= 16) || mlen >= 64 {
-                miss = 0;
-            } else {
-                miss = miss.min(128).saturating_sub(2);
+            // Only sustained non-RLE matches exit RLE-first mode so constant runs inside noisy
+            // filtered image rows do not trigger byte-by-byte hash probing.
+            if dist_m1 > 0 {
+                if mlen >= 16 {
+                    miss = 0;
+                } else {
+                    miss = miss.saturating_sub(2);
+                }
             }
-            let dc = dist_code(dist_m1);
+            let dc = if dist_m1 == 0 { 0 } else { dist_code(dist_m1) };
             let mut lit_len = (mpos - anchor) as u16;
             if lit_len != 0 {
-                count_hist4(&w[anchor..mpos], &mut hist);
+                total_lits += usize::from(lit_len);
+                if sampled {
+                    count_hist_sampled7(&w[anchor..mpos], &mut hist);
+                } else {
+                    count_hist4(&w[anchor..mpos], &mut hist);
+                }
             }
             let mut rem = mlen;
             let mut cur_p = mpos;
@@ -1142,18 +1809,35 @@ impl Encoder {
             }
             pos = mpos + mlen;
             anchor = pos;
-            if pos >= 2 && pos + 2 <= end {
+            if dist_m1 > 0 && pos >= 2 && pos + (FAST_MIN_MATCH - 2) <= end {
                 let ip = pos - 2;
-                head[hash4(read_u32(w, ip))] = base_pos + ip as u32;
+                head[hash8(read_u64(w, ip))] = base_pos + ip as u32;
             }
         }
 
         if anchor < end {
-            count_hist4(&w[anchor..end], &mut hist);
+            total_lits += end - anchor;
+            if sampled {
+                count_hist_sampled7(&w[anchor..end], &mut hist);
+            } else {
+                count_hist4(&w[anchor..end], &mut hist);
+            }
         }
-        for i in 0..256 {
-            lit_freqs[i] = hist[0][i] + hist[1][i] + hist[2][i] + hist[3][i];
+        if sampled {
+            if total_lits > 0 {
+                // Floor every literal at 1 so unsampled bytes always receive a valid code.
+                for i in 0..256 {
+                    let s = hist[0][i] + hist[1][i] + hist[2][i] + hist[3][i];
+                    lit_freqs[i] = (s * 7).max(1);
+                }
+            }
+        } else {
+            for i in 0..256 {
+                lit_freqs[i] = hist[0][i] + hist[1][i] + hist[2][i] + hist[3][i];
+            }
         }
+        self.fast_hash_miss = miss;
+        sampled && total_lits > 0
     }
 
     fn parse_chain(
@@ -1259,28 +1943,44 @@ impl Encoder {
         // Small single-shot streams (`<= 4 KiB`, e.g. single-scanline EXR ZIPS blocks) keep
         // single-entry `hash3` greedy matching without miss-skipping so short 3–4 byte matches
         // still beat fixed-Huffman literals and stored-block framing.
-        let max_lit_bits = if params.max_chain == 1 {
-            if is_final && start == 0 && end <= 4096 {
+        let (max_lit_bits, sampled) = if params.max_chain == 1 {
+            let s = if is_final && start == 0 && self.base_pos == 1 && end <= 4096 {
+                if self.head.len() < HASH_SIZE {
+                    self.head.resize(HASH_SIZE, 0);
+                }
                 self.parse_chain(start, end, params, &mut lit_freqs, &mut dist_freqs);
+                false
             } else {
-                self.parse_fast(start, end, &mut lit_freqs, &mut dist_freqs);
-            }
-            14
+                self.parse_fast(start, end, &mut lit_freqs, &mut dist_freqs)
+            };
+            (14, s)
         } else {
             self.parse_chain(start, end, params, &mut lit_freqs, &mut dist_freqs);
-            MAX_BITS
+            (MAX_BITS, false)
         };
 
         emit_best_block(
             &mut self.bw,
-            &self.window[start..end],
-            &self.seqs,
+            BlockPayload::Raw {
+                raw: &self.window[start..end],
+                seqs: &self.seqs,
+                sampled,
+            },
             &lit_freqs,
             &dist_freqs,
             max_lit_bits,
             is_final,
         );
 
+        if is_final {
+            self.window.clear();
+            self.block_start = 0;
+            return;
+        }
+        if params.max_chain == 1 && self.fast_hash_miss >= FAST_RLE_MISS_THRESHOLD {
+            self.discard_window();
+            return;
+        }
         self.block_start = end;
         if self.block_start > MAX_WINDOW_SIZE {
             let drop = self.block_start - MAX_WINDOW_SIZE;

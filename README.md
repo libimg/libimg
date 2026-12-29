@@ -264,7 +264,7 @@ Summary: vs. Host C/C++ (14 paired), `libimg` SIMD is **`14W/0T/0L`** (**`2.32×
 | `png_encode` | `real_flower_2268x1512_rgb8` (2268×1512) | libpng 1.6.59 (default) (1T) | 1.32 s | 2.60 | — | `verified` | out=4408302 B; libpng Z_DEFAULT_COMPRESSION; lossless round-trip verified |
 | `png_encode` | `real_flower_2268x1512_rgb8` (2268×1512) | libpng 1.6.59 (fast) (1T) | 238.25 ms | 14.39 | — | `verified` | out=4993984 B; libpng Z_BEST_SPEED (z=1); lossless round-trip verified |
 
-Summary (5/5 `libimg` SIMD 1T `bit_exact` vs. Safe 1T): SIMD 1T is **`2.34×`** geomean vs. Safe 1T (`1.65–3.17×`) and **`5W/0T/0L`** (**`2.81×`** geomean, `1.03–5.46×`) vs. the fastest in-process Host C encoder per input (`libjpeg-turbo 3.1.3`, `libwebp 1.6.0`, `libpng 1.6.59` fast `z=1`).
+Summary (5/5 `libimg` SIMD 1T `bit_exact` vs. Safe 1T): SIMD 1T is **`2.34×`** geomean vs. Safe 1T (`1.65–3.17×`) and **`5W/0T/0L`** (**`2.81×`** geomean, `1.03–5.46×`) vs. the fastest in-process Host C encoder per input (`libjpeg-turbo 3.1.3`, `libwebp 1.6.0` (default `m=4`), `libpng 1.6.59` fast `z=1`).
 
 **OpenEXR `DWAA`/`DWAB` & ISO/TS 21496-1 UltraHDR Gain Maps (1-ch & 3-ch, AVIF `grpl`/`altr`)** (`run-m23-sota-9869c1593417`, `forbid_unsafe`, 1T in-process):
 

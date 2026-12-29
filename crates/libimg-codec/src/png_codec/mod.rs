@@ -459,10 +459,10 @@ pub(crate) fn decode_png_preflighted(
 }
 
 /// Encode an interleaved `U8`/`U16` [`ImageSpec`] + buffer as a PNG byte vector.
+#[cfg(target_arch = "wasm32")]
 pub fn encode_png(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
     spec.format.validate()?;
     let (color_type, bit_depth) = encode_format_for_png(spec.format, "PNG encoder")?;
-
     let expected = spec.buffer_bytes()?;
     if data.len() != expected {
         return Err(ImgError::malformed_bounds(
@@ -1290,4 +1290,4 @@ fn inflate_png_iccp_payload(
 #[cfg(not(target_arch = "wasm32"))]
 mod encode_fast;
 #[cfg(not(target_arch = "wasm32"))]
-pub use encode_fast::encode_png_with_simd;
+pub use encode_fast::{encode_png, encode_png_with_simd};

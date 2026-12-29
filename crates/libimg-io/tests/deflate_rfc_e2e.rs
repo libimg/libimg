@@ -1318,3 +1318,104 @@ fn decompressor_compact_fast_transition_and_simd_reset_parity() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn write_zeros_and_sampled_histogram_edge_cases() {
+    // 1. `write_zeros` across split boundaries (257..=261, 516..=518), 63/64 threshold,
+    //    inline RLE absorption (<= 4096), flush-back (> 4096), `flush_sync`, and `reset`.
+    let runs = [
+        0usize, 1, 2, 3, 63, 64, 257, 258, 259, 260, 261, 516, 517, 518, 2048,
+    ];
+    for level in [
+        CompressionLevel::None,
+        CompressionLevel::Fast,
+        CompressionLevel::Default,
+        CompressionLevel::Best,
+    ] {
+        let mut enc = Encoder::new_zlib(level);
+        enc.write(b"discard-me");
+        enc.write_zeros(128);
+        enc.reset();
+
+        let mut expected = Vec::new();
+        for (i, &n) in runs.iter().enumerate() {
+            let tag = [(i as u8) % 3];
+            enc.write(&tag);
+            expected.extend_from_slice(&tag);
+            enc.write_zeros(n);
+            expected.resize(expected.len() + n, 0);
+            if i == 7 {
+                let row: Vec<u8> = (0..1000)
+                    .map(|k| if k % 64 < 4 { 0x5A } else { 0xCC })
+                    .collect();
+                enc.write(&row);
+                expected.extend_from_slice(&row);
+            }
+            if i == 10 {
+                enc.flush_sync();
+                let big: Vec<u8> = (0..5000).map(|k| ((k * 37 + 11) & 0xFF) as u8).collect();
+                enc.write(&big);
+                expected.extend_from_slice(&big);
+            }
+        }
+        assert_eq!(enc.total_in(), expected.len() as u64);
+        let z = enc.finish();
+        let dec = decompress_zlib_bounded(&z, expected.len()).unwrap();
+        assert_eq!(dec, expected, "level={level:?}");
+    }
+
+    // 2. Single `write_zeros` crossing the 2 MiB `ZERO_BLOCK_MAX_RAW` boundary.
+    let big_n = 2_100_003usize;
+    let mut enc = Encoder::new_zlib(CompressionLevel::Fast);
+    enc.write(&[2]);
+    enc.write_zeros(big_n);
+    enc.write(&[0x7E]);
+    assert_eq!(enc.total_in(), (big_n + 2) as u64);
+    let z_big = enc.finish();
+    assert!(
+        z_big.len() < 4096,
+        "expected tight RLE, got {}",
+        z_big.len()
+    );
+    let dec_big = decompress_zlib_bounded(&z_big, big_n + 2).unwrap();
+    assert_eq!(dec_big.len(), big_n + 2);
+    assert_eq!(dec_big[0], 2);
+    assert_eq!(dec_big[big_n + 1], 0x7E);
+    assert!(dec_big[1..=big_n].iter().all(|&b| b == 0));
+
+    // 3. Adversarial stride-7 payload: every sampled byte (`i % 7 == 0`) is 0x00 while all other
+    //    bytes are uniform pseudo-random `1..=255`. Must roll back cleanly to a stored block.
+    let mut adv = vec![0u8; 65_535];
+    let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+    for (i, b) in adv.iter_mut().enumerate() {
+        if i % 7 != 0 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *b = 1 + ((state >> 32) % 255) as u8;
+        }
+    }
+    let z_adv = compress_zlib(&adv, CompressionLevel::Fast);
+    assert!(
+        z_adv.len() <= adv.len() + 11,
+        "sampled block must not expand past stored: {} > {}",
+        z_adv.len(),
+        adv.len() + 11
+    );
+    assert_eq!(decompress_zlib_bounded(&z_adv, adv.len()).unwrap(), adv);
+
+    // 4. Transition from > 64 KiB noise (RLE-first + `discard_window`) into repeating text.
+    let mut mixed = adv.clone();
+    let pat = b"0123456789abcdef-repeating-structured-block-payload-xyz!";
+    while mixed.len() < 160_000 {
+        mixed.extend_from_slice(pat);
+    }
+    let z_mix = compress_zlib(&mixed, CompressionLevel::Fast);
+    assert_eq!(decompress_zlib_bounded(&z_mix, mixed.len()).unwrap(), mixed);
+    assert!(
+        z_mix.len() < 100_000,
+        "expected repeating tail to compress after noise, got {}",
+        z_mix.len()
+    );
+}

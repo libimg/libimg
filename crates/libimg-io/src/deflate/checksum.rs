@@ -320,3 +320,30 @@ pub fn crc32(data: &[u8]) -> u32 {
     h.update(data);
     h.finalize()
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers remain byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+impl Adler32 {
+    /// Feed a single byte into the running Adler-32 checksum without chunk-loop overhead.
+    #[inline]
+    pub(super) fn update_byte(&mut self, byte: u8) {
+        let mut s1 = self.s1 + u32::from(byte);
+        if s1 >= ADLER_MOD {
+            s1 -= ADLER_MOD;
+        }
+        let mut s2 = self.s2 + s1;
+        if s2 >= ADLER_MOD {
+            s2 -= ADLER_MOD;
+        }
+        self.s1 = s1;
+        self.s2 = s2;
+    }
+
+    /// Feed `count` consecutive `0x00` bytes into the running Adler-32 checksum in `O(1)` time.
+    #[inline]
+    pub(super) fn update_zeros(&mut self, count: usize) {
+        let m = u64::from(ADLER_MOD);
+        let n = (count as u64) % m;
+        self.s2 = ((u64::from(self.s2) + u64::from(self.s1) * n) % m) as u32;
+    }
+}

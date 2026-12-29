@@ -1785,8 +1785,15 @@ fn apply_jpeg_orientation(img: &mut DecodedImage, budget: &ResourceBudget) -> Im
 #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
 mod encode_fast;
 #[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+mod encode_prog;
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
 pub use encode_fast::{
     JpegBandExecutor, JpegBandSlot, JpegBandTask, JpegEncodeOptions, JpegSubsampling, encode_jpeg,
     encode_jpeg_with_bands, encode_jpeg_with_budget, encode_jpeg_with_options,
     encode_jpeg_with_simd,
+};
+#[cfg(all(feature = "jpeg_encode", not(target_arch = "wasm32")))]
+pub use encode_prog::{
+    JpegProgressiveOptions, encode_jpeg_progressive, encode_jpeg_progressive_with_budget,
+    encode_jpeg_progressive_with_simd,
 };

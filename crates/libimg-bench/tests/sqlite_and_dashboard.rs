@@ -1176,4 +1176,9 @@ fn cli_sota_smoke_ingests_idempotently_and_exports_dashboard() {
     for route in ["#/leaderboard", "#/color", "#/wasm"] {
         assert!(html.contains(route), "missing nav route {route}");
     }
+    let app_js = fs::read_to_string(out_dir.join("app.js")).unwrap();
+    assert!(
+        app_js.contains("`libimg JXL Multi-MP (SIMD ${thr}T)`"),
+        "missing distinct JXL Multi-MP Win/Loss libLabel in app.js"
+    );
 }
