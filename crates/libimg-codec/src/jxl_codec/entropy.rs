@@ -1307,7 +1307,7 @@ fn build_limited_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
         lens[active[0].1] = 1;
         return lens;
     }
-    active.sort_by_key(|&(f, s)| (f, s));
+    compact_sort(&mut active);
 
     // Standard Huffman tree using a sorted-merge over leaves and internal nodes.
     let n = active.len();
@@ -1468,7 +1468,7 @@ impl EncPrefixCode {
             .filter(|&(_, &l)| l > 0)
             .map(|(s, &l)| (l, s))
             .collect();
-        nz.sort();
+        compact_sort(&mut nz);
         if nz.len() <= 4 {
             let sym_bits = ceil_log2(self.alphabet_size as u32);
             bw.write_bits(1, 2); // hskip = 1 (simple)
@@ -1591,9 +1591,70 @@ impl EntropyReader<'_> {
     }
 }
 
+/// Sort a slice of unique-key `Ord` items; uses a compact `O(n log n)` heapsort
+/// on `wasm32` to avoid pulling `core::slice::sort::stable` (`driftsort`).
+fn compact_sort<T: Ord>(s: &mut [T]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    s.sort();
+    #[cfg(target_arch = "wasm32")]
+    compact_heapsort(s);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn compact_heapsort<T: Ord>(s: &mut [T]) {
+    fn sift_down<T: Ord>(s: &mut [T], mut root: usize, end: usize) {
+        loop {
+            let left = root * 2 + 1;
+            if left >= end {
+                break;
+            }
+            let right = left + 1;
+            let child = if right < end && s[left] < s[right] {
+                right
+            } else {
+                left
+            };
+            if s[root] < s[child] {
+                s.swap(root, child);
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+    let n = s.len();
+    if n <= 1 {
+        return;
+    }
+    for start in (0..n / 2).rev() {
+        sift_down(s, start, n);
+    }
+    for end in (1..n).rev() {
+        s.swap(0, end);
+        sift_down(s, 0, end);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_heapsort_matches_std_sort() {
+        for n in [0usize, 1, 2, 3, 7, 16, 63, 257] {
+            let mut st = 0x517c_c1b7_2722_0a95u64 ^ (n as u64);
+            let mut got: Vec<(u64, usize)> = (0..n)
+                .map(|i| {
+                    st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    ((st >> 58), i)
+                })
+                .collect();
+            let mut want = got.clone();
+            want.sort_by_key(|&(f, s)| (f, s));
+            compact_heapsort(&mut got);
+            assert_eq!(got, want, "n={n}");
+        }
+    }
 
     #[test]
     fn decode_lehmer_matches_naive() {

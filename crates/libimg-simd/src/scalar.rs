@@ -7428,7 +7428,11 @@ pub(crate) fn av1_quant_valid(p: &crate::Av1QuantParams) -> bool {
 /// Exact unsigned reciprocal multiplier `(mul, shift_minus_32)` for non-power-of-two
 /// `q` in `3..=65535`, satisfying `((num as u64 * mul as u64) >> (32 + k)) == num / q`
 /// for every `0 <= num < 2^31`. Returns `None` when `q` is a power of two.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[inline(always)]
 pub(crate) const fn av1_recip_div_u32(q: u32) -> Option<(u32, u32)> {
     if q.is_power_of_two() {

@@ -312,7 +312,7 @@ struct SotaArgs {
     /// Materialized corpus cache directory (from `libimg-bench procure --slice all`)
     #[arg(long, default_value = "data/corpus_cache")]
     cache_dir: PathBuf,
-    /// Comma-separated categories (`codecs,jxl,raw,color_science,wgpu_tiled,burst_hdr`; default: all 6)
+    /// Comma-separated categories (`codecs,jxl,raw,color_science,wgpu_tiled,burst_hdr`, plus opt-in `wasm_simd128`; default: first 6)
     #[arg(long, value_delimiter = ',')]
     categories: Vec<String>,
     /// Optional explicit run_id (so companion external black-box JSONL shares one run)

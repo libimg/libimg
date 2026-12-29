@@ -754,7 +754,12 @@ pub fn execute_sota(opts: &SotaRunOptions) -> Result<SotaRunSummary> {
             }
             SotaCategory::WgpuTiled => run_wgpu_tiled(&mut ctx)?,
             SotaCategory::BurstHdr => run_burst_hdr(&mut ctx)?,
-            SotaCategory::WasmBundle | SotaCategory::WasmSimd128 => {
+            SotaCategory::WasmSimd128 => run_wasm_simd128(
+                &mut ctx,
+                opts.warmup_override.unwrap_or(3),
+                opts.runs_override.unwrap_or(9),
+            )?,
+            SotaCategory::WasmBundle => {
                 bail!(
                     "category '{}' is ingested from verified WASM/V8 JSONL via `libimg-bench ingest`",
                     cat.as_str()
@@ -2366,6 +2371,10 @@ fn run_color_science(ctx: &mut SotaCtx, export_dir: Option<&Path>) -> Result<()>
     // 4h. M23 multi-camera RAW ingest & stateless pure-image Mudroom pipeline batch
     //     (placed in `color_science` so the 37-RAW `raw` matrix & fallback stay intact).
     run_m23_raw_ingest_and_pipeline(ctx, &budget, w, r)?;
+
+    // 4i. M25 single-pair StyleProfile fit/apply & single-pass Geometry
+    //     (dedicated `style_match_sota` workload & `libimg-*` engine IDs).
+    run_m25_style_match_sota(ctx, &budget, w, r, 256)?;
     Ok(())
 }
 
@@ -3477,6 +3486,7 @@ fn run_wgpu_tiled(ctx: &mut SotaCtx) -> Result<()> {
     let w = ctx.protocol.wgpu_warmup;
     let r = ctx.protocol.wgpu_runs;
     run_wgpu_tiled_synthetic(ctx, &backend, &adapter_name, &budget, w, r)?;
+    run_m25_wgpu_style_geom(ctx, &backend, &adapter_name, &budget, w, r)?;
     if ctx.skip_real_assets {
         return Ok(());
     }
@@ -4704,6 +4714,12 @@ fn run_exr_dwa_and_ultrahdr(ctx: &mut SotaCtx) -> Result<()> {
     //     EXR DWAA/DWAB SIMD decode, AV1 10/12-bit SIMD decode) with dedicated
     //     workload & engine IDs preserving all historical scoreboard denominators.
     run_m24_codec_simd(ctx, &sdr_lg, (&exr_src, exr_stem, exr_peak), &budget, w, r)?;
+
+    // 7f. M25 W1 codec rows (AVIF encode SIMD + 4x2 multi-tile vs optional
+    //     ffmpeg libaom-av1/librav1e CLI, MT VP8 8-partition decode,
+    //     animated WebP/GIF/AVIS 8-frame sequences) preserving all historical
+    //     scoreboard denominators.
+    run_m25_codec_simd(ctx, &sdr_lg, &budget, w, r, true)?;
     Ok(())
 }
 
@@ -7204,9 +7220,1987 @@ fn run_m23_raw_ingest_and_pipeline(
     Ok(())
 }
 
+// ============================================================================
+// 8. M25 W1/W2 & style-match/geometry SOTA rows (denominator-preserving)
+// ============================================================================
+
+fn make_m25_synth_bayer_mosaic(side: u32) -> Result<RawMosaicBuffer> {
+    let s = side.max(16) & !1;
+    let mut samples = Vec::with_capacity((s as usize) * (s as usize));
+    let denom = (s - 1).max(1) as f64;
+    for y in 0..s {
+        let fy = f64::from(y) / denom;
+        let py = ((y / 8) % 6) as f64 / 5.0;
+        for x in 0..s {
+            let fx = f64::from(x) / denom;
+            let px = ((x / 8) % 6) as f64 / 5.0;
+            let r = (0.04 + 0.55 * fx + 0.30 * px + 0.08 * (fy * std::f64::consts::TAU).sin())
+                .clamp(0.0, 1.0);
+            let g = (0.04 + 0.55 * fy + 0.30 * py + 0.08 * (fx * std::f64::consts::TAU).cos())
+                .clamp(0.0, 1.0);
+            let b = (0.06
+                + 0.45 * (1.0 - 0.5 * (fx + fy))
+                + 0.35 * (((x / 8 + y / 8) % 5) as f64 / 4.0))
+                .clamp(0.0, 1.0);
+            let v = match (y & 1, x & 1) {
+                (0, 0) => r,
+                (1, 1) => b,
+                _ => g,
+            };
+            samples.push((v * 16_383.0).round() as u16);
+        }
+    }
+    Ok(RawMosaicBuffer::new(
+        s,
+        s,
+        CfaPattern::Rggb,
+        BitDepth::new(14)?,
+        samples,
+    )?)
+}
+
+fn make_m25_synth_rgba(side: u32) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity((side as usize) * (side as usize));
+    let denom = (side - 1).max(1) as f32;
+    for y in 0..side {
+        let fy = (y as f32) / denom;
+        for x in 0..side {
+            let fx = (x as f32) / denom;
+            let r = 0.05 + 0.70 * fx + 0.18 * (fy * 12.566_37).sin().abs();
+            let g = 0.06 + 0.65 * fy + 0.20 * ((fx + fy) * 9.424_77).cos().abs();
+            let b = 0.08 + 0.55 * (1.0 - fx * 0.6) + 0.15 * (fx * 18.849_55).sin().abs();
+            out.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), 1.0]);
+        }
+    }
+    out
+}
+
+fn make_m25_synth_style_profile(
+    with_spatial: bool,
+    budget: &ResourceBudget,
+) -> Result<(libimg::StyleProfile, libimg::CubeLut)> {
+    let lut = make_synth_warm_cube_lut(17, budget)?;
+    let ref_src = make_m25_synth_rgba(16);
+    let ref_tgt: Vec<[f32; 4]> = ref_src
+        .iter()
+        .map(|p| {
+            [
+                (p[0] * 1.06 + 0.01).clamp(0.0, 0.96),
+                (p[1] * 0.99 + 0.01).clamp(0.0, 0.96),
+                (p[2] * 0.92 + 0.02).clamp(0.0, 0.96),
+                1.0,
+            ]
+        })
+        .collect();
+    let target_look = libimg::ops::extract_look_profile(16, 16, &ref_tgt, budget)?;
+    let reference_source_headroom =
+        libimg::ops::measure_headroom_rgba_f32(16, 16, &ref_src, 0.995, budget)?;
+    let target_headroom = libimg::ops::measure_headroom_rgba_f32(16, 16, &ref_tgt, 0.995, budget)?;
+    let spatial = if with_spatial {
+        libimg::SpatialStages {
+            vignette: Some(libimg::VignetteStage {
+                k2: -0.22,
+                k4: 0.04,
+                center: [0.5, 0.5],
+            }),
+            halation: Some(libimg::HalationStage {
+                threshold: 0.58,
+                bloom_strength: 0.14,
+                bloom_radius: 2.0,
+                halation_strength: 0.16,
+                halation_radius: 2.5,
+                tint: [1.0, 0.25, 0.05],
+            }),
+            clarity: Some(libimg::ClarityStage {
+                amount: 0.22,
+                radius: 2.0,
+                edge_eps: 0.015,
+            }),
+            sharpen: Some(libimg::SharpenStage {
+                amount: 0.35,
+                radius: 1.0,
+                threshold: 0.005,
+            }),
+            grain: Some(libimg::GrainStage {
+                strength: 0.012,
+                size: 1.5,
+                shadow_weight: 1.0,
+                midtone_weight: 1.0,
+                highlight_weight: 0.4,
+                chroma_ratio: 0.25,
+                seed: 2025,
+            }),
+        }
+    } else {
+        libimg::SpatialStages::default()
+    };
+    let profile = libimg::StyleProfile {
+        version: libimg::STYLE_PROFILE_VERSION,
+        name: Some("m25-sota-style".to_string()),
+        sensor_dcp_path: None,
+        residual_lut_path: None,
+        default_apply_mode: libimg::AdaptiveApplyMode::Static,
+        highlight_recovery: libimg::raw::HighlightRecoveryParams::default(),
+        sensor_dcp: None,
+        raw_edit: libimg::RawEditStage {
+            target_highlight_ceiling: 0.96,
+            edit_delta: libimg::ops::EditDelta {
+                ev_delta: 0.20,
+                wb_temp_delta: 280.0,
+                wb_tint_delta: -4.0,
+                black_lift: 0.015,
+                shadow_lift: 0.04,
+                highlight_protect: 0.08,
+                contrast_delta: 0.12,
+                chroma_scale: 1.08,
+            },
+            highlight_compression: libimg::HighlightCompression {
+                knee: 0.65,
+                ceiling: 0.96,
+                rolloff: 1.6,
+                chroma_preserve: 0.5,
+            },
+            target_look,
+            reference_source_headroom,
+            target_headroom,
+        },
+        vignette: spatial.vignette,
+        halation: spatial.halation,
+        color_grade: libimg::ColorGradeStage {
+            lut_size: 17,
+            lut_color_space: libimg::LutColorSpace::Srgb,
+            covered_cell_fraction: 0.5,
+            sample_count: 256,
+            tone_curve: libimg::ToneCurve1D {
+                color_space: libimg::LutColorSpace::Srgb,
+                points: vec![
+                    [0.0, 0.01],
+                    [0.15, 0.12],
+                    [0.40, 0.39],
+                    [0.65, 0.69],
+                    [0.85, 0.89],
+                    [1.0, 0.98],
+                ],
+            },
+            residual_lut: Some(libimg::ops::CreativeLutRef {
+                digest: None,
+                color_space: libimg::LutColorSpace::Srgb,
+                interpolation: libimg::ClutInterpolation::Tetrahedral,
+                strength: 0.65,
+            }),
+        },
+        clarity: spatial.clarity,
+        sharpen: spatial.sharpen,
+        grain: spatial.grain,
+    };
+    Ok((profile, lut))
+}
+
+fn make_m25_synth_geom(filter: libimg::ops::ResampleFilter) -> libimg::GeometryTransform {
+    libimg::GeometryTransform {
+        distortion: libimg::RadialDistortion {
+            k1: -0.06,
+            k2: 0.01,
+            center: [0.5, 0.5],
+        },
+        keystone: libimg::Keystone {
+            vertical_deg: 4.0,
+            horizontal_deg: -2.0,
+            focal: 1.2,
+        },
+        rotate_deg: 3.5,
+        scale: 1.08,
+        auto_crop: true,
+        filter,
+        border: libimg::ops::BorderMode::Clamp,
+        ..libimg::GeometryTransform::default()
+    }
+}
+
+fn crop_rgb8_center(src: &DecodedImage, max_w: u32, max_h: u32) -> Result<DecodedImage> {
+    let cw = (src.spec.width.min(max_w) & !1).max(2);
+    let ch = (src.spec.height.min(max_h) & !1).max(2);
+    if cw == src.spec.width && ch == src.spec.height {
+        return Ok(src.clone());
+    }
+    let x0 = ((src.spec.width - cw) / 2) as usize;
+    let y0 = ((src.spec.height - ch) / 2) as usize;
+    let sw = src.spec.width as usize;
+    let mut data = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
+    for y in 0..ch as usize {
+        let off = ((y0 + y) * sw + x0) * 3;
+        data.extend_from_slice(&src.data[off..off + (cw as usize) * 3]);
+    }
+    let spec = libimg::ImageSpec::new(cw, ch, libimg::PixelFormat::RGB8)?;
+    Ok(DecodedImage::new(
+        spec,
+        libimg::DecodeCapabilities::default(),
+        data,
+    )?)
+}
+
+fn make_m25_anim_seq(side: u32, frames: usize) -> Result<libimg::ImageSequence> {
+    let s = (side.max(16) & !1) as usize;
+    let box_sz = (s / 5).max(4) & !1;
+    let mut base = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let i = (y * s + x) * 4;
+            base[i] = ((x * 255) / s.max(1)) as u8;
+            base[i + 1] = ((y * 255) / s.max(1)) as u8;
+            base[i + 2] = (((x ^ y) * 3) & 0xFF) as u8;
+            base[i + 3] = 255;
+        }
+    }
+    let mut list = Vec::with_capacity(frames);
+    for fi in 0..frames {
+        let mut data = base.clone();
+        // Keep frame 4 identical to frame 3 to exercise duplicate-frame dedup.
+        let step = if fi == 4 { 3 } else { fi };
+        let span = s.saturating_sub(box_sz).max(1);
+        let ox = ((step * 17) % span) & !1;
+        let oy = ((step * 11) % span) & !1;
+        for dy in 0..box_sz {
+            for dx in 0..box_sz {
+                let i = ((oy + dy) * s + (ox + dx)) * 4;
+                data[i] = 240u8.wrapping_sub((step * 23) as u8);
+                data[i + 1] = 40u8.wrapping_add((dx * 5) as u8);
+                data[i + 2] = 180u8.wrapping_add((dy * 7) as u8);
+                data[i + 3] = 255;
+            }
+        }
+        let spec = libimg::ImageSpec::new(s as u32, s as u32, libimg::PixelFormat::RGBA8)?;
+        list.push(libimg::ImageFrame {
+            image: DecodedImage::new(spec, libimg::DecodeCapabilities::default(), data)?,
+            delay_ms: 40,
+            disposal: libimg::FrameDisposal::None,
+            blend: libimg::FrameBlend::Source,
+            x_offset: 0,
+            y_offset: 0,
+        });
+    }
+    Ok(libimg::ImageSequence::new(s as u32, s as u32, list)?)
+}
+
+fn sha256_sequence(seq: &libimg::ImageSequence) -> String {
+    let mut h = Sha256::new();
+    h.update((seq.frames.len() as u64).to_le_bytes());
+    for f in &seq.frames {
+        h.update(f.image.spec.width.to_le_bytes());
+        h.update(f.image.spec.height.to_le_bytes());
+        h.update(f.x_offset.to_le_bytes());
+        h.update(f.y_offset.to_le_bytes());
+        h.update(&f.image.data);
+    }
+    hex::encode(h.finalize())
+}
+
+fn rgb8_psnr(a: &[u8], b: &[u8]) -> Option<f64> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut sq = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = (f64::from(x) - f64::from(y)) / 255.0;
+        sq += d * d;
+    }
+    let v = psnr_from_mse(sq / (a.len() as f64));
+    v.is_finite().then_some(v)
+}
+
+fn push_m25_exact_pair_row(
+    ctx: &mut SotaCtx,
+    inp: &InputMeta<'_>,
+    eng: &EngineMeta<'_>,
+    stats: SampleStats,
+    sha: &str,
+    ref_sha: Option<&str>,
+    notes: String,
+) -> Result<()> {
+    let parity = match ref_sha {
+        None => SotaParityStatus::Reference,
+        Some(exp) if exp == sha => SotaParityStatus::BitExact,
+        Some(exp) => bail!(
+            "M25 {}/{} ({}) SHA-256 mismatch: got {sha}, expected {exp}",
+            inp.workload_id,
+            inp.input_id,
+            eng.id
+        ),
+    };
+    let mut row = ctx.base_row(inp, eng, Some(stats), parity);
+    row.output_sha256 = Some(sha.to_string());
+    if ref_sha.is_some() {
+        row.exact_mismatches = Some(0);
+        row.max_abs_err = Some(0.0);
+    }
+    row.notes = Some(notes);
+    ctx.push_row(row)
+}
+
+/// M25 W1 codec rows (`avif_encode_simd`, `webp_vp8_mt`, `seq_anim_simd`).
+///
+/// Uses dedicated `workload_id`s and `engine_id`s (never `libimg-safe`,
+/// `libimg-simd`, `*-enc-safe`, `*-enc-simd`, `image-rs*`, or `isHostCEngine`
+/// prefixes) so every historical `app.js` scoreboard denominator is unchanged.
+fn run_m25_codec_simd(
+    ctx: &mut SotaCtx,
+    fallback_rgb: &DecodedImage,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+    probe_external: bool,
+) -> Result<()> {
+    use libimg::codec::{
+        AvifBitDepth, AvifEncodeOptions, AvifTileGrid, WebpLossyOptions, WebpTokenPartitions,
+        encode_webp_frames_delta,
+    };
+
+    let runs = r.max(3);
+    let mt = ctx.protocol.mt_threads.max(1);
+    let seq_exec = libimg::SequentialExecutor;
+    let mt_exec = RayonExecutor::new(mt as usize)?;
+    let ctx_safe = ImgContext::new(budget.clone())?.with_simd_enabled(false);
+    let ctx_simd = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
+    let simd_tier = if cfg!(feature = "simd") {
+        UnsafeTier::IsolatedSimdAsm
+    } else {
+        UnsafeTier::ForbidUnsafe
+    };
+
+    let owned_real;
+    let (stem, src_img) = if !ctx.skip_real_assets
+        && let Some((_entry, bytes)) = ctx.try_load_asset("real_s1_flower_png")?
+    {
+        let dec = ctx_safe.decode_bytes(&bytes)?;
+        if dec.spec.format == libimg::PixelFormat::RGB8 {
+            owned_real = dec;
+            ("real_flower", &owned_real)
+        } else {
+            ("synth", fallback_rgb)
+        }
+    } else {
+        ("synth", fallback_rgb)
+    };
+
+    // (a) AVIF encode SIMD + 4x2 multi-tile (plus optional external CLI encoders).
+    let avif_src = crop_rgb8_center(src_img, 512, 512)?;
+    let (aw, ah) = (avif_src.spec.width, avif_src.spec.height);
+    let avif_sha = sha256_hex(&avif_src.data);
+    let avif_bytes = u64::try_from(avif_src.data.len()).unwrap_or(u64::MAX);
+    let avif_opts = AvifEncodeOptions {
+        quality: 85.0,
+        alpha_quality: 90.0,
+        speed: 8,
+        bit_depth: AvifBitDepth::Eight,
+    };
+    let avif_id = format!("{stem}_{aw}x{ah}_q85_s8");
+    let avif_inp = InputMeta {
+        category: SotaCategory::Codecs,
+        workload_id: "avif_encode_simd",
+        input_id: &avif_id,
+        format_family: "avif",
+        format_variant: "av1_8b_q85_s8",
+        vendor: None,
+        width: aw,
+        height: ah,
+        frames: 1,
+        input_bytes: avif_bytes,
+        input_sha256: Some(&avif_sha),
+    };
+    let (st_a_safe, a_safe) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_safe.encode_avif_with(&avif_src, avif_opts, AvifTileGrid::SINGLE, &seq_exec)?)
+    })?;
+    let a_safe_sha = sha256_hex(&a_safe);
+    let a_safe_psnr = ctx_safe
+        .decode_bytes(&a_safe)
+        .ok()
+        .and_then(|d| rgb8_psnr(&avif_src.data, &d.data));
+    push_m25_exact_pair_row(
+        ctx,
+        &avif_inp,
+        &EngineMeta {
+            id: "libimg-avif-safe-1t",
+            label: "libimg AVIF Safe 1T (1x1)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        st_a_safe,
+        &a_safe_sha,
+        None,
+        format!(
+            "tiles=1x1; out_bytes={}; psnr_db={:.2}",
+            a_safe.len(),
+            a_safe_psnr.unwrap_or(0.0)
+        ),
+    )?;
+    if let Some(last) = ctx.rows.last_mut() {
+        last.psnr_db = a_safe_psnr;
+    }
+
+    let (st_a_simd, a_simd) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_simd.encode_avif_with(&avif_src, avif_opts, AvifTileGrid::SINGLE, &seq_exec)?)
+    })?;
+    let a_simd_sha = sha256_hex(&a_simd);
+    push_m25_exact_pair_row(
+        ctx,
+        &avif_inp,
+        &EngineMeta {
+            id: "libimg-avif-simd-1t",
+            label: "libimg AVIF SIMD 1T (1x1)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: simd_tier,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        st_a_simd,
+        &a_simd_sha,
+        Some(&a_safe_sha),
+        format!("tiles=1x1; out_bytes={}; wire-exact vs safe", a_simd.len()),
+    )?;
+    if let Some(last) = ctx.rows.last_mut() {
+        last.psnr_db = a_safe_psnr;
+    }
+
+    let grid_4x2 = AvifTileGrid::new(2, 1);
+    let (st_t_safe, t_safe) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_safe.encode_avif_with(&avif_src, avif_opts, grid_4x2, &seq_exec)?)
+    })?;
+    let t_safe_sha = sha256_hex(&t_safe);
+    let t_psnr = ctx_safe
+        .decode_bytes(&t_safe)
+        .ok()
+        .and_then(|d| rgb8_psnr(&avif_src.data, &d.data));
+    push_m25_exact_pair_row(
+        ctx,
+        &avif_inp,
+        &EngineMeta {
+            id: "libimg-avif-tile-safe-1t",
+            label: "libimg AVIF Safe 1T (4x2)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        st_t_safe,
+        &t_safe_sha,
+        None,
+        format!("tiles=4x2 (log2 2,1); out_bytes={}", t_safe.len()),
+    )?;
+    if let Some(last) = ctx.rows.last_mut() {
+        last.psnr_db = t_psnr;
+    }
+
+    let (st_t_simd, t_simd) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_simd.encode_avif_with(&avif_src, avif_opts, grid_4x2, &seq_exec)?)
+    })?;
+    let t_simd_sha = sha256_hex(&t_simd);
+    push_m25_exact_pair_row(
+        ctx,
+        &avif_inp,
+        &EngineMeta {
+            id: "libimg-avif-tile-simd-1t",
+            label: "libimg AVIF SIMD 1T (4x2)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: simd_tier,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        st_t_simd,
+        &t_simd_sha,
+        Some(&t_safe_sha),
+        format!(
+            "tiles=4x2 (log2 2,1); out_bytes={}; wire-exact vs tile-safe",
+            t_simd.len()
+        ),
+    )?;
+    if let Some(last) = ctx.rows.last_mut() {
+        last.psnr_db = t_psnr;
+    }
+
+    let (st_t_mt, t_mt) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_simd.encode_avif_with(&avif_src, avif_opts, grid_4x2, &mt_exec)?)
+    })?;
+    let t_mt_sha = sha256_hex(&t_mt);
+    let mt_lbl = format!("libimg AVIF SIMD {mt}T (4x2)");
+    push_m25_exact_pair_row(
+        ctx,
+        &avif_inp,
+        &EngineMeta {
+            id: "libimg-avif-tile-simd-mt",
+            label: &mt_lbl,
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: simd_tier,
+            methodology: SotaMethodology::InProcess,
+            threads: mt,
+        },
+        st_t_mt,
+        &t_mt_sha,
+        Some(&t_safe_sha),
+        format!(
+            "tiles=4x2 (log2 2,1); out_bytes={}; wire-exact vs tile-safe",
+            t_mt.len()
+        ),
+    )?;
+    if let Some(last) = ctx.rows.last_mut() {
+        last.psnr_db = t_psnr;
+    }
+
+    if probe_external && let Some(ffmpeg) = crate::doctor::find_in_path("ffmpeg") {
+        let ff_ver = Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()?
+                    .split_whitespace()
+                    .nth(2)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let enc_list = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_else(|_| String::new());
+        let tmp = tempfile::TempDir::new().context("creating ffmpeg AVIF scratch dir")?;
+        let raw_in = tmp.path().join("in.rgb");
+        fs::write(&raw_in, &avif_src.data)?;
+        let size_arg = format!("{aw}x{ah}");
+        let specs: [(&str, &str, &str, &[&str]); 2] = [
+            (
+                "libaom-av1",
+                "ffmpeg-libaom-av1",
+                "ffmpeg libaom-av1 CLI (1T)",
+                &[
+                    "-c:v",
+                    "libaom-av1",
+                    "-still-picture",
+                    "1",
+                    "-cpu-used",
+                    "8",
+                    "-crf",
+                    "23",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-threads",
+                    "1",
+                ],
+            ),
+            (
+                "librav1e",
+                "ffmpeg-librav1e",
+                "ffmpeg librav1e CLI (1T)",
+                &[
+                    "-c:v",
+                    "librav1e",
+                    "-speed",
+                    "8",
+                    "-qp",
+                    "92",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-rav1e-params",
+                    "threads=1",
+                ],
+            ),
+        ];
+        for (codec_tok, eid, elbl, extra) in specs {
+            if !enc_list.contains(codec_tok) {
+                continue;
+            }
+            let out_path = tmp.path().join(format!("{codec_tok}.avif"));
+            let (st_ext, wire) = time_op(w.min(1), runs.min(5), 0, || {
+                let out = Command::new(&ffmpeg)
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-s",
+                        &size_arg,
+                        "-i",
+                    ])
+                    .arg(&raw_in)
+                    .args(["-frames:v", "1"])
+                    .args(extra)
+                    .arg(&out_path)
+                    .output()
+                    .with_context(|| format!("running ffmpeg {codec_tok}"))?;
+                if !out.status.success() {
+                    bail!(
+                        "ffmpeg {codec_tok} failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                Ok(fs::read(&out_path)?)
+            })?;
+            let mut row = ctx.base_row(
+                &avif_inp,
+                &EngineMeta {
+                    id: eid,
+                    label: elbl,
+                    version: &ff_ver,
+                    is_libimg: false,
+                    unsafe_tier: UnsafeTier::NativeCCpp,
+                    methodology: SotaMethodology::CliSubprocess,
+                    threads: 1,
+                },
+                Some(st_ext),
+                SotaParityStatus::Verified,
+            );
+            row.output_sha256 = Some(sha256_hex(&wire));
+            row.psnr_db = ctx_safe
+                .decode_bytes(&wire)
+                .ok()
+                .and_then(|d| rgb8_psnr(&avif_src.data, &d.data));
+            row.notes = Some(format!(
+                "black-box CLI; out_bytes={}; args={}",
+                wire.len(),
+                extra.join(" ")
+            ));
+            ctx.push_row(row)?;
+        }
+    }
+
+    // (b) MT VP8 8-token-partition wavefront decode (RFC 6386 §9.5).
+    let vp8_wire = ctx_simd.encode_webp_lossy_with_partitions(
+        src_img,
+        WebpLossyOptions { quality: 80 },
+        WebpTokenPartitions::Eight,
+    )?;
+    let vp8_sha = sha256_hex(&vp8_wire);
+    let vp8_id = format!(
+        "{stem}_{}x{}_q80_p8",
+        src_img.spec.width, src_img.spec.height
+    );
+    let vp8_inp = InputMeta {
+        category: SotaCategory::Codecs,
+        workload_id: "webp_vp8_mt",
+        input_id: &vp8_id,
+        format_family: "webp",
+        format_variant: "vp8_lossy_q80_8part",
+        vendor: None,
+        width: src_img.spec.width,
+        height: src_img.spec.height,
+        frames: 1,
+        input_bytes: u64::try_from(vp8_wire.len()).unwrap_or(u64::MAX),
+        input_sha256: Some(&vp8_sha),
+    };
+    let (st_v_safe, v_safe) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_safe.decode_webp_with(&vp8_wire, &seq_exec)?)
+    })?;
+    let v_ref_sha = sha256_hex(&v_safe.data);
+    push_m25_exact_pair_row(
+        ctx,
+        &vp8_inp,
+        &EngineMeta {
+            id: "libimg-vp8-dec-safe",
+            label: "libimg VP8 Safe 1T",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        st_v_safe,
+        &v_ref_sha,
+        None,
+        "token_partitions=8".to_string(),
+    )?;
+    let (st_v_simd, v_simd) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_simd.decode_webp_with(&vp8_wire, &seq_exec)?)
+    })?;
+    push_m25_exact_pair_row(
+        ctx,
+        &vp8_inp,
+        &EngineMeta {
+            id: "libimg-vp8-dec-simd",
+            label: "libimg VP8 SIMD 1T",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: simd_tier,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        st_v_simd,
+        &sha256_hex(&v_simd.data),
+        Some(&v_ref_sha),
+        "token_partitions=8; bit-exact vs safe".to_string(),
+    )?;
+    let (st_v_mt, v_mt) = time_op(w.min(1), runs, 0, || {
+        Ok(ctx_simd.decode_webp_with(&vp8_wire, &mt_exec)?)
+    })?;
+    let vp8_mt_lbl = format!("libimg VP8 SIMD {mt}T");
+    push_m25_exact_pair_row(
+        ctx,
+        &vp8_inp,
+        &EngineMeta {
+            id: "libimg-vp8-dec-simd-mt",
+            label: &vp8_mt_lbl,
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: simd_tier,
+            methodology: SotaMethodology::InProcess,
+            threads: mt,
+        },
+        st_v_mt,
+        &sha256_hex(&v_mt.data),
+        Some(&v_ref_sha),
+        "token_partitions=8; wavefront bit-exact vs safe".to_string(),
+    )?;
+
+    // (c) Animated 8-frame sequences: WebP ANIM/ANMF delta, GIF, AVIS.
+    let anim_side = fallback_rgb.spec.width.clamp(32, 256) & !1;
+    let seq8 = make_m25_anim_seq(anim_side, 8)?;
+    let seq8_bytes = u64::from(anim_side) * u64::from(anim_side) * 4 * 8;
+    let seq_safe_eng = EngineMeta {
+        id: "libimg-seq-safe",
+        label: "libimg Seq Safe 1T",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let seq_simd_eng = EngineMeta {
+        id: "libimg-seq-simd",
+        label: "libimg Seq SIMD 1T",
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: simd_tier,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let seq_mt_lbl = format!("libimg Seq SIMD {mt}T");
+    let seq_mt_eng = EngineMeta {
+        id: "libimg-seq-simd-mt",
+        label: &seq_mt_lbl,
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: simd_tier,
+        methodology: SotaMethodology::InProcess,
+        threads: mt,
+    };
+
+    let webp_full = ctx_safe.encode_frames_with(&seq8, CodecFormat::Webp, &seq_exec)?;
+    let (st_wd_safe, wd_safe) = time_op(w.min(1), runs, 0, || {
+        Ok(encode_webp_frames_delta(&seq8, budget, false)?)
+    })?;
+    let (st_wd_simd, wd_simd) = time_op(w.min(1), runs, 0, || {
+        Ok(encode_webp_frames_delta(
+            &seq8,
+            budget,
+            cfg!(feature = "simd"),
+        )?)
+    })?;
+    let full_dec_sha = sha256_sequence(&ctx_safe.decode_frames_with(&webp_full, &seq_exec)?);
+    let delta_dec_sha = sha256_sequence(&ctx_safe.decode_frames_with(&wd_safe, &seq_exec)?);
+    if full_dec_sha != delta_dec_sha {
+        bail!("webp delta composited sequence diverged from full encode");
+    }
+    let wd_sha = sha256_hex(&wd_safe);
+    let wd_id = format!("webp_anim_8f_delta_enc_{anim_side}x{anim_side}");
+    let wd_inp = InputMeta {
+        category: SotaCategory::Codecs,
+        workload_id: "seq_anim_simd",
+        input_id: &wd_id,
+        format_family: "webp",
+        format_variant: "anim_anmf_delta_enc_8f",
+        vendor: None,
+        width: anim_side,
+        height: anim_side,
+        frames: 8,
+        input_bytes: seq8_bytes,
+        input_sha256: None,
+    };
+    push_m25_exact_pair_row(
+        ctx,
+        &wd_inp,
+        &seq_safe_eng,
+        st_wd_safe,
+        &wd_sha,
+        None,
+        format!(
+            "delta_bytes={}; full_bytes={}; composited-exact",
+            wd_safe.len(),
+            webp_full.len()
+        ),
+    )?;
+    push_m25_exact_pair_row(
+        ctx,
+        &wd_inp,
+        &seq_simd_eng,
+        st_wd_simd,
+        &sha256_hex(&wd_simd),
+        Some(&wd_sha),
+        format!(
+            "delta_bytes={}; full_bytes={}; wire-exact vs safe",
+            wd_simd.len(),
+            webp_full.len()
+        ),
+    )?;
+
+    let avis_side = anim_side.min(128);
+    let avis_seq = if avis_side == anim_side {
+        seq8.clone()
+    } else {
+        make_m25_anim_seq(avis_side, 8)?
+    };
+    for (fam, fmt, side, seq, dec_wire_override) in [
+        ("webp", CodecFormat::Webp, anim_side, &seq8, Some(&wd_safe)),
+        ("gif", CodecFormat::Gif, anim_side, &seq8, None),
+        ("avif", CodecFormat::Avif, avis_side, &avis_seq, None),
+    ] {
+        let tag = if fam == "avif" { "avis" } else { fam };
+        let in_b = u64::from(side) * u64::from(side) * 4 * 8;
+        let enc_id = format!("{tag}_anim_8f_enc_{side}x{side}");
+        let enc_var = format!("{tag}_anim_enc_8f");
+        let enc_inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "seq_anim_simd",
+            input_id: &enc_id,
+            format_family: fam,
+            format_variant: &enc_var,
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 8,
+            input_bytes: in_b,
+            input_sha256: None,
+        };
+        let (st_es, es) = time_op(w.min(1), runs, 0, || {
+            Ok(ctx_safe.encode_frames_with(seq, fmt, &seq_exec)?)
+        })?;
+        let es_sha = sha256_hex(&es);
+        push_m25_exact_pair_row(
+            ctx,
+            &enc_inp,
+            &seq_safe_eng,
+            st_es,
+            &es_sha,
+            None,
+            format!("out_bytes={}", es.len()),
+        )?;
+        let (st_ev, ev) = time_op(w.min(1), runs, 0, || {
+            Ok(ctx_simd.encode_frames_with(seq, fmt, &seq_exec)?)
+        })?;
+        push_m25_exact_pair_row(
+            ctx,
+            &enc_inp,
+            &seq_simd_eng,
+            st_ev,
+            &sha256_hex(&ev),
+            Some(&es_sha),
+            format!("out_bytes={}; wire-exact vs safe", ev.len()),
+        )?;
+        let (st_em, em) = time_op(w.min(1), runs, 0, || {
+            Ok(ctx_simd.encode_frames_with(seq, fmt, &mt_exec)?)
+        })?;
+        push_m25_exact_pair_row(
+            ctx,
+            &enc_inp,
+            &seq_mt_eng,
+            st_em,
+            &sha256_hex(&em),
+            Some(&es_sha),
+            format!("out_bytes={}; wire-exact vs safe", em.len()),
+        )?;
+
+        let wire = dec_wire_override.unwrap_or(&es);
+        let dec_id = format!("{tag}_anim_8f_dec_{side}x{side}");
+        let dec_var = format!("{tag}_anim_dec_8f");
+        let dec_inp = InputMeta {
+            category: SotaCategory::Codecs,
+            workload_id: "seq_anim_simd",
+            input_id: &dec_id,
+            format_family: fam,
+            format_variant: &dec_var,
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 8,
+            input_bytes: u64::try_from(wire.len()).unwrap_or(u64::MAX),
+            input_sha256: None,
+        };
+        let (st_ds, ds) = time_op(w.min(1), runs, 0, || {
+            Ok(ctx_safe.decode_frames_with(wire, &seq_exec)?)
+        })?;
+        let ds_sha = sha256_sequence(&ds);
+        push_m25_exact_pair_row(
+            ctx,
+            &dec_inp,
+            &seq_safe_eng,
+            st_ds,
+            &ds_sha,
+            None,
+            format!("frames={}; wire_bytes={}", ds.frames.len(), wire.len()),
+        )?;
+        let (st_dv, dv) = time_op(w.min(1), runs, 0, || {
+            Ok(ctx_simd.decode_frames_with(wire, &seq_exec)?)
+        })?;
+        push_m25_exact_pair_row(
+            ctx,
+            &dec_inp,
+            &seq_simd_eng,
+            st_dv,
+            &sha256_sequence(&dv),
+            Some(&ds_sha),
+            format!("frames={}; bit-exact vs safe", dv.frames.len()),
+        )?;
+        let (st_dm, dm) = time_op(w.min(1), runs, 0, || {
+            Ok(ctx_simd.decode_frames_with(wire, &mt_exec)?)
+        })?;
+        push_m25_exact_pair_row(
+            ctx,
+            &dec_inp,
+            &seq_mt_eng,
+            st_dm,
+            &sha256_sequence(&dm),
+            Some(&ds_sha),
+            format!("frames={}; bit-exact vs safe", dm.frames.len()),
+        )?;
+    }
+    Ok(())
+}
+
+/// M25 single-pair `StyleProfile` fit/apply (CIEDE2000 & PSNR)
+/// and single-pass editorial `GeometryTransform` throughput & accuracy rows.
+fn run_m25_style_match_sota(
+    ctx: &mut SotaCtx,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+    side: u32,
+) -> Result<()> {
+    let s = side.max(32) & !1;
+    let runs = r.max(3);
+    let img_ctx = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
+    let tier = if cfg!(feature = "simd") {
+        UnsafeTier::IsolatedSimdAsm
+    } else {
+        UnsafeTier::ForbidUnsafe
+    };
+    let mosaic = make_m25_synth_bayer_mosaic(s)?;
+    let dev = DevelopParams {
+        algorithm: DemosaicAlgorithm::MalvarHeCutler,
+        ..DevelopParams::default()
+    };
+    let (color_prof, color_lut) = make_m25_synth_style_profile(false, budget)?;
+    let (tgt_lin, _) = libimg::raw::develop_raw_with_style(
+        &mosaic,
+        &dev,
+        &libimg::RawStyleApply {
+            profile: &color_prof,
+            residual_lut: Some(&color_lut),
+            dcp_override: None,
+            options: libimg::StyleApplyOptions::default(),
+        },
+        budget,
+    )?;
+    let tgt_srgb: Vec<[f32; 4]> = tgt_lin
+        .iter()
+        .map(|p| {
+            [
+                linear_to_srgb_f64(f64::from(p[0])).clamp(0.0, 1.0) as f32,
+                linear_to_srgb_f64(f64::from(p[1])).clamp(0.0, 1.0) as f32,
+                linear_to_srgb_f64(f64::from(p[2])).clamp(0.0, 1.0) as f32,
+                1.0,
+            ]
+        })
+        .collect();
+    let fit_opts = libimg::ops::LookFitOptions {
+        lut_size: 17,
+        grain_seed: 2025,
+        ..libimg::ops::LookFitOptions::single_pair()
+    };
+    let pair = libimg::raw::RawStylePair {
+        mosaic: &mosaic,
+        develop: &dev,
+        target_rgba: &tgt_srgb,
+        target_color_space: libimg::LutColorSpace::Srgb,
+    };
+    let (st_fit, fitted) = time_op(w.min(1), runs, 0, || {
+        Ok(img_ctx.fit_style_from_raw_pairs(&[pair], None, &fit_opts)?)
+    })?;
+    let (got_lin, _) = libimg::raw::develop_raw_with_style(
+        &mosaic,
+        &dev,
+        &libimg::RawStyleApply {
+            profile: &fitted.profile,
+            residual_lut: Some(&fitted.residual_lut),
+            dcp_override: None,
+            options: libimg::StyleApplyOptions::default(),
+        },
+        budget,
+    )?;
+    let (mut de_sum, mut de_max, mut sq, mut max_d, mut n_px) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64);
+    for (g, t) in got_lin.iter().zip(&tgt_srgb) {
+        let gs = [
+            linear_to_srgb_f64(f64::from(g[0])).clamp(0.0, 1.0),
+            linear_to_srgb_f64(f64::from(g[1])).clamp(0.0, 1.0),
+            linear_to_srgb_f64(f64::from(g[2])).clamp(0.0, 1.0),
+        ];
+        let ts = [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])];
+        let de = ciede2000(srgb_to_lab(ts), srgb_to_lab(gs));
+        de_sum += de;
+        de_max = de_max.max(de);
+        for c in 0..3 {
+            let d = (gs[c] - ts[c]).abs();
+            max_d = max_d.max(d);
+            sq += d * d;
+        }
+        n_px += 1;
+    }
+    let mse = sq / ((n_px.max(1) * 3) as f64);
+    let de_mean = de_sum / (n_px.max(1) as f64);
+    let fit_psnr = psnr_from_mse(mse);
+    let fit_sha = sha256_rgba_f32_le(&got_lin);
+    let fit_id = format!("synth_style_fit_single_pair_{s}x{s}");
+    let mut r_fit = ctx.base_row(
+        &InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "style_match_sota",
+            input_id: &fit_id,
+            format_family: "bayer_rggb",
+            format_variant: "single_pair_lut17_fit",
+            vendor: None,
+            width: s,
+            height: s,
+            frames: 1,
+            input_bytes: u64::from(s) * u64::from(s) * 2,
+            input_sha256: None,
+        },
+        &EngineMeta {
+            id: "libimg-style-fit",
+            label: "libimg StyleProfile Fit (1-pair)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: tier,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_fit),
+        SotaParityStatus::Verified,
+    );
+    r_fit.output_sha256 = Some(fit_sha);
+    r_fit.de00_mean = Some(de_mean);
+    r_fit.de00_max = Some(de_max);
+    r_fit.psnr_db = fit_psnr.is_finite().then_some(fit_psnr);
+    r_fit.rmse = Some(mse.sqrt());
+    r_fit.max_abs_err = Some(max_d);
+    r_fit.notes = Some(format!(
+        "fit_style_from_raw_pairs(single_pair, lut_size=17); de00_mean={de_mean:.3}; de00_max={de_max:.3}"
+    ));
+    ctx.push_row(r_fit)?;
+
+    // Full 6-stage StyleProfile apply on linear RGBA f32.
+    let rgba_src = make_m25_synth_rgba(s);
+    let rgba_bytes = u64::from(s) * u64::from(s) * 16;
+    let (full_prof, full_lut) = make_m25_synth_style_profile(true, budget)?;
+    let full_apply = libimg::RawStyleApply {
+        profile: &full_prof,
+        residual_lut: Some(&full_lut),
+        dcp_override: None,
+        options: libimg::StyleApplyOptions::default(),
+    };
+    let (st_app, app_out) = time_op(w.min(1), runs, 0, || {
+        let mut buf = rgba_src.clone();
+        let _ = img_ctx.apply_style_profile_rgba_f32(s, s, &mut buf, &full_apply)?;
+        Ok(buf)
+    })?;
+    let app_id = format!("synth_style_apply_6stage_{s}x{s}");
+    let mut r_app = ctx.base_row(
+        &InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "style_match_sota",
+            input_id: &app_id,
+            format_family: "rgba_f32",
+            format_variant: "style_profile_6stage_apply",
+            vendor: None,
+            width: s,
+            height: s,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        &EngineMeta {
+            id: "libimg-style-apply",
+            label: "libimg StyleProfile Apply (6-stage)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_app),
+        SotaParityStatus::Verified,
+    );
+    r_app.output_sha256 = Some(sha256_rgba_f32_le(&app_out));
+    r_app.notes = Some(
+        "raw_edit+vignette+halation+curve+lut17+clarity+sharpen+grain (deterministic seed=2025)"
+            .to_string(),
+    );
+    ctx.push_row(r_app)?;
+
+    // Single-pass editorial geometry (distortion + keystone + straighten + auto_crop).
+    let geom = make_m25_synth_geom(libimg::ops::ResampleFilter::Lanczos3);
+    let (st_g, g_out) = time_op(w.min(1), runs, 0, || {
+        Ok(libimg::ops::apply_geometry_rgba_f32(
+            s, s, &rgba_src, &geom, budget,
+        )?)
+    })?;
+    let g_id = format!("synth_geom_single_pass_{s}x{s}");
+    let mut r_g = ctx.base_row(
+        &InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "style_match_sota",
+            input_id: &g_id,
+            format_family: "rgba_f32",
+            format_variant: "geom_k1k2_keystone_rot_lanczos3",
+            vendor: None,
+            width: s,
+            height: s,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        &EngineMeta {
+            id: "libimg-geom-cpu",
+            label: "libimg Geometry Single-Pass (CPU)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_g),
+        SotaParityStatus::Verified,
+    );
+    r_g.output_sha256 = Some(sha256_rgba_f32_le(&g_out.pixels));
+    r_g.notes = Some(format!(
+        "k1=-0.06 k2=0.01 keystone=(4,-2) rot=3.5deg scale=1.08 auto_crop -> {}x{}",
+        g_out.width, g_out.height
+    ));
+    ctx.push_row(r_g)?;
+
+    // Invertible +15/-15 deg rotation round-trip accuracy over the central 50% ROI.
+    let rot_fwd = libimg::GeometryTransform {
+        rotate_deg: 15.0,
+        filter: libimg::ops::ResampleFilter::Lanczos3,
+        border: libimg::ops::BorderMode::Clamp,
+        ..libimg::GeometryTransform::default()
+    };
+    let rot_inv = libimg::GeometryTransform {
+        rotate_deg: -15.0,
+        ..rot_fwd
+    };
+    let (st_rt, rt_out) = time_op(w.min(1), runs, 0, || {
+        let mid = libimg::ops::apply_geometry_rgba_f32(s, s, &rgba_src, &rot_fwd, budget)?;
+        Ok(libimg::ops::apply_geometry_rgba_f32(
+            mid.width,
+            mid.height,
+            &mid.pixels,
+            &rot_inv,
+            budget,
+        )?)
+    })?;
+    let m = (s / 4) as usize;
+    let su = s as usize;
+    let (mut r_sq, mut r_max, mut r_n) = (0.0f64, 0.0f64, 0u64);
+    for y in m..(su - m) {
+        for x in m..(su - m) {
+            let idx = y * su + x;
+            for (&gv, &sv) in rt_out.pixels[idx][..3].iter().zip(&rgba_src[idx][..3]) {
+                let d = f64::from((gv - sv).abs());
+                r_max = r_max.max(d);
+                r_sq += d * d;
+                r_n += 1;
+            }
+        }
+    }
+    let r_mse = r_sq / (r_n.max(1) as f64);
+    let r_psnr = psnr_from_mse(r_mse);
+    let rt_id = format!("synth_geom_roundtrip_{s}x{s}");
+    let mut r_rt = ctx.base_row(
+        &InputMeta {
+            category: SotaCategory::ColorScience,
+            workload_id: "style_match_sota",
+            input_id: &rt_id,
+            format_family: "rgba_f32",
+            format_variant: "geom_rot15_roundtrip_lanczos3",
+            vendor: None,
+            width: s,
+            height: s,
+            frames: 1,
+            input_bytes: rgba_bytes,
+            input_sha256: None,
+        },
+        &EngineMeta {
+            id: "libimg-geom-cpu",
+            label: "libimg Geometry Single-Pass (CPU)",
+            version: LIBIMG_VERSION,
+            is_libimg: true,
+            unsafe_tier: UnsafeTier::ForbidUnsafe,
+            methodology: SotaMethodology::InProcess,
+            threads: 1,
+        },
+        Some(st_rt),
+        SotaParityStatus::Verified,
+    );
+    r_rt.output_sha256 = Some(sha256_rgba_f32_le(&rt_out.pixels));
+    r_rt.psnr_db = r_psnr.is_finite().then_some(r_psnr);
+    r_rt.rmse = Some(r_mse.sqrt());
+    r_rt.max_abs_err = Some(r_max);
+    r_rt.notes = Some("rot +15deg then -15deg (Lanczos3); central 50% ROI accuracy".to_string());
+    ctx.push_row(r_rt)
+}
+
+/// M25 W2 GPU `StyleProfile` (6-stage) + `Geometry` fusion, warm workspace,
+/// zero-readback display export, and 2D-tiled `0.0` seam rows. Uses dedicated
+/// `libimg-sg-*` engine IDs so the historical `wgpu-vs-cpu` matchup denominator
+/// (`libimg-wgpu-tiled` vs `libimg-cpu-1t`) remains untouched.
+#[cfg(feature = "wgpu")]
+fn run_m25_wgpu_style_geom(
+    ctx: &mut SotaCtx,
+    backend: &libimg::wgpu::WgpuBackend,
+    adapter_name: &str,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let side = 512u32;
+    let runs = r.max(3);
+    let adapter_tag = format!(
+        "{adapter_name} ({}); unified_memory={}",
+        backend.adapter_info().backend,
+        backend.adapter_info().unified_memory
+    );
+    let rgba_src = make_m25_synth_rgba(side);
+    let rgba_bytes = u64::from(side) * u64::from(side) * 16;
+    let (prof, lut) = make_m25_synth_style_profile(true, budget)?;
+    let apply_opts = libimg::StyleApplyOptions::default();
+    let apply = libimg::RawStyleApply {
+        profile: &prof,
+        residual_lut: Some(&lut),
+        dcp_override: None,
+        options: apply_opts,
+    };
+    let (sp_gpu, _) = libimg::gpu_style_params_from_profile_for_rgba_f32(
+        &prof,
+        (side, side),
+        &rgba_src,
+        Some(&lut),
+        &apply_opts,
+        budget,
+    )?;
+    let geom = make_m25_synth_geom(libimg::ops::ResampleFilter::Bicubic);
+    let img_ctx = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
+
+    let cpu_eng = EngineMeta {
+        id: "libimg-sg-cpu-1t",
+        label: "libimg Style+Geom CPU 1T",
+        version: LIBIMG_VERSION,
+        is_libimg: false,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let mk_gpu = |id, label| EngineMeta {
+        id,
+        label,
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::WgpuCompute,
+        threads: 1,
+    };
+
+    // (a) RgbaF32 -> StyleProfile (6-stage) -> Geometry: CPU / split / fused / ws_warm / display.
+    let sg_inp = InputMeta {
+        category: SotaCategory::WgpuTiled,
+        workload_id: "wgpu_style_geom",
+        input_id: "synth_rgba_style_geom_512x512",
+        format_family: "rgba_f32",
+        format_variant: "style6_geom_bicubic",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: rgba_bytes,
+        input_sha256: None,
+    };
+    let (st_cpu, cpu_out) = time_op(w.min(1), runs, 0, || {
+        let mut buf = rgba_src.clone();
+        let _ = img_ctx.apply_style_profile_rgba_f32(side, side, &mut buf, &apply)?;
+        Ok(libimg::ops::apply_geometry_rgba_f32(
+            side, side, &buf, &geom, budget,
+        )?)
+    })?;
+    let mut r_cpu = ctx.base_row(&sg_inp, &cpu_eng, Some(st_cpu), SotaParityStatus::Reference);
+    r_cpu.output_sha256 = Some(sha256_rgba_f32_le(&cpu_out.pixels));
+    ctx.push_row(r_cpu)?;
+
+    let (st_split, (sp_out, gm_out)) = time_op(w.min(1), runs, 0, || {
+        let s_out =
+            backend.apply_style_profile_rgba_f32(side, side, &rgba_src, sp_gpu.clone(), budget)?;
+        let g_out = backend.apply_geometry_rgba_f32(side, side, &s_out.pixels, &geom, budget)?;
+        Ok((s_out, g_out))
+    })?;
+    let (sp_max, sp_rmse) = diff_rgba_f32(&gm_out.pixels, &cpu_out.pixels);
+    let sp_par = check_wgpu_parity_tol(sg_inp.workload_id, sg_inp.input_id, 0.0, sp_max, sp_rmse)?;
+    let mut r_split = ctx.base_row(
+        &sg_inp,
+        &mk_gpu("libimg-sg-wgpu-split", "libimg wgpu Style+Geom Split"),
+        Some(st_split),
+        sp_par,
+    );
+    r_split.output_sha256 = Some(sha256_rgba_f32_le(&gm_out.pixels));
+    r_split.peak_vram_bytes = Some(
+        sp_out
+            .telemetry
+            .transfer
+            .vram_peak_bytes
+            .max(gm_out.telemetry.transfer.vram_peak_bytes),
+    );
+    r_split.h2d_bytes =
+        Some(sp_out.telemetry.transfer.h2d_bytes + gm_out.telemetry.transfer.h2d_bytes);
+    r_split.d2h_bytes =
+        Some(sp_out.telemetry.transfer.d2h_bytes + gm_out.telemetry.transfer.d2h_bytes);
+    r_split.max_abs_err = Some(sp_max);
+    r_split.rmse = Some(sp_rmse);
+    r_split.notes = Some(format!(
+        "{adapter_tag}; split readbacks={}",
+        sp_out.telemetry.transfer.readback_count + gm_out.telemetry.transfer.readback_count
+    ));
+    ctx.push_row(r_split)?;
+
+    let mut sg_graph = libimg::wgpu::GpuGraph::new();
+    sg_graph.style_profile(sp_gpu.clone()).geometry(geom);
+    let (st_fused, f_out) = time_op(w.min(1), runs, 0, || {
+        Ok(backend.run_graph_rgba_f32(side, side, &rgba_src, &sg_graph, budget)?)
+    })?;
+    let (f_max, f_rmse) = diff_rgba_f32(&f_out.pixels, &cpu_out.pixels);
+    let f_par = check_wgpu_parity_tol(sg_inp.workload_id, sg_inp.input_id, 0.0, f_max, f_rmse)?;
+    let mut r_fused = ctx.base_row(
+        &sg_inp,
+        &mk_gpu("libimg-sg-wgpu-fused", "libimg wgpu Style+Geom Fused"),
+        Some(st_fused),
+        f_par,
+    );
+    r_fused.output_sha256 = Some(sha256_rgba_f32_le(&f_out.pixels));
+    r_fused.peak_vram_bytes = Some(f_out.telemetry.transfer.vram_peak_bytes);
+    r_fused.h2d_bytes = Some(f_out.telemetry.transfer.h2d_bytes);
+    r_fused.d2h_bytes = Some(f_out.telemetry.transfer.d2h_bytes);
+    r_fused.max_abs_err = Some(f_max);
+    r_fused.rmse = Some(f_rmse);
+    r_fused.notes = Some(format!(
+        "{adapter_tag}; fused dispatches={} readbacks={}",
+        f_out.telemetry.transfer.compute_dispatches, f_out.telemetry.transfer.readback_count
+    ));
+    ctx.push_row(r_fused)?;
+
+    let mut ws = backend.create_graph_workspace();
+    let _ = backend.run_graph_rgba_f32_in_workspace(
+        &mut ws,
+        (side, side),
+        &rgba_src,
+        &sg_graph,
+        budget,
+    )?;
+    let (st_ws, ws_out) = time_op(w.min(1), runs, 0, || {
+        Ok(backend.run_graph_rgba_f32_in_workspace(
+            &mut ws,
+            (side, side),
+            &rgba_src,
+            &sg_graph,
+            budget,
+        )?)
+    })?;
+    let (ws_max, ws_rmse) = diff_rgba_f32(&ws_out.pixels, &cpu_out.pixels);
+    let ws_par = check_wgpu_parity_tol(sg_inp.workload_id, sg_inp.input_id, 0.0, ws_max, ws_rmse)?;
+    let mut r_ws = ctx.base_row(
+        &sg_inp,
+        &mk_gpu("libimg-sg-wgpu-ws-warm", "libimg wgpu Style+Geom WS Warm"),
+        Some(st_ws),
+        ws_par,
+    );
+    r_ws.output_sha256 = Some(sha256_rgba_f32_le(&ws_out.pixels));
+    r_ws.peak_vram_bytes = Some(ws_out.telemetry.transfer.vram_peak_bytes);
+    r_ws.h2d_bytes = Some(ws_out.telemetry.transfer.h2d_bytes);
+    r_ws.d2h_bytes = Some(ws_out.telemetry.transfer.d2h_bytes);
+    r_ws.max_abs_err = Some(ws_max);
+    r_ws.rmse = Some(ws_rmse);
+    r_ws.notes = Some(format!(
+        "{adapter_tag}; ws_warm dispatches={} readbacks={} reserved={} B",
+        ws_out.telemetry.transfer.compute_dispatches,
+        ws_out.telemetry.transfer.readback_count,
+        ws.reserved_bytes()
+    ));
+    ctx.push_row(r_ws)?;
+
+    // Zero-readback GPU-resident workspace execution + display texture export.
+    let (in_h, _) = backend.upload_rgba_f32(side, side, &rgba_src, budget)?;
+    for (eid, elbl, fmt, tag) in [
+        (
+            "libimg-sg-wgpu-display-bgra8",
+            "libimg wgpu Style+Geom -> BGRA8 P3",
+            libimg::wgpu::GpuDisplayFormat::Bgra8UnormSrgb,
+            "Bgra8UnormSrgb/DisplayP3",
+        ),
+        (
+            "libimg-sg-wgpu-display-f16",
+            "libimg wgpu Style+Geom -> RGBA16F P3",
+            libimg::wgpu::GpuDisplayFormat::Rgba16Float,
+            "Rgba16Float/DisplayP3",
+        ),
+    ] {
+        let dopts = libimg::wgpu::GpuDisplayExportOptions {
+            format: fmt,
+            color_space: libimg::wgpu::GpuDisplayColorSpace::DisplayP3,
+            ..libimg::wgpu::GpuDisplayExportOptions::default()
+        };
+        let (st_d, (tex, g_tel, d_tel)) = time_op(w.min(1), runs, 0, || {
+            let (out_h, gt) =
+                backend.execute_graph_in_workspace(&mut ws, &in_h, &sg_graph, budget)?;
+            let (tx, dt) = backend.export_display_texture(&out_h, dopts, budget)?;
+            Ok((tx, gt, dt))
+        })?;
+        if g_tel.transfer.readback_count != 0 || d_tel.t_readback_ns != 0 {
+            bail!("display export {tag} unexpectedly performed a CPU readback");
+        }
+        let rb = backend.readback_display_texture(&tex, budget)?;
+        let mut r_d = ctx.base_row(
+            &sg_inp,
+            &mk_gpu(eid, elbl),
+            Some(st_d),
+            SotaParityStatus::Verified,
+        );
+        r_d.output_sha256 = Some(sha256_hex(&rb));
+        r_d.peak_vram_bytes = Some(g_tel.transfer.vram_peak_bytes);
+        r_d.h2d_bytes = Some(g_tel.transfer.h2d_bytes);
+        r_d.d2h_bytes = Some(0);
+        r_d.notes = Some(format!(
+            "{adapter_tag}; zero-readback {tag}; readbacks=0; out_bytes={}",
+            rb.len()
+        ));
+        ctx.push_row(r_d)?;
+    }
+
+    // (b) 2D-tiled StyleProfile (6-stage) verifying 0.000e0 tile seam.
+    let mut st_graph = libimg::wgpu::GpuGraph::new();
+    st_graph.style_profile(sp_gpu);
+    let untiled_cfg = libimg::GpuTileConfig {
+        max_tile_edge: Some(side),
+        ..libimg::GpuTileConfig::default()
+    };
+    let tiled_cfg = libimg::GpuTileConfig {
+        max_tile_edge: Some(128),
+        ..libimg::GpuTileConfig::default()
+    };
+    let (st_scpu, scpu) = time_op(w.min(1), runs, 0, || {
+        let mut buf = rgba_src.clone();
+        let _ = img_ctx.apply_style_profile_rgba_f32(side, side, &mut buf, &apply)?;
+        Ok(buf)
+    })?;
+    let untiled = backend.run_graph_rgba_f32_tiled(
+        (side, side),
+        &rgba_src,
+        &st_graph,
+        untiled_cfg,
+        budget,
+    )?;
+    let (st_t, tiled) = time_op(w.min(1), runs, 0, || {
+        Ok(backend.run_graph_rgba_f32_tiled(
+            (side, side),
+            &rgba_src,
+            &st_graph,
+            tiled_cfg,
+            budget,
+        )?)
+    })?;
+    let (t_seam, _) = diff_rgba_f32(&tiled.pixels, &untiled.pixels);
+    let (t_max, t_rmse) = diff_rgba_f32(&tiled.pixels, &scpu);
+    let t_inp = InputMeta {
+        category: SotaCategory::WgpuTiled,
+        workload_id: "wgpu_style_geom",
+        input_id: "synth_rgba_style_tiled_512x512",
+        format_family: "rgba_f32",
+        format_variant: "style6_tiled_128",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: rgba_bytes,
+        input_sha256: None,
+    };
+    let t_par = check_wgpu_parity_tol(t_inp.workload_id, t_inp.input_id, t_seam, t_max, t_rmse)?;
+    let mut r_scpu = ctx.base_row(&t_inp, &cpu_eng, Some(st_scpu), SotaParityStatus::Reference);
+    r_scpu.output_sha256 = Some(sha256_rgba_f32_le(&scpu));
+    ctx.push_row(r_scpu)?;
+    let mut r_t = ctx.base_row(
+        &t_inp,
+        &mk_gpu("libimg-sg-wgpu-tiled", "libimg wgpu Style6 2D-Tiled"),
+        Some(st_t),
+        t_par,
+    );
+    r_t.output_sha256 = Some(sha256_rgba_f32_le(&tiled.pixels));
+    r_t.peak_vram_bytes = Some(tiled.telemetry.transfer.vram_peak_bytes);
+    r_t.h2d_bytes = Some(tiled.telemetry.transfer.h2d_bytes);
+    r_t.d2h_bytes = Some(tiled.telemetry.transfer.d2h_bytes);
+    r_t.tile_count = u32::try_from(tiled.plan.tile_count).ok();
+    r_t.tile_inner_px = Some(tiled.plan.inner_tile_w);
+    r_t.tile_halo_px = Some(tiled.plan.halo);
+    r_t.seam_max_err = Some(t_seam);
+    r_t.max_abs_err = Some(t_max);
+    r_t.rmse = Some(t_rmse);
+    r_t.notes = Some(format!(
+        "{adapter_tag}; tiles={} halo={} seam={t_seam:.3e}",
+        tiled.plan.tile_count, tiled.plan.halo
+    ));
+    ctx.push_row(r_t)?;
+
+    // (c) RAW BayerF32 -> SmartRAW -> StyleProfile (6-stage) -> Geometry.
+    let mosaic = make_m25_synth_bayer_mosaic(side)?;
+    let dev = DevelopParams {
+        algorithm: DemosaicAlgorithm::MalvarHeCutler,
+        ..DevelopParams::default()
+    };
+    let raw_inp = InputMeta {
+        category: SotaCategory::WgpuTiled,
+        workload_id: "wgpu_style_geom",
+        input_id: "synth_raw_style_geom_512x512",
+        format_family: "bayer_rggb",
+        format_variant: "smartraw_style6_geom_bicubic",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: u64::from(side) * u64::from(side) * 2,
+        input_sha256: None,
+    };
+    let (st_rcpu, rcpu) = time_op(w.min(1), runs, 0, || {
+        let (styled, _) = libimg::raw::develop_raw_with_style(&mosaic, &dev, &apply, budget)?;
+        Ok(libimg::ops::apply_geometry_rgba_f32(
+            side, side, &styled, &geom, budget,
+        )?)
+    })?;
+    let mut r_rcpu = ctx.base_row(
+        &raw_inp,
+        &cpu_eng,
+        Some(st_rcpu),
+        SotaParityStatus::Reference,
+    );
+    r_rcpu.output_sha256 = Some(sha256_rgba_f32_le(&rcpu.pixels));
+    ctx.push_row(r_rcpu)?;
+
+    let (st_rf, rf_out) = time_op(w.min(1), runs, 0, || {
+        Ok(libimg::develop_raw_with_style_wgpu(
+            backend,
+            &mosaic,
+            &dev,
+            &apply,
+            Some(&geom),
+            budget,
+        )?)
+    })?;
+    let (rf_max, rf_rmse) = diff_rgba_f32(&rf_out.pixels, &rcpu.pixels);
+    let rf_par =
+        check_wgpu_parity_tol(raw_inp.workload_id, raw_inp.input_id, 0.0, rf_max, rf_rmse)?;
+    let mut r_rf = ctx.base_row(
+        &raw_inp,
+        &mk_gpu("libimg-sg-wgpu-fused", "libimg wgpu RAW->Style+Geom Fused"),
+        Some(st_rf),
+        rf_par,
+    );
+    r_rf.output_sha256 = Some(sha256_rgba_f32_le(&rf_out.pixels));
+    r_rf.peak_vram_bytes = Some(rf_out.telemetry.transfer.vram_peak_bytes);
+    r_rf.h2d_bytes = Some(rf_out.telemetry.transfer.h2d_bytes);
+    r_rf.d2h_bytes = Some(rf_out.telemetry.transfer.d2h_bytes);
+    r_rf.max_abs_err = Some(rf_max);
+    r_rf.rmse = Some(rf_rmse);
+    r_rf.notes = Some(format!(
+        "{adapter_tag}; e2e readbacks={}",
+        rf_out.telemetry.transfer.readback_count
+    ));
+    ctx.push_row(r_rf)?;
+
+    let raw_graph =
+        libimg::build_smartraw_style_gpu_graph(CfaPattern::Rggb, None, &dev, &apply, Some(&geom))?;
+    let norm = libimg::raw::normalize_mosaic_f32(&mosaic, &dev, budget)?;
+    let mut rws = backend.create_graph_workspace();
+    let _ = backend.run_graph_bayer_f32_in_workspace(
+        &mut rws,
+        (side, side),
+        &norm,
+        &raw_graph,
+        budget,
+    )?;
+    let (st_rws, rws_out) = time_op(w.min(1), runs, 0, || {
+        Ok(backend.run_graph_bayer_f32_in_workspace(
+            &mut rws,
+            (side, side),
+            &norm,
+            &raw_graph,
+            budget,
+        )?)
+    })?;
+    let (rws_max, rws_rmse) = diff_rgba_f32(&rws_out.pixels, &rcpu.pixels);
+    let rws_par = check_wgpu_parity_tol(
+        raw_inp.workload_id,
+        raw_inp.input_id,
+        0.0,
+        rws_max,
+        rws_rmse,
+    )?;
+    let mut r_rws = ctx.base_row(
+        &raw_inp,
+        &mk_gpu(
+            "libimg-sg-wgpu-ws-warm",
+            "libimg wgpu RAW->Style+Geom WS Warm",
+        ),
+        Some(st_rws),
+        rws_par,
+    );
+    r_rws.output_sha256 = Some(sha256_rgba_f32_le(&rws_out.pixels));
+    r_rws.peak_vram_bytes = Some(rws_out.telemetry.transfer.vram_peak_bytes);
+    r_rws.h2d_bytes = Some(rws_out.telemetry.transfer.h2d_bytes);
+    r_rws.d2h_bytes = Some(rws_out.telemetry.transfer.d2h_bytes);
+    r_rws.max_abs_err = Some(rws_max);
+    r_rws.rmse = Some(rws_rmse);
+    r_rws.notes = Some(format!(
+        "{adapter_tag}; ws_warm readbacks={} reserved={} B",
+        rws_out.telemetry.transfer.readback_count,
+        rws.reserved_bytes()
+    ));
+    ctx.push_row(r_rws)
+}
+
+fn stats_from_samples_ns(samples: &[u64]) -> Result<SampleStats> {
+    if samples.is_empty() {
+        bail!("wasm_simd128 kernel returned zero timing samples");
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let median_ns = median_sorted_u64(&sorted);
+    let min_ns = sorted[0];
+    let mut devs: Vec<u64> = sorted.iter().map(|&s| s.abs_diff(median_ns)).collect();
+    devs.sort_unstable();
+    let mad_ns = median_sorted_u64(&devs);
+    Ok(SampleStats {
+        runs: u32::try_from(sorted.len()).unwrap_or(u32::MAX),
+        median_ns,
+        min_ns,
+        mad_ns,
+        cpu_time_ns: 0,
+    })
+}
+
+fn push_wasm_simd128_report(
+    ctx: &mut SotaCtx,
+    report: &crate::wasm_runner::WasmSimd128Report,
+) -> Result<()> {
+    let workload_id = format!("v8_rustc_{}", report.rustc_version);
+    let scalar_label = format!("wasm32 scalar no-simd ({})", report.rustc_version);
+    let simd_label = format!("wasm32::simd128 ({})", report.rustc_version);
+    let scalar_eng = EngineMeta {
+        id: "libimg-wasm-scalar",
+        label: &scalar_label,
+        version: &report.rustc_version,
+        is_libimg: false,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::V8Wasm,
+        threads: 1,
+    };
+    let simd_eng = EngineMeta {
+        id: "libimg-wasm-simd128",
+        label: &simd_label,
+        version: &report.rustc_version,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+        methodology: SotaMethodology::V8Wasm,
+        threads: 1,
+    };
+    for k in &report.kernels {
+        if k.scalar_mismatches != 0 || k.simd_mismatches != 0 || !k.checksum_match {
+            bail!(
+                "wasm_simd128 parity failure on {}: scalar_mismatches={}, simd_mismatches={}, checksum_match={}",
+                k.input_id,
+                k.scalar_mismatches,
+                k.simd_mismatches,
+                k.checksum_match
+            );
+        }
+        let nosimd = stats_from_samples_ns(&k.nosimd_ns)?;
+        let same_mod = stats_from_samples_ns(&k.same_mod_scalar_ns)?;
+        let simd = stats_from_samples_ns(&k.simd_ns)?;
+        let inp = InputMeta {
+            category: SotaCategory::WasmSimd128,
+            workload_id: &workload_id,
+            input_id: &k.input_id,
+            format_family: "wasm",
+            format_variant: "simd128",
+            vendor: None,
+            width: 0,
+            height: 0,
+            frames: 1,
+            input_bytes: 0,
+            input_sha256: None,
+        };
+        let mut srow = ctx.base_row(&inp, &scalar_eng, Some(nosimd), SotaParityStatus::Reference);
+        srow.cpu_time_ns = None;
+        srow.cases_passed = Some(k.cases_passed);
+        srow.notes = Some(format!(
+            "{} (--no-liftoff); active_isa=Scalar (compiled without +simd128)",
+            report.chrome_version
+        ));
+        ctx.push_row(srow)?;
+
+        let same_ms = same_mod.median_ns as f64 / 1e6;
+        let vs_same = same_mod.median_ns as f64 / (simd.median_ns.max(1) as f64);
+        let vs_nosimd = nosimd.median_ns as f64 / (simd.median_ns.max(1) as f64);
+        let mut vrow = ctx.base_row(&inp, &simd_eng, Some(simd), SotaParityStatus::BitExact);
+        vrow.cpu_time_ns = None;
+        vrow.cases_passed = Some(k.cases_passed);
+        vrow.exact_mismatches = Some(0);
+        vrow.max_abs_err = Some(0.0);
+        vrow.notes = Some(format!(
+            "{} (--no-liftoff); active_isa=WasmSimd128; same_mod_scalar={same_ms:.2}ms ({vs_same:.2}x); vs_nosimd={vs_nosimd:.2}x",
+            report.chrome_version
+        ));
+        ctx.push_row(vrow)?;
+    }
+    Ok(())
+}
+
+fn run_wasm_simd128(ctx: &mut SotaCtx, warmup: u32, runs: u32) -> Result<()> {
+    let report = crate::wasm_runner::run_headless_chrome_wasm_simd128(
+        warmup,
+        runs,
+        std::time::Duration::from_secs(240),
+    )?;
+    push_wasm_simd128_report(ctx, &report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wasm_simd128_kernel_table_and_row_builder_contract() {
+        use crate::wasm_runner::{
+            WASM_SIMD128_KERNELS, WasmSimd128KernelReport, WasmSimd128Report,
+        };
+        let names: std::collections::BTreeSet<&str> =
+            WASM_SIMD128_KERNELS.iter().map(|&(n, _)| n).collect();
+        assert_eq!(names.len(), 21);
+        for expected in [
+            "bayer_amaze_hv_row_f32",
+            "rw2_unpack_lsb14_9_u16",
+            "av1_quantize_block",
+            "av1_sad_u16",
+            "av1_satd_u16",
+            "av1_sse_i32",
+            "av1_rgb8_to_yuv444_row",
+            "av1_rgb8_to_yuv420_pair",
+            "rgba_blend_over_u8",
+            "rgba_diff_bounds_u8",
+            "rgba_to_rgb_copy",
+            "gif_composite_indexed_row",
+        ] {
+            assert!(names.contains(expected), "missing {expected}");
+        }
+        assert!(!parse_categories_default(&[]).contains(&SotaCategory::WasmSimd128));
+
+        let mut ctx = SotaCtx {
+            run_id: "run-test-wasm-simd128".to_string(),
+            host_env_sha256: "0".repeat(64),
+            cache_dir: PathBuf::new(),
+            assets: BTreeMap::new(),
+            protocol: SotaProtocol {
+                codec_warmup: 1,
+                codec_runs: 1,
+                codec_min_sample_ms: 0,
+                jxl_warmup: 1,
+                jxl_runs: 1,
+                raw_warmup: 1,
+                raw_runs: 1,
+                raw_min_sample_ms: 0,
+                color_warmup: 1,
+                color_runs: 1,
+                wgpu_warmup: 1,
+                wgpu_runs: 1,
+                burst_warmup: 1,
+                burst_runs: 1,
+                mt_threads: 1,
+            },
+            skip_real_assets: true,
+            allow_missing: false,
+            skipped_missing_assets: 0,
+            #[cfg(feature = "wgpu")]
+            gpu_backend: SotaGpuBackend::Auto,
+            rows: Vec::new(),
+        };
+        let report = WasmSimd128Report {
+            rustc_version: "1.101.0".to_string(),
+            chrome_version: "Google Chrome 159.0".to_string(),
+            kernels: vec![WasmSimd128KernelReport {
+                input_id: "rgba_blend_over_u8".to_string(),
+                cases_passed: 126,
+                scalar_mismatches: 0,
+                simd_mismatches: 0,
+                checksum_match: true,
+                nosimd_ns: vec![20_000_000, 22_000_000, 18_000_000],
+                same_mod_scalar_ns: vec![19_000_000, 20_000_000, 21_000_000],
+                simd_ns: vec![5_000_000, 5_500_000, 4_500_000],
+            }],
+        };
+        push_wasm_simd128_report(&mut ctx, &report).unwrap();
+        assert_eq!(ctx.rows.len(), 2);
+        assert_eq!(ctx.rows[0].engine_id, "libimg-wasm-scalar");
+        assert_eq!(ctx.rows[0].parity_status, SotaParityStatus::Reference);
+        assert_eq!(ctx.rows[0].median_ns, Some(20_000_000));
+        assert_eq!(ctx.rows[0].cpu_time_ns, None);
+        assert_eq!(ctx.rows[1].engine_id, "libimg-wasm-simd128");
+        assert_eq!(ctx.rows[1].parity_status, SotaParityStatus::BitExact);
+        assert_eq!(ctx.rows[1].exact_mismatches, Some(0));
+        assert_eq!(ctx.rows[1].max_abs_err, Some(0.0));
+        assert_eq!(ctx.rows[1].cases_passed, Some(126));
+
+        let mut bad = report;
+        bad.kernels[0].simd_mismatches = 1;
+        assert!(push_wasm_simd128_report(&mut ctx, &bad).is_err());
+    }
+
+    #[test]
+    fn m25_sota_rows_preserve_historical_denominators() -> Result<()> {
+        let budget = large_budget();
+        let tmp = tempfile::TempDir::new()?;
+        let mut ctx = SotaCtx {
+            run_id: "test-m25-w3".to_owned(),
+            host_env_sha256: "0".repeat(64),
+            cache_dir: tmp.path().to_path_buf(),
+            assets: BTreeMap::new(),
+            protocol: SotaProtocol {
+                codec_warmup: 0,
+                codec_runs: 3,
+                codec_min_sample_ms: 0,
+                jxl_warmup: 0,
+                jxl_runs: 3,
+                raw_warmup: 0,
+                raw_runs: 3,
+                raw_min_sample_ms: 0,
+                color_warmup: 0,
+                color_runs: 3,
+                wgpu_warmup: 0,
+                wgpu_runs: 3,
+                burst_warmup: 0,
+                burst_runs: 3,
+                mt_threads: 2,
+            },
+            skip_real_assets: true,
+            allow_missing: false,
+            skipped_missing_assets: 0,
+            #[cfg(feature = "wgpu")]
+            gpu_backend: SotaGpuBackend::Auto,
+            rows: Vec::new(),
+        };
+        let (fallback, _) = make_synth_sdr_hdr_pair(64, 64, 4.0, [1.0, 1.0, 1.0])?;
+        run_m25_codec_simd(&mut ctx, &fallback, &budget, 0, 3, false)?;
+        run_m25_style_match_sota(&mut ctx, &budget, 0, 3, 64)?;
+
+        let workloads: std::collections::BTreeSet<&str> =
+            ctx.rows.iter().map(|r| r.workload_id.as_str()).collect();
+        for expected in [
+            "avif_encode_simd",
+            "webp_vp8_mt",
+            "seq_anim_simd",
+            "style_match_sota",
+        ] {
+            assert!(
+                workloads.contains(expected),
+                "missing M25 workload {expected} in {workloads:?}"
+            );
+        }
+        let host_c_prefixes = [
+            "host-c-", "libpng", "libjpeg", "libwebp", "libavif", "libtiff", "giflib", "openexr",
+        ];
+        for row in &ctx.rows {
+            assert!(
+                !matches!(
+                    row.workload_id.as_str(),
+                    "decode"
+                        | "jpeg_encode"
+                        | "webp_lossy_encode"
+                        | "png_encode"
+                        | "exr_dwa_decode"
+                        | "exr_dwa_encode"
+                        | "jpeg_progressive_encode"
+                        | "png_encode_fast"
+                        | "exr_dwa_decode_simd"
+                        | "avif_hbd_decode"
+                        | "cc24_dcp"
+                        | "highlight_recovery"
+                ),
+                "M25 row collided with historical workload {}",
+                row.workload_id
+            );
+            assert!(
+                !matches!(
+                    row.engine_id.as_str(),
+                    "libimg-simd" | "libimg-safe" | "libimg-wgpu-tiled" | "libimg-cpu-1t"
+                ),
+                "M25 row polluted classic engine ID {}",
+                row.engine_id
+            );
+            assert!(
+                !row.engine_id.ends_with("-enc-simd") && !row.engine_id.ends_with("-enc-safe"),
+                "M25 row polluted M23 codecs-enc-* matchup: {}",
+                row.engine_id
+            );
+            assert!(
+                !host_c_prefixes.iter().any(|p| row.engine_id.starts_with(p)),
+                "M25 row matched isHostCEngine: {}",
+                row.engine_id
+            );
+            assert!(
+                !row.engine_id.starts_with("image-rs")
+                    && !row.engine_id.starts_with("rawtherapee")
+                    && !row.engine_id.starts_with("darktable"),
+                "M25 row matched external opponent prefix: {}",
+                row.engine_id
+            );
+            assert!(row.output_sha256.is_some());
+        }
+        let fit_row = ctx
+            .rows
+            .iter()
+            .find(|r| r.engine_id == "libimg-style-fit")
+            .unwrap();
+        assert!(fit_row.de00_mean.is_some_and(|v| v.is_finite() && v >= 0.0));
+        assert!(fit_row.de00_max.is_some_and(|v| v.is_finite() && v >= 0.0));
+        assert!(fit_row.psnr_db.is_some_and(|v| v.is_finite() && v > 20.0));
+        let rt_row = ctx
+            .rows
+            .iter()
+            .find(|r| r.input_id.starts_with("synth_geom_roundtrip_"))
+            .unwrap();
+        assert!(rt_row.psnr_db.is_some_and(|v| v.is_finite() && v > 25.0));
+        Ok(())
+    }
 
     #[test]
     fn sota_gpu_backend_parse_and_apple_silicon_caps_snapshot() {

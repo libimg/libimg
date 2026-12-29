@@ -848,6 +848,7 @@ fn decode_orf_row_slow(
 
 /// Top-aligned MSB bit reader with mask-free idempotent refill (`56 <= bl <= 63`) for ORF rows
 /// that have at least `width * 4 + 8` unread bytes remaining in `data`.
+#[cfg(not(target_arch = "wasm32"))]
 struct OrfFastBits<'a> {
     data: &'a [u8],
     pos: usize,
@@ -855,6 +856,7 @@ struct OrfFastBits<'a> {
     bl: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OrfFastBits<'_> {
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) {
@@ -929,6 +931,19 @@ impl OrfFastBits<'_> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn decode_orf_row(
+    br: &mut MsbBitReader<'_>,
+    prev: Option<&[u16]>,
+    cur: &mut [u16],
+    max_val: i32,
+    base_offset: u64,
+) -> ImgResult<()> {
+    decode_orf_row_slow(br, prev, cur, max_val, base_offset)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn decode_orf_row(
     br: &mut MsbBitReader<'_>,

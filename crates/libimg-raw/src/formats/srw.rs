@@ -374,14 +374,21 @@ fn parse_samsung_mn<S: ByteSource + ?Sized>(
     let mut blk_entry = None;
     let mut area_entry = None;
     let mut cs_val = None;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut seen = std::collections::BTreeSet::new();
+    #[cfg(target_arch = "wasm32")]
+    let mut seen = std::collections::HashSet::<u64>::new();
     let (entries, _) = table.as_chunks::<12>();
     for e in entries {
         let tag = read_u16_from(&e[0..2], big_endian);
         if tag == 0 {
             continue;
         }
-        if !seen.insert(tag) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_new = seen.insert(tag);
+        #[cfg(target_arch = "wasm32")]
+        let is_new = seen.insert(u64::from(tag));
+        if !is_new {
             return Err(ImgError::malformed(
                 format!("duplicate SRW MakerNote tag 0x{tag:04X}"),
                 None,

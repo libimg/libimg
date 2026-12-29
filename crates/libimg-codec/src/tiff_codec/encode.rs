@@ -4,7 +4,31 @@
 //! matching [`crate::exif::parse_exif_for_tiff_encode`] and encoding interleaved `U8`/`U16`/`F32`
 //! pixel buffers directly without an intermediate sample-slice copy.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
+
+#[cfg(not(target_arch = "wasm32"))]
+type IfdDir = BTreeMap<u16, EncodedEntry>;
+#[cfg(target_arch = "wasm32")]
+struct IfdDir(Vec<(u16, EncodedEntry)>);
+#[cfg(target_arch = "wasm32")]
+impl IfdDir {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn insert(&mut self, tag: u16, entry: EncodedEntry) {
+        match self.0.binary_search_by_key(&tag, |&(k, _)| k) {
+            Ok(i) => self.0[i].1 = entry,
+            Err(i) => self.0.insert(i, (tag, entry)),
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (&u16, &EncodedEntry)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
 use std::io::{self, Seek, SeekFrom, Write};
 
 use libimg_core::{
@@ -129,7 +153,7 @@ impl<W: Write + Seek> TiffWriter<W> {
 
     fn write_entry_bytes(
         &mut self,
-        dir: &mut BTreeMap<u16, EncodedEntry>,
+        dir: &mut IfdDir,
         tag: u16,
         field_type: u16,
         count: u32,
@@ -158,12 +182,7 @@ impl<W: Write + Seek> TiffWriter<W> {
         Ok(())
     }
 
-    fn write_u16_slice(
-        &mut self,
-        dir: &mut BTreeMap<u16, EncodedEntry>,
-        tag: u16,
-        vals: &[u16],
-    ) -> ImgResult<()> {
+    fn write_u16_slice(&mut self, dir: &mut IfdDir, tag: u16, vals: &[u16]) -> ImgResult<()> {
         let count = u32::try_from(vals.len())
             .map_err(|_| ImgError::overflow("tiff_tag_count_u32", Some(vals.len() as u64), None))?;
         let mut bytes = [0u8; 8];
@@ -180,21 +199,11 @@ impl<W: Write + Seek> TiffWriter<W> {
         self.write_entry_bytes(dir, tag, TYPE_SHORT, count, &buf)
     }
 
-    fn write_u32(
-        &mut self,
-        dir: &mut BTreeMap<u16, EncodedEntry>,
-        tag: u16,
-        val: u32,
-    ) -> ImgResult<()> {
+    fn write_u32(&mut self, dir: &mut IfdDir, tag: u16, val: u32) -> ImgResult<()> {
         self.write_entry_bytes(dir, tag, TYPE_LONG, 1, &val.to_ne_bytes())
     }
 
-    fn write_u32_slice(
-        &mut self,
-        dir: &mut BTreeMap<u16, EncodedEntry>,
-        tag: u16,
-        vals: &[u32],
-    ) -> ImgResult<()> {
+    fn write_u32_slice(&mut self, dir: &mut IfdDir, tag: u16, vals: &[u32]) -> ImgResult<()> {
         let count = u32::try_from(vals.len())
             .map_err(|_| ImgError::overflow("tiff_tag_count_u32", Some(vals.len() as u64), None))?;
         if let [single] = vals {
@@ -218,13 +227,7 @@ impl<W: Write + Seek> TiffWriter<W> {
         Ok(())
     }
 
-    fn write_rational(
-        &mut self,
-        dir: &mut BTreeMap<u16, EncodedEntry>,
-        tag: u16,
-        num: u32,
-        den: u32,
-    ) -> ImgResult<()> {
+    fn write_rational(&mut self, dir: &mut IfdDir, tag: u16, num: u32, den: u32) -> ImgResult<()> {
         let mut bytes = [0u8; 8];
         bytes[..4].copy_from_slice(&num.to_ne_bytes());
         bytes[4..].copy_from_slice(&den.to_ne_bytes());
@@ -233,7 +236,7 @@ impl<W: Write + Seek> TiffWriter<W> {
 
     fn write_raw_tags(
         &mut self,
-        dir: &mut BTreeMap<u16, EncodedEntry>,
+        dir: &mut IfdDir,
         tags: &[RawTiffTag],
         skip_orientation: bool,
     ) -> ImgResult<()> {
@@ -259,7 +262,7 @@ impl<W: Write + Seek> TiffWriter<W> {
         Ok(())
     }
 
-    fn flush_directory(&mut self, dir: &BTreeMap<u16, EncodedEntry>) -> ImgResult<(u32, u64)> {
+    fn flush_directory(&mut self, dir: &IfdDir) -> ImgResult<(u32, u64)> {
         let entry_count = u16::try_from(dir.len()).map_err(|_| {
             ImgError::overflow("tiff_ifd_entry_count_u16", Some(dir.len() as u64), None)
         })?;
@@ -269,7 +272,7 @@ impl<W: Write + Seek> TiffWriter<W> {
 
         self.out.write_all(&entry_count.to_ne_bytes())?;
         self.end_pos += 2;
-        for (&tag, entry) in dir {
+        for (&tag, entry) in dir.iter() {
             let mut rec = [0u8; 12];
             rec[0..2].copy_from_slice(&tag.to_ne_bytes());
             rec[2..4].copy_from_slice(&entry.field_type.to_ne_bytes());
@@ -289,14 +292,14 @@ impl<W: Write + Seek> TiffWriter<W> {
         if tags.is_empty() {
             return Ok(None);
         }
-        let mut dir = BTreeMap::new();
+        let mut dir = IfdDir::new();
         self.write_raw_tags(&mut dir, tags, false)?;
         let (off, _) = self.flush_directory(&dir)?;
         Ok(Some(off))
     }
 
     /// Encode and chain one image page into the TIFF container.
-    pub(super) fn write_page(
+    pub(super) fn write_page<const FULL: bool>(
         &mut self,
         spec: &ImageSpec,
         data: &[u8],
@@ -315,7 +318,7 @@ impl<W: Write + Seek> TiffWriter<W> {
         let rows_per_strip = rows_per_strip_u64.min(u64::from(u32::MAX)) as u32;
         let strip_count = spec.height.div_ceil(rows_per_strip) as usize;
 
-        let mut dir = BTreeMap::new();
+        let mut dir = IfdDir::new();
         let bps_arr = [color.bits_per_sample; 4];
         let sf_arr = [color.sample_format; 4];
         self.write_u32(&mut dir, TAG_IMAGE_WIDTH, spec.width)?;
@@ -389,14 +392,20 @@ impl<W: Write + Seek> TiffWriter<W> {
                     self.out.write_all(strip)?;
                     strip.len() as u64
                 }
-                TiffCompression::Lzw => {
+                TiffCompression::Lzw if FULL => {
                     let hash = self
                         .lzw_hash
                         .get_or_insert_with(|| vec![0u32; LZW_HASH_SLOTS]);
                     encode_lzw_msb(strip, hash, &mut self.out)?
                 }
-                TiffCompression::Deflate => encode_deflate(strip, &mut self.out)?,
-                TiffCompression::PackBits => encode_packbits(strip, &mut self.out)?,
+                TiffCompression::Deflate if FULL => encode_deflate(strip, &mut self.out)?,
+                TiffCompression::PackBits if FULL => encode_packbits(strip, &mut self.out)?,
+                _ => {
+                    return Err(ImgError::unsupported(
+                        "default TIFF encode path only supports uncompressed strips",
+                        None,
+                    ));
+                }
             };
             self.end_pos += written;
             let bc_u32 = u32::try_from(written).map_err(|_| {

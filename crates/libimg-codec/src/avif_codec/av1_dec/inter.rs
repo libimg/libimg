@@ -101,7 +101,8 @@ fn block_inter_pred(src: PlaneRef<'_>, p: &SubpelParams, out: &mut [i32]) {
     let y_frac = p.start_y & 1023;
 
     // Fast path: unscaled integer-pel (phase 0 in both axes -> tap[3] = 128).
-    if p.step_x == 1024
+    if !cfg!(target_arch = "wasm32")
+        && p.step_x == 1024
         && p.step_y == 1024
         && ((p.start_x >> 6) & SUBPEL_MASK) == 0
         && ((p.start_y >> 6) & SUBPEL_MASK) == 0

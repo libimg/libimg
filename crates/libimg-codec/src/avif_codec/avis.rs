@@ -150,7 +150,7 @@ pub(super) fn parse_moov_box<'a>(
         metadata_bytes: 0,
         table_bytes: 0,
     };
-    let mut seen_ids = HashSet::new();
+    let mut seen_ids = HashSet::<u64>::new();
 
     let res = (|| -> ImgResult<()> {
         while !cur.is_empty() {
@@ -173,7 +173,7 @@ pub(super) fn parse_moov_box<'a>(
                     let tid = track.track_id.ok_or_else(|| {
                         ImgError::malformed("AVIF trak missing tkhd box", Some(bx.offset))
                     })?;
-                    if !seen_ids.insert(tid) {
+                    if !seen_ids.insert(u64::from(tid)) {
                         return Err(ImgError::malformed(
                             format!("duplicate AVIF track_id {tid} in moov"),
                             Some(bx.offset),

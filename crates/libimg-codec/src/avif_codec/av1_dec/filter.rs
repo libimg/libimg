@@ -1271,7 +1271,8 @@ pub(super) fn apply_loop_filter(planes: &mut FramePlanes, ctx: &LoopFilterCtx<'_
             };
             // Fast path: 8-bit intra frame with uniform loop-filter strength across all
             // segments (no segmentation LF delta, no `delta_lf`).
-            if use_intra_lut
+            if !cfg!(target_arch = "wasm32")
+                && use_intra_lut
                 && intra_lut.iter().all(|&s| s == intra_lut[0])
                 && let PlaneMut::Eight(buf) = &mut samples
             {

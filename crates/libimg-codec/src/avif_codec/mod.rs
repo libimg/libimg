@@ -179,7 +179,7 @@ impl RasterSamples {
 struct DecodeCtx<'a> {
     src: &'a [u8],
     meta: &'a AvifMeta<'a>,
-    active: HashSet<u32>,
+    active: HashSet<u64>,
     tile_steps: u64,
     simd: bool,
 }
@@ -1098,7 +1098,7 @@ fn parse_grid_descriptor(data: &[u8], budget: &ResourceBudget) -> ImgResult<Grid
 
 fn enter_item(
     item_id: u32,
-    active: &mut HashSet<u32>,
+    active: &mut HashSet<u64>,
     depth: u32,
     tile_steps: &mut u64,
     budget: &ResourceBudget,
@@ -1118,7 +1118,7 @@ fn enter_item(
             u64::from(depth),
         ));
     }
-    if !active.insert(item_id) {
+    if !active.insert(u64::from(item_id)) {
         return Err(ImgError::CycleDetected {
             offset: 0,
             step: *tile_steps,
@@ -1327,7 +1327,7 @@ fn decode_rgb_item(
         }
         Ok(decoded)
     })();
-    ctx.active.remove(&item_id);
+    ctx.active.remove(&u64::from(item_id));
     res
 }
 
@@ -1460,7 +1460,7 @@ fn decode_alpha_item(
         }
         Ok(decoded)
     })();
-    ctx.active.remove(&item_id);
+    ctx.active.remove(&u64::from(item_id));
     res
 }
 

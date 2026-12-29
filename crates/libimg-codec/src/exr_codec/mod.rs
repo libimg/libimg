@@ -1282,7 +1282,8 @@ pub(crate) fn decode_exr_preflighted(
                 disp_w,
                 disp_h,
             };
-            if compression == Compression::Piz
+            if !cfg!(target_arch = "wasm32")
+                && compression == Compression::Piz
                 && let Some(expected_len) = header
                     .bytes_per_pixel
                     .checked_mul(bw)
@@ -1699,20 +1700,30 @@ fn write_channel_lane<const OFFSET: usize>(
     sample_type: ExrSampleType,
     dst: &mut [[u8; 16]],
 ) {
+    write_channel_lane_at(src, sample_type, dst, OFFSET);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+fn write_channel_lane_at(
+    src: &[u8],
+    sample_type: ExrSampleType,
+    dst: &mut [[u8; 16]],
+    offset: usize,
+) {
     match sample_type {
         ExrSampleType::Half => {
             for (px, &s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                px[OFFSET..OFFSET + 4].copy_from_slice(&f16_le_to_f32_ne(s));
+                px[offset..offset + 4].copy_from_slice(&f16_le_to_f32_ne(s));
             }
         }
         ExrSampleType::Float => {
             for (px, &s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                px[OFFSET..OFFSET + 4].copy_from_slice(&f32_le_to_ne(s));
+                px[offset..offset + 4].copy_from_slice(&f32_le_to_ne(s));
             }
         }
         ExrSampleType::Uint => {
             for (px, &s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                px[OFFSET..OFFSET + 4]
+                px[offset..offset + 4]
                     .copy_from_slice(&(u32::from_le_bytes(s) as f32).to_ne_bytes());
             }
         }
@@ -1790,10 +1801,14 @@ fn write_exr_row(
             let gs = g.slice(line, block_w, src_x0, copy_w);
             let bs = b.slice(line, block_w, src_x0, copy_w);
             match (r.sample_type, g.sample_type, b.sample_type) {
-                (ExrSampleType::Half, ExrSampleType::Half, ExrSampleType::Half) => {
+                (ExrSampleType::Half, ExrSampleType::Half, ExrSampleType::Half)
+                    if !cfg!(target_arch = "wasm32") =>
+                {
                     write_rgb_half_row(rs, gs, bs, dst, use_simd);
                 }
-                (ExrSampleType::Float, ExrSampleType::Float, ExrSampleType::Float) => {
+                (ExrSampleType::Float, ExrSampleType::Float, ExrSampleType::Float)
+                    if !cfg!(target_arch = "wasm32") =>
+                {
                     for (((px, &rv), &gv), &bv) in dst
                         .iter_mut()
                         .zip(rs.as_chunks::<4>().0)
@@ -1829,7 +1844,7 @@ fn write_exr_row(
                     ExrSampleType::Half,
                     ExrSampleType::Half,
                     ExrSampleType::Half,
-                ) => {
+                ) if !cfg!(target_arch = "wasm32") => {
                     #[cfg(feature = "simd")]
                     if use_simd {
                         libimg_simd::exr_unpack_rgba_f16_le_to_f32(rs, gs, bs, as_, dst);
@@ -1855,7 +1870,7 @@ fn write_exr_row(
                     ExrSampleType::Float,
                     ExrSampleType::Float,
                     ExrSampleType::Float,
-                ) => {
+                ) if !cfg!(target_arch = "wasm32") => {
                     for ((((px, &rv), &gv), &bv), &av) in dst
                         .iter_mut()
                         .zip(rs.as_chunks::<4>().0)

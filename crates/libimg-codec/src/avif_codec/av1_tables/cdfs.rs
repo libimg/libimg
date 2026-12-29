@@ -2582,7 +2582,11 @@ pub(in crate::avif_codec) const DEFAULT_COEFF_BASE_EOB_CDF: [[[[[u16; 4]; 4]; 2]
 ];
 
 /// AV1 v1.0.0-errata1 `Default_Coeff_Base_Cdf`.
-pub(in crate::avif_codec) static DEFAULT_COEFF_BASE_CDF: [[[[[u16; 5]; 42]; 2]; 5]; 4] = [
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::avif_codec) static DEFAULT_COEFF_BASE_CDF: [[[[[u16; 5]; 42]; 2]; 5]; 4] =
+    *DEFAULT_COEFF_BASE_CDF_RAW;
+
+const DEFAULT_COEFF_BASE_CDF_RAW: &[[[[[u16; 5]; 42]; 2]; 5]; 4] = &[
     [
         [
             [
@@ -4394,7 +4398,11 @@ pub(in crate::avif_codec) static DEFAULT_COEFF_BASE_CDF: [[[[[u16; 5]; 42]; 2]; 
 ];
 
 /// AV1 v1.0.0-errata1 `Default_Coeff_Br_Cdf`.
-pub(in crate::avif_codec) const DEFAULT_COEFF_BR_CDF: [[[[[u16; 5]; 21]; 2]; 5]; 4] = [
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::avif_codec) const DEFAULT_COEFF_BR_CDF: [[[[[u16; 5]; 21]; 2]; 5]; 4] =
+    *DEFAULT_COEFF_BR_CDF_RAW;
+
+const DEFAULT_COEFF_BR_CDF_RAW: &[[[[[u16; 5]; 21]; 2]; 5]; 4] = &[
     [
         [
             [
@@ -5364,3 +5372,104 @@ pub(in crate::avif_codec) const DEFAULT_COEFF_BR_CDF: [[[[[u16; 5]; 21]; 2]; 5];
         ],
     ],
 ];
+
+/// Pack a `[4][5][2][N][5]` AV1 CDF4 table (dropping the constant trailing
+/// `[32768, 0]`) as wrapping deltas across `q_ctx = 0..4`, split into contiguous
+/// high-byte and low-byte planes for tighter `wasm32` `.rodata` compression.
+#[cfg(any(target_arch = "wasm32", test))]
+const fn pack_cdf5_dhilo<const N: usize, const BYTES: usize>(
+    raw: &[[[[[u16; 5]; N]; 2]; 5]; 4],
+) -> [u8; BYTES] {
+    let mut out = [0u8; BYTES];
+    let half = BYTES / 2;
+    let mut idx = 0usize;
+    let mut q = 0usize;
+    while q < 4 {
+        let mut tx = 0usize;
+        while tx < 5 {
+            let mut pt = 0usize;
+            while pt < 2 {
+                let mut c = 0usize;
+                while c < N {
+                    let mut j = 0usize;
+                    while j < 3 {
+                        let v = raw[q][tx][pt][c][j];
+                        let prev = if q == 0 { 0 } else { raw[q - 1][tx][pt][c][j] };
+                        let d = v.wrapping_sub(prev);
+                        out[idx] = (d >> 8) as u8;
+                        out[half + idx] = d as u8;
+                        idx += 1;
+                        j += 1;
+                    }
+                    c += 1;
+                }
+                pt += 1;
+            }
+            tx += 1;
+        }
+        q += 1;
+    }
+    out
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn unpack_cdf5_dhilo_q<const N: usize>(packed: &[u8], q: usize) -> [[[[u16; 5]; N]; 2]; 5] {
+    let mut out = [[[[0u16, 0, 0, 32768, 0]; N]; 2]; 5];
+    let half = packed.len() / 2;
+    let q_stride = 5 * 2 * N * 3;
+    for qi in 0..=q {
+        let mut idx = qi * q_stride;
+        for tx in &mut out {
+            for pt in tx {
+                for c in pt {
+                    for slot in &mut c[..3] {
+                        let d = u16::from_be_bytes([packed[idx], packed[half + idx]]);
+                        *slot = slot.wrapping_add(d);
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "wasm32")]
+static COEFF_BASE_CDF_PACKED: [u8; 4 * 5 * 2 * 42 * 3 * 2] =
+    pack_cdf5_dhilo(DEFAULT_COEFF_BASE_CDF_RAW);
+#[cfg(target_arch = "wasm32")]
+static COEFF_BR_CDF_PACKED: [u8; 4 * 5 * 2 * 21 * 3 * 2] =
+    pack_cdf5_dhilo(DEFAULT_COEFF_BR_CDF_RAW);
+
+/// Return `Default_Coeff_Base_Cdf[q]` (`q < 4`), unpacked lazily on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub(in crate::avif_codec) fn default_coeff_base_cdf_q(q: usize) -> [[[[u16; 5]; 42]; 2]; 5] {
+    unpack_cdf5_dhilo_q(&COEFF_BASE_CDF_PACKED, q)
+}
+
+/// Return `Default_Coeff_Br_Cdf[q]` (`q < 4`), unpacked lazily on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub(in crate::avif_codec) fn default_coeff_br_cdf_q(q: usize) -> [[[[u16; 5]; 21]; 2]; 5] {
+    unpack_cdf5_dhilo_q(&COEFF_BR_CDF_PACKED, q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_coeff_cdfs_roundtrip_exact() {
+        let base_pk = pack_cdf5_dhilo::<42, { 4 * 5 * 2 * 42 * 3 * 2 }>(DEFAULT_COEFF_BASE_CDF_RAW);
+        let br_pk = pack_cdf5_dhilo::<21, { 4 * 5 * 2 * 21 * 3 * 2 }>(DEFAULT_COEFF_BR_CDF_RAW);
+        for q in 0..4 {
+            assert_eq!(
+                unpack_cdf5_dhilo_q::<42>(&base_pk, q),
+                DEFAULT_COEFF_BASE_CDF_RAW[q]
+            );
+            assert_eq!(
+                unpack_cdf5_dhilo_q::<21>(&br_pk, q),
+                DEFAULT_COEFF_BR_CDF_RAW[q]
+            );
+        }
+    }
+}

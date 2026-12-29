@@ -1860,7 +1860,7 @@ fn epf_row(
 ) {
     debug_assert_eq!(cfg.buf_y0 & 7, 0);
     let bx_end = (cfg.w.saturating_sub(cfg.margin) / 8).min(sigma_row.len());
-    if y >= cfg.margin && y + cfg.margin < cfg.h && bx_end > 1 {
+    if !cfg!(target_arch = "wasm32") && y >= cfg.margin && y + cfg.margin < cfg.h && bx_end > 1 {
         let ly = y - cfg.buf_y0;
         epf_row_border_range(src, &mut dst, sigma_row, y, 0..8, cfg);
         #[cfg(feature = "simd")]

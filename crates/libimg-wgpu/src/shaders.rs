@@ -8678,16 +8678,29 @@ fn style_highlight_excess(rgb: vec3<f32>, threshold: f32) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
-// Cancellation-free `m1 - m0 * m0` for `m0 in [0, 1]` via Veltkamp splitting,
-// matching `f64::from(m1) - f64::from(m0) * f64::from(m0)` under strict IEEE-754
-// (and gracefully degrading to `f32` if a driver reassociates under fast-math).
+// Opaque rounding barrier (`params.wg_offset.z` is always `0u` in `style_spatial`)
+// preventing SPIR-V/NIR reassociation and Metal default fast-math from folding
+// the Dekker error-free square below.
+fn style_ds_pin(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) | params.wg_offset.z);
+}
+
+// Cancellation-free `m1 - m0 * m0` via an overflow-free, pinned 12+12-bit
+// mantissa split, matching `f64::from(m1) - f64::from(m0) * f64::from(m0)`
+// even under shader-compiler fast-math reassociation.
 fn style_sub_sq_nonneg(m1: f32, m0: f32) -> f32 {
-    let p = m0 * m0;
-    let c = 4097.0 * m0;
-    let hi = c - (c - m0);
-    let lo = m0 - hi;
-    let err = ((hi * hi - p) + hi * lo + lo * hi) + lo * lo;
-    return max((m1 - p) - err, 0.0);
+    let p = style_ds_pin(m0 * m0);
+    if ((bitcast<u32>(p) & 0x7f800000u) == 0x7f800000u) {
+        return max(m1 - p, 0.0);
+    }
+    let hi = bitcast<f32>((bitcast<u32>(m0) & 0xfffff000u) | params.wg_offset.z);
+    let lo = style_ds_pin(m0 - hi);
+    let hl = style_ds_pin(hi * lo);
+    let t0 = style_ds_pin(style_ds_pin(hi * hi) - p);
+    let t1 = style_ds_pin(t0 + hl);
+    let t2 = style_ds_pin(t1 + hl);
+    let err = style_ds_pin(t2 + style_ds_pin(lo * lo));
+    return max(style_ds_pin(style_ds_pin(m1 - p) - err), 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -9142,12 +9155,18 @@ fn g_build_taps(coord_in: vec2<f32>, len: u32, flt: u32, tap_border: u32) -> Geo
         } else if (ds_gt(c, hi)) {
             c = hi;
         }
-    } else if (abs(c.x) > 1.0e9) {
+    } else if (abs(c.x) > 8388608.0) {
         let period = vec2<f32>(2.0 * f32(len - 1u), 0.0);
-        let q = floor(c.x / period.x);
-        var wrapped = ds_sub(c, ds_mul_f(period, q));
+        let q1 = floor(ds_pin(c.x / period.x));
+        var wrapped = ds_sub(c, ds_mul_f(period, q1));
+        if (g_is_finite(wrapped.x)) {
+            let q2 = floor(ds_pin(wrapped.x / period.x));
+            wrapped = ds_sub(wrapped, ds_mul_f(period, q2));
+        }
         if (ds_lt(wrapped, vec2<f32>(0.0, 0.0))) {
             wrapped = ds_add(wrapped, period);
+        } else if (!ds_lt(wrapped, period)) {
+            wrapped = ds_sub(wrapped, period);
         }
         if (g_is_finite(wrapped.x)) {
             c = wrapped;
@@ -9156,17 +9175,13 @@ fn g_build_taps(coord_in: vec2<f32>, len: u32, flt: u32, tap_border: u32) -> Geo
         }
     }
 
-    var bf = floor(c.x);
-    var f = ds_pin(c.x - bf) + c.y;
-    if (f < 0.0) {
-        bf = bf - 1.0;
-        f = f + 1.0;
-    } else if (f >= 1.0) {
-        bf = bf + 1.0;
-        f = f - 1.0;
-    }
-    let base = i32(clamp(bf, -1073741824.0, 1073741824.0));
-    let frac = clamp(f, 0.0, 1.0);
+    let bf = floor(c.x);
+    let cy = select(0.0, c.y, g_is_finite(c.y));
+    let f = ds_pin(ds_pin(c.x - bf) + cy);
+    let fi = floor(f);
+    let base = i32(clamp(bf, -1073741824.0, 1073741824.0))
+        + i32(clamp(fi, -1048576.0, 1048576.0));
+    let frac = clamp(ds_pin(f - fi), 0.0, 1.0);
 
     var count = 2u;
     var start_off = 0;

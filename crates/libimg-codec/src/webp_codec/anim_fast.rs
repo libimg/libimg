@@ -410,7 +410,7 @@ pub(crate) fn decode_webp_sequence_with_bands(
                 &mut live,
             );
             live.restore(mark);
-            if matches!(res, Err(ImgError::BudgetExceeded { .. })) && scratch_charged > 0 {
+            if should_retry_after_scratch_shrink(&res) && scratch_charged > 0 {
                 sub_scratch = Vec::new();
                 live.release(scratch_charged);
                 scratch_charged = 0;
@@ -455,9 +455,7 @@ pub(crate) fn decode_webp_sequence_with_bands(
                 &mut live,
             );
             live.restore(mark);
-            if matches!(res, Err(ImgError::BudgetExceeded { .. }))
-                && scratch_charged > sub_bytes as u64
-            {
+            if should_retry_after_scratch_shrink(&res) && scratch_charged > sub_bytes as u64 {
                 drop(sub_scratch);
                 live.release(scratch_charged);
                 sub_scratch = live.alloc_filled(sub_bytes, 0u8)?;
@@ -990,4 +988,43 @@ fn encode_webp_frames_fast_impl(
         write_riff_chunk(&mut out, b"EXIF", exif_bytes);
     }
     Ok(out)
+}
+
+#[inline]
+fn should_retry_after_scratch_shrink<T>(res: &ImgResult<T>) -> bool {
+    matches!(
+        res,
+        Err(ImgError::BudgetExceeded {
+            kind: BudgetKind::LiveBytes,
+            ..
+        })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_shrink_retry_only_triggers_on_live_bytes() {
+        let live: ImgResult<()> = Err(ImgError::budget_exceeded(BudgetKind::LiveBytes, 10, 20));
+        assert!(should_retry_after_scratch_shrink(&live));
+        for kind in [
+            BudgetKind::TotalBytes,
+            BudgetKind::Pixels,
+            BudgetKind::Frames,
+            BudgetKind::WallMs,
+            BudgetKind::ChunkBytes,
+            BudgetKind::DecompressedRatio,
+        ] {
+            let other: ImgResult<()> = Err(ImgError::budget_exceeded(kind, 10, 20));
+            assert!(
+                !should_retry_after_scratch_shrink(&other),
+                "must not retry on {kind:?}"
+            );
+        }
+        let mal: ImgResult<()> = Err(ImgError::malformed("bad", None));
+        assert!(!should_retry_after_scratch_shrink(&mal));
+        assert!(!should_retry_after_scratch_shrink(&Ok(())));
+    }
 }

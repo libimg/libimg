@@ -336,11 +336,11 @@ pub(super) fn extract_avif_gain_map(
     // repeated `cdsc` references cannot amplify reads/scans past `max_metadata_bytes`.
     let mut xmp: Option<Arc<[u8]>> = None;
     let mut scanned_meta = meta_acc;
-    let mut seen_mime = HashSet::new();
+    let mut seen_mime = HashSet::<u64>::new();
     for &(from_id, to_id) in &meta.cdsc {
         if (to_id == gm_id || Some(to_id) == tmap_id)
             && meta.item_types.get(&from_id) == Some(b"mime")
-            && seen_mime.insert(from_id)
+            && seen_mime.insert(u64::from(from_id))
         {
             let xlen = avif_item_byte_len(src, meta, from_id)?;
             let next_scanned = scanned_meta

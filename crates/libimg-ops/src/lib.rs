@@ -659,8 +659,7 @@ pub use color_match::{
 pub mod geometry;
 #[cfg(not(target_arch = "wasm32"))]
 pub use color_match::{
-    ResolvedStyleStage2, edit_delta_linear_gains, resolve_style_stage2_from_headroom,
-    resolve_style_stage2_rgba_f32,
+    ResolvedStyleStage2, edit_delta_linear_gains, resolve_style_stage2_rgba_f32,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use geometry::GeometryWarpParams;

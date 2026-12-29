@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 
 use libimg_core::{
@@ -1426,6 +1427,13 @@ where
     T: Copy,
     F: Fn(T) -> f64,
 {
+    compute_masked_black_stats_inner(meta, &|idx| to_f64(samples[idx]))
+}
+
+fn compute_masked_black_stats_inner(
+    meta: &DngMetadata,
+    sample_at: &dyn Fn(usize) -> f64,
+) -> Option<[Option<f32>; 4]> {
     if meta.masked_areas.is_empty() {
         return None;
     }
@@ -1449,14 +1457,14 @@ where
                 if meta.is_linear_raw {
                     let base = row_off + (x as usize) * spp;
                     for c in 0..spp.min(3) {
-                        let v = to_f64(samples[base + c]);
+                        let v = sample_at(base + c);
                         if v.is_finite() {
                             sums[c] += v;
                             counts[c] += 1;
                         }
                     }
                 } else {
-                    let v = to_f64(samples[row_off + (x as usize)]);
+                    let v = sample_at(row_off + (x as usize));
                     if v.is_finite() {
                         let phase = if let Some(xp) = xtrans {
                             let xx = ((x % 6) + 6 - (aa_left % 6)) % 6;
@@ -1964,17 +1972,19 @@ fn decode_and_develop_dng_inner<const FULL: bool>(
     );
     let policy = params.smart_raw.opcode_policy;
     let uses_embedded_dcp =
-        params.smart_raw.use_embedded_dcp && plan.metadata.camera_profile.is_some();
-    let uses_tone_curve = params.smart_raw.apply_profile_tone_curve
+        FULL && params.smart_raw.use_embedded_dcp && plan.metadata.camera_profile.is_some();
+    let uses_tone_curve = FULL
+        && params.smart_raw.apply_profile_tone_curve
         && plan
             .metadata
             .profile_tone_curve
             .as_ref()
             .is_some_and(|tc| !tc.is_identity());
     let uses_default_crop =
-        params.smart_raw.apply_default_crop && plan.metadata.default_crop.is_some();
-    let uses_masked_black =
-        params.smart_raw.refine_black_from_masked_areas && !plan.metadata.masked_areas.is_empty();
+        FULL && params.smart_raw.apply_default_crop && plan.metadata.default_crop.is_some();
+    let uses_masked_black = FULL
+        && params.smart_raw.refine_black_from_masked_areas
+        && !plan.metadata.masked_areas.is_empty();
     let opcodes_noop = !params.smart_raw.apply_opcodes
         || plan
             .metadata
@@ -1987,7 +1997,8 @@ fn decode_and_develop_dng_inner<const FULL: bool>(
         && !uses_default_crop
         && !uses_masked_black
         && opcodes_noop;
-    if can_fast_develop
+    if FULL
+        && can_fast_develop
         && streamable_comp
         && has_contiguous_full_width_strips(&plan)
         && can_stream_bayer(
@@ -2753,6 +2764,14 @@ fn encode_dng_inner<const FULL: bool>(
         && (options.compression != DngCompression::Uncompressed
             || options.emit_subifd_preview
             || options.tile_size.is_some()
+            || matches!(options.endianness, DngEndianness::Big)
+            || metadata.active_area.is_some()
+            || !metadata.masked_areas.is_empty()
+            || metadata.default_crop.is_some()
+            || metadata.orientation.is_some()
+            || metadata.as_shot_white_xy.is_some()
+            || metadata.profile_tone_curve.is_some()
+            || metadata.camera_profile.is_some()
             || !matches!(input.samples, DngEncodeSamples::U16(_)))
     {
         return Err(ImgError::unsupported(
@@ -2791,16 +2810,17 @@ fn encode_dng_inner<const FULL: bool>(
             actual_len as u64,
         ));
     }
-    if let Some(aa) = metadata.active_area {
+    if FULL && let Some(aa) = metadata.active_area {
         validate_dng_active_area(aa, w, h, "DNG encode ActiveArea")?;
     }
-    if !metadata.masked_areas.is_empty() {
+    if FULL && !metadata.masked_areas.is_empty() {
         validate_masked_areas(&metadata.masked_areas, metadata.active_area, w, h)?;
     }
-    if let Some(crop) = metadata.default_crop {
+    if FULL && let Some(crop) = metadata.default_crop {
         validate_dng_default_crop(crop, metadata.active_area, w, h)?;
     }
-    if let Some(orient) = metadata.orientation
+    if FULL
+        && let Some(orient) = metadata.orientation
         && !(1..=8).contains(&orient)
     {
         return Err(ImgError::malformed_bounds(
@@ -2810,13 +2830,17 @@ fn encode_dng_inner<const FULL: bool>(
             u64::from(orient),
         ));
     }
-    if let Some(xy) = metadata.as_shot_white_xy {
+    if FULL && let Some(xy) = metadata.as_shot_white_xy {
         validate_as_shot_white_xy(xy)?;
     }
-    let tone_curve = metadata
-        .profile_tone_curve
-        .as_ref()
-        .or_else(|| metadata.camera_profile.as_deref()?.tone_curve.as_ref());
+    let tone_curve = if FULL {
+        metadata
+            .profile_tone_curve
+            .as_ref()
+            .or_else(|| metadata.camera_profile.as_deref()?.tone_curve.as_ref())
+    } else {
+        None
+    };
     if let Some(tc) = tone_curve {
         tc.validate()?;
     }
@@ -2829,7 +2853,7 @@ fn encode_dng_inner<const FULL: bool>(
         options.tiff_predictor,
         true,
     )?;
-    if options.compression == DngCompression::LosslessJpeg {
+    if FULL && options.compression == DngCompression::LosslessJpeg {
         if !(1..=7).contains(&options.ljpeg_predictor) {
             return Err(ImgError::malformed_bounds(
                 "LJPEG predictor must be in 1..=7",
@@ -2848,9 +2872,9 @@ fn encode_dng_inner<const FULL: bool>(
         }
     }
 
-    let big_endian = matches!(options.endianness, DngEndianness::Big);
+    let big_endian = FULL && matches!(options.endianness, DngEndianness::Big);
     let (is_tiled, tile_w, tile_h, rows_per_strip, grid_x, grid_y) = match options.tile_size {
-        Some((tw, th)) => {
+        Some((tw, th)) if FULL => {
             if tw == 0 || th == 0 {
                 return Err(ImgError::malformed(
                     "DNG tile dimensions must be strictly positive",
@@ -2869,7 +2893,7 @@ fn encode_dng_inner<const FULL: bool>(
                 h.div_ceil(th),
             )
         }
-        None => {
+        _ => {
             let rps = options.rows_per_strip.unwrap_or(h).max(1);
             (false, None, None, Some(rps), 1, h.div_ceil(rps))
         }
@@ -2936,7 +2960,7 @@ fn encode_dng_inner<const FULL: bool>(
     let white_entry = build_white_level_entry(&white, spp, sample_format, is_cfa)?;
     let (neutral_rats, white_xy_rats) = match (metadata.as_shot_neutral, metadata.as_shot_white_xy)
     {
-        (None, Some(xy)) => (
+        (None, Some(xy)) if FULL => (
             None,
             Some(vec![f32_to_urational(xy[0])?, f32_to_urational(xy[1])?]),
         ),
@@ -3055,14 +3079,14 @@ fn encode_dng_inner<const FULL: bool>(
                 black_rats.clone(),
             ));
             entries.push(white_entry.clone());
-            if let Some([cx, cy, cw, ch]) = metadata.default_crop {
+            if FULL && let Some([cx, cy, cw, ch]) = metadata.default_crop {
                 entries.push(IfdWriteEntry::long(TAG_DEFAULT_CROP_ORIGIN, vec![cx, cy]));
                 entries.push(IfdWriteEntry::long(TAG_DEFAULT_CROP_SIZE, vec![cw, ch]));
             }
-            if let Some(area) = metadata.active_area {
+            if FULL && let Some(area) = metadata.active_area {
                 entries.push(IfdWriteEntry::long(TAG_ACTIVE_AREA, area.to_vec()));
             }
-            if !masked_flat.is_empty() {
+            if FULL && !masked_flat.is_empty() {
                 entries.push(IfdWriteEntry::long(TAG_MASKED_AREAS, masked_flat.clone()));
             }
             entries
@@ -3076,7 +3100,7 @@ fn encode_dng_inner<const FULL: bool>(
         if let Some(model) = &metadata.model {
             entries.push(IfdWriteEntry::ascii(TAG_MODEL, model));
         }
-        if let Some(orient) = metadata.orientation {
+        if FULL && let Some(orient) = metadata.orientation {
             entries.push(IfdWriteEntry::short(TAG_ORIENTATION, vec![orient]));
         }
         entries.push(IfdWriteEntry::bytes(
@@ -3106,7 +3130,7 @@ fn encode_dng_inner<const FULL: bool>(
             TAG_CALIBRATION_ILLUMINANT_1,
             vec![illum1],
         ));
-        if let Some(ref flat) = tone_curve_flat {
+        if FULL && let Some(ref flat) = tone_curve_flat {
             entries.push(IfdWriteEntry::floats(TAG_PROFILE_TONE_CURVE, flat.clone()));
         }
         entries
@@ -3410,8 +3434,68 @@ struct DngInspectionPlan {
     chunks: Vec<ChunkDescriptor>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type RawTagMap = BTreeMap<u16, RawTagEntry>;
+
+/// Sorted-`Vec` drop-in for `BTreeMap<u16, RawTagEntry>` on `wasm32` to avoid
+/// a dedicated `BTreeMap` monomorphization (TIFF IFD tags are normally sorted,
+/// so appends are `O(1)` and lookups are `O(log n)`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct RawTagMap(Vec<(u16, RawTagEntry)>);
+
+#[cfg(target_arch = "wasm32")]
+impl RawTagMap {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn insert(&mut self, tag: u16, val: RawTagEntry) -> Option<RawTagEntry> {
+        if self.0.last().is_none_or(|&(last, _)| last < tag) {
+            self.0.push((tag, val));
+            return None;
+        }
+        match self.0.binary_search_by_key(&tag, |&(k, _)| k) {
+            Ok(i) => Some(core::mem::replace(&mut self.0[i].1, val)),
+            Err(i) => {
+                self.0.insert(i, (tag, val));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, tag: &u16) -> Option<&RawTagEntry> {
+        let i = self.0.binary_search_by_key(tag, |&(k, _)| k).ok()?;
+        Some(&self.0[i].1)
+    }
+
+    pub(crate) fn contains_key(&self, tag: &u16) -> bool {
+        self.0.binary_search_by_key(tag, |&(k, _)| k).is_ok()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &RawTagEntry> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl core::ops::Index<&u16> for RawTagMap {
+    type Output = RawTagEntry;
+
+    fn index(&self, tag: &u16) -> &Self::Output {
+        let i = self
+            .0
+            .binary_search_by_key(tag, |&(k, _)| k)
+            .unwrap_or(self.0.len());
+        &self.0[i].1
+    }
+}
+
 pub(crate) struct ParsedIfd {
-    pub(crate) raw_tags: BTreeMap<u16, RawTagEntry>,
+    pub(crate) raw_tags: RawTagMap,
     pub(crate) next_ifd: u64,
 }
 
@@ -4761,7 +4845,7 @@ impl<S: ByteSource + ?Sized> TiffReaderCtx<'_, S> {
 
         let inline_cap: u64 = if self.is_bigtiff { 8 } else { 4 };
         let mut cur = SafeCursor::with_base_offset(&table_buf, count_end);
-        let mut raw_tags = BTreeMap::new();
+        let mut raw_tags = RawTagMap::new();
 
         for _ in 0..entry_count {
             let entry_off = cur.stream_offset();
@@ -5175,6 +5259,15 @@ pub(crate) fn read_chunk_bytes<S: ByteSource + ?Sized>(
 
 fn read_exact_bytes_bounded<S: ByteSource + ?Sized>(
     source: &S,
+    offset: u64,
+    byte_count: u64,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    read_exact_bytes_bounded_dyn(&RefByteSource(source), offset, byte_count, budget)
+}
+
+fn read_exact_bytes_bounded_dyn(
+    source: &dyn ByteSource,
     offset: u64,
     byte_count: u64,
     budget: &ResourceBudget,
@@ -6004,7 +6097,16 @@ fn write_ifd(
     big_endian: bool,
 ) -> ImgResult<()> {
     let mut sorted = entries.to_vec();
+    #[cfg(not(target_arch = "wasm32"))]
     sorted.sort_by_key(|e| e.tag);
+    #[cfg(target_arch = "wasm32")]
+    for i in 1..sorted.len() {
+        let mut j = i;
+        while j > 0 && sorted[j - 1].tag > sorted[j].tag {
+            sorted.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 
     let dir_bytes = 2 + sorted.len() * 12 + 4;
     let mut data_cursor = ifd_start + dir_bytes;
@@ -7229,7 +7331,7 @@ pub(crate) mod ljpeg {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_ns1_no_rst<const SS: u8, S: LjpegRowSink>(
+    fn decode_ns1_no_rst<const SS: u8, S: LjpegRowSink + ?Sized>(
         reader: &mut BitReader<'_>,
         tbl: &HuffTable,
         scan: &ParsedLjpegScan,
@@ -7383,7 +7485,7 @@ pub(crate) mod ljpeg {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_ns2_no_rst<const SS: u8, S: LjpegRowSink>(
+    fn decode_ns2_no_rst<const SS: u8, S: LjpegRowSink + ?Sized>(
         reader: &mut BitReader<'_>,
         tbls: (&HuffTable, &HuffTable),
         scan: &ParsedLjpegScan,
@@ -7465,6 +7567,23 @@ pub(crate) mod ljpeg {
     }
 
     fn decode_ljpeg_scan<S: LjpegRowSink>(
+        src: &[u8],
+        scan: &ParsedLjpegScan,
+        sample_mask: u16,
+        budget: &ResourceBudget,
+        sink: &mut S,
+    ) -> ImgResult<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            decode_ljpeg_scan_impl(src, scan, sample_mask, budget, sink)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            decode_ljpeg_scan_impl::<dyn LjpegRowSink>(src, scan, sample_mask, budget, sink)
+        }
+    }
+
+    fn decode_ljpeg_scan_impl<S: LjpegRowSink + ?Sized>(
         src: &[u8],
         scan: &ParsedLjpegScan,
         sample_mask: u16,

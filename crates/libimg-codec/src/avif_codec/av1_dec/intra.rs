@@ -67,7 +67,8 @@ impl IntraEdgeScratch {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn gather_above_u8(buf: &[u8], p: &IntraPredParams, w: usize, out: &mut [u8]) {
     if !p.have_above {
         let v = if p.have_left {
@@ -89,7 +90,8 @@ fn gather_above_u8(buf: &[u8], p: &IntraPredParams, w: usize, out: &mut [u8]) {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn gather_left_u8(buf: &[u8], p: &IntraPredParams, h: usize, out: &mut [u8]) {
     if !p.have_left {
         let v = if p.have_above {
@@ -115,7 +117,8 @@ fn gather_left_u8(buf: &[u8], p: &IntraPredParams, h: usize, out: &mut [u8]) {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn fill_row_pow2(dst: &mut [u8], w: usize, val: u8) {
     match w {
         4 => dst[..4].copy_from_slice(&[val; 4]),
@@ -127,7 +130,8 @@ fn fill_row_pow2(dst: &mut [u8], w: usize, val: u8) {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn copy_row_pow2(dst: &mut [u8], src: &[u8; 64], w: usize) {
     match w {
         4 => dst[..4].copy_from_slice(&src[..4]),
@@ -141,6 +145,7 @@ fn copy_row_pow2(dst: &mut [u8], src: &[u8; 64], w: usize) {
 
 /// Exact `(1 << 24).div_ceil(w + h)` for `log2_w, log2_h in 2..=6` (`num <= 32704`,
 /// so `num * mul < 2^32` and `(num * mul) >> 24 == num / (w + h)`).
+#[cfg(not(target_arch = "wasm32"))]
 const DC_RECIP_24: [[u32; 5]; 5] = {
     let mut t = [[0u32; 5]; 5];
     let mut i = 0;
@@ -156,12 +161,14 @@ const DC_RECIP_24: [[u32; 5]; 5] = {
     t
 };
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn sum_u8x4(b: &[u8; 4]) -> u32 {
     u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2]) + u32::from(b[3])
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn sum_u8x8(b: &[u8; 8]) -> u32 {
     let w = u64::from_ne_bytes(*b);
     let lo = w & 0x00FF_00FF_00FF_00FF;
@@ -170,7 +177,8 @@ fn sum_u8x8(b: &[u8; 8]) -> u32 {
     (s.wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn sum_row_pow2(row: &[u8], w: usize) -> u32 {
     match w {
         4 => row.first_chunk::<4>().map_or(0, sum_u8x4),
@@ -193,7 +201,8 @@ fn sum_row_pow2(row: &[u8], w: usize) -> u32 {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn fill_rect_const<const W: usize>(
     buf: &mut [u8],
     start: usize,
@@ -222,7 +231,8 @@ fn fill_rect_const<const W: usize>(
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn fill_h_rect<const W: usize>(buf: &mut [u8], start: usize, stride: usize, h: usize) {
     let span = &mut buf[start - 1..start + (h - 1) * stride + W];
     let mut off = 0usize;
@@ -233,7 +243,8 @@ fn fill_h_rect<const W: usize>(buf: &mut [u8], start: usize, stride: usize, h: u
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn copy_v_rect<const W: usize>(buf: &mut [u8], start: usize, stride: usize, h: usize, src: &[u8]) {
     if let Some(&r) = src.first_chunk::<W>() {
         fill_rect_const::<W>(buf, start, stride, h, r);
@@ -290,6 +301,7 @@ pub(super) fn fill_rect_pow2_u8(
     h: usize,
     val: u8,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
     match w {
         4 => fill_rect_const::<4>(buf, start, stride, h, [val; 4]),
         8 => fill_rect_const::<8>(buf, start, stride, h, [val; 8]),
@@ -302,8 +314,13 @@ pub(super) fn fill_rect_pow2_u8(
             }
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    for i in 0..h {
+        buf[start + i * stride..start + i * stride + w].fill(val);
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn predict_intra_u8_fast(buf: &mut [u8], p: &IntraPredParams, w: usize, h: usize) -> bool {
     let stride = p.stride;
@@ -549,6 +566,7 @@ pub(super) fn predict_intra(
     let _ = p.simd;
     let w = 1usize << p.log2_w;
     let h = 1usize << p.log2_h;
+    #[cfg(not(target_arch = "wasm32"))]
     if !p.use_filter_intra
         && let PlaneMut::Eight(buf) = plane
         && predict_intra_u8_fast(buf, p, w, h)

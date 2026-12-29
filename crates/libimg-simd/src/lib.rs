@@ -4643,6 +4643,11 @@ pub fn av1_quantize_block(
             };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::av1_quantize_block(coeff, quant, iscan, p)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::av1_quantize_block(coeff, quant, iscan, p)
 }
 
@@ -4665,6 +4670,11 @@ pub fn av1_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u6
             return unsafe { aarch64::av1_enc_seq_kernels::av1_sad_u16(src, src_stride, pred, n) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::av1_sad_u16(src, src_stride, pred, n)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::av1_sad_u16(src, src_stride, pred, n)
 }
 
@@ -4688,6 +4698,11 @@ pub fn av1_satd_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u
             return unsafe { aarch64::av1_enc_seq_kernels::av1_satd_u16(src, src_stride, pred, n) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::av1_satd_u16(src, src_stride, pred, n)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::av1_satd_u16(src, src_stride, pred, n)
 }
 
@@ -4710,6 +4725,11 @@ pub fn av1_sse_i32(a: &[i32], b: &[i32]) -> u64 {
             return unsafe { aarch64::av1_enc_seq_kernels::av1_sse_i32(a, b) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::av1_sse_i32(a, b)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::av1_sse_i32(a, b)
 }
 
@@ -4742,6 +4762,11 @@ pub fn av1_rgb8_to_yuv444_row(
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::av1_rgb8_to_yuv444_row(src, y, u, v, p);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::av1_rgb8_to_yuv444_row(src, y, u, v, p);
 }
 
@@ -4780,6 +4805,11 @@ pub fn av1_rgb8_to_yuv420_pair(
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::av1_rgb8_to_yuv420_pair(row0, row1, y0, y1, u, v, p);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::av1_rgb8_to_yuv420_pair(row0, row1, y0, y1, u, v, p);
 }
 
@@ -4805,6 +4835,11 @@ pub fn rgba_blend_over_u8(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::rgba_blend_over_u8(dst, src);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::rgba_blend_over_u8(dst, src);
 }
 
@@ -4827,6 +4862,11 @@ pub fn rgba_diff_bounds_u8(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<(usize, usize
             return unsafe { aarch64::av1_enc_seq_kernels::rgba_diff_bounds_u8(a, b) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::rgba_diff_bounds_u8(a, b)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::rgba_diff_bounds_u8(a, b)
 }
 
@@ -4850,6 +4890,11 @@ pub fn rgba_to_rgb_copy(src: &[[u8; 4]], dst: &mut [u8]) {
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::rgba_to_rgb_copy(src, dst);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::rgba_to_rgb_copy(src, dst);
 }
 
@@ -4894,6 +4939,11 @@ pub fn gif_composite_indexed_row(
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::av1_enc_seq_kernels::gif_composite_indexed_row(dst, indices, lut, transparent);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     scalar::gif_composite_indexed_row(dst, indices, lut, transparent);
 }
 

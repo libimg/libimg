@@ -8101,9 +8101,9 @@ fn peel_spatial_stages_for_pairs(
 }
 
 /// Pre-resolved Stage 2 parametric edit and highlight shoulder produced by
-/// [`resolve_style_stage2_rgba_f32`] or [`resolve_style_stage2_from_headroom`]
-/// so zero-readback backends (e.g. `libimg-wgpu`) match
-/// [`apply_style_stages_rgba_f32`] across all [`AdaptiveApplyMode`]s.
+/// [`resolve_style_stage2_rgba_f32`] so zero-readback backends (e.g.
+/// `libimg-wgpu`) match [`apply_style_stages_rgba_f32`] across all
+/// [`AdaptiveApplyMode`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedStyleStage2 {
     /// Effective Stage 2 adaptation mode.
@@ -8125,42 +8125,6 @@ pub fn edit_delta_linear_gains(delta: &EditDelta) -> [f32; 3] {
     let ev = delta.ev_delta.exp2();
     let wb = wb_gains(delta.wb_temp_delta, delta.wb_tint_delta);
     [wb[0] * ev, wb[1] * ev, wb[2] * ev]
-}
-
-/// Resolve Stage 2 (`edit_delta` + `highlight_compression`) from pre-measured
-/// source and (for non-[`AdaptiveApplyMode::Static`] modes) post-`edit_delta`
-/// [`HeadroomStats`].
-pub fn resolve_style_stage2_from_headroom(
-    raw_edit: &RawEditStage,
-    source_headroom: &HeadroomStats,
-    post_edit_headroom: Option<&HeadroomStats>,
-    mode: AdaptiveApplyMode,
-    opts: &StyleApplyOptions,
-) -> ImgResult<ResolvedStyleStage2> {
-    raw_edit.validate()?;
-    source_headroom.validate()?;
-    opts.validate()?;
-    let (edit_delta, adaptive_ev_offset) =
-        resolve_adaptive_delta(raw_edit, source_headroom, mode, opts);
-    let highlight_compression = if mode == AdaptiveApplyMode::Static {
-        raw_edit.highlight_compression
-    } else {
-        let post_h = post_edit_headroom.ok_or_else(|| {
-            ImgError::malformed(
-                "adaptive Stage 2 resolution requires post-edit HeadroomStats",
-                None,
-            )
-        })?;
-        post_h.validate()?;
-        resolve_adaptive_compression(raw_edit, post_h.peak_p999, post_h.peak_max, mode, opts)
-    };
-    Ok(ResolvedStyleStage2 {
-        mode,
-        adaptive_ev_offset,
-        edit_delta,
-        highlight_compression,
-        source_headroom: *source_headroom,
-    })
 }
 
 /// Resolve Stage 2 (`edit_delta` + `highlight_compression`) for a linear sRGB

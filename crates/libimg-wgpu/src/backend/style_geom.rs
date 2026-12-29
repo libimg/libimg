@@ -1836,6 +1836,16 @@ impl WgpuBackend {
             ));
         }
 
+        let max_st = self.max_storage_buffer_bytes();
+        if packed_bytes > max_st {
+            return Err(ImgError::unsupported(
+                format!(
+                    "display export packed buffer ({packed_bytes} B) exceeds adapter max storage buffer ({max_st} B)"
+                ),
+                None,
+            ));
+        }
+
         let ledger = GpuVramLedger::new();
         let src_res = LedgerReservation::acquire(&ledger, handle.byte_len, &eff)?;
         let tex = self.alloc_display_texture_on_ledger(
@@ -1860,9 +1870,10 @@ impl WgpuBackend {
     }
 
     /// Export a GPU-resident `RgbaF32` [`GpuImageHandle`] directly into a
-    /// caller-owned 2D `wgpu::Texture` (such as a swapchain/surface texture or
-    /// reusable [`GpuTextureHandle::texture`]) created on this backend's device,
-    /// with zero CPU readback (`readback_count == 0`).
+    /// caller-owned single-layer 2D `wgpu::Texture` (`depth_or_array_layers == 1`,
+    /// writing mip level `0`, such as a swapchain/surface texture or reusable
+    /// [`GpuTextureHandle::texture`]) created on this backend's device, with
+    /// zero CPU readback (`readback_count == 0`).
     pub fn export_display_into_texture(
         &self,
         handle: &GpuImageHandle,
@@ -1916,6 +1927,15 @@ impl WgpuBackend {
                 format!(
                     "display export destination size {}x{} does not match handle {w}x{h}",
                     sz.width, sz.height
+                ),
+                None,
+            ));
+        }
+        if sz.depth_or_array_layers != 1 {
+            return Err(ImgError::malformed(
+                format!(
+                    "display export destination texture must have depth_or_array_layers == 1, got {}",
+                    sz.depth_or_array_layers
                 ),
                 None,
             ));
@@ -2036,5 +2056,29 @@ impl WgpuBackend {
             }
             Ok(out)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_display_texture_prechecks_max_storage_buffer() {
+        let Ok(mut gpu) = WgpuBackend::new() else {
+            return;
+        };
+        let budget = ResourceBudget::default();
+        let px = vec![[0.2f32, 0.4, 0.6, 1.0]; 16];
+        let (handle, _) = gpu.upload_rgba_f32(4, 4, &px, &budget).unwrap();
+        // 4x4 RgbaF32 frame is 256 B, while 256 B-aligned packed BGRA8 is 1024 B.
+        gpu.limits.max_storage_buffer_binding_size = 512;
+        let err = gpu
+            .export_display_texture(&handle, GpuDisplayExportOptions::default(), &budget)
+            .unwrap_err();
+        assert!(
+            matches!(err, ImgError::UnsupportedFeature { .. }),
+            "expected UnsupportedFeature, got {err:?}"
+        );
     }
 }

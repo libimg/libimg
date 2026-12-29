@@ -258,10 +258,20 @@ impl TileCdfs {
             eob_extra: from_fn(|t| tables::DEFAULT_EOB_EXTRA_CDF[q_ctx][t]),
             dc_sign: tables::DEFAULT_DC_SIGN_CDF[q_ctx],
             coeff_base_eob: from_fn(|t| tables::DEFAULT_COEFF_BASE_EOB_CDF[q_ctx][t]),
-            coeff_base: from_fn(|t| {
-                from_fn(|p| from_fn(|c| tables::DEFAULT_COEFF_BASE_CDF[q_ctx][t][p][c]))
-            }),
-            coeff_br: from_fn(|t| tables::DEFAULT_COEFF_BR_CDF[q_ctx][t]),
+            coeff_base: {
+                #[cfg(not(target_arch = "wasm32"))]
+                let base = &tables::DEFAULT_COEFF_BASE_CDF[q_ctx];
+                #[cfg(target_arch = "wasm32")]
+                let base = tables::default_coeff_base_cdf_q(q_ctx);
+                from_fn(|t| from_fn(|p| from_fn(|c| base[t][p][c])))
+            },
+            coeff_br: {
+                #[cfg(not(target_arch = "wasm32"))]
+                let br = &tables::DEFAULT_COEFF_BR_CDF[q_ctx];
+                #[cfg(target_arch = "wasm32")]
+                let br = tables::default_coeff_br_cdf_q(q_ctx);
+                from_fn(|t| br[t])
+            },
         }
     }
 }

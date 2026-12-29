@@ -10,11 +10,13 @@ pub(in crate::avif_codec) const QM_OFFSET: [u16; 19] = [
 /// (`level < 15`, `is_chroma < 2`).
 ///
 /// On `wasm32`, the normative table is stored compactly (exact transpose
-/// symmetry: square upper triangles delta-coded across levels `14..=0` from
-/// `32`, plus one orientation per rectangular pair coded as a wrapping residual
-/// against the subsampled `h × h` square matrix) and expanded lazily once on
-/// first `using_qmatrix` decode, keeping all 100,320 bytes bit-exact while
-/// trimming `.rodata` from `100,320 B` to `51,060 B`.
+/// symmetry plus exact `16×16 = sq32[2r, 2k]`, `8×32 = r16x32[r, 2k]`, and
+/// `8×16 = r16x32[2r, 2k]` subsampling; `32×32` upper triangle level- then
+/// row-delta-coded across `14..=0` from `32`; `4×4`/`8×8` residuals vs `32×32`
+/// delta-coded across levels; `16×32`/`4×16`/`4×8` column-major residuals
+/// delta-coded along `r`) and expanded lazily once on first `using_qmatrix`
+/// decode, keeping all 100,320 bytes bit-exact while trimming `.rodata` from
+/// `100,320 B` to `35,460 B`.
 #[inline]
 pub(in crate::avif_codec) fn quantizer_matrix_slice(
     level: usize,
@@ -40,74 +42,99 @@ pub(in crate::avif_codec) fn quantizer_matrix_slice(
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-const QM_SQ_BLOCKS: [(usize, usize); 4] = [(0, 4), (16, 8), (80, 16), (336, 32)];
+const QM_SQ_SMALL: [(usize, usize); 2] = [(0, 4), (16, 8)];
+/// `(o1, o2, w, h, pred_off, pred_stride, row_step, col_step)` for stored rects.
 #[cfg(any(target_arch = "wasm32", test))]
-const QM_RECT_BLOCKS: [(usize, usize, usize, usize, usize); 5] = [
-    (1360, 1392, 4, 8, 16),
-    (1424, 1552, 8, 16, 80),
-    (1680, 2192, 16, 32, 336),
-    (2704, 2768, 4, 16, 80),
-    (2832, 3088, 8, 32, 336),
+type QmRectStored = (usize, usize, usize, usize, usize, usize, usize, usize);
+#[cfg(any(target_arch = "wasm32", test))]
+const QM_RECT_STORED: [QmRectStored; 3] = [
+    (1680, 2192, 16, 32, 336, 32, 1, 2),
+    (2704, 2768, 4, 16, 80, 16, 1, 4),
+    (1360, 1392, 4, 8, 2704, 4, 2, 1),
 ];
+/// `(o1, o2, w, h, row_step)` derived identically from `16×32` at offset `1680`.
 #[cfg(any(target_arch = "wasm32", test))]
-const QM_SQ_TRI_LEN: usize = 10 + 36 + 136 + 528;
+const QM_RECT_DERIVED: [(usize, usize, usize, usize, usize); 2] =
+    [(1424, 1552, 8, 16, 2), (2832, 3088, 8, 32, 1)];
 #[cfg(any(target_arch = "wasm32", test))]
-const QM_RECT_LEN: usize = 32 + 128 + 512 + 64 + 256;
+const QM_SQ32_TRI_LEN: usize = 528;
 #[cfg(any(target_arch = "wasm32", test))]
-const QM_PLANE_PACKED_LEN: usize = 15 * (QM_SQ_TRI_LEN + QM_RECT_LEN);
+const QM_PLANE_PACKED_LEN: usize = 15 * (QM_SQ32_TRI_LEN + 10 + 36 + 512 + 64 + 32);
 
 #[cfg(any(target_arch = "wasm32", test))]
 const fn pack_qm_plane(raw: &[[[u8; 3344]; 2]; 15], c: usize) -> [u8; QM_PLANE_PACKED_LEN] {
     let mut out = [0u8; QM_PLANE_PACKED_LEN];
-    let mut prev_sq = [32u8; QM_SQ_TRI_LEN];
+    let mut prev_sq = [32u8; QM_SQ32_TRI_LEN];
     let mut pos = 0usize;
     let mut step_l = 0usize;
     while step_l < 15 {
-        let l = 14 - step_l;
-        let a = &raw[l][c];
+        let a = &raw[14 - step_l][c];
         let mut si = 0usize;
-        let mut bi = 0usize;
-        while bi < QM_SQ_BLOCKS.len() {
-            let (off, n) = QM_SQ_BLOCKS[bi];
-            let mut r = 0usize;
-            while r < n {
-                let mut k = r;
-                while k < n {
-                    let v = a[off + r * n + k];
-                    out[pos] = v.wrapping_sub(prev_sq[si]);
-                    prev_sq[si] = v;
-                    pos += 1;
-                    si += 1;
-                    k += 1;
-                }
-                r += 1;
+        let mut r = 0usize;
+        while r < 32 {
+            let mut pd = 0u8;
+            let mut k = r;
+            while k < 32 {
+                let v = a[336 + r * 32 + k];
+                let d = v.wrapping_sub(prev_sq[si]);
+                prev_sq[si] = v;
+                out[pos] = d.wrapping_sub(pd);
+                pd = d;
+                pos += 1;
+                si += 1;
+                k += 1;
             }
-            bi += 1;
+            r += 1;
         }
         step_l += 1;
     }
-    let mut step_l = 0usize;
-    while step_l < 15 {
-        let l = 14 - step_l;
-        let a = &raw[l][c];
-        let mut bi = 0usize;
-        while bi < QM_RECT_BLOCKS.len() {
-            let (o1, _o2, w, h, sq_off) = QM_RECT_BLOCKS[bi];
-            let stride = h / w;
-            let mut r = 0usize;
-            while r < h {
-                let mut k = 0usize;
-                while k < w {
-                    let pred = a[sq_off + r * h + k * stride];
-                    out[pos] = a[o1 + r * w + k].wrapping_sub(pred);
+    let mut bi = 0usize;
+    while bi < QM_SQ_SMALL.len() {
+        let (off, n) = QM_SQ_SMALL[bi];
+        let st = 32 / n;
+        let mut r = 0usize;
+        while r < n {
+            let mut k = r;
+            while k < n {
+                let mut pd = 0u8;
+                let mut sl = 0usize;
+                while sl < 15 {
+                    let a = &raw[14 - sl][c];
+                    let d = a[off + r * n + k].wrapping_sub(a[336 + r * st * 32 + k * st]);
+                    out[pos] = d.wrapping_sub(pd);
+                    pd = d;
                     pos += 1;
-                    k += 1;
+                    sl += 1;
                 }
-                r += 1;
+                k += 1;
             }
-            bi += 1;
+            r += 1;
         }
-        step_l += 1;
+        bi += 1;
+    }
+    let mut bi = 0usize;
+    while bi < QM_RECT_STORED.len() {
+        let (o1, _o2, w, h, p_off, p_st, rs, cs) = QM_RECT_STORED[bi];
+        let mut sl = 0usize;
+        while sl < 15 {
+            let a = &raw[14 - sl][c];
+            let mut k = 0usize;
+            while k < w {
+                let mut pd = 0u8;
+                let mut r = 0usize;
+                while r < h {
+                    let pred = a[p_off + (r * rs) * p_st + k * cs];
+                    let d = a[o1 + r * w + k].wrapping_sub(pred);
+                    out[pos] = d.wrapping_sub(pd);
+                    pd = d;
+                    pos += 1;
+                    r += 1;
+                }
+                k += 1;
+            }
+            sl += 1;
+        }
+        bi += 1;
     }
     out
 }
@@ -115,34 +142,68 @@ const fn pack_qm_plane(raw: &[[[u8; 3344]; 2]; 15], c: usize) -> [u8; QM_PLANE_P
 #[cfg(any(target_arch = "wasm32", test))]
 fn unpack_qm_plane(packed: &[u8; QM_PLANE_PACKED_LEN]) -> Vec<u8> {
     let mut out = vec![0u8; 15 * 3344];
-    let mut prev_sq = [32u8; QM_SQ_TRI_LEN];
+    let mut prev_sq = [32u8; QM_SQ32_TRI_LEN];
     let mut pos = 0usize;
     for l in (0..15).rev() {
         let a = &mut out[l * 3344..(l + 1) * 3344];
         let mut si = 0usize;
-        for &(off, n) in &QM_SQ_BLOCKS {
-            for r in 0..n {
-                for k in r..n {
-                    let v = prev_sq[si].wrapping_add(packed[pos]);
-                    prev_sq[si] = v;
+        for r in 0..32 {
+            let mut pd = 0u8;
+            for k in r..32 {
+                pd = pd.wrapping_add(packed[pos]);
+                let v = prev_sq[si].wrapping_add(pd);
+                prev_sq[si] = v;
+                a[336 + r * 32 + k] = v;
+                a[336 + k * 32 + r] = v;
+                pos += 1;
+                si += 1;
+            }
+        }
+        for r in 0..16 {
+            for k in 0..16 {
+                a[80 + r * 16 + k] = a[336 + (r * 2) * 32 + k * 2];
+            }
+        }
+    }
+    for &(off, n) in &QM_SQ_SMALL {
+        let st = 32 / n;
+        for r in 0..n {
+            for k in r..n {
+                let mut pd = 0u8;
+                for l in (0..15).rev() {
+                    let a = &mut out[l * 3344..(l + 1) * 3344];
+                    pd = pd.wrapping_add(packed[pos]);
+                    let v = a[336 + r * st * 32 + k * st].wrapping_add(pd);
                     a[off + r * n + k] = v;
                     a[off + k * n + r] = v;
                     pos += 1;
-                    si += 1;
                 }
             }
         }
     }
-    for l in (0..15).rev() {
-        let a = &mut out[l * 3344..(l + 1) * 3344];
-        for &(o1, o2, w, h, sq_off) in &QM_RECT_BLOCKS {
-            let stride = h / w;
-            for r in 0..h {
-                for k in 0..w {
-                    let v = a[sq_off + r * h + k * stride].wrapping_add(packed[pos]);
+    for &(o1, o2, w, h, p_off, p_st, rs, cs) in &QM_RECT_STORED {
+        for l in (0..15).rev() {
+            let a = &mut out[l * 3344..(l + 1) * 3344];
+            for k in 0..w {
+                let mut pd = 0u8;
+                for r in 0..h {
+                    pd = pd.wrapping_add(packed[pos]);
+                    let v = a[p_off + (r * rs) * p_st + k * cs].wrapping_add(pd);
                     a[o1 + r * w + k] = v;
                     a[o2 + k * h + r] = v;
                     pos += 1;
+                }
+            }
+        }
+    }
+    for l in 0..15 {
+        let a = &mut out[l * 3344..(l + 1) * 3344];
+        for &(o1, o2, w, h, rs) in &QM_RECT_DERIVED {
+            for r in 0..h {
+                for k in 0..w {
+                    let v = a[1680 + (r * rs) * 16 + k * 2];
+                    a[o1 + r * w + k] = v;
+                    a[o2 + k * h + r] = v;
                 }
             }
         }

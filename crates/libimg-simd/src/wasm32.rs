@@ -3339,3 +3339,913 @@ pub(crate) mod demosaic_kernels {
         }
     }
 }
+
+/// M25 AV1 encode & animated-sequence `wasm32::simd128` kernels.
+///
+/// Built strictly from safe `core::arch::wasm32` value intrinsics and
+/// fixed-size `as_chunks` loads/stores (zero `unsafe` blocks, zero FMA,
+/// bit-exact with [`crate::scalar`]).
+pub(crate) mod av1_enc_seq_kernels {
+    use core::arch::wasm32::*;
+
+    use crate::scalar::{
+        self, av1_quant_valid, av1_recip_div_u32, av1_rect_fits, av1_yuv420_pair_width,
+    };
+    use crate::{Av1QuantParams, Av1RgbToYuvParams};
+
+    #[inline(always)]
+    fn load_u8x16(b: &[u8; 16]) -> v128 {
+        let (lo, hi) = b.split_at(8);
+        let l = u64::from_le_bytes([lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]]);
+        let h = u64::from_le_bytes([hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]]);
+        u64x2(l, h)
+    }
+
+    #[inline(always)]
+    fn store_u8x16(dst: &mut [u8; 16], v: v128) {
+        dst[..8].copy_from_slice(&u64x2_extract_lane::<0>(v).to_le_bytes());
+        dst[8..].copy_from_slice(&u64x2_extract_lane::<1>(v).to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn load_rgba4(px: &[[u8; 4]; 4]) -> v128 {
+        u32x4(
+            u32::from_le_bytes(px[0]),
+            u32::from_le_bytes(px[1]),
+            u32::from_le_bytes(px[2]),
+            u32::from_le_bytes(px[3]),
+        )
+    }
+
+    #[inline(always)]
+    fn store_rgba4(dst: &mut [[u8; 4]; 4], v: v128) {
+        dst[0] = u32x4_extract_lane::<0>(v).to_le_bytes();
+        dst[1] = u32x4_extract_lane::<1>(v).to_le_bytes();
+        dst[2] = u32x4_extract_lane::<2>(v).to_le_bytes();
+        dst[3] = u32x4_extract_lane::<3>(v).to_le_bytes();
+    }
+
+    #[inline(always)]
+    fn load_i32x4(a: &[i32; 4]) -> v128 {
+        i32x4(a[0], a[1], a[2], a[3])
+    }
+
+    #[inline(always)]
+    fn store_i32x4(dst: &mut [i32; 4], v: v128) {
+        *dst = [
+            i32x4_extract_lane::<0>(v),
+            i32x4_extract_lane::<1>(v),
+            i32x4_extract_lane::<2>(v),
+            i32x4_extract_lane::<3>(v),
+        ];
+    }
+
+    #[inline(always)]
+    fn load_u16x8(a: &[u16; 8]) -> v128 {
+        u16x8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+    }
+
+    #[inline(always)]
+    fn hsum_u32x4(v: v128) -> u64 {
+        u64::from(u32x4_extract_lane::<0>(v))
+            + u64::from(u32x4_extract_lane::<1>(v))
+            + u64::from(u32x4_extract_lane::<2>(v))
+            + u64::from(u32x4_extract_lane::<3>(v))
+    }
+
+    /// Exact `v.clamp(0.0, 255.0).round() as u8` across 4 `f32` lanes (`NaN -> 0`,
+    /// ties away from zero, `0.49999997 -> 0`).
+    #[inline(always)]
+    fn clamp_round_u8_x4(v: v128) -> v128 {
+        let clamped = f32x4_pmin(f32x4_splat(255.0), f32x4_pmax(f32x4_splat(0.0), v));
+        let floored = f32x4_floor(clamped);
+        let frac = f32x4_sub(clamped, floored);
+        let round_up = f32x4_ge(frac, f32x4_splat(0.5));
+        i32x4_sub(i32x4_trunc_sat_f32x4(floored), round_up)
+    }
+
+    #[inline(always)]
+    fn pack_u8x4(v: v128) -> [u8; 4] {
+        let n16 = u16x8_narrow_i32x4(v, v);
+        let n8 = u8x16_narrow_i16x8(n16, n16);
+        u32x4_extract_lane::<0>(n8).to_le_bytes()
+    }
+
+    #[inline(always)]
+    fn pack_u8x8(lo: v128, hi: v128) -> [u8; 8] {
+        let n16 = u16x8_narrow_i32x4(lo, hi);
+        let n8 = u8x16_narrow_i16x8(n16, n16);
+        u64x2_extract_lane::<0>(n8).to_le_bytes()
+    }
+
+    #[inline]
+    pub(crate) fn av1_quantize_block(
+        coeff: &[i32],
+        quant: &mut [i32],
+        iscan: &[u16],
+        p: &Av1QuantParams,
+    ) -> usize {
+        let count = coeff.len().min(quant.len()).min(iscan.len());
+        if count == 0 || !av1_quant_valid(p) {
+            return 0;
+        }
+        if count < 4 || p.ac_q > 65_535 || p.dc_q > 65_535 {
+            return scalar::av1_quantize_block(coeff, quant, iscan, p);
+        }
+        let denom = p.dq_denom;
+        let dq_hi = (1i32 << (7 + u32::from(p.bit_depth))) - 1;
+        let max_prod = (dq_hi * denom).min(0x00FF_FFFF);
+        let max_q_dc = (max_prod / p.dc_q).min(0x000F_FFFF);
+        let max_q_ac = (max_prod / p.ac_q).min(0x000F_FFFF);
+        let dc_bias = (p.dc_q * p.round_num_dc) >> 3;
+        let ac_bias = (p.ac_q * p.round_num_ac) >> 3;
+
+        let z = i32x4_splat(0);
+        let one = u32x4_splat(1);
+        let lim_lo = i32x4_splat(-(1 << 28));
+        let lim_hi = i32x4_splat(1 << 28);
+        let v_bias = i32x4_splat(ac_bias);
+        let v_q = i32x4_splat(p.ac_q);
+        let v_max_q = u32x4_splat(max_q_ac as u32);
+        let ac_u = p.ac_q as u32;
+        let recip = av1_recip_div_u32(ac_u);
+        let (v_mul, sh) = match recip {
+            Some((mul, k)) => (u32x4_splat(mul), k),
+            None => (z, ac_u.trailing_zeros()),
+        };
+        let is_pow2 = recip.is_none();
+        let mut max_eob = z;
+
+        let (cc, _) = coeff[..count].as_chunks::<4>();
+        let (qc, _) = quant[..count].as_chunks_mut::<4>();
+        let (ic, _) = iscan[..count].as_chunks::<4>();
+        let mut oor = false;
+        for (ci, ((c4, q4), i4)) in cc.iter().zip(qc.iter_mut()).zip(ic.iter()).enumerate() {
+            let c = load_i32x4(c4);
+            if v128_any_true(v128_or(i32x4_lt(c, lim_lo), i32x4_gt(c, lim_hi))) {
+                oor = true;
+                break;
+            }
+            let a = i32x4_abs(c);
+            let ad = if denom == 2 { i32x4_shl(a, 1) } else { a };
+            let num = i32x4_add(ad, v_bias);
+            if !v128_any_true(i32x4_ge(num, v_q)) {
+                *q4 = [0; 4];
+                continue;
+            }
+            let q_raw = if is_pow2 {
+                u32x4_shr(num, sh)
+            } else {
+                let lo = u64x2_extmul_low_u32x4(num, v_mul);
+                let hi = u64x2_extmul_high_u32x4(num, v_mul);
+                let top = u32x4_shuffle::<1, 3, 5, 7>(lo, hi);
+                u32x4_shr(top, sh)
+            };
+            let qu = u32x4_min(q_raw, v_max_q);
+            let qs = v128_bitselect(i32x4_neg(qu), qu, i32x4_lt(c, z));
+            store_i32x4(q4, qs);
+            let mut q_nz = u32x4_gt(qu, z);
+            if ci == 0 {
+                q_nz = u32x4_replace_lane::<0>(q_nz, 0);
+            }
+            let sc = u32x4(
+                u32::from(i4[0]),
+                u32::from(i4[1]),
+                u32::from(i4[2]),
+                u32::from(i4[3]),
+            );
+            max_eob = u32x4_max(max_eob, v128_and(i32x4_add(sc, one), q_nz));
+        }
+        if oor {
+            return scalar::av1_quantize_block(coeff, quant, iscan, p);
+        }
+
+        let mut eob = u32x4_extract_lane::<0>(max_eob)
+            .max(u32x4_extract_lane::<1>(max_eob))
+            .max(u32x4_extract_lane::<2>(max_eob))
+            .max(u32x4_extract_lane::<3>(max_eob)) as usize;
+        let c0 = coeff[0];
+        let a0 = i64::from(c0.unsigned_abs()) * i64::from(denom);
+        let q0 = ((a0 + i64::from(dc_bias)) / i64::from(p.dc_q)).min(i64::from(max_q_dc)) as i32;
+        quant[0] = if c0 < 0 { -q0 } else { q0 };
+        if q0 != 0 {
+            eob = eob.max(usize::from(iscan[0]) + 1);
+        }
+        for i in (cc.len() * 4)..count {
+            let c = coeff[i];
+            let a = i64::from(c.unsigned_abs()) * i64::from(denom);
+            let q = ((a + i64::from(ac_bias)) / i64::from(p.ac_q)).min(i64::from(max_q_ac)) as i32;
+            quant[i] = if c < 0 { -q } else { q };
+            if q != 0 {
+                eob = eob.max(usize::from(iscan[i]) + 1);
+            }
+        }
+        eob
+    }
+
+    #[inline]
+    pub(crate) fn av1_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+        if n == 0
+            || !av1_rect_fits(src.len(), src_stride, n, n)
+            || n.checked_mul(n).is_none_or(|c| pred.len() < c)
+        {
+            return 0;
+        }
+        let mut total = 0u64;
+        let mut acc = u32x4_splat(0);
+        let mut steps = 0usize;
+        if n == 4 {
+            for r in 0..4 {
+                let s = &src[r * src_stride..r * src_stride + 4];
+                let p = &pred[r * 4..r * 4 + 4];
+                let sv = u16x8(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                let pv = u16x8(p[0], p[1], p[2], p[3], 0, 0, 0, 0);
+                let d = i16x8_sub(u16x8_max(sv, pv), u16x8_min(sv, pv));
+                acc = i32x4_add(acc, u32x4_extadd_pairwise_u16x8(d));
+            }
+            return hsum_u32x4(acc);
+        }
+        for r in 0..n {
+            let srow = &src[r * src_stride..r * src_stride + n];
+            let prow = &pred[r * n..(r + 1) * n];
+            let (sc, sr) = srow.as_chunks::<8>();
+            let (pc, pr) = prow.as_chunks::<8>();
+            for (s8, p8) in sc.iter().zip(pc.iter()) {
+                let sv = load_u16x8(s8);
+                let pv = load_u16x8(p8);
+                let d = i16x8_sub(u16x8_max(sv, pv), u16x8_min(sv, pv));
+                acc = i32x4_add(acc, u32x4_extadd_pairwise_u16x8(d));
+                steps += 1;
+                if steps == 16_384 {
+                    total += hsum_u32x4(acc);
+                    acc = u32x4_splat(0);
+                    steps = 0;
+                }
+            }
+            for (&s, &p) in sr.iter().zip(pr.iter()) {
+                total += u64::from(s.abs_diff(p));
+            }
+        }
+        total + hsum_u32x4(acc)
+    }
+
+    #[inline]
+    pub(crate) fn av1_satd_u16(src: &[u16], src_stride: usize, pred: &[u16], n: usize) -> u64 {
+        if n == 0
+            || (n & 3) != 0
+            || !av1_rect_fits(src.len(), src_stride, n, n)
+            || n.checked_mul(n).is_none_or(|c| pred.len() < c)
+        {
+            return 0;
+        }
+        #[inline(always)]
+        fn diff4(s: &[u16; 4], p: &[u16; 4]) -> v128 {
+            let sv = u32x4(
+                u32::from(s[0]),
+                u32::from(s[1]),
+                u32::from(s[2]),
+                u32::from(s[3]),
+            );
+            let pv = u32x4(
+                u32::from(p[0]),
+                u32::from(p[1]),
+                u32::from(p[2]),
+                u32::from(p[3]),
+            );
+            i32x4_sub(sv, pv)
+        }
+        #[inline(always)]
+        fn had4(a: v128, b: v128, c: v128, d: v128) -> (v128, v128, v128, v128) {
+            let s0 = i32x4_add(a, b);
+            let s1 = i32x4_sub(a, b);
+            let s2 = i32x4_add(c, d);
+            let s3 = i32x4_sub(c, d);
+            (
+                i32x4_add(s0, s2),
+                i32x4_sub(s0, s2),
+                i32x4_add(s1, s3),
+                i32x4_sub(s1, s3),
+            )
+        }
+        let mut total = 0u64;
+        let mut acc = u32x4_splat(0);
+        let mut blocks = 0usize;
+        let mut by = 0usize;
+        while by < n {
+            let (s0, _) = src[by * src_stride..by * src_stride + n].as_chunks::<4>();
+            let (s1, _) = src[(by + 1) * src_stride..(by + 1) * src_stride + n].as_chunks::<4>();
+            let (s2, _) = src[(by + 2) * src_stride..(by + 2) * src_stride + n].as_chunks::<4>();
+            let (s3, _) = src[(by + 3) * src_stride..(by + 3) * src_stride + n].as_chunks::<4>();
+            let (p0, _) = pred[by * n..(by + 1) * n].as_chunks::<4>();
+            let (p1, _) = pred[(by + 1) * n..(by + 2) * n].as_chunks::<4>();
+            let (p2, _) = pred[(by + 2) * n..(by + 3) * n].as_chunks::<4>();
+            let (p3, _) = pred[(by + 3) * n..(by + 4) * n].as_chunks::<4>();
+            for (((d0p, d1p), d2p), d3p) in s0
+                .iter()
+                .zip(p0)
+                .zip(s1.iter().zip(p1))
+                .zip(s2.iter().zip(p2))
+                .zip(s3.iter().zip(p3))
+            {
+                let d0 = diff4(d0p.0, d0p.1);
+                let d1 = diff4(d1p.0, d1p.1);
+                let d2 = diff4(d2p.0, d2p.1);
+                let d3 = diff4(d3p.0, d3p.1);
+                let (v0, v1, v2, v3) = had4(d0, d1, d2, d3);
+                let t0 = i32x4_shuffle::<0, 4, 1, 5>(v0, v1);
+                let t1 = i32x4_shuffle::<2, 6, 3, 7>(v0, v1);
+                let t2 = i32x4_shuffle::<0, 4, 1, 5>(v2, v3);
+                let t3 = i32x4_shuffle::<2, 6, 3, 7>(v2, v3);
+                let c0 = i32x4_shuffle::<0, 1, 4, 5>(t0, t2);
+                let c1 = i32x4_shuffle::<2, 3, 6, 7>(t0, t2);
+                let c2 = i32x4_shuffle::<0, 1, 4, 5>(t1, t3);
+                let c3 = i32x4_shuffle::<2, 3, 6, 7>(t1, t3);
+                let (h0, h1, h2, h3) = had4(c0, c1, c2, c3);
+                let sum = i32x4_add(
+                    i32x4_add(i32x4_abs(h0), i32x4_abs(h1)),
+                    i32x4_add(i32x4_abs(h2), i32x4_abs(h3)),
+                );
+                acc = i32x4_add(acc, sum);
+                blocks += 1;
+                // Max per lane per 4x4 block is 4 * 16 * 65535 = 4,194,240; 512 * max < u32::MAX.
+                if blocks == 512 {
+                    total += hsum_u32x4(acc);
+                    acc = u32x4_splat(0);
+                    blocks = 0;
+                }
+            }
+            by += 4;
+        }
+        total += hsum_u32x4(acc);
+        (total + 1) >> 1
+    }
+
+    #[inline]
+    pub(crate) fn av1_sse_i32(a: &[i32], b: &[i32]) -> u64 {
+        let n = a.len().min(b.len());
+        let (ac, ar) = a[..n].as_chunks::<4>();
+        let (bc, br) = b[..n].as_chunks::<4>();
+        let mut acc = u64x2_splat(0);
+        for (a4, b4) in ac.iter().zip(bc.iter()) {
+            let av = load_i32x4(a4);
+            let bv = load_i32x4(b4);
+            let d = i32x4_sub(i32x4_max(av, bv), i32x4_min(av, bv));
+            let lo = u64x2_extmul_low_u32x4(d, d);
+            let hi = u64x2_extmul_high_u32x4(d, d);
+            acc = i64x2_add(acc, i64x2_add(lo, hi));
+        }
+        let mut total = u64x2_extract_lane::<0>(acc).wrapping_add(u64x2_extract_lane::<1>(acc));
+        for (&x, &y) in ar.iter().zip(br.iter()) {
+            let d = u64::from(x.abs_diff(y));
+            total = total.wrapping_add(d * d);
+        }
+        total
+    }
+
+    #[inline(always)]
+    fn rgb_u32x4_to_yuv_u8x4(
+        ru: v128,
+        gu: v128,
+        bu: v128,
+        k: (v128, v128, v128, v128, v128, v128),
+    ) -> ([u8; 4], [u8; 4], [u8; 4]) {
+        let (kr, kg, kb, cb_d, cr_d, c_mid) = k;
+        let r = f32x4_convert_u32x4(ru);
+        let g = f32x4_convert_u32x4(gu);
+        let b = f32x4_convert_u32x4(bu);
+        let yf = f32x4_add(
+            f32x4_add(f32x4_mul(kr, r), f32x4_mul(kg, g)),
+            f32x4_mul(kb, b),
+        );
+        let cb = f32x4_add(f32x4_div(f32x4_sub(b, yf), cb_d), c_mid);
+        let cr = f32x4_add(f32x4_div(f32x4_sub(r, yf), cr_d), c_mid);
+        (
+            pack_u8x4(clamp_round_u8_x4(yf)),
+            pack_u8x4(clamp_round_u8_x4(cb)),
+            pack_u8x4(clamp_round_u8_x4(cr)),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn av1_rgb8_to_yuv444_row(
+        src: &[u8],
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        p: &Av1RgbToYuvParams,
+    ) {
+        let ch = usize::from(p.channels);
+        if ch != 3 && ch != 4 {
+            return;
+        }
+        let n = (src.len() / ch).min(y.len()).min(u.len()).min(v.len());
+        let k = (
+            f32x4_splat(p.kr),
+            f32x4_splat(p.kg),
+            f32x4_splat(p.kb),
+            f32x4_splat(p.cb_denom),
+            f32x4_splat(p.cr_denom),
+            f32x4_splat(p.c_mid),
+        );
+        let done = if ch == 4 {
+            let mask = u32x4_splat(0xFF);
+            let (sc, _) = src[..n * 4].as_chunks::<16>();
+            let (yc, _) = y[..n].as_chunks_mut::<4>();
+            let (uc, _) = u[..n].as_chunks_mut::<4>();
+            let (vc, _) = v[..n].as_chunks_mut::<4>();
+            for (((s16, y4), u4), v4) in sc.iter().zip(yc).zip(uc).zip(vc) {
+                let px = load_u8x16(s16);
+                let ru = v128_and(px, mask);
+                let gu = v128_and(u32x4_shr(px, 8), mask);
+                let bu = v128_and(u32x4_shr(px, 16), mask);
+                (*y4, *u4, *v4) = rgb_u32x4_to_yuv_u8x4(ru, gu, bu, k);
+            }
+            sc.len() * 4
+        } else {
+            let (sc, _) = src[..n * 3].as_chunks::<12>();
+            let (yc, _) = y[..n].as_chunks_mut::<4>();
+            let (uc, _) = u[..n].as_chunks_mut::<4>();
+            let (vc, _) = v[..n].as_chunks_mut::<4>();
+            for (((c, y4), u4), v4) in sc.iter().zip(yc).zip(uc).zip(vc) {
+                let ru = u32x4(
+                    u32::from(c[0]),
+                    u32::from(c[3]),
+                    u32::from(c[6]),
+                    u32::from(c[9]),
+                );
+                let gu = u32x4(
+                    u32::from(c[1]),
+                    u32::from(c[4]),
+                    u32::from(c[7]),
+                    u32::from(c[10]),
+                );
+                let bu = u32x4(
+                    u32::from(c[2]),
+                    u32::from(c[5]),
+                    u32::from(c[8]),
+                    u32::from(c[11]),
+                );
+                (*y4, *u4, *v4) = rgb_u32x4_to_yuv_u8x4(ru, gu, bu, k);
+            }
+            sc.len() * 4
+        };
+        if done < n {
+            scalar::av1_rgb8_to_yuv444_row(
+                &src[done * ch..n * ch],
+                &mut y[done..n],
+                &mut u[done..n],
+                &mut v[done..n],
+                p,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn luma_u32x4(ru: v128, gu: v128, bu: v128, kr: v128, kg: v128, kb: v128) -> v128 {
+        let yf = f32x4_add(
+            f32x4_add(
+                f32x4_mul(kr, f32x4_convert_u32x4(ru)),
+                f32x4_mul(kg, f32x4_convert_u32x4(gu)),
+            ),
+            f32x4_mul(kb, f32x4_convert_u32x4(bu)),
+        );
+        clamp_round_u8_x4(yf)
+    }
+
+    #[inline(always)]
+    fn hadd_pairs_u32x4(lo: v128, hi: v128) -> v128 {
+        i32x4_add(
+            u32x4_shuffle::<0, 2, 4, 6>(lo, hi),
+            u32x4_shuffle::<1, 3, 5, 7>(lo, hi),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn av1_rgb8_to_yuv420_pair(
+        row0: &[u8],
+        row1: &[u8],
+        y0: &mut [u8],
+        y1: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        p: &Av1RgbToYuvParams,
+    ) {
+        let ch = usize::from(p.channels);
+        if ch != 3 && ch != 4 {
+            return;
+        }
+        let w = av1_yuv420_pair_width(
+            row0.len(),
+            row1.len(),
+            y0.len(),
+            y1.len(),
+            u.len(),
+            v.len(),
+            ch,
+        );
+        let kr = f32x4_splat(p.kr);
+        let kg = f32x4_splat(p.kg);
+        let kb = f32x4_splat(p.kb);
+        let cb_d = f32x4_splat(p.cb_denom);
+        let cr_d = f32x4_splat(p.cr_denom);
+        let c_mid = f32x4_splat(p.c_mid);
+        let one_f = f32x4_splat(1.0);
+        let quarter = f32x4_splat(0.25);
+        let n8 = w / 8;
+        let done = n8 * 8;
+        let weight_alpha = ch == 4 && p.weight_alpha;
+        let emit_uv = |tr: v128, tg: v128, tb: v128, inv: v128| -> ([u8; 4], [u8; 4]) {
+            let rf = f32x4_mul(f32x4_convert_u32x4(tr), inv);
+            let gf = f32x4_mul(f32x4_convert_u32x4(tg), inv);
+            let bf = f32x4_mul(f32x4_convert_u32x4(tb), inv);
+            let yf = f32x4_add(
+                f32x4_add(f32x4_mul(kr, rf), f32x4_mul(kg, gf)),
+                f32x4_mul(kb, bf),
+            );
+            let cb = f32x4_add(f32x4_div(f32x4_sub(bf, yf), cb_d), c_mid);
+            let cr = f32x4_add(f32x4_div(f32x4_sub(rf, yf), cr_d), c_mid);
+            (
+                pack_u8x4(clamp_round_u8_x4(cb)),
+                pack_u8x4(clamp_round_u8_x4(cr)),
+            )
+        };
+
+        if ch == 4 {
+            let mask = u32x4_splat(0xFF);
+            let z = u32x4_splat(0);
+            let one = u32x4_splat(1);
+            let four = u32x4_splat(4);
+            let (r0c, _) = row0[..done * 4].as_chunks::<32>();
+            let (r1c, _) = row1[..done * 4].as_chunks::<32>();
+            let (y0c, _) = y0[..done].as_chunks_mut::<8>();
+            let (y1c, _) = y1[..done].as_chunks_mut::<8>();
+            let (uc, _) = u[..n8 * 4].as_chunks_mut::<4>();
+            let (vc, _) = v[..n8 * 4].as_chunks_mut::<4>();
+            let unpack = |b: &[u8; 32]| {
+                let (h, _) = b.as_chunks::<16>();
+                let p0 = load_u8x16(&h[0]);
+                let p1 = load_u8x16(&h[1]);
+                (
+                    (v128_and(p0, mask), v128_and(p1, mask)),
+                    (
+                        v128_and(u32x4_shr(p0, 8), mask),
+                        v128_and(u32x4_shr(p1, 8), mask),
+                    ),
+                    (
+                        v128_and(u32x4_shr(p0, 16), mask),
+                        v128_and(u32x4_shr(p1, 16), mask),
+                    ),
+                    (u32x4_shr(p0, 24), u32x4_shr(p1, 24)),
+                )
+            };
+            for (((((s0, s1), o0), o1), u4), v4) in
+                r0c.iter().zip(r1c).zip(y0c).zip(y1c).zip(uc).zip(vc)
+            {
+                let (r0, g0, b0, a0) = unpack(s0);
+                let (r1, g1, b1, a1) = unpack(s1);
+                *o0 = pack_u8x8(
+                    luma_u32x4(r0.0, g0.0, b0.0, kr, kg, kb),
+                    luma_u32x4(r0.1, g0.1, b0.1, kr, kg, kb),
+                );
+                *o1 = pack_u8x8(
+                    luma_u32x4(r1.0, g1.0, b1.0, kr, kg, kb),
+                    luma_u32x4(r1.1, g1.1, b1.1, kr, kg, kb),
+                );
+                let ar = hadd_pairs_u32x4(i32x4_add(r0.0, r1.0), i32x4_add(r0.1, r1.1));
+                let ag = hadd_pairs_u32x4(i32x4_add(g0.0, g1.0), i32x4_add(g0.1, g1.1));
+                let ab = hadd_pairs_u32x4(i32x4_add(b0.0, b1.0), i32x4_add(b0.1, b1.1));
+                if !weight_alpha {
+                    (*u4, *v4) = emit_uv(ar, ag, ab, quarter);
+                } else {
+                    let m00 = u32x4_gt(a0.0, z);
+                    let m01 = u32x4_gt(a0.1, z);
+                    let m10 = u32x4_gt(a1.0, z);
+                    let m11 = u32x4_gt(a1.1, z);
+                    if u32x4_all_true(v128_and(v128_and(m00, m01), v128_and(m10, m11))) {
+                        (*u4, *v4) = emit_uv(ar, ag, ab, quarter);
+                    } else {
+                        let sr = hadd_pairs_u32x4(
+                            i32x4_add(v128_and(r0.0, m00), v128_and(r1.0, m10)),
+                            i32x4_add(v128_and(r0.1, m01), v128_and(r1.1, m11)),
+                        );
+                        let sg = hadd_pairs_u32x4(
+                            i32x4_add(v128_and(g0.0, m00), v128_and(g1.0, m10)),
+                            i32x4_add(v128_and(g0.1, m01), v128_and(g1.1, m11)),
+                        );
+                        let sb = hadd_pairs_u32x4(
+                            i32x4_add(v128_and(b0.0, m00), v128_and(b1.0, m10)),
+                            i32x4_add(v128_and(b0.1, m01), v128_and(b1.1, m11)),
+                        );
+                        let cnt = hadd_pairs_u32x4(
+                            i32x4_add(v128_and(one, m00), v128_and(one, m10)),
+                            i32x4_add(v128_and(one, m01), v128_and(one, m11)),
+                        );
+                        let has = u32x4_gt(cnt, z);
+                        let tr = v128_bitselect(sr, ar, has);
+                        let tg = v128_bitselect(sg, ag, has);
+                        let tb = v128_bitselect(sb, ab, has);
+                        let nv = v128_bitselect(cnt, four, has);
+                        let inv = f32x4_div(one_f, f32x4_convert_u32x4(nv));
+                        (*u4, *v4) = emit_uv(tr, tg, tb, inv);
+                    }
+                }
+            }
+        } else {
+            let (r0c, _) = row0[..done * 3].as_chunks::<24>();
+            let (r1c, _) = row1[..done * 3].as_chunks::<24>();
+            let (y0c, _) = y0[..done].as_chunks_mut::<8>();
+            let (y1c, _) = y1[..done].as_chunks_mut::<8>();
+            let (uc, _) = u[..n8 * 4].as_chunks_mut::<4>();
+            let (vc, _) = v[..n8 * 4].as_chunks_mut::<4>();
+            let unpack3 = |c: &[u8; 24]| {
+                (
+                    (
+                        u32x4(
+                            u32::from(c[0]),
+                            u32::from(c[3]),
+                            u32::from(c[6]),
+                            u32::from(c[9]),
+                        ),
+                        u32x4(
+                            u32::from(c[12]),
+                            u32::from(c[15]),
+                            u32::from(c[18]),
+                            u32::from(c[21]),
+                        ),
+                    ),
+                    (
+                        u32x4(
+                            u32::from(c[1]),
+                            u32::from(c[4]),
+                            u32::from(c[7]),
+                            u32::from(c[10]),
+                        ),
+                        u32x4(
+                            u32::from(c[13]),
+                            u32::from(c[16]),
+                            u32::from(c[19]),
+                            u32::from(c[22]),
+                        ),
+                    ),
+                    (
+                        u32x4(
+                            u32::from(c[2]),
+                            u32::from(c[5]),
+                            u32::from(c[8]),
+                            u32::from(c[11]),
+                        ),
+                        u32x4(
+                            u32::from(c[14]),
+                            u32::from(c[17]),
+                            u32::from(c[20]),
+                            u32::from(c[23]),
+                        ),
+                    ),
+                )
+            };
+            for (((((s0, s1), o0), o1), u4), v4) in
+                r0c.iter().zip(r1c).zip(y0c).zip(y1c).zip(uc).zip(vc)
+            {
+                let (r0, g0, b0) = unpack3(s0);
+                let (r1, g1, b1) = unpack3(s1);
+                *o0 = pack_u8x8(
+                    luma_u32x4(r0.0, g0.0, b0.0, kr, kg, kb),
+                    luma_u32x4(r0.1, g0.1, b0.1, kr, kg, kb),
+                );
+                *o1 = pack_u8x8(
+                    luma_u32x4(r1.0, g1.0, b1.0, kr, kg, kb),
+                    luma_u32x4(r1.1, g1.1, b1.1, kr, kg, kb),
+                );
+                let ar = hadd_pairs_u32x4(i32x4_add(r0.0, r1.0), i32x4_add(r0.1, r1.1));
+                let ag = hadd_pairs_u32x4(i32x4_add(g0.0, g1.0), i32x4_add(g0.1, g1.1));
+                let ab = hadd_pairs_u32x4(i32x4_add(b0.0, b1.0), i32x4_add(b0.1, b1.1));
+                (*u4, *v4) = emit_uv(ar, ag, ab, quarter);
+            }
+        }
+        if done < w {
+            let uv_done = done / 2;
+            let uv_w = w.div_ceil(2);
+            scalar::av1_rgb8_to_yuv420_pair(
+                &row0[done * ch..w * ch],
+                &row1[done * ch..w * ch],
+                &mut y0[done..w],
+                &mut y1[done..w],
+                &mut u[uv_done..uv_w],
+                &mut v[uv_done..uv_w],
+                p,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn div255_round_u32x4(x: v128) -> v128 {
+        let t = i32x4_add(x, u32x4_splat(127));
+        u32x4_shr(i32x4_add(i32x4_add(t, u32x4_splat(1)), u32x4_shr(t, 8)), 8)
+    }
+
+    #[inline]
+    pub(crate) fn rgba_blend_over_u8(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+        let n = dst.len().min(src.len());
+        let (dc, dr) = dst[..n].as_chunks_mut::<4>();
+        let (sc, sr) = src[..n].as_chunks::<4>();
+        let z = u32x4_splat(0);
+        let one = u32x4_splat(1);
+        let c255 = u32x4_splat(255);
+        for (d4, s4) in dc.iter_mut().zip(sc.iter()) {
+            let sv = load_rgba4(s4);
+            let sa = u32x4_shr(sv, 24);
+            if !v128_any_true(sa) {
+                continue;
+            }
+            let sa_op = u32x4_eq(sa, c255);
+            if u32x4_all_true(sa_op) {
+                store_rgba4(d4, sv);
+                continue;
+            }
+            let dv = load_rgba4(d4);
+            let sa_z = u32x4_eq(sa, z);
+            let da = u32x4_shr(dv, 24);
+            let copy_src = v128_or(sa_op, u32x4_eq(da, z));
+            if u32x4_all_true(v128_or(sa_z, copy_src)) {
+                store_rgba4(d4, v128_bitselect(dv, sv, sa_z));
+                continue;
+            }
+            let inv_sa = i32x4_sub(c255, sa);
+            let sr_c = v128_and(sv, c255);
+            let sg_c = v128_and(u32x4_shr(sv, 8), c255);
+            let sb_c = v128_and(u32x4_shr(sv, 16), c255);
+            let dr_c = v128_and(dv, c255);
+            let dg_c = v128_and(u32x4_shr(dv, 8), c255);
+            let db_c = v128_and(u32x4_shr(dv, 16), c255);
+            let blended = if u32x4_all_true(u32x4_eq(da, c255)) {
+                let or_c =
+                    div255_round_u32x4(i32x4_add(i32x4_mul(sr_c, sa), i32x4_mul(dr_c, inv_sa)));
+                let og_c =
+                    div255_round_u32x4(i32x4_add(i32x4_mul(sg_c, sa), i32x4_mul(dg_c, inv_sa)));
+                let ob_c =
+                    div255_round_u32x4(i32x4_add(i32x4_mul(sb_c, sa), i32x4_mul(db_c, inv_sa)));
+                v128_or(
+                    v128_or(or_c, i32x4_shl(og_c, 8)),
+                    v128_or(i32x4_shl(ob_c, 16), i32x4_shl(c255, 24)),
+                )
+            } else {
+                let sa_255 = i32x4_mul(sa, c255);
+                let da_inv = i32x4_mul(da, inv_sa);
+                let out_a_255 = i32x4_add(sa_255, da_inv);
+                let half = u32x4_shr(out_a_255, 1);
+                let den_f = f32x4_convert_u32x4(u32x4_max(out_a_255, one));
+                let ch_div = |sc_v: v128, dc_v: v128| {
+                    let num = i32x4_add(
+                        i32x4_add(i32x4_mul(sc_v, sa_255), i32x4_mul(dc_v, da_inv)),
+                        half,
+                    );
+                    u32x4_trunc_sat_f32x4(f32x4_div(f32x4_convert_u32x4(num), den_f))
+                };
+                let packed = v128_or(
+                    v128_or(ch_div(sr_c, dr_c), i32x4_shl(ch_div(sg_c, dg_c), 8)),
+                    v128_or(
+                        i32x4_shl(ch_div(sb_c, db_c), 16),
+                        i32x4_shl(div255_round_u32x4(out_a_255), 24),
+                    ),
+                );
+                v128_bitselect(sv, packed, copy_src)
+            };
+            store_rgba4(d4, v128_bitselect(dv, blended, sa_z));
+        }
+        if !dr.is_empty() {
+            scalar::rgba_blend_over_u8(dr, sr);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rgba_diff_bounds_u8(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<(usize, usize)> {
+        let n = a.len().min(b.len());
+        let (ac, ar) = a[..n].as_chunks::<4>();
+        let (bc, br) = b[..n].as_chunks::<4>();
+        let mut first_opt = None;
+        for (ci, (a4, b4)) in ac.iter().zip(bc.iter()).enumerate() {
+            let eq = u32x4_eq(load_rgba4(a4), load_rgba4(b4));
+            if !u32x4_all_true(eq) {
+                let diff = (!u32x4_bitmask(eq)) & 0xF;
+                first_opt = Some(ci * 4 + diff.trailing_zeros() as usize);
+                break;
+            }
+        }
+        let base = ac.len() * 4;
+        let first = match first_opt {
+            Some(f) => f,
+            None => {
+                let rel = (0..ar.len()).find(|&i| ar[i] != br[i])?;
+                base + rel
+            }
+        };
+        if let Some(rel) = (0..ar.len()).rfind(|&i| ar[i] != br[i]) {
+            return Some((first, base + rel + 1));
+        }
+        let first_ci = first / 4;
+        for ci in (first_ci..ac.len()).rev() {
+            let eq = u32x4_eq(load_rgba4(&ac[ci]), load_rgba4(&bc[ci]));
+            if !u32x4_all_true(eq) {
+                let diff: u8 = (!u32x4_bitmask(eq)) & 0xF;
+                let last = ci * 4 + (u8::BITS - 1 - diff.leading_zeros()) as usize;
+                return Some((first, last + 1));
+            }
+        }
+        Some((first, first + 1))
+    }
+
+    #[inline]
+    pub(crate) fn rgba_to_rgb_copy(src: &[[u8; 4]], dst: &mut [u8]) {
+        let n = src.len().min(dst.len() / 3);
+        let (sc, sr) = src[..n].as_chunks::<16>();
+        let (dc, dr) = dst[..n * 3].as_chunks_mut::<48>();
+        for (s16, d48) in sc.iter().zip(dc.iter_mut()) {
+            let (sq, _) = s16.as_chunks::<4>();
+            let v0 = load_rgba4(&sq[0]);
+            let v1 = load_rgba4(&sq[1]);
+            let v2 = load_rgba4(&sq[2]);
+            let v3 = load_rgba4(&sq[3]);
+            let o0 =
+                u8x16_shuffle::<0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20>(v0, v1);
+            let o1 =
+                u8x16_shuffle::<5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25>(v1, v2);
+            let o2 = u8x16_shuffle::<10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30>(
+                v2, v3,
+            );
+            let (dq, _) = d48.as_chunks_mut::<16>();
+            store_u8x16(&mut dq[0], o0);
+            store_u8x16(&mut dq[1], o1);
+            store_u8x16(&mut dq[2], o2);
+        }
+        if !sr.is_empty() {
+            scalar::rgba_to_rgb_copy(sr, dr);
+        }
+    }
+
+    #[inline(always)]
+    fn composite_lut4(d4: &mut [[u8; 4]; 4], i4: &[u8; 4], lut: &[[u8; 4]; 256]) {
+        let sv = u32x4(
+            u32::from_le_bytes(lut[usize::from(i4[0])]),
+            u32::from_le_bytes(lut[usize::from(i4[1])]),
+            u32::from_le_bytes(lut[usize::from(i4[2])]),
+            u32::from_le_bytes(lut[usize::from(i4[3])]),
+        );
+        let nz = u32x4_ne(u32x4_shr(sv, 24), u32x4_splat(0));
+        if u32x4_all_true(nz) {
+            store_rgba4(d4, sv);
+        } else if v128_any_true(nz) {
+            store_rgba4(d4, v128_bitselect(sv, load_rgba4(d4), nz));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn gif_composite_indexed_row(
+        dst: &mut [[u8; 4]],
+        indices: &[u8],
+        lut: &[[u8; 4]; 256],
+        transparent: Option<u8>,
+    ) {
+        let n = dst.len().min(indices.len());
+        let skip = transparent.filter(|&t| lut[usize::from(t)][3] == 0);
+        if let Some(t) = skip {
+            let tv = u8x16_splat(t);
+            let (dc, dr) = dst[..n].as_chunks_mut::<16>();
+            let (ic, ir) = indices[..n].as_chunks::<16>();
+            for (d16, i16) in dc.iter_mut().zip(ic.iter()) {
+                let eq = u8x16_eq(load_u8x16(i16), tv);
+                let mut mask = !u8x16_bitmask(eq);
+                if mask == 0 {
+                    continue;
+                }
+                if mask == 0xFFFF {
+                    let (dq, _) = d16.as_chunks_mut::<4>();
+                    let (iq, _) = i16.as_chunks::<4>();
+                    for (d4, i4) in dq.iter_mut().zip(iq.iter()) {
+                        composite_lut4(d4, i4, lut);
+                    }
+                    continue;
+                }
+                while mask != 0 {
+                    let k = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let px = lut[usize::from(i16[k])];
+                    if px[3] != 0 {
+                        d16[k] = px;
+                    }
+                }
+            }
+            if !dr.is_empty() {
+                scalar::gif_composite_indexed_row(dr, ir, lut, Some(t));
+            }
+        } else {
+            let (dc, dr) = dst[..n].as_chunks_mut::<4>();
+            let (ic, ir) = indices[..n].as_chunks::<4>();
+            for (d4, i4) in dc.iter_mut().zip(ic.iter()) {
+                composite_lut4(d4, i4, lut);
+            }
+            if !dr.is_empty() {
+                scalar::gif_composite_indexed_row(dr, ir, lut, None);
+            }
+        }
+    }
+}

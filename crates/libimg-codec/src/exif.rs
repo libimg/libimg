@@ -751,7 +751,7 @@ fn collect_sub_ifd<'a>(
                 bytes,
             });
         }
-        tags.sort_by_key(|t| t.tag);
+        sort_by_u16_stable(&mut tags, |t| t.tag);
         tags.dedup_by_key(|t| t.tag);
         Ok(tags)
     })();
@@ -807,7 +807,7 @@ fn write_classic_ifd_le(
     for &(tag, off) in extra_ptrs {
         merged.push((tag, TIFF_TYPE_LONG, 1, EntryVal::PtrLe(off.to_le_bytes())));
     }
-    merged.sort_by_key(|e| e.0);
+    sort_by_u16_stable(&mut merged, |e| e.0);
 
     // Two-pass write directly into `out` so peak value memory stays 1x `total_size`.
     let ifd_start = out.len();
@@ -937,7 +937,7 @@ fn scan_tiff_page_exif<'a>(
             bytes,
         });
     }
-    ifd0.sort_by_key(|t| t.tag);
+    sort_by_u16_stable(&mut ifd0, |t| t.tag);
     ifd0.dedup_by_key(|t| t.tag);
 
     let exif_ifd = if let Some(ptr) = exif_ptr {
@@ -1136,5 +1136,91 @@ fn read_u64(b: &[u8], big_endian: bool) -> u64 {
         u64::from_be_bytes(arr)
     } else {
         u64::from_le_bytes(arr)
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "wasm32", test),
+    any(feature = "tiff", feature = "dng", feature = "raw")
+))]
+fn radix_order_u16(keys: &[u16]) -> Vec<usize> {
+    let n = keys.len();
+    let mut cur: Vec<usize> = (0..n).collect();
+    let mut nxt = vec![0usize; n];
+    for shift in [0u32, 8] {
+        let mut counts = [0usize; 256];
+        for &idx in &cur {
+            counts[usize::from((keys[idx] >> shift) as u8)] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &idx in &cur {
+            let b = usize::from((keys[idx] >> shift) as u8);
+            nxt[counts[b]] = idx;
+            counts[b] += 1;
+        }
+        core::mem::swap(&mut cur, &mut nxt);
+    }
+    cur
+}
+
+#[cfg(all(
+    any(target_arch = "wasm32", test),
+    any(feature = "tiff", feature = "dng", feature = "raw")
+))]
+fn apply_radix_sort_u16<T>(items: &mut [T], key: impl Fn(&T) -> u16) {
+    if items.len() <= 1 {
+        return;
+    }
+    let keys: Vec<u16> = items.iter().map(key).collect();
+    let mut order = radix_order_u16(&keys);
+    for i in 0..items.len() {
+        let mut cur = i;
+        while order[cur] != i {
+            let nxt = order[cur];
+            items.swap(cur, nxt);
+            order[cur] = cur;
+            cur = nxt;
+        }
+        order[cur] = cur;
+    }
+}
+
+#[cfg(any(feature = "tiff", feature = "dng", feature = "raw"))]
+fn sort_by_u16_stable<T>(items: &mut [T], key: impl Fn(&T) -> u16) {
+    #[cfg(not(target_arch = "wasm32"))]
+    items.sort_by_key(key);
+    #[cfg(target_arch = "wasm32")]
+    apply_radix_sort_u16(items, key);
+}
+
+#[cfg(all(test, any(feature = "tiff", feature = "dng", feature = "raw")))]
+mod radix_sort_tests {
+    use super::apply_radix_sort_u16;
+
+    #[test]
+    fn radix_sort_u16_matches_stable_sort_with_duplicates() {
+        for n in [0usize, 1, 2, 3, 17, 257, 1024] {
+            let mut st = 0x9e37_79b9_7f4a_7c15u64 ^ (n as u64);
+            let mut got: Vec<(u16, usize)> = (0..n)
+                .map(|i| {
+                    st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let k = if i % 5 == 0 {
+                        ((st >> 32) as u16) & 0x0303
+                    } else {
+                        (st >> 48) as u16
+                    };
+                    (k, i)
+                })
+                .collect();
+            let mut want = got.clone();
+            want.sort_by_key(|e| e.0);
+            apply_radix_sort_u16(&mut got, |e| e.0);
+            assert_eq!(got, want, "n={n}");
+        }
     }
 }

@@ -485,7 +485,9 @@ fn un_rle_ac_into_raw(ac: &[u16], ac_pos: &mut usize, raw: &mut [u16; 64]) -> Im
     // at most 63 words can be consumed from `ac`. Pure bitwise masking avoids
     // unpredictable literal-vs-run branches: `raw` is pre-zeroed, so writing
     // `val & lit_mask` (`0` for run/EOB) at `ZIGZAG_TO_RASTER[zi]` is exact.
-    if let Some(win) = ac.get(pos..).and_then(|s| s.first_chunk::<63>()) {
+    if !cfg!(target_arch = "wasm32")
+        && let Some(win) = ac.get(pos..).and_then(|s| s.first_chunk::<63>())
+    {
         let (k, lnz) = un_rle_ac_fast(win, raw);
         *ac_pos = pos + k;
         return Ok(lnz);
@@ -1855,7 +1857,10 @@ pub(super) fn decompress_dwa(
     #[cfg(not(target_arch = "wasm32"))]
     let direct_rgb_csc = direct_rgb_only || direct_rgba_alpha.is_some();
     #[cfg(target_arch = "wasm32")]
-    let direct_rgb_csc = direct_rgb_only;
+    let direct_rgb_csc = {
+        let _ = direct_rgb_only;
+        false
+    };
 
     // Reserve the intermediate scanline buffer before optional Huffman /
     // `toLinear` LUTs when not taking the direct RGBA_F32 path so tight budgets

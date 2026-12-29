@@ -2286,7 +2286,8 @@ fn apply_matrix_clamp<const CLAMP: bool>(r: f32, g: f32, b: f32, m: &[[f32; 3]; 
     [or, og, ob, 1.0]
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 fn mhc_pixel_scalar<const ROW_IS_RED: bool, const IS_CHROMA: bool, const CLAMP: bool>(
     rm2: &[f32],
     rm1: &[f32],
@@ -2333,6 +2334,7 @@ fn mhc_pixel_scalar<const ROW_IS_RED: bool, const IS_CHROMA: bool, const CLAMP: 
     apply_matrix_clamp::<CLAMP>(r, g, b, m)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn mhc_develop_row_core<
     S: RgbaSink,
     const ROW_IS_RED: bool,
@@ -2388,6 +2390,57 @@ fn mhc_develop_row_core<
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn mhc_pixel_dyn(
+    rows: [&[f32]; 5],
+    x: usize,
+    m: &[[f32; 3]; 3],
+    row_is_red: bool,
+    is_chroma: bool,
+    clamp_output: bool,
+) -> [f32; 4] {
+    let [rm2, rm1, r0, rp1, rp2] = rows;
+    let c = r0[x + 2];
+    let hm2 = r0[x];
+    let hm1 = r0[x + 1];
+    let hp1 = r0[x + 3];
+    let hp2 = r0[x + 4];
+    let vm2 = rm2[x + 2];
+    let vm1 = rm1[x + 2];
+    let vp1 = rp1[x + 2];
+    let vp2 = rp2[x + 2];
+    let d_ul = rm1[x + 1];
+    let d_ur = rm1[x + 3];
+    let d_dl = rp1[x + 1];
+    let d_dr = rp1[x + 3];
+    let h_avg = 0.5 * (hm1 + hp1);
+    let v_avg = 0.5 * (vm1 + vp1);
+    let (r, g, b) = if is_chroma {
+        let g_bilin = 0.5 * (h_avg + v_avg);
+        let lap = (c - hm2) + (c - hp2) + (c - vm2) + (c - vp2);
+        let g = g_bilin + 0.125 * lap;
+        let opp_bilin = 0.5 * (0.5 * (d_ul + d_ur) + 0.5 * (d_dl + d_dr));
+        let opp = opp_bilin + 0.1875 * lap;
+        if row_is_red { (c, g, opp) } else { (opp, g, c) }
+    } else {
+        let diag_diff = (c - d_ul) + (c - d_ur) + (c - d_dl) + (c - d_dr);
+        let h_diff = (c - hm2) + (c - hp2);
+        let v_diff = (c - vm2) + (c - vp2);
+        let same = h_avg + 0.125 * (h_diff + diag_diff - 0.5 * v_diff);
+        let opp = v_avg + 0.125 * (v_diff + diag_diff - 0.5 * h_diff);
+        if row_is_red {
+            (same, c, opp)
+        } else {
+            (opp, c, same)
+        }
+    };
+    if clamp_output {
+        apply_matrix_clamp::<true>(r, g, b, m)
+    } else {
+        apply_matrix_clamp::<false>(r, g, b, m)
+    }
+}
+
 fn mhc_develop_row_dispatch<S: RgbaSink>(
     rows: [&[f32]; 5],
     dst: &mut [S],
@@ -2396,6 +2449,7 @@ fn mhc_develop_row_dispatch<S: RgbaSink>(
     m: &[[f32; 3]; 3],
     clamp_output: bool,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
     match (row_is_red, even_is_chroma, clamp_output) {
         (true, true, true) => mhc_develop_row_core::<S, true, true, true>(rows, dst, m),
         (true, true, false) => mhc_develop_row_core::<S, true, true, false>(rows, dst, m),
@@ -2405,6 +2459,21 @@ fn mhc_develop_row_dispatch<S: RgbaSink>(
         (false, true, false) => mhc_develop_row_core::<S, false, true, false>(rows, dst, m),
         (false, false, true) => mhc_develop_row_core::<S, false, false, true>(rows, dst, m),
         (false, false, false) => mhc_develop_row_core::<S, false, false, false>(rows, dst, m),
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let w = dst.len();
+        let rs = [
+            &rows[0][..w + 4],
+            &rows[1][..w + 4],
+            &rows[2][..w + 4],
+            &rows[3][..w + 4],
+            &rows[4][..w + 4],
+        ];
+        for (x, slot) in dst.iter_mut().enumerate() {
+            let is_chroma = even_is_chroma ^ ((x & 1) != 0);
+            slot.store(mhc_pixel_dyn(rs, x, m, row_is_red, is_chroma, clamp_output));
+        }
     }
 }
 

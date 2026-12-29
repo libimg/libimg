@@ -873,6 +873,443 @@ await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
     }))
 }
 
+/// Canonical `wasm_simd128` SOTA kernel table: `(input_id, inner_iters)`.
+///
+/// Indices `0..11` preserve the 11 historical M20–M24 `input_id`s verbatim;
+/// indices `11..21` add the 10 M25 AV1 encode & animated-sequence
+/// `wasm32::simd128` kernels. Order must match `assets/wasm_simd128_harness.rs`.
+pub const WASM_SIMD128_KERNELS: [(&str, u32); 21] = [
+    ("bayer_amaze_hv_row_f32", 400),
+    ("bayer_amaze_var_row_f32", 1_000),
+    ("bayer_rcd_green_row_f32", 400),
+    ("bayer_rcd_vh_dir_row_f32", 400),
+    ("crx_clamp_i32_to_u16", 3_000),
+    ("crx_dequant_qp_row_i32", 2_000),
+    ("crx_dequant_row_i32", 3_000),
+    ("crx_inv53_h_i32", 2_000),
+    ("crx_inv53_v_even_i32", 3_000),
+    ("crx_inv53_v_odd_i32", 3_000),
+    ("rw2_unpack_lsb14_9_u16", 1_500),
+    ("av1_quantize_block", 4_000),
+    ("av1_sad_u16", 15_000),
+    ("av1_satd_u16", 4_000),
+    ("av1_sse_i32", 3_000),
+    ("av1_rgb8_to_yuv444_row", 600),
+    ("av1_rgb8_to_yuv420_pair", 400),
+    ("rgba_blend_over_u8", 800),
+    ("rgba_diff_bounds_u8", 4_000),
+    ("rgba_to_rgb_copy", 4_000),
+    ("gif_composite_indexed_row", 3_000),
+];
+
+const WASM_SIMD128_HARNESS_SRC: &str = include_str!("../assets/wasm_simd128_harness.rs");
+
+/// Per-kernel V8 `wasm32::simd128` parity and timing measurement.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WasmSimd128KernelReport {
+    pub input_id: String,
+    pub cases_passed: u32,
+    pub scalar_mismatches: u64,
+    pub simd_mismatches: u64,
+    pub checksum_match: bool,
+    pub nosimd_ns: Vec<u64>,
+    pub same_mod_scalar_ns: Vec<u64>,
+    pub simd_ns: Vec<u64>,
+}
+
+/// Full Headless Chrome V8 `wasm_simd128` report for one `rustc` toolchain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmSimd128Report {
+    pub rustc_version: String,
+    pub chrome_version: String,
+    pub kernels: Vec<WasmSimd128KernelReport>,
+}
+
+#[derive(Deserialize)]
+struct WasmSimd128Payload {
+    error: Option<String>,
+    scalar_is_simd128: Option<u32>,
+    simd_is_simd128: Option<u32>,
+    kernels: Option<Vec<WasmSimd128KernelReport>>,
+}
+
+fn compile_wasm_simd128_module(
+    rustc: &str,
+    simd_lib_rs: &Path,
+    harness_rs: &Path,
+    dir: &Path,
+    tag: &str,
+    enable_simd128: bool,
+) -> Result<Vec<u8>> {
+    let sub = dir.join(tag);
+    fs::create_dir_all(&sub)?;
+    let rlib = sub.join("liblibimg_simd.rlib");
+    let hrlib = sub.join("libwasm_simd128_harness.rlib");
+    let entry_rs = sub.join("entry.rs");
+    let wasm = sub.join("harness.wasm");
+    let mut cmd = Command::new(rustc);
+    cmd.args([
+        "--edition",
+        "2024",
+        "--crate-name",
+        "libimg_simd",
+        "--crate-type",
+        "rlib",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-C",
+        "opt-level=3",
+        "-C",
+        "panic=abort",
+    ]);
+    if enable_simd128 {
+        cmd.args(["-C", "target-feature=+simd128"]);
+    }
+    let out = cmd
+        .arg(simd_lib_rs)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .with_context(|| format!("invoking {rustc} to build libimg_simd ({tag})"))?;
+    if !out.status.success() {
+        bail!(
+            "compiling libimg_simd ({tag}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut hcmd = Command::new(rustc);
+    hcmd.args([
+        "--edition",
+        "2024",
+        "--crate-name",
+        "wasm_simd128_harness",
+        "--crate-type",
+        "rlib",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-C",
+        "opt-level=3",
+        "-C",
+        "panic=abort",
+        "--extern",
+    ]);
+    hcmd.arg(format!("libimg_simd={}", rlib.display()));
+    if enable_simd128 {
+        hcmd.args(["-C", "target-feature=+simd128"]);
+    }
+    let hout = hcmd
+        .arg(harness_rs)
+        .arg("-o")
+        .arg(&hrlib)
+        .output()
+        .with_context(|| format!("invoking {rustc} to build wasm_simd128 harness ({tag})"))?;
+    if !hout.status.success() {
+        bail!(
+            "compiling wasm_simd128 harness ({tag}) failed: {}",
+            String::from_utf8_lossy(&hout.stderr)
+        );
+    }
+
+    // Link via a minimal `#![forbid(unsafe_code)]` cdylib wrapper using
+    // `--export-all` so zero `#[no_mangle]` / `unsafe` attributes are needed.
+    fs::write(
+        &entry_rs,
+        "#![forbid(unsafe_code)]\n\
+         #[used] static K0: extern \"C\" fn() -> u32 = wasm_simd128_harness::libimg_v8_is_simd128;\n\
+         #[used] static K1: extern \"C\" fn(u32) -> u64 = wasm_simd128_harness::libimg_v8_verify;\n\
+         #[used] static K2: extern \"C\" fn(u32, u32, u32) -> u32 = wasm_simd128_harness::libimg_v8_bench;\n",
+    )?;
+    let mut lcmd = Command::new(rustc);
+    lcmd.args([
+        "--edition",
+        "2024",
+        "--crate-name",
+        "wasm_simd128_entry",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-C",
+        "opt-level=3",
+        "-C",
+        "panic=abort",
+        "-C",
+        "link-arg=--export-all",
+        "-L",
+    ]);
+    lcmd.arg(format!("dependency={}", sub.display()));
+    lcmd.arg("--extern");
+    lcmd.arg(format!("wasm_simd128_harness={}", hrlib.display()));
+    if enable_simd128 {
+        lcmd.args(["-C", "target-feature=+simd128"]);
+    }
+    let lout = lcmd
+        .arg(&entry_rs)
+        .arg("-o")
+        .arg(&wasm)
+        .output()
+        .with_context(|| format!("invoking {rustc} to link wasm_simd128 harness ({tag})"))?;
+    if !lout.status.success() {
+        bail!(
+            "linking wasm_simd128 harness ({tag}) failed: {}",
+            String::from_utf8_lossy(&lout.stderr)
+        );
+    }
+    fs::read(&wasm).with_context(|| format!("reading {}", wasm.display()))
+}
+
+/// Compile `libimg-simd` for `wasm32-unknown-unknown` both without and with
+/// `-C target-feature=+simd128` using `RUSTC` (default `rustc`, honoring
+/// `RUSTUP_TOOLCHAIN`) and measure bit-exact parity + interleaved TurboFan
+/// (`--js-flags=--no-liftoff`) timings in Headless Chrome for all
+/// [`WASM_SIMD128_KERNELS`].
+pub fn run_headless_chrome_wasm_simd128(
+    warmup: u32,
+    runs: u32,
+    timeout: Duration,
+) -> Result<WasmSimd128Report> {
+    let (chrome_exe, chrome_version) = find_headless_chrome()
+        .context("headless Chrome/Chromium not found for wasm_simd128 benchmark")?;
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let ver_out = Command::new(&rustc)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("querying {rustc} --version"))?;
+    if !ver_out.status.success() {
+        bail!("{rustc} --version failed with status {}", ver_out.status);
+    }
+    let ver_line = String::from_utf8_lossy(&ver_out.stdout);
+    let rustc_version = ver_line
+        .split_whitespace()
+        .nth(1)
+        .context("unexpected rustc --version output")?
+        .to_string();
+
+    let cwd_candidate = PathBuf::from("crates/libimg-simd/src/lib.rs");
+    let manifest_candidate =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../libimg-simd/src/lib.rs");
+    let simd_lib_rs = if cwd_candidate.is_file() {
+        cwd_candidate
+    } else if manifest_candidate.is_file() {
+        manifest_candidate
+    } else {
+        bail!("cannot locate crates/libimg-simd/src/lib.rs");
+    };
+
+    let work = TempDir::new().context("creating temporary wasm_simd128 build dir")?;
+    let harness_rs = work.path().join("harness.rs");
+    fs::write(&harness_rs, WASM_SIMD128_HARNESS_SRC)?;
+    let scalar_wasm = compile_wasm_simd128_module(
+        &rustc,
+        &simd_lib_rs,
+        &harness_rs,
+        work.path(),
+        "scalar",
+        false,
+    )?;
+    let simd_wasm =
+        compile_wasm_simd128_module(&rustc, &simd_lib_rs, &harness_rs, work.path(), "simd", true)?;
+
+    let specs_json = serde_json::to_string(&WASM_SIMD128_KERNELS)?;
+    let runs = runs.max(1);
+    let html = format!(
+        r#"<!doctype html><meta charset="utf-8"><script>
+(async () => {{
+  const post = async (obj) => {{
+    await fetch('/result', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify(obj) }});
+  }};
+  try {{
+    const specs = {specs_json};
+    const warmup = {warmup};
+    const runs = {runs};
+    const [sb, vb] = await Promise.all([
+      fetch('/scalar.wasm').then(r => r.arrayBuffer()),
+      fetch('/simd.wasm').then(r => r.arrayBuffer()),
+    ]);
+    const [sm, vm] = await Promise.all([
+      WebAssembly.instantiate(sb, {{}}),
+      WebAssembly.instantiate(vb, {{}}),
+    ]);
+    const bind = (exp) => {{
+      const pick = (needle) => {{
+        const hit = Object.entries(exp).find(([k, v]) => typeof v === 'function' && k.includes(needle) && !k.includes('closure'));
+        if (!hit) throw new Error('missing export ' + needle);
+        return hit[1];
+      }};
+      return {{
+        is_simd128: pick('libimg_v8_is_simd128'),
+        verify: pick('libimg_v8_verify'),
+        bench: pick('libimg_v8_bench'),
+      }};
+    }};
+    const se = bind(sm.instance.exports);
+    const ve = bind(vm.instance.exports);
+    const kernels = [];
+    const timeOnce = (fn, id, sc, it) => {{
+      const t0 = performance.now();
+      fn(id, sc, it);
+      const t1 = performance.now();
+      return Math.max(1, Math.round((t1 - t0) * 1e6));
+    }};
+    for (let id = 0; id < specs.length; id++) {{
+      const [name, iters] = specs[id];
+      const sv = BigInt.asUintN(64, se.verify(id));
+      const vv = BigInt.asUintN(64, ve.verify(id));
+      const scCases = Number(sv >> 32n);
+      const scBad = Number(sv & 0xffffffffn);
+      const vCases = Number(vv >> 32n);
+      const vBad = Number(vv & 0xffffffffn);
+      const c0 = se.bench(id, 0, 1) >>> 0;
+      const c1 = ve.bench(id, 1, 1) >>> 0;
+      const c2 = ve.bench(id, 0, 1) >>> 0;
+      for (let w = 0; w < warmup; w++) {{
+        se.bench(id, 0, Math.max(1, iters >> 2));
+        ve.bench(id, 1, Math.max(1, iters >> 2));
+        ve.bench(id, 0, Math.max(1, iters >> 2));
+      }}
+      const nosimd_ns = [];
+      const same_mod_scalar_ns = [];
+      const simd_ns = [];
+      for (let r = 0; r < runs; r++) {{
+        if ((r & 1) === 0) {{
+          nosimd_ns.push(timeOnce(se.bench, id, 0, iters));
+          same_mod_scalar_ns.push(timeOnce(ve.bench, id, 1, iters));
+          simd_ns.push(timeOnce(ve.bench, id, 0, iters));
+        }} else {{
+          simd_ns.push(timeOnce(ve.bench, id, 0, iters));
+          same_mod_scalar_ns.push(timeOnce(ve.bench, id, 1, iters));
+          nosimd_ns.push(timeOnce(se.bench, id, 0, iters));
+        }}
+      }}
+      kernels.push({{
+        input_id: name,
+        cases_passed: Math.min(scCases, vCases) - Math.min(Math.min(scCases, vCases), vBad),
+        scalar_mismatches: scBad,
+        simd_mismatches: vBad,
+        checksum_match: scCases === vCases && c0 === c1 && c0 === c2,
+        nosimd_ns,
+        same_mod_scalar_ns,
+        simd_ns,
+      }});
+    }}
+    await post({{ scalar_is_simd128: se.is_simd128(), simd_is_simd128: ve.is_simd128(), kernels }});
+  }} catch (e) {{
+    await post({{ error: String(e && e.stack ? e.stack : e) }});
+  }}
+}})();
+</script>"#
+    );
+    let html_bytes = html.into_bytes();
+    let user_data_dir = TempDir::new().context("creating temporary Chrome user-data-dir")?;
+    let server = Server::http("127.0.0.1:0")
+        .map_err(|e| anyhow::anyhow!("binding wasm_simd128 tiny_http server: {e}"))?;
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .context("tiny_http server missing IP socket address")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match server.recv_timeout(Duration::from_millis(25)) {
+                Ok(Some(mut req)) => {
+                    let path = req.url().split('?').next().unwrap_or("/").to_string();
+                    if *req.method() == Method::Post && path == "/result" {
+                        let mut body = Vec::new();
+                        let _ = req.as_reader().take(4 * 1024 * 1024).read_to_end(&mut body);
+                        let _ = req.respond(
+                            Response::from_data(b"ok".to_vec()).with_status_code(StatusCode(200)),
+                        );
+                        let _ = tx.send(body);
+                        break;
+                    }
+                    let (status, mime, body): (u16, &str, Vec<u8>) = match path.as_str() {
+                        "/" | "/bench.html" => {
+                            (200, "text/html; charset=utf-8", html_bytes.clone())
+                        }
+                        "/scalar.wasm" => (200, "application/wasm", scalar_wasm.clone()),
+                        "/simd.wasm" => (200, "application/wasm", simd_wasm.clone()),
+                        _ => (404, "text/plain; charset=utf-8", b"not found".to_vec()),
+                    };
+                    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+                    for (k, v) in [
+                        ("Content-Type", mime),
+                        ("Cache-Control", "no-store"),
+                        ("Cross-Origin-Opener-Policy", "same-origin"),
+                        ("Cross-Origin-Embedder-Policy", "require-corp"),
+                    ] {
+                        if let Ok(hdr) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                            resp = resp.with_header(hdr);
+                        }
+                    }
+                    let _ = req.respond(resp);
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let _srv_guard = ServerThreadGuard {
+        stop: Arc::clone(&stop),
+        handle: Some(srv_handle),
+    };
+    let url = format!("http://127.0.0.1:{}/bench.html", addr.port());
+    let child = Command::new(&chrome_exe)
+        .args([
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--js-flags=--no-liftoff",
+            &format!("--user-data-dir={}", user_data_dir.path().display()),
+            &url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("launching headless Chrome at {}", chrome_exe.display()))?;
+    let _chrome_guard = ChromeChildGuard(Some(child));
+
+    let wait_budget = timeout.clamp(Duration::from_secs(5), Duration::from_secs(300));
+    let raw = rx.recv_timeout(wait_budget).with_context(|| {
+        format!(
+            "headless Chrome wasm_simd128 harness timed out after {}s",
+            wait_budget.as_secs()
+        )
+    })?;
+    let payload: WasmSimd128Payload =
+        serde_json::from_slice(&raw).context("parsing wasm_simd128 Chrome JSON payload")?;
+    if let Some(err) = payload.error {
+        bail!("wasm_simd128 V8 harness error: {err}");
+    }
+    if payload.scalar_is_simd128 != Some(0) || payload.simd_is_simd128 != Some(1) {
+        bail!(
+            "unexpected active_isa flags: scalar={:?}, simd={:?}",
+            payload.scalar_is_simd128,
+            payload.simd_is_simd128
+        );
+    }
+    let kernels = payload
+        .kernels
+        .context("wasm_simd128 payload missing kernels")?;
+    if kernels.len() != WASM_SIMD128_KERNELS.len() {
+        bail!(
+            "expected {} wasm_simd128 kernels, got {}",
+            WASM_SIMD128_KERNELS.len(),
+            kernels.len()
+        );
+    }
+    Ok(WasmSimd128Report {
+        rustc_version,
+        chrome_version,
+        kernels,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -430,10 +430,22 @@ pub(crate) fn encode_tiff_sequence_with_budget(
     sequence: &ImageSequence,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
-    encode_tiff_sequence_with_options_and_budget(sequence, TiffEncodeOptions::default(), budget)
+    encode_tiff_sequence_inner::<{ !cfg!(target_arch = "wasm32") }>(
+        sequence,
+        TiffEncodeOptions::default(),
+        budget,
+    )
 }
 
 fn encode_tiff_sequence_with_options_and_budget(
+    sequence: &ImageSequence,
+    opts: TiffEncodeOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<u8>> {
+    encode_tiff_sequence_inner::<true>(sequence, opts, budget)
+}
+
+fn encode_tiff_sequence_inner<const FULL: bool>(
     sequence: &ImageSequence,
     opts: TiffEncodeOptions,
     budget: &ResourceBudget,
@@ -449,14 +461,12 @@ fn encode_tiff_sequence_with_options_and_budget(
             ));
         }
     }
-    encode_tiff_slices_with_budget(
-        sequence
-            .frames
-            .iter()
-            .map(|f| (&f.image.spec, f.image.data.as_slice())),
-        opts,
-        budget,
-    )
+    let pages: Vec<(&ImageSpec, &[u8])> = sequence
+        .frames
+        .iter()
+        .map(|f| (&f.image.spec, f.image.data.as_slice()))
+        .collect();
+    encode_tiff_slices_inner::<FULL>(&pages, opts, TiffEncodeExtras::default(), budget)
 }
 
 fn encode_tiff_slices_with_budget<'a, I>(
@@ -467,18 +477,16 @@ fn encode_tiff_slices_with_budget<'a, I>(
 where
     I: Iterator<Item = (&'a ImageSpec, &'a [u8])> + Clone,
 {
-    encode_tiff_slices_inner(images, opts, TiffEncodeExtras::default(), budget)
+    let pages: Vec<(&ImageSpec, &[u8])> = images.collect();
+    encode_tiff_slices_inner::<true>(&pages, opts, TiffEncodeExtras::default(), budget)
 }
 
-fn encode_tiff_slices_inner<'a, I>(
-    images: I,
+fn encode_tiff_slices_inner<const FULL: bool>(
+    images: &[(&ImageSpec, &[u8])],
     opts: TiffEncodeOptions,
     extras: TiffEncodeExtras<'_>,
     budget: &ResourceBudget,
-) -> ImgResult<Vec<u8>>
-where
-    I: Iterator<Item = (&'a ImageSpec, &'a [u8])> + Clone,
-{
+) -> ImgResult<Vec<u8>> {
     budget.validate()?;
     if extras.ppi == Some(0) {
         return Err(ImgError::malformed(
@@ -491,7 +499,7 @@ where
     let mut cumulative_meta = 0u64;
     let mut max_scratch = 0u64;
     let mut page_count = 0usize;
-    for (spec, data) in images.clone() {
+    for &(spec, data) in images {
         let is_first = page_count == 0;
         page_count += 1;
         budget.check_spec(spec)?;
@@ -559,7 +567,7 @@ where
     let mut cur = BudgetedCursor::new(budget.max_live_bytes, max_scratch);
     let encode_res = (|| -> ImgResult<()> {
         let mut writer = TiffWriter::new(&mut cur, opts.compression)?;
-        for (idx, (spec, data)) in images.enumerate() {
+        for (idx, &(spec, data)) in images.iter().enumerate() {
             let page_number = if page_count > 1 {
                 u16::try_from(idx).ok().map(|p| [p, total_pages_u16])
             } else {
@@ -570,7 +578,7 @@ where
                 ppi: extras.ppi,
                 xmp: if idx == 0 { xmp_bytes } else { None },
             };
-            encode_tiff_page(&mut writer, spec, data, page_number, page_extras, budget)?;
+            encode_tiff_page::<_, FULL>(&mut writer, spec, data, page_number, page_extras, budget)?;
         }
         Ok(())
     })();
@@ -591,7 +599,12 @@ where
 /// Supports `Gray8`, `Gray16`, `GrayAlpha8`, `GrayAlpha16`, `Rgb8`, `Rgb16`, `Rgba8`, `Rgba16`,
 /// `Cmyk8`, `Cmyk16`, `Gray32F`, `GrayAlpha32F`, `Rgb32F`, and `Rgba32F`.
 pub fn encode_tiff(spec: &ImageSpec, data: &[u8]) -> ImgResult<Vec<u8>> {
-    encode_tiff_with_options(spec, data, TiffEncodeOptions::default())
+    encode_tiff_slices_inner::<{ !cfg!(target_arch = "wasm32") }>(
+        &[(spec, data)],
+        TiffEncodeOptions::default(),
+        TiffEncodeExtras::default(),
+        &ResourceBudget::default(),
+    )
 }
 
 /// Encode an interleaved [`ImageSpec`] + pixel buffer into a TIFF container using `opts` under
@@ -642,8 +655,8 @@ pub fn encode_tiff_cmyk_with_budget(
             None,
         ));
     }
-    encode_tiff_slices_inner(
-        std::iter::once((spec, data)),
+    encode_tiff_slices_inner::<true>(
+        &[(spec, data)],
         TiffEncodeOptions {
             compression: opts.compression,
         },
@@ -664,8 +677,8 @@ pub(crate) fn encode_tiff_with_xmp_and_budget(
     xmp: Option<&[u8]>,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
-    encode_tiff_slices_inner(
-        std::iter::once((spec, data)),
+    encode_tiff_slices_inner::<true>(
+        &[(spec, data)],
         opts,
         TiffEncodeExtras {
             xmp,
@@ -701,7 +714,7 @@ fn validate_tiff_encode_input(spec: &ImageSpec, data: &[u8]) -> ImgResult<()> {
     Ok(())
 }
 
-fn encode_tiff_page<W: Write + Seek>(
+fn encode_tiff_page<W: Write + Seek, const FULL: bool>(
     writer: &mut TiffWriter<W>,
     spec: &ImageSpec,
     data: &[u8],
@@ -735,7 +748,7 @@ fn encode_tiff_page<W: Write + Seek>(
         exif_ifd_offset,
         gps_ifd_offset,
     };
-    writer.write_page(spec, data, &meta)
+    writer.write_page::<FULL>(spec, data, &meta)
 }
 
 fn decode_current_page(

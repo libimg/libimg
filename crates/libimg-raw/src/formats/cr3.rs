@@ -43,7 +43,32 @@
 //!   Bayer planes when `enc_type == 0`), early-stops `image_levels == 0` at the ROI bottom
 //!   row, and shifts the Bayer CFA phase for odd `(x, y)`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
+
+#[cfg(not(target_arch = "wasm32"))]
+type CtboMap = BTreeMap<u32, (u64, u64)>;
+#[cfg(target_arch = "wasm32")]
+struct CtboMap(Vec<(u32, (u64, u64))>);
+#[cfg(target_arch = "wasm32")]
+impl CtboMap {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn insert(&mut self, k: u32, v: (u64, u64)) -> Option<(u64, u64)> {
+        match self.0.binary_search_by_key(&k, |&(ek, _)| ek) {
+            Ok(i) => Some(core::mem::replace(&mut self.0[i].1, v)),
+            Err(i) => {
+                self.0.insert(i, (k, v));
+                None
+            }
+        }
+    }
+    fn get(&self, k: &u32) -> Option<&(u64, u64)> {
+        let i = self.0.binary_search_by_key(k, |&(ek, _)| ek).ok()?;
+        Some(&self.0[i].1)
+    }
+}
 
 use libimg_core::{
     BitDepth, BudgetKind, CfaPattern, ImgError, ImgResult, IoErrorKind, ResourceBudget, SeekTier,
@@ -220,7 +245,7 @@ struct TrackInfo {
 }
 
 struct MoovState {
-    ctbo: BTreeMap<u32, (u64, u64)>,
+    ctbo: CtboMap,
     meta: ParsedMeta,
     tracks: Vec<TrackInfo>,
     total_ifd_entries: u32,
@@ -329,7 +354,7 @@ pub(super) fn inspect_frame(
                 charge_cr3_meta(&mut metadata_bytes, body_len, budget)?;
                 let body = read_chunk_bytes(&cached, span.body_offset, body_len, budget)?;
                 let mut state = MoovState {
-                    ctbo: BTreeMap::new(),
+                    ctbo: CtboMap::new(),
                     meta: ParsedMeta::default(),
                     tracks: Vec::new(),
                     total_ifd_entries: 0,
@@ -654,7 +679,7 @@ fn parse_ctbo(
     bx: BoxHeader<'_>,
     source_len: Option<u64>,
     budget: &ResourceBudget,
-    out: &mut BTreeMap<u32, (u64, u64)>,
+    out: &mut CtboMap,
 ) -> ImgResult<()> {
     if bx.body.len() < 4 {
         return Err(ImgError::malformed_bounds(
@@ -853,7 +878,7 @@ fn parse_canon_color_data<S: ByteSource + ?Sized>(
 
 fn find_ctmd_span(
     tracks: &[TrackInfo],
-    ctbo: &BTreeMap<u32, (u64, u64)>,
+    ctbo: &CtboMap,
     source_len: Option<u64>,
 ) -> Option<(u64, u64)> {
     for t in tracks {
@@ -1374,10 +1399,7 @@ fn select_raw_track(tracks: &[TrackInfo], frame_index: u32) -> ImgResult<(usize,
     ))
 }
 
-fn resolve_track_payload(
-    track: &TrackInfo,
-    ctbo: &BTreeMap<u32, (u64, u64)>,
-) -> ImgResult<(u64, u64)> {
+fn resolve_track_payload(track: &TrackInfo, ctbo: &CtboMap) -> ImgResult<(u64, u64)> {
     if let (Some(off), Some(sz)) = (track.sample_offset, track.sample_size) {
         return Ok((off, sz));
     }

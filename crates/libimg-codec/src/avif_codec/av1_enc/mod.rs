@@ -821,7 +821,7 @@ fn encode_av1_frame_impl(
 }
 
 impl TileEncoder<'_, '_> {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     const fn simd(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1966,7 +1966,7 @@ fn estimate_coeff_bits(quant: &[i32], scan: &[u16], eob: usize) -> u64 {
     bits
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn tqr_block(
     res_io: &mut [i32],
     quant: &mut [i32],
@@ -1996,7 +1996,7 @@ fn tqr_block(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sad_sq(
     src: &[u16; SB_SRC_LEN],
     lx: usize,
@@ -2013,7 +2013,7 @@ fn sad_sq(
     sad_square(src, lx, ly, n, pred)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn satd_sq(
     src: &[u16; SB_SRC_LEN],
     lx: usize,
@@ -2030,7 +2030,7 @@ fn satd_sq(
     satd_square(src, lx, ly, n, pred)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sse_diff(a: &[i32], b: &[i32], use_simd: bool) -> u64 {
     #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
     if use_simd {
@@ -2045,7 +2045,7 @@ fn sse_diff(a: &[i32], b: &[i32], use_simd: bool) -> u64 {
     sse
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sse_zero(a: &[i32], use_simd: bool) -> u64 {
     #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
     if use_simd {

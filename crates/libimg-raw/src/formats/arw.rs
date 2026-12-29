@@ -1266,6 +1266,20 @@ fn decode_arw2_block_swar<F: Fn(u16) -> u16>(
     out: &mut [u16; 32],
     map_fn: &F,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
+    decode_arw2_block_swar_impl(block, hdr, parity, out, map_fn);
+    #[cfg(target_arch = "wasm32")]
+    decode_arw2_block_swar_impl::<dyn Fn(u16) -> u16>(block, hdr, parity, out, map_fn);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+fn decode_arw2_block_swar_impl<F: Fn(u16) -> u16 + ?Sized>(
+    block: &[u8; 16],
+    hdr: (u16, u16, usize, usize, u32),
+    parity: usize,
+    out: &mut [u16; 32],
+    map_fn: &F,
+) {
     let (max_v, min_v, imax, imin, sh) = hdr;
     if imax == imin {
         let fill = map_fn(min_v);

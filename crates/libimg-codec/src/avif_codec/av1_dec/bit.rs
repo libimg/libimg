@@ -887,7 +887,7 @@ fn packed_coeff_base_cdf(q: usize) -> [[[PackedCdf4; 42]; 2]; 5] {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        pack_coeff_cdf4_q(&t::DEFAULT_COEFF_BASE_CDF[q])
+        pack_coeff_cdf4_q(&t::default_coeff_base_cdf_q(q))
     }
 }
 
@@ -899,7 +899,7 @@ fn packed_coeff_br_cdf(q: usize) -> [[[PackedCdf4; 21]; 2]; 5] {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        pack_coeff_cdf4_q(&t::DEFAULT_COEFF_BR_CDF[q])
+        pack_coeff_cdf4_q(&t::default_coeff_br_cdf_q(q))
     }
 }
 

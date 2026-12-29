@@ -1280,7 +1280,7 @@ pub(super) fn reconstruct(
     let row_clamp = bd + 8;
 
     // Immediate whole-block DC-only `DCT_DCT` fast path (zero scratch touched).
-    if nz.len() == 1 && nz[0].0 == 0 && p.tx_type == DCT_DCT {
+    if !cfg!(target_arch = "wasm32") && nz.len() == 1 && nz[0].0 == 0 && p.tx_type == DCT_DCT {
         let qv = nz[0].1;
         if qv == 0 {
             return;

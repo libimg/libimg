@@ -352,23 +352,34 @@ fn write_planar_lane<const OFFSET: usize>(
     lut: &[u16],
     dst: &mut [[u8; 16]],
 ) {
+    write_planar_lane_at(row, sample_type, lut, dst, OFFSET);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+fn write_planar_lane_at(
+    row: &[u16],
+    sample_type: ExrSampleType,
+    lut: &[u16],
+    dst: &mut [[u8; 16]],
+    offset: usize,
+) {
     match sample_type {
         ExrSampleType::Half => {
             for (px, &w) in dst.iter_mut().zip(row) {
                 let bits = f16_to_f32_bits(lut_get(lut, w));
-                px[OFFSET..OFFSET + 4].copy_from_slice(&bits.to_ne_bytes());
+                px[offset..offset + 4].copy_from_slice(&bits.to_ne_bytes());
             }
         }
         ExrSampleType::Float => {
             for (px, &[lo, hi]) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
                 let bits = u32::from(lut_get(lut, lo)) | (u32::from(lut_get(lut, hi)) << 16);
-                px[OFFSET..OFFSET + 4].copy_from_slice(&bits.to_ne_bytes());
+                px[offset..offset + 4].copy_from_slice(&bits.to_ne_bytes());
             }
         }
         ExrSampleType::Uint => {
             for (px, &[lo, hi]) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
                 let val = u32::from(lut_get(lut, lo)) | (u32::from(lut_get(lut, hi)) << 16);
-                px[OFFSET..OFFSET + 4].copy_from_slice(&(val as f32).to_ne_bytes());
+                px[offset..offset + 4].copy_from_slice(&(val as f32).to_ne_bytes());
             }
         }
     }
@@ -553,19 +564,21 @@ fn finish_piz_block(
                 && b.sample_type == ExrSampleType::Half
                 && a.sample_type == ExrSampleType::Half
     );
-    let use_lut_f32 =
-        if want_lut_f32 && clip.copy_w.saturating_mul(clip.copy_h).saturating_mul(3) > lut_len {
-            let need = lut_len + 1;
-            if scratch.lut_f32.len() >= need {
-                true
-            } else {
-                let extra = (need.saturating_sub(scratch.lut_f32.capacity()) as u64)
-                    .saturating_mul(core::mem::size_of::<u32>() as u64);
-                live.can_reserve(extra) && live.ensure_len(&mut scratch.lut_f32, need, 0).is_ok()
-            }
+    let use_lut_f32 = if !cfg!(target_arch = "wasm32")
+        && want_lut_f32
+        && clip.copy_w.saturating_mul(clip.copy_h).saturating_mul(3) > lut_len
+    {
+        let need = lut_len + 1;
+        if scratch.lut_f32.len() >= need {
+            true
         } else {
-            false
-        };
+            let extra = (need.saturating_sub(scratch.lut_f32.capacity()) as u64)
+                .saturating_mul(core::mem::size_of::<u32>() as u64);
+            live.can_reserve(extra) && live.ensure_len(&mut scratch.lut_f32, need, 0).is_ok()
+        }
+    } else {
+        false
+    };
     let lut_f32 = if use_lut_f32 {
         let lf = &mut scratch.lut_f32[..lut_len + 1];
         #[cfg(feature = "simd")]
@@ -625,7 +638,8 @@ fn finish_piz_block(
                             ONE_F32_NE,
                         );
                     }
-                } else if r.sample_type == ExrSampleType::Half
+                } else if !cfg!(target_arch = "wasm32")
+                    && r.sample_type == ExrSampleType::Half
                     && g.sample_type == ExrSampleType::Half
                     && b.sample_type == ExrSampleType::Half
                 {
@@ -682,7 +696,8 @@ fn finish_piz_block(
                             lf[(av as usize).min(lut_len)].to_ne_bytes(),
                         );
                     }
-                } else if r.sample_type == ExrSampleType::Half
+                } else if !cfg!(target_arch = "wasm32")
+                    && r.sample_type == ExrSampleType::Half
                     && g.sample_type == ExrSampleType::Half
                     && b.sample_type == ExrSampleType::Half
                     && a.sample_type == ExrSampleType::Half

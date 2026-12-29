@@ -2010,4 +2010,128 @@ mod wgpu_style_geom_tests {
             .unwrap();
         assert!(max_abs_diff(&out_direct.pixels, &cpu_direct, "direct_look") <= 1e-4);
     }
+
+    #[test]
+    fn wgpu_m25_w3_polish_reflect_extreme_clarity_tiny_eps_and_display_layers() {
+        let budget = test_budget();
+        let gpu = WgpuBackend::new().expect("wgpu backend");
+
+        // P2-1: BorderMode::Reflect with |sx| > 2^24 (sx = ±(2.0e7 - 0.3)) where
+        // f32 `bf - 1.0` used to lose the -1 ULP before the 8,388,608 wrap +
+        // 2-step ds reduction + i32 `floor(f)` fold.
+        let (rw, rh) = (17u32, 9u32);
+        let mut ramp = Vec::with_capacity((rw * rh) as usize);
+        for y in 0..rh {
+            for x in 0..rw {
+                ramp.push([
+                    (x as f32) / 16.0,
+                    if (x & 1) == 0 { 0.0 } else { 1.0 },
+                    (y as f32) / 8.0,
+                    1.0,
+                ]);
+            }
+        }
+        for shift in [
+            2.0e7_f64 - 0.3,
+            -(2.0e7_f64 - 0.3),
+            1.677_721_6e7_f64 - 0.25,
+        ] {
+            for filter in [ResampleFilter::Bilinear, ResampleFilter::Bicubic] {
+                let tf = GeometryTransform {
+                    homography: Some(Homography {
+                        matrix: [[1.0, 0.0, -shift], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    }),
+                    filter,
+                    border: BorderMode::Reflect,
+                    ..GeometryTransform::default()
+                };
+                let cpu = apply_geometry_rgba_f32(rw, rh, &ramp, &tf, &budget).unwrap();
+                let got = gpu
+                    .apply_geometry_rgba_f32(rw, rh, &ramp, &tf, &budget)
+                    .unwrap();
+                let err = max_abs_diff(&got.pixels, &cpu.pixels, "reflect_extreme_ds");
+                assert!(
+                    err <= 1e-4,
+                    "reflect_extreme_ds shift={shift} filter={filter:?}: err={err:.3e}"
+                );
+            }
+        }
+
+        // P2-3: style_sub_sq_nonneg pinned 0xfffff000u split on flat & near-flat
+        // bright patches with tiny ClarityStage::edge_eps.
+        let (cw, ch) = (32u32, 32u32);
+        let prof = make_base_profile(
+            EditDelta::default(),
+            HighlightCompression::default(),
+            ToneCurve1D {
+                color_space: LutColorSpace::Srgb,
+                points: vec![[0.0, 0.0], [1.0, 1.0]],
+            },
+            None,
+            SpatialStages {
+                clarity: Some(ClarityStage {
+                    amount: 1.5,
+                    radius: 2.0,
+                    edge_eps: 1e-10,
+                }),
+                ..SpatialStages::default()
+            },
+            &budget,
+        );
+        for (label, delta) in [("flat", 0.0f32), ("near_flat", 1.0e-5f32)] {
+            let mut patch = Vec::with_capacity((cw * ch) as usize);
+            for y in 0..ch {
+                for x in 0..cw {
+                    let v = 0.876_543_2f32 + if ((x + y) & 1) == 0 { 0.0 } else { delta };
+                    patch.push([v, v, v, 1.0]);
+                }
+            }
+            let opts = StyleApplyOptions::default();
+            let mut cpu = patch.clone();
+            prof.apply_rgba_f32(cw, ch, &mut cpu, None, &opts, &budget)
+                .unwrap();
+            let (sp, _) = libimg::gpu_style_params_from_profile_for_rgba_f32(
+                &prof,
+                (cw, ch),
+                &patch,
+                None,
+                &opts,
+                &budget,
+            )
+            .unwrap();
+            let got = gpu
+                .apply_style_profile_rgba_f32(cw, ch, &patch, sp, &budget)
+                .unwrap();
+            let err = max_abs_diff(&got.pixels, &cpu, label);
+            assert!(err <= 1e-4, "clarity tiny edge_eps {label}: err={err:.3e}");
+        }
+
+        // P3-1: export_display_into_texture rejects depth_or_array_layers != 1.
+        use libimg::wgpu::raw_wgpu;
+        let px = vec![[0.25f32, 0.5, 0.75, 1.0]; 16];
+        let (handle, _) = gpu.upload_rgba_f32(4, 4, &px, &budget).unwrap();
+        let array_tex = gpu.device().create_texture(&raw_wgpu::TextureDescriptor {
+            label: Some("m25_w3_array_tex"),
+            size: raw_wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: raw_wgpu::TextureDimension::D2,
+            format: raw_wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: raw_wgpu::TextureUsages::COPY_DST | raw_wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        assert!(matches!(
+            gpu.export_display_into_texture(
+                &handle,
+                &array_tex,
+                GpuDisplayExportOptions::default(),
+                &budget,
+            ),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+    }
 }
