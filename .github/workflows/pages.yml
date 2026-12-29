@@ -41,15 +41,21 @@ jobs:
           mkdir -p _site/api
           cp -r "$doc_dir/." _site/api/
           rm -f _site/api/.lock
+          cat <<'EOF' > _site/api/redirect.js
+          window.location.replace("./libimg/" + (window.location.hash || ""));
+          EOF
           cat <<'EOF' > _site/api/index.html
           <!doctype html>
           <html lang="en">
           <head>
             <meta charset="utf-8" />
+            <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none'" />
+            <meta name="description" content="Rustdoc API reference for libimg." />
             <title>libimg API Reference</title>
+            <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%230f766e'/%3E%3Cstop offset='55%25' stop-color='%230369a1'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='7' y='9' width='18' height='14' rx='2.5' fill='none' stroke='%23ffffff' stroke-width='2.2'/%3E%3Ccircle cx='12.5' cy='14' r='2' fill='%23ffffff'/%3E%3Cpath d='M9 21l5-4.5 3.5 3 3-2.5 2.5 4z' fill='%23ffffff'/%3E%3C/svg%3E" />
             <link rel="canonical" href="./libimg/" />
             <meta http-equiv="refresh" content="0; url=./libimg/" />
-            <script>window.location.replace("./libimg/" + (window.location.hash || ""));</script>
+            <script src="./redirect.js"></script>
           </head>
           <body>
             <p>Redirecting to <a href="./libimg/">libimg Rustdoc</a>… (<a href="../bench/">Benchmark Dashboard</a>)</p>
@@ -59,69 +65,80 @@ jobs:
 
       - name: Write landing page and verify site bundle
         run: |
+          cat <<'EOF' > _site/landing.js
+          if (window.location.hash && window.location.hash.startsWith("#/")) {
+            window.location.replace("./bench/" + window.location.hash);
+          }
+          EOF
+          cat <<'EOF' > _site/landing.css
+          :root {
+            color-scheme: light dark;
+            --bg: #f8fafc;
+            --card: #ffffff;
+            --fg: #0f172a;
+            --muted: #475569;
+            --bd: #e2e8f0;
+            --accent: #1d4ed8;
+          }
+          @media (prefers-color-scheme: dark) {
+            :root {
+              --bg: #0b1120;
+              --card: #111827;
+              --fg: #f1f5f9;
+              --muted: #94a3b8;
+              --bd: #1e293b;
+              --accent: #60a5fa;
+            }
+          }
+          * { box-sizing: border-box; }
+          :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+          body {
+            margin: 0;
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            padding: 2rem 1.25rem;
+            background: var(--bg);
+            color: var(--fg);
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            line-height: 1.5;
+          }
+          main { width: 100%; max-width: 44rem; }
+          h1 { margin: 0 0 0.5rem; font-size: 2rem; letter-spacing: -0.02em; }
+          p.lead { margin: 0 0 1.75rem; color: var(--muted); }
+          .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1rem; }
+          a.card {
+            display: block;
+            padding: 1.25rem;
+            border: 1px solid var(--bd);
+            border-radius: 0.75rem;
+            background: var(--card);
+            color: inherit;
+            text-decoration: none;
+          }
+          a.card:hover, a.card:focus-visible { border-color: var(--accent); }
+          a.card h2 { margin: 0 0 0.35rem; font-size: 1.125rem; color: var(--accent); }
+          a.card p { margin: 0; font-size: 0.95rem; color: var(--muted); }
+          footer { margin-top: 1.75rem; font-size: 0.875rem; color: var(--muted); }
+          footer a { color: var(--accent); }
+          EOF
           cat <<'EOF' > _site/index.html
           <!doctype html>
           <html lang="en">
           <head>
             <meta charset="utf-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none'" />
+            <meta name="description" content="Safe, portable, budget-enforced Rust image read, write, and manipulation library: Rustdoc API reference and interactive benchmark telemetry." />
+            <meta property="og:title" content="libimg — API Docs &amp; Benchmark Telemetry" />
+            <meta property="og:description" content="Safe, portable, budget-enforced Rust image library and declarative benchmark suite." />
+            <meta property="og:type" content="website" />
+            <meta property="og:site_name" content="libimg" />
+            <meta property="og:url" content="https://libimg.github.io/libimg/" />
             <title>libimg — API Docs &amp; Benchmark Telemetry</title>
-            <script>
-              if (window.location.hash && window.location.hash.startsWith("#/")) {
-                window.location.replace("./bench/" + window.location.hash);
-              }
-            </script>
-            <style>
-              :root {
-                color-scheme: light dark;
-                --bg: #f8fafc;
-                --card: #ffffff;
-                --fg: #0f172a;
-                --muted: #475569;
-                --bd: #e2e8f0;
-                --accent: #1d4ed8;
-              }
-              @media (prefers-color-scheme: dark) {
-                :root {
-                  --bg: #0b1120;
-                  --card: #111827;
-                  --fg: #f1f5f9;
-                  --muted: #94a3b8;
-                  --bd: #1e293b;
-                  --accent: #60a5fa;
-                }
-              }
-              * { box-sizing: border-box; }
-              body {
-                margin: 0;
-                min-height: 100vh;
-                display: grid;
-                place-items: center;
-                padding: 2rem 1.25rem;
-                background: var(--bg);
-                color: var(--fg);
-                font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-                line-height: 1.5;
-              }
-              main { width: 100%; max-width: 44rem; }
-              h1 { margin: 0 0 0.5rem; font-size: 2rem; letter-spacing: -0.02em; }
-              p.lead { margin: 0 0 1.75rem; color: var(--muted); }
-              .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1rem; }
-              a.card {
-                display: block;
-                padding: 1.25rem;
-                border: 1px solid var(--bd);
-                border-radius: 0.75rem;
-                background: var(--card);
-                color: inherit;
-                text-decoration: none;
-              }
-              a.card:hover, a.card:focus-visible { border-color: var(--accent); outline: none; }
-              a.card h2 { margin: 0 0 0.35rem; font-size: 1.125rem; color: var(--accent); }
-              a.card p { margin: 0; font-size: 0.95rem; color: var(--muted); }
-              footer { margin-top: 1.75rem; font-size: 0.875rem; color: var(--muted); }
-              footer a { color: var(--accent); }
-            </style>
+            <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%230f766e'/%3E%3Cstop offset='55%25' stop-color='%230369a1'/%3E%3Cstop offset='100%25' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='7' y='9' width='18' height='14' rx='2.5' fill='none' stroke='%23ffffff' stroke-width='2.2'/%3E%3Ccircle cx='12.5' cy='14' r='2' fill='%23ffffff'/%3E%3Cpath d='M9 21l5-4.5 3.5 3 3-2.5 2.5 4z' fill='%23ffffff'/%3E%3C/svg%3E" />
+            <link rel="stylesheet" href="./landing.css" />
+            <script src="./landing.js"></script>
           </head>
           <body>
             <main>
@@ -149,11 +166,16 @@ jobs:
           touch _site/.nojekyll
           chmod -R a+rX _site
           test -s _site/index.html
+          test -s _site/landing.css
+          test -s _site/landing.js
           test -s _site/api/index.html
+          test -s _site/api/redirect.js
           test -s _site/api/libimg/index.html
           test -s _site/bench/index.html
           test -s _site/bench/styles.css
           test -s _site/bench/app.js
+          test -s _site/bench/sota-meta.json
+          test -s _site/bench/trials.json
           test -s _site/bench/data.json
 
       - name: Upload GitHub Pages artifact

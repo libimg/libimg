@@ -27,11 +27,17 @@ const UNSAFE_TIER_META = {
 
 const state = {
   payload: null,
+  rawMeta: null,
+  trialsLoaded: false,
+  trialsPromise: null,
   theme: "light",
   themeExplicit: false,
   activeSotaRun: null,
   showAllRuns: false,
 };
+
+let nextFieldId = 1;
+const TRIAL_ROUTES = new Set(["cut", "compare", "trial", "run", "library"]);
 
 // ---------------------------------------------------------------------------
 // Safe DOM & SVG Builders (strictly createElement / createElementNS / textContent)
@@ -103,9 +109,65 @@ function num(v, fallback = 0) {
 
 function fmtAxisTick(v) {
   const abs = Math.abs(v);
-  if (abs >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
-  if (abs >= 1e4) return `${(v / 1e3).toFixed(0)}k`;
-  return v.toFixed(abs >= 100 ? 0 : 1);
+  if (abs === 0) return "0";
+  if (abs >= 1e6) {
+    const m = v / 1e6;
+    return `${Number.isInteger(m) || abs >= 1e7 ? m.toFixed(0) : m.toFixed(1)}M`;
+  }
+  if (abs >= 1e3) {
+    const k = v / 1e3;
+    return `${Number.isInteger(k) || abs >= 1e4 ? k.toFixed(0) : k.toFixed(1)}k`;
+  }
+  if (abs >= 10 || (abs >= 1 && Math.abs(v - Math.round(v)) < 1e-6)) return v.toFixed(0);
+  if (abs >= 0.1) return v.toFixed(1);
+  if (abs >= 0.01) return v.toFixed(2);
+  return v.toExponential(0);
+}
+
+function buildLog10Ticks(lMin, lMax) {
+  const span = lMax - lMin;
+  const mults = span <= 1.2 ? [1, 2, 3, 5] : span <= 2.6 ? [1, 2, 5] : [1];
+  const eStart = Math.floor(lMin) - 1;
+  const eEnd = Math.ceil(lMax) + 1;
+  const ticks = [];
+  for (let e = eStart; e <= eEnd; e += 1) {
+    const base = Math.pow(10, e);
+    for (const m of mults) {
+      const val = m * base;
+      const lv = Math.log10(val);
+      if (lv >= lMin - 1e-9 && lv <= lMax + 1e-9) {
+        ticks.push(val);
+      }
+    }
+  }
+  if (ticks.length > 9) {
+    const step = Math.ceil(ticks.length / 7);
+    return ticks.filter((_, i) => i % step === 0);
+  }
+  if (ticks.length < 2) {
+    return [Math.pow(10, lMin), Math.pow(10, (lMin + lMax) / 2), Math.pow(10, lMax)];
+  }
+  return ticks;
+}
+
+function isNonPixelProbeTestId(testId) {
+  const lower = String(testId || "").toLowerCase();
+  if (!lower) return false;
+  if (lower.includes("range_coalesce")) return true;
+  return lower.split(/[._-]/).some((tok) => tok === "probe" || tok === "headerprobe");
+}
+
+function isNonPixelProbeTrial(tr, payload = null) {
+  if (!tr) return false;
+  if (isNonPixelProbeTestId(tr.test_id)) return true;
+  const nodes = payload?.testsBySha?.get(tr.test_spec_sha256)?.operation?.nodes;
+  if (Array.isArray(nodes)) {
+    return nodes.some((n) => {
+      const op = String(n?.op || "").toLowerCase();
+      return op === "range_coalesce" || op === "probe" || op === "header_probe";
+    });
+  }
+  return false;
 }
 
 function fmtNum(v, digits = 2) {
@@ -284,6 +346,14 @@ function normalizePayload(raw) {
   const hypothesisGates = Array.isArray(raw.hypothesis_gates) ? raw.hypothesis_gates : [];
   const sotaResults = Array.isArray(raw.sota_results) ? raw.sota_results : [];
   const sotaFacets = raw.sota_facets && typeof raw.sota_facets === "object" ? raw.sota_facets : {};
+  const runTrialCounts = new Map();
+  if (raw.run_trial_counts && typeof raw.run_trial_counts === "object") {
+    for (const [rid, cnt] of Object.entries(raw.run_trial_counts)) {
+      runTrialCounts.set(rid, num(cnt, 0));
+    }
+  }
+  const topPerformers = raw.top_performers && typeof raw.top_performers === "object" ? raw.top_performers : null;
+  const trendSeries = Array.isArray(raw.trend_series) ? raw.trend_series : null;
 
   const runsById = new Map();
   for (const r of runs) runsById.set(r.run_id, r);
@@ -384,6 +454,11 @@ function normalizePayload(raw) {
     sotaFacets,
     sotaByRunId,
     sotaByCategory,
+    bundleKind: raw.bundle_kind || "full",
+    trialsUrl: typeof raw.trials_url === "string" ? raw.trials_url : "./trials.json",
+    runTrialCounts,
+    topPerformers,
+    trendSeries,
   };
 }
 
@@ -473,24 +548,34 @@ function isSafetyPass(row) {
 }
 
 function computeTopPerformers(payload) {
-  const lb = payload.leaderboard;
-  const nonAdv = lb.filter((r) => r.corpus_slice !== "adversarial");
+  let bestJpeg = null;
+  let bestAlpha = null;
+  let bestRange = null;
+  if (payload.leaderboard.length > 0) {
+    const nonAdv = payload.leaderboard.filter(
+      (r) => r.corpus_slice !== "adversarial" && !isNonPixelProbeTrial(r, payload)
+    );
 
-  const jpegRows = nonAdv
-    .filter((r) => r.format_family === "jpeg")
-    .sort((a, b) => num(b.src_mp_s) - num(a.src_mp_s));
-  const bestJpeg = jpegRows.find((r) => r.size_class === "S2") || jpegRows[0] || null;
+    const jpegRows = nonAdv
+      .filter((r) => r.format_family === "jpeg")
+      .sort((a, b) => num(b.src_mp_s) - num(a.src_mp_s));
+    bestJpeg = jpegRows.find((r) => r.size_class === "S2") || jpegRows[0] || null;
 
-  const alphaRows = nonAdv
-    .filter((r) => String(r.input_id || "").includes("uialpha") || r.format_family === "png")
-    .sort((a, b) => num(b.src_mp_s) - num(a.src_mp_s));
-  const bestAlpha =
-    alphaRows.find((r) => String(r.input_id || "").includes("uialpha")) || alphaRows[0] || null;
+    const alphaRows = nonAdv
+      .filter((r) => String(r.input_id || "").includes("uialpha") || r.format_family === "png")
+      .sort((a, b) => num(b.src_mp_s) - num(a.src_mp_s));
+    bestAlpha =
+      alphaRows.find((r) => String(r.input_id || "").includes("uialpha")) || alphaRows[0] || null;
 
-  const rangeRows = nonAdv
-    .filter((r) => r.transport_profile === "T_range_http")
-    .sort((a, b) => num(b.src_mp_s) - num(a.src_mp_s));
-  const bestRange = rangeRows[0] || null;
+    const rangeRows = nonAdv
+      .filter((r) => r.transport_profile === "T_range_http")
+      .sort((a, b) => num(b.src_mp_s) - num(a.src_mp_s));
+    bestRange = rangeRows[0] || null;
+  } else if (payload.topPerformers) {
+    bestJpeg = payload.topPerformers.best_jpeg || null;
+    bestAlpha = payload.topPerformers.best_alpha || null;
+    bestRange = payload.topPerformers.best_range || null;
+  }
 
   const safetyRows = payload.safetyRows;
   const totalSafety = safetyRows.length;
@@ -524,7 +609,7 @@ function renderOverview(payload, root, notice = null) {
   // Flagship M20 Executive Scoreboard, Win/Loss Matrix & Inline SVG Charts
   if (payload.sotaResults.length > 0) {
     blocks.push(...buildSotaExecutiveBlocks(payload, () => renderOverview(payload, root, notice)));
-  } else if (payload.regressionSeries.length > 0) {
+  } else if (payload.regressionSeries.length > 0 || (payload.trendSeries && payload.trendSeries.length > 0)) {
     blocks.push(buildLongitudinalTrendCard(payload));
   }
 
@@ -778,7 +863,8 @@ function renderOverview(payload, root, notice = null) {
   const allRunsDesc = [...payload.runs].reverse();
   const visibleRuns = state.showAllRuns ? allRunsDesc : allRunsDesc.slice(0, 15);
   const runRows = visibleRuns.map((r) => {
-    const rTrials = payload.trialsByRunId.get(r.run_id) || [];
+    const rTrials = payload.trialsByRunId.get(r.run_id);
+    const rTrialCount = rTrials ? rTrials.length : (payload.runTrialCounts.get(r.run_id) ?? 0);
     const rSota = payload.sotaByRunId.get(r.run_id) || [];
     return el(
       "tr",
@@ -787,7 +873,7 @@ function renderOverview(payload, root, notice = null) {
       el("td", { text: r.suite_id }),
       el("td", null, makePill(r.corpus_slice, r.corpus_slice === "adversarial" ? "warn" : "accent")),
       el("td", { className: "mono", text: r.git_sha }),
-      el("td", { className: "num", text: fmtInt(rTrials.length) }),
+      el("td", { className: "num", text: fmtInt(rTrialCount) }),
       el("td", { className: "num", text: fmtInt(rSota.length) }),
       el("td", { className: "muted mono", text: r.started_at_utc })
     );
@@ -936,10 +1022,15 @@ function computeParetoFrontier(points) {
 
 function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
   const points = [];
+  let excludedProbes = 0;
   for (const tr of filteredTrials) {
+    if (isNonPixelProbeTrial(tr, payload)) {
+      excludedProbes += 1;
+      continue;
+    }
     const rawMps = tr.throughput?.src_mp_s;
     const y = rawMps !== null && rawMps !== undefined ? num(rawMps, NaN) : NaN;
-    if (!Number.isFinite(y)) continue;
+    if (!Number.isFinite(y) || y <= 0) continue;
     let x = NaN;
     if (paretoXMode === "wasm") {
       const wRow = payload.wasmByBinaryId.get(tr.binary_id);
@@ -954,7 +1045,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         x = num(vmBytes, NaN) / (1024 * 1024);
       }
     }
-    if (Number.isFinite(x)) {
+    if (Number.isFinite(x) && x > 0) {
       points.push({ x, y, trial: tr });
     }
   }
@@ -970,7 +1061,9 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         text:
           paretoXMode === "wasm"
             ? "No WASM bundle sizes available in the current cut."
-            : "No trials with memory/throughput data match the active filters.",
+            : excludedProbes > 0
+              ? `Only non-pixel header/range-probe trials (${excludedProbes}) match the active filters; excluded from pixel-throughput Pareto.`
+              : "No trials with positive memory/throughput data match the active filters.",
       })
     );
     hostContainer.replaceChildren(frame);
@@ -983,50 +1076,47 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
-  let minX = Math.min(...points.map((p) => p.x));
-  let maxX = Math.max(...points.map((p) => p.x));
-  let minY = Math.min(...points.map((p) => p.y));
-  let maxY = Math.max(...points.map((p) => p.y));
+  let lxMin = Math.min(...points.map((p) => Math.log10(p.x)));
+  let lxMax = Math.max(...points.map((p) => Math.log10(p.x)));
+  let lyMin = Math.min(...points.map((p) => Math.log10(p.y)));
+  let lyMax = Math.max(...points.map((p) => Math.log10(p.y)));
 
-  if (maxX <= minX) {
-    minX = Math.max(0, minX - 1);
-    maxX = maxX + 1;
+  if (lxMax - lxMin < 0.25) {
+    lxMin -= 0.2;
+    lxMax += 0.2;
   } else {
-    const span = maxX - minX;
-    minX = Math.max(0, minX - span * 0.06);
-    maxX = maxX + span * 0.06;
+    const span = lxMax - lxMin;
+    lxMin -= span * 0.06;
+    lxMax += span * 0.06;
   }
-  if (maxY <= minY) {
-    minY = Math.max(0, minY - 1);
-    maxY = maxY + 1;
+  if (lyMax - lyMin < 0.25) {
+    lyMin -= 0.2;
+    lyMax += 0.2;
   } else {
-    const span = maxY - minY;
-    minY = Math.max(0, minY - span * 0.06);
-    maxY = maxY + span * 0.08;
+    const span = lyMax - lyMin;
+    lyMin -= span * 0.06;
+    lyMax += span * 0.08;
   }
 
-  const scaleX = (x) => pad.left + ((x - minX) / (maxX - minX)) * plotW;
-  const scaleY = (y) => pad.top + plotH - ((y - minY) / (maxY - minY)) * plotH;
+  const scaleX = (x) => pad.left + ((Math.log10(x) - lxMin) / (lxMax - lxMin)) * plotW;
+  const scaleY = (y) => pad.top + plotH - ((Math.log10(y) - lyMin) / (lyMax - lyMin)) * plotH;
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
     class: "svg-chart",
     role: "img",
-    "aria-label": "Pareto frontier scatter plot",
+    "aria-label": "Pareto frontier scatter plot (log10 axes)",
   });
 
-  // Gridlines & ticks
-  const ticks = 4;
-  for (let i = 0; i <= ticks; i += 1) {
-    const frac = i / ticks;
-    const gy = pad.top + plotH - frac * plotH;
-    const yVal = minY + frac * (maxY - minY);
+  // Log10 gridlines & ticks
+  for (const yVal of buildLog10Ticks(lyMin, lyMax)) {
+    const gy = scaleY(yVal);
     svg.appendChild(
       svgEl("line", {
         x1: pad.left,
-        y1: gy,
+        y1: gy.toFixed(1),
         x2: pad.left + plotW,
-        y2: gy,
+        y2: gy.toFixed(1),
         stroke: "var(--chart-grid)",
         "stroke-width": 1,
       })
@@ -1036,7 +1126,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         "text",
         {
           x: pad.left - 8,
-          y: gy + 4,
+          y: (gy + 4).toFixed(1),
           "text-anchor": "end",
           fill: "var(--muted)",
           "font-size": 11,
@@ -1044,14 +1134,14 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         fmtAxisTick(yVal)
       )
     );
-
-    const gx = pad.left + frac * plotW;
-    const xVal = minX + frac * (maxX - minX);
+  }
+  for (const xVal of buildLog10Ticks(lxMin, lxMax)) {
+    const gx = scaleX(xVal);
     svg.appendChild(
       svgEl("line", {
-        x1: gx,
+        x1: gx.toFixed(1),
         y1: pad.top,
-        x2: gx,
+        x2: gx.toFixed(1),
         y2: pad.top + plotH,
         stroke: "var(--chart-grid)",
         "stroke-width": 1,
@@ -1061,13 +1151,13 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
       svgEl(
         "text",
         {
-          x: gx,
+          x: gx.toFixed(1),
           y: pad.top + plotH + 18,
           "text-anchor": "middle",
           fill: "var(--muted)",
           "font-size": 11,
         },
-        xVal.toFixed(xVal >= 100 ? 0 : 1)
+        fmtAxisTick(xVal)
       )
     );
   }
@@ -1107,8 +1197,8 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         "font-weight": 600,
       },
       paretoXMode === "wasm"
-        ? "WASM Artifact Size (KiB, lower is better)"
-        : "Peak VmHWM (MiB, lower is better)"
+        ? "WASM Artifact Size (KiB, log10 scale — lower is better)"
+        : "Peak VmHWM (MiB, log10 scale — lower is better)"
     )
   );
   svg.appendChild(
@@ -1123,7 +1213,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
         "font-weight": 600,
         transform: `rotate(-90 16 ${pad.top + plotH / 2})`,
       },
-      "Src MP/s (higher is better)"
+      "Src MP/s (log10 — higher is better)"
     )
   );
 
@@ -1159,7 +1249,7 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
       "fill-opacity": tr.valid_for_ranking ? "0.88" : "0.4",
       stroke: isFrontier ? "var(--fg)" : "var(--card)",
       "stroke-width": isFrontier ? 1.8 : 1.1,
-      style: "cursor:pointer;",
+      class: "svg-clickable",
     });
 
     const showTip = (evt) => {
@@ -1200,13 +1290,24 @@ function renderParetoSvg(payload, filteredTrials, paretoXMode, hostContainer) {
   }
 
   frame.appendChild(svg);
-  hostContainer.replaceChildren(frame);
+  if (excludedProbes > 0) {
+    hostContainer.replaceChildren(
+      frame,
+      el("p", {
+        className: "svg-note",
+        text: `Excludes ${fmtInt(excludedProbes)} non-pixel header/range-probe trial${excludedProbes === 1 ? "" : "s"} (e.g. range_coalesce) from pixel-throughput Pareto and means.`,
+      })
+    );
+  } else {
+    hostContainer.replaceChildren(frame);
+  }
 }
 
 function makeSelectField(labelText, value, options, onChange) {
+  const id = `dash-field-${nextFieldId++}`;
   const select = el(
     "select",
-    { onchange: (e) => onChange(e.target.value) },
+    { id, onchange: (e) => onChange(e.target.value) },
     el("option", { value: "", text: "All" }),
     options.map((opt) => {
       const val = typeof opt === "object" ? opt.value : String(opt);
@@ -1214,7 +1315,7 @@ function makeSelectField(labelText, value, options, onChange) {
       return el("option", { value: val, text: txt, selected: String(value) === val });
     })
   );
-  return el("div", { className: "filter-field" }, el("label", { text: labelText }), select);
+  return el("div", { className: "filter-field" }, el("label", { for: id, text: labelText }), select);
 }
 
 function renderCutView(payload, route, root) {
@@ -1240,6 +1341,9 @@ function renderCutView(payload, route, root) {
         va = num(a.timing?.median_ns, 0);
         vb = num(b.timing?.median_ns, 0);
       } else if (key === "src_mp_s") {
+        const pa = isNonPixelProbeTrial(a, payload);
+        const pb = isNonPixelProbeTrial(b, payload);
+        if (pa !== pb) return pa ? 1 : -1;
         va = num(a.throughput?.src_mp_s, 0);
         vb = num(b.throughput?.src_mp_s, 0);
       } else if (key === "vm_hwm") {
@@ -1262,8 +1366,10 @@ function renderCutView(payload, route, root) {
     const filtered = filterCutTrials(payload.trials, filters);
     const sorted = sortRows(filtered);
 
-    // Compute dynamic stratum summary
-    const mpsVals = filtered
+    // Compute dynamic stratum summary (exclude non-pixel header/range-probe trials from MP/s means)
+    const pixelTrials = filtered.filter((t) => !isNonPixelProbeTrial(t, payload));
+    const excludedProbes = filtered.length - pixelTrials.length;
+    const mpsVals = pixelTrials
       .map((t) => t.throughput?.src_mp_s)
       .filter((v) => v != null && Number.isFinite(Number(v)))
       .map(Number);
@@ -1296,7 +1402,10 @@ function renderCutView(payload, route, root) {
         { className: "kpi-card" },
         el("div", { className: "kpi-label", text: "Geomean Src MP/s" }),
         el("div", { className: "kpi-value", text: geo !== null ? fmtNum(geo, 2) : "N/A" }),
-        el("div", { className: "kpi-sub", text: "Active cut geomean" })
+        el("div", {
+          className: "kpi-sub",
+          text: excludedProbes > 0 ? `Excl. ${fmtInt(excludedProbes)} probe trial${excludedProbes === 1 ? "" : "s"}` : "Active cut geomean",
+        })
       ),
       el(
         "div",
@@ -1331,20 +1440,32 @@ function renderCutView(payload, route, root) {
     const maxCiHigh = Math.max(1, ...sorted.map((t) => num(t.timing?.ci95_high_ns, num(t.timing?.median_ns, 0))));
 
     const sortHdr = (label, key, isNum = false) => {
-      const arrow = filters.sort === key ? (filters.dir === "asc" ? " ▲" : " ▼") : "";
-      return el("th", {
-        className: isNum ? "num sortable" : "sortable",
-        text: `${label}${arrow}`,
-        onclick: () => {
-          if (filters.sort === key) {
-            filters.dir = filters.dir === "asc" ? "desc" : "asc";
-          } else {
-            filters.sort = key;
-            filters.dir = isNum && key !== "median_ns" ? "desc" : "asc";
-          }
-          updateCutResults();
+      const active = filters.sort === key;
+      const arrow = active ? (filters.dir === "asc" ? " ▲" : " ▼") : "";
+      return el(
+        "th",
+        {
+          className: isNum ? "num sortable" : "sortable",
+          "aria-sort": active ? (filters.dir === "asc" ? "ascending" : "descending") : "none",
         },
-      });
+        el("button", {
+          type: "button",
+          className: "th-sort-btn",
+          dataset: { sort: key },
+          text: `${label}${arrow}`,
+          onclick: () => {
+            if (filters.sort === key) {
+              filters.dir = filters.dir === "asc" ? "desc" : "asc";
+            } else {
+              filters.sort = key;
+              filters.dir = isNum && key !== "median_ns" ? "desc" : "asc";
+            }
+            updateCutResults();
+            const btn = tableHost.querySelector(`button.th-sort-btn[data-sort="${key}"]`);
+            if (btn) btn.focus();
+          },
+        })
+      );
     };
 
     const bodyRows = sorted.map((tr) => {
@@ -1355,27 +1476,28 @@ function renderCutView(payload, route, root) {
       const rightPct = Math.min(100, Math.max(leftPct, (ciHigh / maxCiHigh) * 100));
       const medPct = Math.min(100, Math.max(0, (medNs / maxCiHigh) * 100));
 
+      const ciRange = el("div", { className: "ci-bar-range" });
+      ciRange.style.left = `${leftPct.toFixed(1)}%`;
+      ciRange.style.width = `${Math.max(2, rightPct - leftPct).toFixed(1)}%`;
+      const ciMed = el("div", { className: "ci-bar-med" });
+      ciMed.style.left = `${medPct.toFixed(1)}%`;
+
       const ciCell = el(
         "div",
         { className: "ci-cell" },
         el("span", { className: "mono", text: `${fmtMsFromNs(medNs)} ms` }),
         el(
           "span",
-          { className: "subtle mono", style: "font-size:0.74rem", text: `[${fmtMsFromNs(ciLow, 2)}–${fmtMsFromNs(ciHigh, 2)}]` }
+          { className: "subtle mono ci-range-text", text: `[${fmtMsFromNs(ciLow, 2)}–${fmtMsFromNs(ciHigh, 2)}]` }
         ),
         el(
           "div",
           { className: "ci-bar-track", title: `CI95: ${fmtMsFromNs(ciLow)}..${fmtMsFromNs(ciHigh)} ms` },
-          el("div", {
-            className: "ci-bar-range",
-            style: `left:${leftPct.toFixed(1)}%;width:${Math.max(2, rightPct - leftPct).toFixed(1)}%;`,
-          }),
-          el("div", {
-            className: "ci-bar-med",
-            style: `left:${medPct.toFixed(1)}%;`,
-          })
+          ciRange,
+          ciMed
         )
       );
+      const isProbe = isNonPixelProbeTrial(tr, payload);
 
       return el(
         "tr",
@@ -1388,7 +1510,13 @@ function renderCutView(payload, route, root) {
         el("td", { text: tr.size_class }),
         el("td", { className: "mono", text: tr.input_id }),
         el("td", { className: "num" }, ciCell),
-        el("td", { className: "num mono", text: fmtNum(tr.throughput?.src_mp_s, 2) }),
+        isProbe
+          ? el("td", {
+              className: "num mono muted",
+              title: `Non-pixel header/range probe (${tr.test_id}); excluded from pixel-throughput Pareto & means`,
+              text: "— (probe)",
+            })
+          : el("td", { className: "num mono", text: fmtNum(tr.throughput?.src_mp_s, 2) }),
         el("td", { className: "num mono", text: fmtMiB(tr.memory?.vm_hwm_bytes) }),
         el(
           "td",
@@ -1402,7 +1530,7 @@ function renderCutView(payload, route, root) {
     tableHost.replaceChildren(
       el(
         "table",
-        null,
+        { className: "cut-table-compact" },
         el(
           "thead",
           null,
@@ -1440,6 +1568,7 @@ function renderCutView(payload, route, root) {
 
   // Filter Panel Controls
   const searchInput = el("input", {
+    id: "cut-search",
     type: "search",
     placeholder: "Filter input, binary, trial…",
     value: filters.q,
@@ -1495,7 +1624,7 @@ function renderCutView(payload, route, root) {
         filters.threads = v;
         updateCutResults();
       }),
-      el("div", { className: "filter-field" }, el("label", { text: "Search" }), searchInput)
+      el("div", { className: "filter-field" }, el("label", { for: "cut-search", text: "Search" }), searchInput)
     ),
     el(
       "div",
@@ -1532,6 +1661,7 @@ function renderCutView(payload, route, root) {
   const pxSelect = el(
     "select",
     {
+      "aria-label": "Pareto X-axis metric",
       onchange: (e) => {
         filters.paretoX = e.target.value;
         updateCutResults();
@@ -1591,11 +1721,41 @@ function canonicalOpKey(op) {
   });
 }
 
+function shortOpLabel(op, tr) {
+  let base = "op";
+  if (typeof op === "string" && op) {
+    base = op;
+  } else if (op && Array.isArray(op.nodes)) {
+    const ops = op.nodes
+      .map((n) => String(n?.op || ""))
+      .filter((name) => name && !name.startsWith("sink_"));
+    if (ops.length === 1) {
+      base = ops[0];
+    } else if (ops.length > 1) {
+      const rest = ops[0] === "decode" ? ops.slice(1) : ops;
+      base = rest.length <= 2 ? rest.join("+") : "pipeline";
+    }
+  } else if (op && op.kind) {
+    base = String(op.kind);
+  }
+  const tp = String(tr?.transport_profile || "");
+  if (tp && tp !== "T_mem") {
+    base = `${base}·${tp.replace(/^T_/, "")}`;
+  }
+  return base;
+}
+
 function pickDefaultPair(payload) {
-  const bins = payload.binaries.map((b) => b.binary_id);
+  const bins = [...new Set(payload.binaries.map((b) => b.binary_id))];
   if (bins.length < 2) return [bins[0] || "", bins[0] || ""];
-  if (bins.includes("image-rs-0.25") && bins.includes("libimg-bench-ref")) {
-    return ["image-rs-0.25", "libimg-bench-ref"];
+  const preferred = [
+    ["image-rs-0.25", "libimg-native-simd"],
+    ["image-rs-0.25", "libimg-safe"],
+    ["libimg-safe", "libimg-native-simd"],
+    ["image-rs-0.25", "libimg-bench-ref"],
+  ];
+  for (const [a, b] of preferred) {
+    if (bins.includes(a) && bins.includes(b)) return [a, b];
   }
   return [bins[0], bins[1]];
 }
@@ -1617,7 +1777,7 @@ function renderDivergingCompareSvg(pairs, hostContainer) {
   }
 
   const rowH = 26;
-  const pad = { top: 24, right: 32, bottom: 38, left: 210 };
+  const pad = { top: 24, right: 32, bottom: 38, left: 300 };
   const W = 880;
   const H = Math.max(170, pad.top + pad.bottom + pairs.length * rowH);
   const plotW = W - pad.left - pad.right;
@@ -1683,7 +1843,10 @@ function renderDivergingCompareSvg(pairs, hostContainer) {
     const barX = dx >= 0 ? zeroX : zeroX + dx;
     const barW = Math.max(2, Math.abs(dx));
     const fill = p.speedup >= 1.02 ? "var(--pass)" : p.speedup <= 1 / 1.02 ? "var(--fail)" : "var(--muted)";
-    const labelText = p.input_id.length > 26 ? `${p.input_id.slice(0, 25)}…` : p.input_id;
+    const suffix = ` (${p.opLabel}/${p.threads}T)`;
+    const maxInputLen = Math.max(12, 46 - suffix.length);
+    const shortInput = p.input_id.length > maxInputLen ? `${p.input_id.slice(0, maxInputLen - 1)}…` : p.input_id;
+    const labelText = `${shortInput}${suffix}`;
 
     svg.appendChild(
       svgEl(
@@ -1693,8 +1856,9 @@ function renderDivergingCompareSvg(pairs, hostContainer) {
           y: cy + 4,
           "text-anchor": "end",
           fill: "var(--fg)",
-          "font-size": 11,
+          "font-size": 10.5,
         },
+        svgEl("title", null, `${p.input_id}${suffix}`),
         labelText
       )
     );
@@ -1707,12 +1871,12 @@ function renderDivergingCompareSvg(pairs, hostContainer) {
       rx: 3,
       fill,
       "fill-opacity": "0.85",
-      style: "cursor:pointer;",
+      class: "svg-clickable",
     });
 
     const showTip = (evt) => {
       tooltip.replaceChildren(
-        el("div", { className: "chart-tooltip-title", text: `${p.input_id} (${p.format_family} ${p.size_class})` }),
+        el("div", { className: "chart-tooltip-title", text: `${p.input_id} (${p.opLabel}/${p.threads}T · ${p.format_family} ${p.size_class})` }),
         el("div", {
           className: "chart-tooltip-line",
           text: `Speedup B/A: ${fmtNum(p.speedup, 2)}x (${p.log2Speedup >= 0 ? "+" : ""}${fmtNum(p.log2Speedup, 2)} log2)`,
@@ -1763,7 +1927,7 @@ function renderCompareView(payload, route, root) {
     dir: route.query.get("dir") === "asc" ? "asc" : "desc",
   };
 
-  const binaryIds = payload.binaries.map((b) => b.binary_id);
+  const binaryIds = [...new Set(payload.binaries.map((b) => b.binary_id))];
   const facets = payload.facets || {};
   const summaryHost = el("div", { className: "kpi-grid" });
   const chartHost = el("div");
@@ -1815,9 +1979,12 @@ function renderCompareView(payload, route, root) {
       const log2Speedup = speedup > 0 ? Math.log2(speedup) : 0;
       const memA = num(ta.memory?.vm_hwm_bytes, 0) / (1024 * 1024);
       const memB = num(tb.memory?.vm_hwm_bytes, 0) / (1024 * 1024);
+      const op = payload.testsBySha.get(ta.test_spec_sha256)?.operation;
       pairs.push({
         key,
         input_id: ta.input_id,
+        opLabel: shortOpLabel(op, ta),
+        threads: ta.threads,
         format_family: ta.format_family,
         size_class: ta.size_class,
         tier: ta.tier,
@@ -1888,19 +2055,31 @@ function renderCompareView(payload, route, root) {
     renderDivergingCompareSvg(sorted, chartHost);
 
     const sortTh = (label, key, isNum = false) => {
-      const arrow = cmp.sort === key ? (cmp.dir === "asc" ? " ▲" : " ▼") : "";
-      return el("th", {
-        className: isNum ? "num sortable" : "sortable",
-        text: `${label}${arrow}`,
-        onclick: () => {
-          if (cmp.sort === key) cmp.dir = cmp.dir === "asc" ? "desc" : "asc";
-          else {
-            cmp.sort = key;
-            cmp.dir = key === "input" ? "asc" : "desc";
-          }
-          updateComparison();
+      const active = cmp.sort === key;
+      const arrow = active ? (cmp.dir === "asc" ? " ▲" : " ▼") : "";
+      return el(
+        "th",
+        {
+          className: isNum ? "num sortable" : "sortable",
+          "aria-sort": active ? (cmp.dir === "asc" ? "ascending" : "descending") : "none",
         },
-      });
+        el("button", {
+          type: "button",
+          className: "th-sort-btn",
+          dataset: { sort: key },
+          text: `${label}${arrow}`,
+          onclick: () => {
+            if (cmp.sort === key) cmp.dir = cmp.dir === "asc" ? "desc" : "asc";
+            else {
+              cmp.sort = key;
+              cmp.dir = key === "input" ? "asc" : "desc";
+            }
+            updateComparison();
+            const btn = tableHost.querySelector(`button.th-sort-btn[data-sort="${key}"]`);
+            if (btn) btn.focus();
+          },
+        })
+      );
     };
 
     const rows = sorted.map((p) => {
@@ -1910,7 +2089,7 @@ function renderCompareView(payload, route, root) {
       return el(
         "tr",
         null,
-        el("td", { className: "mono", text: p.input_id }),
+        el("td", { className: "mono", text: `${p.input_id} (${p.opLabel}/${p.threads}T)` }),
         el("td", { text: `${p.format_family} · ${p.size_class}` }),
         el("td", { text: `${p.tier} / ${p.comparison_mode}` }),
         el("td", { className: "num mono", text: `${fmtMsFromNs(p.a.timing?.median_ns)} ms` }),
@@ -1973,6 +2152,7 @@ function renderCompareView(payload, route, root) {
   const selA = el(
     "select",
     {
+      id: "cmp-baseline-a",
       onchange: (e) => {
         cmp.a = e.target.value;
         updateComparison();
@@ -1983,6 +2163,7 @@ function renderCompareView(payload, route, root) {
   const selB = el(
     "select",
     {
+      id: "cmp-candidate-b",
       onchange: (e) => {
         cmp.b = e.target.value;
         updateComparison();
@@ -1997,8 +2178,8 @@ function renderCompareView(payload, route, root) {
     el(
       "div",
       { className: "filter-grid" },
-      el("div", { className: "filter-field" }, el("label", { text: "Baseline (A)" }), selA),
-      el("div", { className: "filter-field" }, el("label", { text: "Candidate (B)" }), selB),
+      el("div", { className: "filter-field" }, el("label", { for: "cmp-baseline-a", text: "Baseline (A)" }), selA),
+      el("div", { className: "filter-field" }, el("label", { for: "cmp-candidate-b", text: "Candidate (B)" }), selB),
       makeSelectField("Host", cmp.host, facets.hosts || [], (v) => {
         cmp.host = v;
         updateComparison();
@@ -2075,11 +2256,11 @@ function renderCompareView(payload, route, root) {
 
 function safetyOutcome(row) {
   const isAdv = isAdversarialRow(row);
-  if (row.crash_or_ub) return { label: "CRASH / UB", variant: "fail" };
-  if (num(row.leaked_bytes, 0) > 0) return { label: "MEM LEAK", variant: "fail" };
-  if (!row.budget_honored) return { label: "BUDGET FAIL", variant: "fail" };
-  if (isAdv && !row.fidelity_passed) return { label: "ACCEPTED BOMB", variant: "fail" };
-  return { label: isAdv ? "SAFE REJECT" : "PASS", variant: "pass" };
+  if (row.crash_or_ub) return { label: "CRASH / UB", short: "CRASH", variant: "fail" };
+  if (num(row.leaked_bytes, 0) > 0) return { label: "MEM LEAK", short: "LEAK", variant: "fail" };
+  if (!row.budget_honored) return { label: "BUDGET FAIL", short: "BUDGET", variant: "fail" };
+  if (isAdv && !row.fidelity_passed) return { label: "ACCEPTED BOMB", short: "ACCEPTED", variant: "fail" };
+  return { label: isAdv ? "SAFE REJECT" : "PASS", short: isAdv ? "SAFE" : "PASS", variant: "pass" };
 }
 
 function renderSafetyView(payload, root) {
@@ -2135,6 +2316,8 @@ function renderSafetyView(payload, root) {
       const out = safetyOutcome(r);
       const latText = r.abort_latency_ns !== null && r.abort_latency_ns !== undefined ? `${fmtUsFromNs(r.abort_latency_ns)} µs` : "N/A";
       const peakText = r.abort_peak_bytes !== null && r.abort_peak_bytes !== undefined ? fmtBytes(r.abort_peak_bytes) : "N/A";
+      const pill = makePill(out.short, out.variant);
+      pill.classList.add("pill-xs");
       return el(
         "td",
         null,
@@ -2143,9 +2326,15 @@ function renderSafetyView(payload, root) {
           { className: "safety-matrix-cell" },
           el(
             "a",
-            { href: trialHref(r.trial_id, r.run_id), className: "safety-matrix-link" },
-            makePill(out.label, out.variant),
-            el("span", { className: "mono muted", style: "font-size:0.75rem", text: `${latText} · ${peakText}` })
+            {
+              href: trialHref(r.trial_id, r.run_id),
+              className: "safety-matrix-link",
+              title: `${lib} · ${b.short} (${b.label}): ${out.label} — ${latText} · ${peakText}`,
+              "aria-label": `${lib} ${b.short} ${b.label}: ${out.label}, ${latText}, ${peakText}`,
+            },
+            pill,
+            el("span", { className: "mono muted safety-cell-meta", text: latText }),
+            el("span", { className: "mono muted safety-cell-meta", text: peakText })
           )
         )
       );
@@ -2167,7 +2356,7 @@ function renderSafetyView(payload, root) {
       { className: "table-wrap" },
       el(
         "table",
-        null,
+        { className: "safety-matrix-table" },
         el(
           "thead",
           null,
@@ -2175,7 +2364,14 @@ function renderSafetyView(payload, root) {
             "tr",
             null,
             el("th", { text: "Library" }),
-            activeBombs.map((b) => el("th", { title: b.key, text: `${b.short} · ${b.label}` }))
+            activeBombs.map((b) =>
+              el(
+                "th",
+                { title: `${b.short} · ${b.label} (${b.key})` },
+                el("span", { className: "safety-th-code", text: b.short }),
+                el("span", { className: "safety-th-sub", text: b.label })
+              )
+            )
           )
         ),
         el(
@@ -2202,7 +2398,7 @@ function renderSafetyView(payload, root) {
       null,
       el("td", null, el("a", { href: libraryHref(r.library_name), text: r.library_name })),
       el("td", { className: "mono", text: r.binary_id }),
-      el("td", { className: "mono", text: r.bomb_class || r.corpus_slice }),
+      el("td", { className: "mono safety-wrap", text: r.bomb_class || r.corpus_slice }),
       el("td", null, makePill(out.label, out.variant)),
       el(
         "td",
@@ -2217,7 +2413,7 @@ function renderSafetyView(payload, root) {
       el("td", { className: "num mono", text: fmtUsFromNs(r.abort_latency_ns) }),
       el("td", { className: "num mono", text: peakKiB }),
       el("td", { className: "mono", text: r.sanitizer_mode }),
-      el("td", { className: "muted", text: r.invalid_reason || "—" }),
+      el("td", { className: "muted safety-wrap", text: r.invalid_reason || "—" }),
       el("td", null, el("a", { href: trialHref(r.trial_id, r.run_id), className: "btn btn-ghost", text: "Inspect" }))
     );
   });
@@ -2231,7 +2427,7 @@ function renderSafetyView(payload, root) {
       { className: "table-wrap" },
       el(
         "table",
-        null,
+        { className: "safety-detail-table" },
         el(
           "thead",
           null,
@@ -2308,8 +2504,8 @@ function renderSamplesHistogramSvg(timing) {
   }
 
   const W = 880;
-  const H = 220;
-  const pad = { top: 24, right: 24, bottom: 44, left: 48 };
+  const H = 252;
+  const pad = { top: 56, right: 24, bottom: 44, left: 48 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
@@ -2379,42 +2575,61 @@ function renderSamplesHistogramSvg(timing) {
     );
   });
 
-  // Vertical markers (ci95_low, median, ci95_high, p95)
+  // Vertical markers (ci95_low, median, ci95_high, p95) with collision-free lane staggering
   const markers = [
     { label: "CI95 Lo", val: timing.ci95_low_ns, color: "var(--tier-simd)", dash: "3 3" },
     { label: "Median", val: timing.median_ns, color: "var(--pass)", dash: null },
     { label: "CI95 Hi", val: timing.ci95_high_ns, color: "var(--tier-simd)", dash: "3 3" },
     { label: "P95", val: timing.p95_ns, color: "var(--warn)", dash: "5 2" },
-  ];
-  markers.forEach((m, idx) => {
-    if (m.val === null || m.val === undefined || !Number.isFinite(Number(m.val))) return;
-    const mx = Math.min(pad.left + plotW, Math.max(pad.left, scaleX(Number(m.val))));
+  ]
+    .filter((m) => m.val !== null && m.val !== undefined && Number.isFinite(Number(m.val)))
+    .map((m) => ({
+      ...m,
+      mx: Math.min(pad.left + plotW, Math.max(pad.left, scaleX(Number(m.val)))),
+    }))
+    .sort((a, b) => a.mx - b.mx);
+  const laneRight = [];
+  const placedMarkers = markers.map((m) => {
+    const halfW = m.label.length * 3.6 + 6;
+    const lx = Math.min(W - halfW - 4, Math.max(halfW + 4, m.mx));
+    let lane = 0;
+    while (lane < laneRight.length && lx - halfW < laneRight[lane] + 6) {
+      lane += 1;
+    }
+    laneRight[lane] = lx + halfW;
+    const ly = pad.top - 6 - lane * 12;
+    return { ...m, lx, ly };
+  });
+  for (const m of placedMarkers) {
     svg.appendChild(
       svgEl("line", {
-        x1: mx.toFixed(1),
-        y1: pad.top,
-        x2: mx.toFixed(1),
+        x1: m.mx.toFixed(1),
+        y1: (m.ly + 2).toFixed(1),
+        x2: m.mx.toFixed(1),
         y2: pad.top + barAreaH,
         stroke: m.color,
-        "stroke-width": 1.8,
+        "stroke-width": 1.6,
         "stroke-dasharray": m.dash,
       })
     );
+  }
+  for (const m of placedMarkers) {
     svg.appendChild(
       svgEl(
         "text",
         {
-          x: mx.toFixed(1),
-          y: 14 + (idx % 2) * 10,
+          x: m.lx.toFixed(1),
+          y: m.ly.toFixed(1),
           "text-anchor": "middle",
           fill: m.color,
           "font-size": 10,
           "font-weight": 700,
+          class: "hist-marker-label",
         },
         m.label
       )
     );
-  });
+  }
 
   // Baseline axis + labels
   svg.appendChild(
@@ -2675,7 +2890,8 @@ function renderRunDetail(payload, runId, root) {
     )
   );
 
-  root.replaceChildren(
+  const runSota = payload.sotaByRunId.get(run.run_id) || [];
+  const children = [
     el(
       "div",
       { className: "breadcrumb" },
@@ -2685,37 +2901,42 @@ function renderRunDetail(payload, runId, root) {
     ),
     el("h1", { className: "page-title mono", text: run.run_id }),
     metaCard,
-    el(
-      "section",
-      null,
-      el("div", { className: "section-header" }, el("h2", { text: `Trials in Run (${runTrials.length})` })),
+  ];
+  if (runTrials.length > 0 || runSota.length === 0) {
+    children.push(
       el(
-        "div",
-        { className: "table-wrap" },
+        "section",
+        null,
+        el("div", { className: "section-header" }, el("h2", { text: `Trials in Run (${runTrials.length})` })),
         el(
-          "table",
-          null,
+          "div",
+          { className: "table-wrap" },
           el(
-            "thead",
+            "table",
             null,
             el(
-              "tr",
+              "thead",
               null,
-              el("th", { text: "Trial ID" }),
-              el("th", { text: "Binary" }),
-              el("th", { text: "Input" }),
-              el("th", { className: "num", text: "Median" }),
-              el("th", { className: "num", text: "Src MP/s" }),
-              el("th", { className: "num", text: "VmHWM (MiB)" }),
-              el("th", { text: "Fidelity" })
-            )
-          ),
-          el("tbody", null, rows)
+              el(
+                "tr",
+                null,
+                el("th", { text: "Trial ID" }),
+                el("th", { text: "Binary" }),
+                el("th", { text: "Input" }),
+                el("th", { className: "num", text: "Median" }),
+                el("th", { className: "num", text: "Src MP/s" }),
+                el("th", { className: "num", text: "VmHWM (MiB)" }),
+                el("th", { text: "Fidelity" })
+              )
+            ),
+            el("tbody", null, rows)
+          )
         )
       )
-    ),
-    buildRunSotaSection(payload, run.run_id)
-  );
+    );
+  }
+  children.push(buildRunSotaSection(payload, run.run_id));
+  root.replaceChildren(...children);
 }
 
 function renderLibraryDetail(payload, libName, root) {
@@ -3034,6 +3255,12 @@ function isTimedRow(r) {
   return r && r.parity_status !== "unsupported" && Number.isFinite(Number(r.median_ns)) && Number(r.median_ns) > 0;
 }
 
+function normalizeRawVendor(vendor) {
+  if (!vendor) return "";
+  if (vendor === "OM System" || vendor === "Olympus") return "Olympus / OM System";
+  return String(vendor);
+}
+
 function buildMatchup(id, category, label, libLabel, oppLabel, methodology, pairs, href) {
   if (!pairs.length) return null;
   let wins = 0;
@@ -3041,6 +3268,11 @@ function buildMatchup(id, category, label, libLabel, oppLabel, methodology, pair
   let losses = 0;
   let bitExact = 0;
   let withinTol = 0;
+  let verified = 0;
+  let libBitExact = 0;
+  const verifiedFormats = new Set();
+  const isExternalNonRef = pairs.some((p) => !p.opp.is_libimg && p.opp.parity_status !== "reference");
+  const libIsSimd = pairs.every((p) => p.lib.engine_id === "libimg-simd");
   const ratios = [];
   for (const p of pairs) {
     const r = p.ratio;
@@ -3054,6 +3286,11 @@ function buildMatchup(id, category, label, libLabel, oppLabel, methodology, pair
         : p.lib.parity_status;
     if (pairStatus === "bit_exact") bitExact += 1;
     else if (pairStatus === "within_tol") withinTol += 1;
+    else if (pairStatus === "verified") {
+      verified += 1;
+      if (p.lib.format_family) verifiedFormats.add(p.lib.format_family);
+    }
+    if (p.lib.parity_status === "bit_exact") libBitExact += 1;
   }
   const sorted = [...ratios].sort((a, b) => a - b);
   return {
@@ -3074,6 +3311,11 @@ function buildMatchup(id, category, label, libLabel, oppLabel, methodology, pair
     max: sorted[sorted.length - 1],
     bitExact,
     withinTol,
+    verified,
+    verifiedFormats: [...verifiedFormats].sort(),
+    libBitExact,
+    isExternalNonRef,
+    libIsSimd,
     href,
   };
 }
@@ -3335,15 +3577,21 @@ function makeWlBar(m) {
   const wPct = (m.wins / total) * 100;
   const tPct = (m.ties / total) * 100;
   const lPct = (m.losses / total) * 100;
+  const segWin = el("span", { className: "wl-seg-win" });
+  segWin.style.width = `${wPct.toFixed(1)}%`;
+  const segTie = el("span", { className: "wl-seg-tie" });
+  segTie.style.width = `${tPct.toFixed(1)}%`;
+  const segLoss = el("span", { className: "wl-seg-loss" });
+  segLoss.style.width = `${lPct.toFixed(1)}%`;
   return el(
     "div",
     { className: "wl-bar-wrap" },
     el(
       "div",
       { className: "wl-bar", title: `${m.wins} wins (>1.02×), ${m.ties} ties (±2%), ${m.losses} losses (<0.98×)` },
-      el("span", { className: "wl-seg-win", style: `width:${wPct.toFixed(1)}%` }),
-      el("span", { className: "wl-seg-tie", style: `width:${tPct.toFixed(1)}%` }),
-      el("span", { className: "wl-seg-loss", style: `width:${lPct.toFixed(1)}%` })
+      segWin,
+      segTie,
+      segLoss
     ),
     el("span", { className: "wl-text mono", text: `${m.wins}W / ${m.ties}T / ${m.losses}L` })
   );
@@ -3357,16 +3605,16 @@ function makeInlineSpeedBar(ratio, titleText = "") {
   const norm = Math.max(-1, Math.min(1, Math.log10(ratio) / maxLog));
   const pct = Math.abs(norm) * 48;
   const isWin = ratio >= 1.0;
-  const fillStyle = isWin
-    ? `left:50%;width:${pct.toFixed(1)}%`
-    : `left:${(50 - pct).toFixed(1)}%;width:${pct.toFixed(1)}%`;
+  const fill = el("span", { className: `inline-speed-fill ${isWin ? "is-win" : "is-loss"}` });
+  fill.style.left = isWin ? "50%" : `${(50 - pct).toFixed(1)}%`;
+  fill.style.width = `${pct.toFixed(1)}%`;
   return el(
     "div",
     { className: "inline-speed-cell", title: titleText || `${fmtSpeedup(ratio)} vs baseline` },
     el(
       "div",
       { className: "inline-speed-track", "aria-hidden": "true" },
-      el("span", { className: `inline-speed-fill ${isWin ? "is-win" : "is-loss"}`, style: fillStyle }),
+      fill,
       el("span", { className: "inline-speed-mid" })
     ),
     el("span", { className: `speedup-val mono ${speedupClass(ratio)}`, text: fmtSpeedup(ratio) })
@@ -3460,23 +3708,27 @@ function buildScoreboardCards(rows, matchups) {
     footR: "0 ext deps →",
   });
 
-  // 3. 14-Vendor RAW
+  // 3. 14-Vendor RAW (Olympus & OM System grouped into one vendor lineage)
   const rRows = byCat("raw");
   const rInputs = new Set(rRows.map((r) => r.input_id)).size;
-  const rVendors = new Set(rRows.map((r) => r.vendor).filter(Boolean)).size;
+  const rMakes = new Set(rRows.map((r) => r.vendor).filter(Boolean)).size;
+  const rVendors = new Set(rRows.map((r) => normalizeRawVendor(r.vendor)).filter(Boolean)).size;
   const mLibRaw = findMPrefix("raw-simd1-vs-libraw");
   const mRs = findMPrefix("raw-simd1-vs-rawspeed");
   const mRawMt = findM("raw-mt-vs-simd1");
   cards.push({
     cat: "raw",
-    badge: mLibRaw ? `${mLibRaw.wins}W/${mLibRaw.losses}L 1T` : `${rVendors} makes`,
+    badge: mLibRaw ? `${mLibRaw.wins}W/${mLibRaw.losses}L 1T` : `${rVendors} vendors`,
     badgeVar: mLibRaw && mLibRaw.geomean >= 1 ? "pass" : "accent",
     metric: mLibRaw ? fmtSpeedup(mLibRaw.geomean) : `${rInputs} RAWs`,
     metricCls: mLibRaw && mLibRaw.geomean >= 1 ? "is-win" : "is-accent",
     sub: mLibRaw
       ? `1T vs LibRaw${mRs ? ` · ${fmtSpeedup(mRs.geomean)} vs RawSpeed` : ""}${mRawMt ? ` · 8T ${fmtSpeedup(mRawMt.geomean)}` : ""}`
       : `Safe 1T / SIMD 1T / SIMD 8T${mRawMt ? ` (${fmtSpeedup(mRawMt.geomean)})` : ""}`,
-    footL: `${rInputs} RAWs · ${rVendors} makes`,
+    footL: `${rInputs} RAWs · ${rVendors} vendors`,
+    footLTitle: rMakes !== rVendors
+      ? `${rVendors} vendor groups (${rMakes} make labels in SQLite; Olympus & OM System grouped; 14 vendor RAW formats + DNG)`
+      : null,
     footR: `${rRows.length} rows →`,
   });
 
@@ -3558,17 +3810,33 @@ function buildScoreboardCards(rows, matchups) {
   // 8. V8 simd128
   const v8Rows = byCat("wasm_simd128");
   const v8Simd = v8Rows.filter((r) => r.engine_id.includes("simd128"));
-  const v8Kernels = new Set(v8Simd.map((r) => r.input_id)).size;
+  const v8ByKernel = new Map();
+  for (const r of v8Simd) {
+    const list = v8ByKernel.get(r.input_id) || [];
+    list.push(r);
+    v8ByKernel.set(r.input_id, list);
+  }
+  const v8Kernels = v8ByKernel.size;
+  let v8ExactKernels = 0;
+  for (const list of v8ByKernel.values()) {
+    const allExact = list.every(
+      (r) =>
+        r.parity_status === "bit_exact" &&
+        Number(r.cases_passed) > 0 &&
+        (r.exact_mismatches == null || Number(r.exact_mismatches) === 0)
+    );
+    if (allExact) v8ExactKernels += 1;
+  }
   const v8Cases = v8Simd.reduce((acc, r) => acc + (Number(r.cases_passed) || 0), 0);
   const mV8 = findM("v8-simd128-vs-scalar");
   cards.push({
     cat: "wasm_simd128",
-    badge: v8Kernels ? `${v8Kernels}/${v8Kernels} PASS` : "0 rows",
-    badgeVar: v8Kernels ? "pass" : "warn",
+    badge: v8Kernels ? `${v8ExactKernels}/${v8Kernels} bit-exact` : "0 rows",
+    badgeVar: v8Kernels && v8ExactKernels === v8Kernels ? "pass" : "warn",
     metric: mV8 ? fmtSpeedup(mV8.geomean) : `${v8Kernels} kernels`,
     metricCls: mV8 && mV8.geomean >= 1 ? "is-win" : "is-accent",
     sub: mV8
-      ? `geomean vs scalar (peak ${fmtSpeedup(mV8.max)}) in Chrome V8`
+      ? `geomean vs scalar (${mV8.wins}W/${mV8.losses}L, peak ${fmtSpeedup(mV8.max)}) in Chrome V8`
       : "Real Chrome V8 wasm32::simd128 parity",
     footL: v8Cases ? `${fmtInt(v8Cases)} cases` : "Chrome V8",
     footR: "Kernels →",
@@ -3587,15 +3855,50 @@ function buildScoreboardCards(rows, matchups) {
         el("div", { className: "score-card-head" }, el("span", { className: "score-card-title", text: meta.label }), pill),
         el("div", { className: `score-card-metric ${c.metricCls || ""}`.trim(), text: c.metric }),
         el("div", { className: "score-card-sub", text: c.sub }),
-        el("div", { className: "score-card-foot" }, el("span", { text: c.footL }), el("span", { text: c.footR }))
+        el("div", { className: "score-card-foot" }, el("span", { text: c.footL, title: c.footLTitle || null }), el("span", { text: c.footR }))
       );
     })
   );
 }
 
+function formatMatchupParity(m) {
+  let text;
+  if (m.isExternalNonRef && m.bitExact > 0) {
+    text = `${m.bitExact}/${m.n} exact vs opp`;
+  } else if (m.bitExact > 0 && m.withinTol > 0) {
+    text = `${m.bitExact}/${m.n} exact · ${m.withinTol} tol`;
+  } else if (m.bitExact > 0) {
+    text = `${m.bitExact}/${m.n} exact`;
+  } else if (m.withinTol > 0) {
+    text = `${m.withinTol}/${m.n} tol`;
+  } else {
+    text = "verified";
+  }
+  const parts = [];
+  if (m.isExternalNonRef) {
+    if (m.bitExact > 0) parts.push(`${m.bitExact}/${m.n} exact vs opp (${m.oppLabel})`);
+    if (m.withinTol > 0) parts.push(`${m.withinTol} within_tol`);
+    if (m.verified > 0) {
+      const fmtNote = m.verifiedFormats.length > 0 && m.verifiedFormats.length <= 5
+        ? ` (${m.verifiedFormats.join(", ")})`
+        : "";
+      parts.push(`${m.verified} verified${fmtNote}`);
+    }
+    if (m.libIsSimd) {
+      parts.push(`${m.libBitExact}/${m.n} SIMD==safe`);
+    }
+  } else {
+    if (m.bitExact > 0) parts.push(`${m.bitExact}/${m.n} bit-exact`);
+    if (m.withinTol > 0) parts.push(`${m.withinTol}/${m.n} within_tol`);
+    if (m.verified > 0) parts.push(`${m.verified}/${m.n} verified`);
+  }
+  return { text, title: parts.join(" · ") || text };
+}
+
 function buildWinLossMatrix(matchups) {
-  const rows = matchups.map((m) =>
-    el(
+  const rows = matchups.map((m) => {
+    const parity = formatMatchupParity(m);
+    return el(
       "tr",
       null,
       el("td", null, makePill(sotaCatShort(m.category), "accent")),
@@ -3610,12 +3913,9 @@ function buildWinLossMatrix(matchups) {
       el("td", { className: "num" }, el("span", { className: `speedup-val mono ${speedupClass(m.geomean)}`, text: fmtSpeedup(m.geomean) })),
       el("td", { className: "num mono", text: fmtSpeedup(m.median) }),
       el("td", { className: "num mono muted", text: `${fmtSpeedup(m.min)} – ${fmtSpeedup(m.max)}` }),
-      el(
-        "td",
-        { className: "mono muted", text: m.bitExact > 0 ? `${m.bitExact}/${m.n} exact` : (m.withinTol > 0 ? `${m.withinTol}/${m.n} tol` : "verified") }
-      )
-    )
-  );
+      el("td", { className: "mono muted parity-cell", title: parity.title, text: parity.text })
+    );
+  });
   return el(
     "section",
     { "aria-labelledby": "wl-matrix-heading" },
@@ -3822,9 +4122,9 @@ function buildSpeedupChartCard(matchups) {
     el(
       "div",
       { className: "sota-legend" },
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--pass)" }), "libimg faster (>1.02×)"),
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--warn)" }), "opponent faster (<0.98×)"),
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--accent)" }), "geomean")
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch swatch-pass" }), "libimg faster (>1.02×)"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch swatch-warn" }), "reference faster (<0.98×)"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch swatch-accent" }), "geomean")
     )
   );
 }
@@ -3840,6 +4140,152 @@ const PARETO_PRESETS = [
   { id: "hl_rmse", label: "Highlights (warm) · HL RMSE (↓)", workload: "highlight_recovery", input: "synth_hl_warm_128", metric: "hl_rmse", higherBetter: false, unit: "" },
   { id: "hl_neutral", label: "Highlights (neutral) · HL RMSE (↓)", workload: "highlight_recovery", input: "synth_hl_neutral_256", metric: "hl_rmse", higherBetter: false, unit: "" },
 ];
+
+let paretoMeasureCtx = null;
+function measureParetoLabelWidth(text, fontPx = 8.5) {
+  if (paretoMeasureCtx === null && typeof document !== "undefined") {
+    try {
+      const c = document.createElement("canvas");
+      paretoMeasureCtx = c.getContext ? c.getContext("2d") : false;
+    } catch (_err) {
+      paretoMeasureCtx = false;
+    }
+  }
+  if (paretoMeasureCtx) {
+    paretoMeasureCtx.font = `${fontPx}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    const w = paretoMeasureCtx.measureText(text).width;
+    if (Number.isFinite(w) && w > 0) return w + 6;
+  }
+  return text.length * (fontPx * 0.64) + 6;
+}
+
+function rectOverlapArea(a, b) {
+  const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+
+function placeParetoLabels(items, markers, bounds) {
+  const clampBox = (x, y, w, h) => ({
+    x: Math.min(Math.max(bounds.minX, x), Math.max(bounds.minX, bounds.maxX - w)),
+    y: Math.min(Math.max(bounds.minY, y), Math.max(bounds.minY, bounds.maxY - h)),
+    w,
+    h,
+  });
+  const distSqToBox = (cx, cy, b) => {
+    const nx = Math.max(b.x, Math.min(cx, b.x + b.w));
+    const ny = Math.max(b.y, Math.min(cy, b.y + b.h));
+    return (nx - cx) * (nx - cx) + (ny - cy) * (ny - cy);
+  };
+  const radii = [9, 15, 22, 30, 40, 52, 66, 82, 100, 120, 145];
+  // 4 primary quadrants (NE, NW, SE, SW) plus cardinal & intermediate offsets.
+  const dirs = [
+    [1, -1], [-1, -1], [1, 1], [-1, 1],
+    [1, 0], [-1, 0], [0, -1], [0, 1],
+    [1, -0.45], [-1, -0.45], [1, 0.45], [-1, 0.45],
+    [0.45, -1], [-0.45, -1], [0.45, 1], [-0.45, 1],
+  ];
+  const pickBest = (it, others, skipIdx = -1) => {
+    let best = null;
+    let bestScore = Infinity;
+    for (const d of radii) {
+      for (const [dx, dy] of dirs) {
+        const rawX = dx > 0.2 ? it.cx + d * dx : (dx < -0.2 ? it.cx + d * dx - it.w : it.cx - it.w / 2);
+        const rawY = dy > 0.2 ? it.cy + d * dy : (dy < -0.2 ? it.cy + d * dy - it.h : it.cy - it.h / 2);
+        const b = clampBox(rawX, rawY, it.w, it.h);
+        let ov = 0;
+        let hits = 0;
+        for (const m of markers) {
+          const area = rectOverlapArea(b, m);
+          if (area > 0) { ov += area; hits += 1; }
+        }
+        for (let j = 0; j < others.length; j += 1) {
+          if (j === skipIdx) continue;
+          const area = rectOverlapArea(b, others[j]);
+          if (area > 0) { ov += area; hits += 1; }
+        }
+        const score = hits * 1e6 + ov * 1e4 + distSqToBox(it.cx, it.cy, b);
+        if (score < bestScore) {
+          bestScore = score;
+          best = b;
+        }
+      }
+      if (bestScore < 1e6) break;
+    }
+    return best || clampBox(it.cx + 9, it.cy - it.h - 4, it.w, it.h);
+  };
+
+  // Pass 1: greedy 4-quadrant candidate placement avoiding all markers & prior labels.
+  const boxes = [];
+  for (const it of items) {
+    boxes.push(pickBest(it, boxes));
+  }
+
+  // Pass 2: iterative 2D bounding-box repulsion (label-label and label-marker).
+  for (let iter = 0; iter < 120; iter += 1) {
+    let moved = false;
+    for (let i = 0; i < boxes.length; i += 1) {
+      const a = boxes[i];
+      for (const m of markers) {
+        const ox = Math.min(a.x + a.w, m.x + m.w) - Math.max(a.x, m.x);
+        const oy = Math.min(a.y + a.h, m.y + m.h) - Math.max(a.y, m.y);
+        if (ox > 0 && oy > 0) {
+          moved = true;
+          if (oy <= ox) {
+            a.y += (a.y + a.h / 2 < m.y + m.h / 2 ? -1 : 1) * (oy + 1);
+          } else {
+            a.x += (a.x + a.w / 2 < m.x + m.w / 2 ? -1 : 1) * (ox + 1);
+          }
+          const c = clampBox(a.x, a.y, a.w, a.h);
+          a.x = c.x;
+          a.y = c.y;
+        }
+      }
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const b = boxes[j];
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox > 0 && oy > 0) {
+          moved = true;
+          if (oy <= ox) {
+            const s = a.y + a.h / 2 <= b.y + b.h / 2 ? -1 : 1;
+            const push = oy / 2 + 0.75;
+            a.y += s * push;
+            b.y -= s * push;
+          } else {
+            const s = a.x + a.w / 2 <= b.x + b.w / 2 ? -1 : 1;
+            const push = ox / 2 + 0.75;
+            a.x += s * push;
+            b.x -= s * push;
+          }
+          const ca = clampBox(a.x, a.y, a.w, a.h);
+          a.x = ca.x;
+          a.y = ca.y;
+          const cb = clampBox(b.x, b.y, b.w, b.h);
+          b.x = cb.x;
+          b.y = cb.y;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  // Pass 3: relocate any label still colliding after boundary clamping.
+  for (let pass = 0; pass < 3; pass += 1) {
+    let anyHit = false;
+    for (let i = 0; i < boxes.length; i += 1) {
+      const a = boxes[i];
+      const hit = markers.some((m) => rectOverlapArea(a, m) > 0) ||
+        boxes.some((b, j) => j !== i && rectOverlapArea(a, b) > 0);
+      if (hit) {
+        anyHit = true;
+        boxes[i] = pickBest(items[i], boxes, i);
+      }
+    }
+    if (!anyHit) break;
+  }
+  return boxes;
+}
 
 function renderColorParetoSvg(rows, preset) {
   const pts = rows
@@ -3857,11 +4303,11 @@ function renderColorParetoSvg(rows, preset) {
   }
 
   const W = 640;
-  const H = 310;
+  const H = 340;
   const padL = 62;
   const padR = 26;
-  const padT = 22;
-  const padB = 42;
+  const padT = 26;
+  const padB = 44;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -3896,7 +4342,9 @@ function renderColorParetoSvg(rows, preset) {
     const yv = yMin + ((yMax - yMin) * i) / 4;
     const py = yOf(yv);
     svg.appendChild(svgEl("line", { x1: padL, y1: py.toFixed(1), x2: W - padR, y2: py.toFixed(1), stroke: "var(--chart-grid)" }));
-    const lbl = Math.abs(yMax - yMin) < 0.2 ? yv.toFixed(3) : yv.toFixed(1);
+    const ySpan = Math.abs(yMax - yMin);
+    const yDec = ySpan < 0.2 ? 3 : (ySpan < 1 ? 2 : 1);
+    const lbl = (Math.abs(yv) < 0.5 * Math.pow(10, -yDec) ? 0 : yv).toFixed(yDec);
     svg.appendChild(svgEl("text", { x: padL - 6, y: (py + 3).toFixed(1), "text-anchor": "end", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, lbl));
   }
   const xTicks = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000].filter(
@@ -3930,56 +4378,149 @@ function renderColorParetoSvg(rows, preset) {
     }));
   }
 
-  // Greedy label y-nudge to reduce collisions
-  const placed = [];
-  const sortedPts = [...pts].sort((a, b) => yOf(a.y) - yOf(b.y));
-  for (const p of sortedPts) {
+  // 4-quadrant 2D bounding-box repulsion + leader lines + hover tooltips
+  const frame = el("div", { className: "svg-frame sota-pareto-frame" });
+  const tooltip = el("div", { className: "chart-tooltip", hidden: true });
+  frame.appendChild(tooltip);
+
+  const frontierSet = new Set(frontier);
+  const sortedPts = [...pts].sort((a, b) => yOf(a.y) - yOf(b.y) || xOf(a.x) - xOf(b.x));
+  const labelH = 12.5;
+  const items = sortedPts.map((p) => {
     const cx = xOf(p.x);
     const cy = yOf(p.y);
     const isLib = p.r.is_libimg;
     const isRt = p.r.engine_id.startsWith("rawtherapee");
+    const rawLbl = `${p.r.engine_label.replace(/^libimg\s+/, "")}${p.r.threads > 1 ? ` ${p.r.threads}T` : ""}`;
+    const text = rawLbl.length > 22 ? `${rawLbl.slice(0, 21)}…` : rawLbl;
+    const markerR = isLib ? 7.2 : (isRt ? 6.8 : 9.0);
+    return {
+      p,
+      cx,
+      cy,
+      isLib,
+      isRt,
+      markerR,
+      text,
+      w: measureParetoLabelWidth(text, 8.5),
+      h: labelH,
+    };
+  });
+  const markerBoxes = items.map((it) => ({
+    x: it.cx - it.markerR - 2,
+    y: it.cy - it.markerR - 2,
+    w: (it.markerR + 2) * 2,
+    h: (it.markerR + 2) * 2,
+  }));
+  const labelBoxes = placeParetoLabels(items, markerBoxes, {
+    minX: padL + 3,
+    maxX: W - 4,
+    minY: 4,
+    maxY: H - padB - 3,
+  });
+
+  const leaderLayer = svgEl("g", { class: "pareto-leaders" });
+  const markerLayer = svgEl("g", { class: "pareto-markers" });
+  const labelLayer = svgEl("g", { class: "pareto-labels" });
+
+  items.forEach((it, idx) => {
+    const { p, cx, cy, isLib, isRt, text } = it;
+    const box = labelBoxes[idx];
     const color = isLib
       ? (p.r.unsafe_tier === "isolated_simd_asm" ? "var(--tier-simd)" : "var(--tier-safe)")
       : (isRt ? "var(--warn)" : "var(--tier-ipc)");
-    const g = svgEl("g");
     const yStr = Math.abs(yMax - yMin) < 0.2 ? p.y.toFixed(4) : p.y.toFixed(2);
-    g.appendChild(svgEl("title", null, `${p.r.engine_label} (${p.r.threads}T, ${p.r.input_id}): ${yStr} ${preset.unit} @ ${p.x.toFixed(2)} MP/s (${fmtLatencyNs(p.r.median_ns)})`));
-    if (isLib) {
-      g.appendChild(svgEl("circle", { cx: cx.toFixed(1), cy: cy.toFixed(1), r: "5.2", fill: color, stroke: "var(--card)", "stroke-width": "1.3" }));
-    } else {
-      g.appendChild(svgEl("rect", {
-        x: (cx - 4.8).toFixed(1),
-        y: (cy - 4.8).toFixed(1),
-        width: "9.6",
-        height: "9.6",
-        rx: "1.5",
-        fill: color,
-        stroke: "var(--card)",
-        "stroke-width": "1.2",
-        transform: isRt ? "" : `rotate(45 ${cx.toFixed(1)} ${cy.toFixed(1)})`,
+    const unitSuffix = preset.unit ? ` ${preset.unit}` : "";
+    const tipTitle = `${p.r.engine_label} (${p.r.threads}T, ${p.r.input_id}): ${yStr}${unitSuffix} @ ${p.x.toFixed(2)} MP/s (${fmtLatencyNs(p.r.median_ns)})`;
+
+    const showTip = (evt) => {
+      tooltip.replaceChildren(
+        el("div", { className: "chart-tooltip-title", text: `${p.r.engine_label} (${p.r.threads}T)` }),
+        el("div", { className: "chart-tooltip-line", text: `${preset.label}: ${yStr}${unitSuffix}` }),
+        el("div", { className: "chart-tooltip-line", text: `Throughput: ${p.x.toFixed(2)} MP/s · ${fmtLatencyNs(p.r.median_ns)}` }),
+        el("div", {
+          className: "chart-tooltip-line",
+          text: `${p.r.input_id}${frontierSet.has(p) ? " · Pareto frontier" : ""}`,
+        })
+      );
+      tooltip.hidden = false;
+      const rect = frame.getBoundingClientRect();
+      const relX = evt.clientX - rect.left + frame.scrollLeft;
+      const relY = evt.clientY - rect.top;
+      const left = Math.min(Math.max(8, relX + 12), Math.max(8, frame.scrollLeft + rect.width - 260));
+      const top = Math.max(8, relY - 72);
+      tooltip.style.left = `${left}px`;
+      tooltip.style.top = `${top}px`;
+    };
+    const hideTip = () => {
+      tooltip.hidden = true;
+    };
+
+    const nx = Math.max(box.x + 2, Math.min(cx, box.x + box.w - 2));
+    const ny = Math.max(box.y + 1, Math.min(cy, box.y + box.h - 1));
+    const dist = Math.hypot(nx - cx, ny - cy);
+    if (dist > 11) {
+      const startR = Math.min(dist - 1, isLib ? 5.6 : (isRt ? 5.4 : 6.8));
+      const sx = cx + ((nx - cx) / dist) * startR;
+      const sy = cy + ((ny - cy) / dist) * startR;
+      leaderLayer.appendChild(svgEl("line", {
+        x1: sx.toFixed(1),
+        y1: sy.toFixed(1),
+        x2: nx.toFixed(1),
+        y2: ny.toFixed(1),
+        stroke: "var(--chart-axis)",
+        "stroke-width": "0.85",
+        "stroke-opacity": "0.75",
+        class: "pareto-leader",
       }));
     }
-    const anchorRight = cx > W - padR - 115;
-    let ly = cy - 7;
-    for (const prev of placed) {
-      if (Math.abs(prev.x - cx) < 95 && Math.abs(prev.y - ly) < 10) {
-        ly = prev.y + 10.5;
-      }
-    }
-    ly = Math.max(padT + 8, Math.min(H - padB - 4, ly));
-    placed.push({ x: cx, y: ly });
-    const shortLbl = `${p.r.engine_label.replace(/^libimg\s+/, "")}${p.r.threads > 1 ? ` ${p.r.threads}T` : ""}`;
-    g.appendChild(svgEl("text", {
-      x: (anchorRight ? cx - 8 : cx + 8).toFixed(1),
-      y: ly.toFixed(1),
-      "text-anchor": anchorRight ? "end" : "start",
+
+    const marker = isLib
+      ? svgEl("circle", {
+          cx: cx.toFixed(1),
+          cy: cy.toFixed(1),
+          r: "5.2",
+          fill: color,
+          stroke: "var(--card)",
+          "stroke-width": "1.3",
+          class: "pareto-marker svg-clickable",
+        }, svgEl("title", null, tipTitle))
+      : svgEl("rect", {
+          x: (cx - 4.8).toFixed(1),
+          y: (cy - 4.8).toFixed(1),
+          width: "9.6",
+          height: "9.6",
+          rx: "1.5",
+          fill: color,
+          stroke: "var(--card)",
+          "stroke-width": "1.2",
+          transform: isRt ? null : `rotate(45 ${cx.toFixed(1)} ${cy.toFixed(1)})`,
+          class: "pareto-marker svg-clickable",
+        }, svgEl("title", null, tipTitle));
+    marker.addEventListener("mouseenter", showTip);
+    marker.addEventListener("mousemove", showTip);
+    marker.addEventListener("mouseleave", hideTip);
+    markerLayer.appendChild(marker);
+
+    const lblEl = svgEl("text", {
+      x: (box.x + 3).toFixed(1),
+      y: (box.y + 9.2).toFixed(1),
+      "text-anchor": "start",
       "font-size": "8.5",
       fill: "var(--fg)",
-    }, shortLbl.length > 22 ? `${shortLbl.slice(0, 21)}…` : shortLbl));
-    svg.appendChild(g);
-  }
+      class: "pareto-label svg-clickable",
+    }, text);
+    lblEl.addEventListener("mouseenter", showTip);
+    lblEl.addEventListener("mousemove", showTip);
+    lblEl.addEventListener("mouseleave", hideTip);
+    labelLayer.appendChild(lblEl);
+  });
 
-  return svg;
+  svg.appendChild(leaderLayer);
+  svg.appendChild(markerLayer);
+  svg.appendChild(labelLayer);
+  frame.appendChild(svg);
+  return frame;
 }
 
 function buildColorParetoCard(rows, idSuffix = "ov") {
@@ -4018,10 +4559,10 @@ function buildColorParetoCard(rows, idSuffix = "ov") {
     el(
       "div",
       { className: "sota-legend" },
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch is-dot", style: "background:var(--tier-safe)" }), "libimg safe"),
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch is-dot", style: "background:var(--tier-simd)" }), "libimg SIMD"),
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--warn)" }), "RawTherapee"),
-      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch", style: "background:var(--tier-ipc)" }), "darktable")
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch is-dot swatch-safe" }), "libimg safe"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch is-dot swatch-simd" }), "libimg SIMD"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch swatch-warn" }), "RawTherapee"),
+      el("span", { className: "sota-legend-item" }, el("span", { className: "sota-swatch swatch-ipc" }), "darktable")
     )
   );
 }
@@ -4232,34 +4773,44 @@ function renderLongitudinalSvg(points) {
 }
 
 function buildLongitudinalTrendCard(payload) {
-  const bySeries = new Map();
-  for (const r of payload.regressionSeries) {
-    if (!r.valid_for_ranking || !(Number(r.src_mp_s) > 0)) continue;
-    const key = `${r.trial_id}`;
-    const list = bySeries.get(key) || [];
-    list.push(r);
-    bySeries.set(key, list);
+  let ranked;
+  if (payload.regressionSeries.length === 0 && Array.isArray(payload.trendSeries)) {
+    ranked = payload.trendSeries.map((s) => ({
+      trialId: s.trial_id,
+      isLib: Boolean(s.is_lib),
+      binaryId: s.binary_id || "",
+      points: Array.isArray(s.points) ? s.points : [],
+    }));
+  } else {
+    const bySeries = new Map();
+    for (const r of payload.regressionSeries) {
+      if (!r.valid_for_ranking || !(Number(r.src_mp_s) > 0)) continue;
+      const key = `${r.trial_id}`;
+      const list = bySeries.get(key) || [];
+      list.push(r);
+      bySeries.set(key, list);
+    }
+    ranked = [...bySeries.entries()]
+      .map(([trialId, list]) => {
+        const commits = new Map();
+        const sorted = [...list].sort((a, b) => String(a.trial_date_utc).localeCompare(String(b.trial_date_utc)));
+        for (const r of sorted) {
+          commits.set(r.git_sha, {
+            git_sha: r.git_sha,
+            date: String(r.trial_date_utc || "").slice(0, 10),
+            mp_s: Number(r.src_mp_s),
+            median_ns: Number(r.median_ns),
+            run_id: r.run_id,
+            binary_id: r.binary_id,
+          });
+        }
+        const isLib = String(sorted[0]?.library_name || "").includes("libimg");
+        return { trialId, isLib, binaryId: sorted[0]?.binary_id || "", points: [...commits.values()] };
+      })
+      .filter((s) => s.points.length >= 2)
+      .sort((a, b) => (Number(b.isLib) - Number(a.isLib)) || (b.points.length - a.points.length) || a.trialId.localeCompare(b.trialId))
+      .slice(0, 30);
   }
-  const ranked = [...bySeries.entries()]
-    .map(([trialId, list]) => {
-      const commits = new Map();
-      const sorted = [...list].sort((a, b) => String(a.trial_date_utc).localeCompare(String(b.trial_date_utc)));
-      for (const r of sorted) {
-        commits.set(r.git_sha, {
-          git_sha: r.git_sha,
-          date: String(r.trial_date_utc || "").slice(0, 10),
-          mp_s: Number(r.src_mp_s),
-          median_ns: Number(r.median_ns),
-          run_id: r.run_id,
-          binary_id: r.binary_id,
-        });
-      }
-      const isLib = String(sorted[0]?.library_name || "").includes("libimg");
-      return { trialId, isLib, binaryId: sorted[0]?.binary_id || "", points: [...commits.values()] };
-    })
-    .filter((s) => s.points.length >= 2)
-    .sort((a, b) => (Number(b.isLib) - Number(a.isLib)) || (b.points.length - a.points.length) || a.trialId.localeCompare(b.trialId))
-    .slice(0, 30);
 
   const wrap = el("div", { className: "sota-svg-wrap" });
   const sub = el("p", { className: "sota-chart-sub" });
@@ -4308,10 +4859,10 @@ function renderWgpuVramSvg(rows) {
     wasm_raw_bytes: r.h2d_bytes || 0,
     wasm_cap_bytes: r.vram_cap_bytes || 0,
   }));
-  // Reuse layout with MiB formatting
-  const W = 640;
-  const padL = 225;
-  const padR = 115;
+  // Reuse layout with MiB formatting, full workload labels, and % of cap
+  const W = 680;
+  const padL = 250;
+  const padR = 148;
   const padT = 18;
   const padB = 28;
   const rowH = 26;
@@ -4332,7 +4883,7 @@ function renderWgpuVramSvg(rows) {
     const cap = Number(r.vram_cap_bytes) || 0;
     const ok = !cap || pk <= cap;
     const lbl = `${r.workload_id} (${r.width}×${r.height})`;
-    svg.appendChild(svgEl("text", { x: padL - 8, y: y + 16, "text-anchor": "end", "font-size": "9.2", class: "svg-mono", fill: "var(--fg)" }, lbl.length > 34 ? `${lbl.slice(0, 33)}…` : lbl));
+    svg.appendChild(svgEl("text", { x: padL - 8, y: y + 16, "text-anchor": "end", "font-size": "9.2", class: "svg-mono", fill: "var(--fg)" }, svgEl("title", null, lbl), lbl.length > 44 ? `${lbl.slice(0, 43)}…` : lbl));
     if (cap) {
       svg.appendChild(svgEl("rect", { x: padL, y: y + 5, width: (xOf(cap) - padL).toFixed(1), height: 15, rx: "3", fill: "var(--bg-soft)", stroke: "var(--border-soft)" }));
     }
@@ -4340,7 +4891,8 @@ function renderWgpuVramSvg(rows) {
     if (cap) {
       svg.appendChild(svgEl("line", { x1: xOf(cap).toFixed(1), y1: y + 2, x2: xOf(cap).toFixed(1), y2: y + 23, stroke: "var(--fail)", "stroke-width": "1.8" }));
     }
-    svg.appendChild(svgEl("text", { x: W - padR + 6, y: y + 16, "font-size": "9.2", class: "svg-mono", fill: "var(--fg)" }, `${fmtMiB(pk)} MiB`));
+    const rightTxt = cap ? `${fmtMiB(pk)} MiB (${((pk / cap) * 100).toFixed(1)}%)` : `${fmtMiB(pk)} MiB`;
+    svg.appendChild(svgEl("text", { x: W - padR + 6, y: y + 16, "font-size": "9.2", class: "svg-mono", fill: ok ? "var(--fg)" : "var(--fail)" }, rightTxt));
   });
   return svg;
 }
@@ -4402,7 +4954,7 @@ function buildSotaExecutiveBlocks(payload, onRerender) {
           el("span", { className: "hero-meta-item" }, el("strong", { text: "Commit" }), el("code", { text: sample.git_sha })),
           el("span", { className: "hero-meta-item" }, el("strong", { text: "Host" }), el("span", { className: "mono", text: `${sample.machine_id} · ${sample.cpu_model} (${sample.os}/${sample.arch})` })),
           el("span", { className: "hero-meta-item" }, el("strong", { text: "Memory" }), el("span", { className: "q-badge", text: fmtMemArch(sample) })),
-          el("span", { className: "hero-meta-item" }, el("strong", { text: "Rows" }), el("span", { className: "mono", text: `${fmtInt(rows.length)} SOTA · ${fmtInt(payload.trials.length)} historical trials` }))
+          el("span", { className: "hero-meta-item" }, el("strong", { text: "Rows" }), el("span", { className: "mono", text: `${fmtInt(rows.length)} SOTA · ${fmtInt(payload.overview.trial_count ?? payload.trials.length)} historical trials` }))
         )
       : null
   );
@@ -4433,7 +4985,7 @@ function computeRowBaseline(row, groupRows, baselineMode) {
       timed.find((r) => r.engine_id === baselineMode) ||
       null;
   }
-  // Auto baseline: prefer external competitor at same thread count, else scalar/safe/cpu ref.
+  // Auto baseline: prefer external reference library at same thread count, else scalar/safe/cpu ref.
   if (row.category === "wasm_simd128") {
     return timed.find((r) => r.engine_id.includes("scalar")) || null;
   }
@@ -4535,7 +5087,7 @@ function renderLeaderboardView(payload, route, root) {
       },
     },
     [
-      el("option", { value: "auto", selected: filters.baseline === "auto", text: "Auto (external / ref)" }),
+      el("option", { value: "auto", selected: filters.baseline === "auto", text: "Auto (vs external ref)" }),
       ...(f.engines || []).map((e) => el("option", { value: e, selected: filters.baseline === e, text: e })),
     ]
   );
@@ -4665,14 +5217,29 @@ function renderLeaderboardView(payload, route, root) {
     const trs = [];
     for (const { r, base, ratio } of matched) {
       const isExp = expandedId === r.sota_id;
+      const toggleRow = (restoreFocus) => {
+        expandedId = isExp ? null : r.sota_id;
+        syncAndDraw();
+        if (restoreFocus) {
+          const next = tbodyEl.querySelector(`tr[data-sota-id="${r.sota_id}"]`);
+          if (next) next.focus();
+        }
+      };
       trs.push(
         el(
           "tr",
           {
             className: `sota-row-clickable${r.is_libimg ? " sota-row-libimg" : ""}`,
-            onClick: () => {
-              expandedId = isExp ? null : r.sota_id;
-              syncAndDraw();
+            tabindex: "0",
+            role: "button",
+            "aria-expanded": isExp ? "true" : "false",
+            dataset: { sotaId: String(r.sota_id) },
+            onClick: () => toggleRow(false),
+            onKeyDown: (ev) => {
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                toggleRow(true);
+              }
             },
           },
           el("td", null, el("span", { className: "q-badge", text: sotaCatShort(r.category) })),
@@ -4680,14 +5247,14 @@ function renderLeaderboardView(payload, route, root) {
             "td",
             null,
             el("div", { className: "mono", text: r.input_id }),
-            el("div", { className: "subtle", style: "font-size:0.72rem", text: `${r.workload_id}${r.width && r.height ? ` · ${r.width}×${r.height}` : ""}${r.vendor ? ` · ${r.vendor}` : ""}` })
+            el("div", { className: "subtle sota-sub-meta", text: `${r.workload_id}${r.width && r.height ? ` · ${r.width}×${r.height}` : ""}${r.vendor ? ` · ${r.vendor}` : ""}` })
           ),
           el("td", { className: "mono", text: r.format_family }),
           el(
             "td",
             null,
             el("div", { text: r.engine_label }),
-            el("div", { className: "subtle mono", style: "font-size:0.7rem", text: `${r.methodology} · ${r.unsafe_tier}` })
+            el("div", { className: "subtle mono sota-sub-mono", text: `${r.methodology} · ${r.unsafe_tier}` })
           ),
           el("td", { className: "num mono", text: `${r.threads}T` }),
           el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
@@ -5020,6 +5587,36 @@ function buildRunSotaSection(payload, runId) {
 // Application Bootstrap & Route Dispatch
 // ---------------------------------------------------------------------------
 
+async function ensureTrialsLoaded() {
+  if (state.trialsLoaded) return state.payload;
+  if (state.trialsPromise) return state.trialsPromise;
+  const url = state.payload?.trialsUrl || "./trials.json";
+  state.trialsPromise = (async () => {
+    const resp = await fetch(url, { cache: "no-cache" });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} loading ${url}`);
+    }
+    const trialsRaw = await resp.json();
+    if (!trialsRaw || typeof trialsRaw !== "object") {
+      throw new Error("trials.json root must be a JSON object");
+    }
+    const merged = {
+      ...(state.rawMeta || {}),
+      ...trialsRaw,
+      bundle_kind: "full",
+    };
+    state.payload = normalizePayload(merged);
+    state.rawMeta = null;
+    state.trialsLoaded = true;
+    return state.payload;
+  })();
+  try {
+    return await state.trialsPromise;
+  } finally {
+    state.trialsPromise = null;
+  }
+}
+
 function renderCurrentRoute() {
   const payload = state.payload;
   const root = document.getElementById("view-root");
@@ -5027,6 +5624,34 @@ function renderCurrentRoute() {
 
   const route = parseRoute(window.location.hash);
   updateActiveNav(route.name);
+
+  if (TRIAL_ROUTES.has(route.name) && !state.trialsLoaded) {
+    root.replaceChildren(
+      el(
+        "section",
+        { className: "panel", "aria-busy": "true" },
+        el("p", { className: "muted", text: "Loading historical trial telemetry (trials.json)…" })
+      )
+    );
+    ensureTrialsLoaded()
+      .then(() => {
+        if (TRIAL_ROUTES.has(parseRoute(window.location.hash).name)) {
+          renderCurrentRoute();
+        }
+      })
+      .catch((err) => {
+        if (!TRIAL_ROUTES.has(parseRoute(window.location.hash).name)) return;
+        root.replaceChildren(
+          el(
+            "section",
+            { className: "panel" },
+            el("p", { className: "error-banner", text: `Failed to load historical trials: ${err.message}` }),
+            el("button", { type: "button", className: "btn btn-primary", text: "Retry", onClick: renderCurrentRoute })
+          )
+        );
+      });
+    return;
+  }
 
   if (route.name === "overview") {
     const notice = route.unknown
@@ -5069,12 +5694,22 @@ async function loadDashboard() {
   const errorBanner = document.getElementById("error-banner");
 
   try {
-    const resp = await fetch("./data.json", { cache: "no-store" });
+    let resp = await fetch("./sota-meta.json", { cache: "no-cache" });
+    if (resp.status === 404) {
+      resp = await fetch("./data.json", { cache: "no-cache" });
+    }
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} loading data.json`);
+      throw new Error(`HTTP ${resp.status} loading telemetry bundle`);
     }
     const raw = await resp.json();
     state.payload = normalizePayload(raw);
+    if (state.payload.bundleKind === "sota_meta") {
+      state.rawMeta = raw;
+      state.trialsLoaded = false;
+    } else {
+      state.rawMeta = null;
+      state.trialsLoaded = true;
+    }
 
     if (statusPill) {
       statusPill.textContent = "Ready";
@@ -5082,10 +5717,13 @@ async function loadDashboard() {
     }
     if (metaLine) {
       const genShort = String(state.payload.generated_at_utc || "").replace(/\.\d+\+00:00$/, "Z");
-      metaLine.textContent = `Schema ${state.payload.schema_version} · DB: ${state.payload.db_path} · ${genShort}`;
+      const metaText = `Schema ${state.payload.schema_version} · DB: ${state.payload.db_path} · ${genShort}`;
+      metaLine.textContent = metaText;
+      metaLine.title = metaText;
     }
     if (footerProv) {
-      footerProv.textContent = `Schema ${state.payload.schema_version} · ${state.payload.sotaResults.length} SOTA rows · ${state.payload.trials.length} trials · Read-only SQLite export`;
+      const totalTrials = state.payload.overview.trial_count ?? state.payload.trials.length;
+      footerProv.textContent = `Schema ${state.payload.schema_version} · ${state.payload.sotaResults.length} SOTA rows · ${totalTrials} trials · Read-only SQLite export`;
     }
 
     if (!window.location.hash) {

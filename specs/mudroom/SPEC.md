@@ -1,0 +1,276 @@
+# Mudroom — End-to-End Photo Pipeline & Catalog Specification
+
+- **Status:** Design specification only (**not implemented yet**).
+- **Location:** Kept inside the `libimg` repository for now to drive `libimg`'s
+  modular, high-performance pure-image primitives. Mudroom itself is **not** a
+  `libimg` runtime crate and will be implemented as a separate application layer
+  (or sibling repository) on top of `libimg`.
+- **Companion document:** [`ADAPTERS.md`](ADAPTERS.md) (bidirectional catalog
+  and sidecar interoperability for 6 photography applications).
+
+## 1. Purpose & Architectural Boundary
+
+Mudroom is a fast, local-first, agent-friendly photography workflow covering
+four stages — **Ingest → Review & Cull → Consistent-Look Edit → Publish** —
+backed by a durable, interoperable catalog manager.
+
+Its core design invariant is a **strict boundary between `libimg` and
+Mudroom**:
+
+| Responsibility | Owner | Notes |
+| :--- | :--- | :--- |
+| Bounded I/O traits (`ByteSource`, planned `ByteSink`/`MultiSink` tee), header probing, embedded RAW preview extraction | `libimg` | Zero cloud SDKs, zero network auth, zero catalog logic. |
+| Codecs, RAW unpack/demosaic, `SmartRAW`, `ImageStore` tile/mip pyramids, `libimg-wgpu` tiled GPU compute | `libimg` | Pure-image, `ResourceBudget`-enforced, Safe/SIMD/GPU parity. |
+| EXIF/IPTC/XMP packet parsing & lossless-passthrough serialization | `libimg` | Pure byte/DOM transform; no filesystem watcher or DB. |
+| Programmatic cull metrics (sharpness, clipping, blur, perceptual hash), `LookProfile` math solver & outlier score | `libimg` | Deterministic, pure-image, zero ML weights or LLM calls. |
+| ICC/CICP color management, soft-proofing, resampling, output sharpening, multi-format encoding | `libimg` | Linear-light, reproducible, one color engine. |
+| Concrete cloud/NAS transports (S3, GCS, SMB, SFTP), retry/resume journals, rename/path templates | **Mudroom** | Implements `libimg-io` traits. |
+| Catalog DB (SQLite `WAL` + `FTS5`), `.xmp` sidecar sync, `blake3` asset identity, collections, virtual copies | **Mudroom** | Zero catalog state inside `libimg`. |
+| Bidirectional 3rd-party catalog adapters (Lightroom, Photo Mechanic, Capture One, darktable, digiKam, Apple Photos) | **Mudroom** | Specified in [`ADAPTERS.md`](ADAPTERS.md). |
+| UI, keyboard culling loop, agent orchestration/prompts, book layout (PDF/pagination), web gallery HTML/hosting | **Mudroom** | Calls `libimg` / `libimg-agent` APIs. |
+
+## 2. The Four-Step Pipeline
+
+### Step 1 — Modular Single-Read, Multi-Destination Ingest
+
+**Goal:** Move images from any source (SD/CFexpress card, local disk, NAS,
+object store) into the right metadata-derived paths across `N` destinations
+simultaneously, reading each source byte **at most once**.
+
+- **Pluggable sources & destinations:**
+  - `IngestSource` wraps `libimg-io`'s `ByteSource` (or a sequential
+    `StreamSource`) plus directory/prefix listing, optional size/mtime hints,
+    and a `ConcurrencyHint` (e.g., `Sequential` for single-channel SD cards or
+    spinning HDDs; `Parallel(k)` for NVMe, SMB/NFS, or high-latency object
+    stores).
+  - `IngestDest` wraps a planned `ByteSink` trait (open staging target, write
+    chunk, `fsync`/commit, atomic rename/finalize, abort/cleanup, optional
+    same-filesystem `reflink` / `copy_file_range` fast path). Adding a new
+    backend (local FS, NAS/SMB, S3, GCS, SFTP) requires implementing only one
+    trait — zero changes to the ingest pipeline or `libimg`.
+- **Single-pass header buffer + tee fan-out:**
+  1. Read the initial `64–256 KiB` into a bounded header buffer in RAM.
+  2. Parse format, dimensions, and EXIF/IPTC/XMP capture metadata (date, camera,
+     serial, lens, sequence number) *plus* check for an embedded preview byte
+     range. (If a format stores EXIF past the initial window — e.g., tail-placed
+     ISOBMFF/TIFF metadata — stream into a temporary staging path on each
+     destination and finalize the destination path on commit, or issue one
+     bounded range read when the source is seekable.)
+  3. Resolve destination paths from the user's template (e.g.,
+     `{yyyy}/{yyyy-mm-dd}/{camera}/{orig_stem}.{ext}`) before writing.
+  4. Flush the header buffer and stream remaining chunks concurrently through a
+     bounded-backpressure `MultiSink` tee to all `N` destinations while
+     updating a streaming **`blake3`** digest (and optionally capturing the
+     embedded JPEG preview bytes on the fly as the stream passes their offset!).
+  5. Finalize each destination atomically (temp file → verify byte count &
+     optional read-back/remote checksum → rename). Record per-destination
+     completion in an idempotent ingest journal so interrupted transfers resume
+     without duplicating or corrupting files, and a slow cloud sink can
+     optionally be decoupled into an async spool behind fast local sinks.
+- **Adaptive parallelism:** Separate the **source-read concurrency** (1–2 for
+  removable flash/HDD to avoid seek thrash; 8–32 for high-RTT network/cloud to
+  hide latency), **CPU parse/hash pool** (bounded by cores), and **per-sink
+  write concurrency** (independent bounded queues per destination).
+- **Performance target:** Saturate source link bandwidth; `< 0.5 ms` header
+  parse overhead per file; zero duplicate source reads on the happy path;
+  idempotent re-runs via `blake3` + `(size, mtime)` skip index.
+
+### Step 2 — Instant Review & Cull + Token-Cheap Agent Hooks
+
+**Goal:** Match or beat Photo Mechanic's perceived-instant browsing from the
+first millisecond after ingest, while enabling optional AI agents to assist with
+flagging, grouping, and tagging at minimal bandwidth and token cost.
+
+- **Tiered progressive preview ladder (never demosaic 45 MP just to browse):**
+  1. **Tier 0 — Embedded RAW preview (`< 1 ms` extract):** Range-read the
+     camera's embedded full/medium JPEG (or thumbnail) straight out of the RAW
+     container via `ByteSource` without decoding the mosaic, and decode it with
+     SIMD JPEG + EXIF orientation (plus DCT shrink-on-load for grid views).
+  2. **Tier 1 — Fast `SmartRAW` proxy (`1–5 ms` warm):** Cached mip levels in
+     `libimg-store` (`ImageStore` / `TileSource`) at `512 px` and `2048 px` for
+     consistent color-managed browsing when embedded previews are tiny, absent,
+     or baked with unwanted camera picture styles.
+  3. **Tier 2 — 1:1 / 2:1 loupe ROI:** On-demand seekable tile/ROI RAW decode
+     and tiled `libimg-wgpu` (or CPU SIMD) demosaic around the cursor/focus
+     point, prefetching `±K` neighbor frames on a cancelable background queue
+     (using `IdleSyncPolicy` / `FgGuard` so foreground navigation always wins).
+- **Programmatic cull telemetry (computed locally in `libimg`, 0 LLM tokens):**
+  - **Sharpness / focus score:** Multi-scale Laplacian/Tenengrad variance
+    (global, center, and a coarse `8×8` spatial grid so off-center subjects and
+    AF-point regions are scored accurately).
+  - **Motion-blur indicator:** Directional gradient anisotropy / edge-width
+    ratio distinguishing soft defocus from directional camera shake.
+  - **Exposure health:** Clipped-highlight % (per-channel and all-channel,
+    distinguishing specular glints from large blown regions), crushed-shadow %,
+    and key luminance percentiles (`p1, p5, p25, p50, p75, p95, p99`).
+  - **Burst & near-duplicate clustering:** 64-bit/256-bit perceptual hash
+    (`pHash` / `dHash`) + capture-timestamp delta + exposure-bracket detection
+    (for HDR/burst stacking).
+  - **Optional noise estimate:** Flat-patch high-frequency MAD in linear/luma
+    space.
+- **Token-minimal agent hook:**
+  - Agents never receive raw 45 MP files. Mudroom streams a compact NDJSON
+    manifest of per-frame telemetry + burst group IDs, paired with either
+    `256–384 px` thumbnails (`~6–12 KiB` WebP/JPEG/JXL each) or tiled **contact
+    sheets** (e.g., `4×4` or `5×5` labeled grids with frame indices and focus
+    crops), letting an agent triage, flag, and keyword **50+ photos per turn**.
+  - Agent outputs are **proposals** (structured JSON: `pick | reject |
+    unflagged`, `rating`, `color_label`, `keywords`, `confidence`, `reason`)
+    written into a reviewable namespace/layer — never silently deleting files
+    or overwriting explicit human picks.
+
+### Step 3 — Deterministic "Fixed Look" Grading (95% Math, ~5% Agent)
+
+**Goal:** Instead of copying a fixed slider delta (`+0.7 EV`, `+400 K`) across
+changing light, define a **target `LookProfile`** and solve deterministically
+for the *per-image delta* that brings each photo into that look — flagging
+photos that are too different instead of mangling them.
+
+- **`LookProfile` representation (compact, versioned, style-agnostic):**
+  - **Target tonal envelope (in `OKLab` / CIE `Lab`):** Target luminance
+    percentiles (`p1, p5, p10, p25, p50, p75, p90, p95, p99`), midtone contrast
+    slope, black-point lift, shadow/highlight headroom, and optional
+    scene-key weighting (low-key / neutral / high-key).
+  - **Target chromatic envelope:** Neutral-axis white-balance anchor, global
+    and shadow/midtone/highlight chroma distribution, hue-sector chroma/shift
+    targets, and an optional protected skin-tone hue/chroma corridor.
+  - **Creative transform (arbitrary styles):** Parametric tone curve (e.g.,
+    `Sigmoid` / filmic / spline), split-toning, HSL/OKLCH curve, and/or an
+    optional referenced 3D LUT (`.cube` or compact binary, addressed by
+    `blake3`) applied *after* normalization.
+  - **Solver bounds & outlier thresholds:** Maximum allowed `|ΔEV|`,
+    `|Δtemp_K|`, `|Δtint|`, `|Δblack|`, `|Δhighlight|`, `|Δcontrast|`,
+    `|Δchroma|`, plus residual-error and clipping-risk thresholds.
+  - **Size:** A few hundred bytes to a few KiB of JSON/TOML (excluding optional
+    3D LUT), trivially shareable over a network or authored from 1–N reference
+    "hero" edits.
+- **Fast deterministic solver (`< 3 ms` per image on a `256–512 px` linear proxy):**
+  1. Downsample the linear, camera-profiled (`DCP`/matrix) `SmartRAW` proxy to
+     `~256×256` (or `512 px` long edge) and compute robust masked statistics
+     (excluding clipped pixels and extreme specular outliers).
+  2. Solve a bounded, regularized optimization (closed-form initialization +
+     small-dimension coordinate/Gauss-Newton refinement in `OKLab`) for the
+     minimal parametric `EditDelta`:
+     `(ev_delta, wb_temp_delta, wb_tint_delta, black_lift, shadow_lift,
+     highlight_protect, contrast_delta, chroma_scale)`
+     such that applying `EditDelta` followed by the `LookProfile`'s creative
+     transform matches the target envelope while respecting parameter bounds
+     and preserving temporal/burst smoothness across adjacent frames in a
+     sequence.
+  3. Emit `SolveResult { delta, residual_l, residual_c, wb_confidence,
+     clipped_hl_pct, status: Matched | Clamped | Outlier, reasons: [...] }`.
+- **Outlier callout & minimal agent escalation:**
+  - Flag `Outlier` when any of: residual `OKLab` distance exceeds threshold,
+    required adjustment hits a clamp bound, scene dynamic range exceeds
+    headroom (extreme backlight / blown highlights), bimodal chromaticity
+    indicates mixed lighting (e.g., neon + tungsten), or the frame is
+    monochrome/extreme-key relative to the profile.
+  - Only the **~5–10% flagged outliers** are sent to an agent or human review
+    queue — packaged as a tiny `384 px` before/after contact strip plus the
+    compact JSON `SolveResult` and `LookProfile` summary (never full RAWs, and
+    never asking an LLM to eyeball sliders for 1,000 normal frames).
+  - The solver is **100% deterministic** across runs and outputs pure
+    parametric `SmartRAW` adjustments stored in `.xmp` sidecars (no baked
+    pixels, instant re-solving when a `LookProfile` changes).
+
+### Step 4 — Print, Book & Web Publishing (One Color Engine)
+
+**Goal:** Render directly from the canonical linear `SmartRAW` / `ImageIR`
+graph to every output target in a single color-managed pass (zero repeated
+lossy intermediate round-trips).
+
+- **Print & fine-art targets:**
+  - Exact physical sizing (`width_in × height_in × target_ppi`, e.g., 300/360
+    PPI) with linear-light resampling and **output-PPI / viewing-distance /
+    media-tuned sharpening** (matte vs. glossy).
+  - **ICC v2/v4 soft-proofing & conversion:** Perceptual, relative
+    colorimetric, and saturation intents, black-point compensation (BPC),
+    paper-white simulation, out-of-gamut mask/percentage telemetry, and
+    16-bit RGB or CMYK TIFF (plus PNG/JPEG where required by labs).
+- **Book targets:**
+  - Batch-render color-consistent, bleed-aware, spread-matched plates (with
+    shared `LookProfile` + paper-profile soft-proof and minimum-effective-PPI
+    warnings). Page layout, typography, and PDF/X assembly live in Mudroom (or
+    an external layout tool), consuming `libimg`-rendered plates.
+- **Web & archival targets:**
+  - One decode → multi-branch `libimg.dag@v1` fan-out emitting responsive
+    `srcset` pyramids (e.g., `640 / 1280 / 2048 / 3840 px`) in `sRGB` and
+    `Display P3` (plus HDR / `ISO 21496-1` gain-map Ultra HDR where desired)
+    across `JXL`, `AVIF`, `WebP`, and `JPEG`.
+  - Configurable metadata policy per preset (strip GPS/serial/private notes,
+    preserve copyright/creator/ICC/CICP, embed `sRGB`/`P3` profile).
+  - Output manifests emitted as deterministic JSON/NDJSON (paths, dimensions,
+    byte sizes, `blake3`/SHA-256, color space) for static-site generators or
+    gallery uploaders.
+
+## 3. Catalog Architecture: `.xmp` Truth + Rebuildable SQLite Cache
+
+- **Source of truth — standard `.xmp` sidecars:**
+  - Every rating, pick/reject flag, color label, hierarchical keyword, caption,
+    copyright, GPS tag, crop, and parametric edit recipe is persisted to a
+    standard `.xmp` sidecar (`xmp:`, `dc:`, `photoshop:`, `Iptc4xmpCore:`,
+    `lr:`, plus a versioned `mudroom:` namespace for `LookProfile` refs,
+    `EditDelta`, `blake3` ID, and agent proposals).
+  - Sidecar writes are **atomic** (temp file + `fsync` + rename) and preserve
+    all unknown/foreign XML namespaces, attributes, and RDF subtrees verbatim.
+  - Collection/album membership and virtual copies are also mirrored in a
+    portable, human-readable catalog manifest (`.mudroom/collections.json` or
+    per-collection files) alongside sidecars so **deleting the SQLite database
+    loses zero user metadata**.
+  - Raw camera originals are **never mutated in place**.
+- **Content-addressed identity (`blake3`):**
+  - Every asset is keyed by the `blake3` digest of its original file bytes
+    (with a fast `(size, mtime_ns, inode)` stat guard to skip re-hashing
+    unchanged files).
+  - Renamed, moved, or duplicated files across drives/NAS auto-relink cleanly
+    without ever becoming permanently "missing".
+  - `RAW + JPEG` pairs and burst/HDR stacks link by `(capture_time, stem,
+    camera_serial)` while retaining distinct per-file `blake3` IDs.
+- **Instant rebuildable index — SQLite (`WAL` + `FTS5`):**
+  - `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA
+    foreign_keys = ON;` for concurrent readers (UI, cull prefetcher, agent) and
+    a single batched writer.
+  - `FTS5` virtual table indexing filenames, titles, captions, keywords,
+    locations, camera/lens, and agent-proposed tags for sub-millisecond search.
+  - Stores cached telemetry, preview-cache keys, `sidecar_mtime` +
+    `sidecar_blake3` for 3-way conflict detection when an external app edits an
+    `.xmp` file, and adapter sync cursors.
+  - Full cold rebuild scans originals + `.xmp` sidecars + collection manifests
+    in parallel and reproduces the identical logical catalog state.
+- **Conflict policy:** When both Mudroom and an external app modify a sidecar
+  since the last recorded `sidecar_blake3`, merge disjoint fields
+  automatically and surface true same-field conflicts explicitly (never
+  silently clobber either side).
+
+## 4. Pure-Image `libimg` Primitives Contract
+
+This table maps every Mudroom requirement to the exact `libimg` crate and
+primitive, distinguishing what **already exists** from what is **planned** (so
+`libimg` waves can land them modularly without pulling Mudroom into `libimg`):
+
+| Primitive | Crate | Status | Contract & Target |
+| :--- | :--- | :---: | :--- |
+| `ByteSource`, `FileSource`, `SliceSource`, `StreamSource`, `MeteredSource`, `ByteRange` coalescing | `libimg-io` | Existing | Stateless bounded range reads & streaming under `ResourceBudget`. |
+| `ByteSink` & `MultiSink` single-read tee + bounded header-peek buffer | `libimg-io` | Planned | 1 read → `N` sinks with bounded RAM (`64–256 KiB` peek), optional inline byte-range tap (for previews) & caller-supplied hasher hook (keeps `blake3` dep optional/external). |
+| Zero-pixel `probe` & `libimg-agent` (`ops --json-schema`, `libimg.dag@v1`, `--dry-run`, MCP) | `libimg`, `libimg-agent` | Existing | Header/capability probe, schema-bound DAG, budget preflight; planned unified `probe --exif/--icc/--xmp` & `--agent` NDJSON mode. |
+| Embedded RAW preview extraction (`extract_raw_preview`) | `libimg-raw` | Planned | Range-read embedded JPEG/thumbnail span(s) + orientation across all 14 vendor RAW formats + DNG; `< 1 ms` extract, zero mosaic decode, `ResourceBudget`-bounded. |
+| 14-vendor RAW + DNG unpack, seekable tile ROI, `SmartRAW`, `DCP`, demosaic, highlight recovery, `Sigmoid`, burst HDR | `libimg-raw` | Existing | Safe/SIMD/parallel bit-exact unpack; `Rcd`/`Amaze`/`DualRcdAmaze`/`XTransMarkesteijn`. |
+| Multi-rep tiled/mipmapped store (`ImageStore`, `TileSource`, `IdleSyncPolicy`, `FgGuard`, `MipDamage`) | `libimg-store` | Existing | Foreground-priority proxy/ROI tile caching and cancelable background sync. |
+| 2D-tiled GPU `SmartRAW` | `libimg-wgpu` | Existing *(expanding)* | VRAM-capped 50+ MP tiled GPU execution; planned `XTransMarkesteijn`, `DCP`, and sub-pixel burst HDR parity. |
+| XMP / IPTC / `crs:` lossless-passthrough sidecar R/W | `libimg-io` / `libimg-core` | Planned | Bounded XML/RDF parser & serializer preserving unknown namespaces/attributes/nodes verbatim; `max_metadata_bytes` enforced; zero XXE/entity expansion. |
+| Programmatic cull telemetry (`focus`, `blur`, `clipping`, `pHash`, `noise`) | `libimg-ops` | Planned | Deterministic Laplacian/Tenengrad grid, gradient anisotropy, per-channel clip %, 64/256-bit `pHash`, flat-patch MAD; Safe == SIMD (or documented `f32` tol). |
+| Contact-sheet / grid tiling & fast shrink-on-load thumbnails | `libimg-ops`, `libimg-codec` | Planned *(compose exists)* | Pack `N` `256–384 px` oriented previews (or 1:1 focus crops) into one compact sheet with deterministic layout metadata. |
+| `LookProfile` statistics, deterministic solver & outlier scorer | `libimg-ops` | Planned | `OKLab` percentile/chroma/skin-corridor stats, bounded parametric `EditDelta` solver (`< 3 ms` on `256–512 px` proxy), `Matched \| Clamped \| Outlier` + reason codes, `.cube` 3D LUT apply. |
+| ICC v2/v4 soft-proofing, BPC, CMYK output, gamut mask & PPI-tuned sharpening | `libimg-ops`, `libimg-codec` | Planned *(ICC/CICP base exists)* | Rendering intents, BPC, paper-white preview, out-of-gamut fraction/mask, 16-bit RGB/CMYK TIFF encode, output sharpening. |
+| Multi-format web/HDR export (`JPEG`, `WebP`, `AVIF`, `JXL`, `PNG`, `TIFF`, `ISO 21496-1` gain maps) | `libimg-codec` | Existing *(expanding)* | Single-decode branching DAG fan-out; planned full Ultra HDR (`ISO 21496-1`) encode/decode & metadata-strip policy helpers. |
+
+## 5. Non-Goals (For This Spec & `libimg`)
+
+- Implementing Mudroom crates, UI, SQLite catalog code, or cloud SDKs in this
+  repository today.
+- Embedding ML models, face-recognition weights, or LLM clients inside `libimg`
+  (Mudroom may plug those in externally as optional cull/tag hooks).
+- Adding a custom scripting/filter DSL (use typed APIs, CLI flags, and
+  `libimg.dag@v1` JSON).
+- Guaranteeing pixel-identical reproduction of proprietary third-party RAW
+  develop engines (see [`ADAPTERS.md`](ADAPTERS.md) for exact fidelity tiers).

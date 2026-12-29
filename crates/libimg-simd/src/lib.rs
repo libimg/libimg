@@ -3490,6 +3490,43 @@ mod crx_fast {
         Some((x + 1, false))
     }
 
+    /// Equivalent to `crx_pk_u64(k, u64::from(u_half) + u64::from(d))` for `1 <= k <= 13`,
+    /// `u_half <= u32::MAX >> 1`, and `d < 0x1000_0000`. Avoids `i64` widening, three
+    /// threshold shifts, and `0..=15` clamping on the `u -> k` loop-carried path.
+    #[inline(always)]
+    fn crx_pk_mid(k: u32, u_half: u32, d: u32) -> u32 {
+        debug_assert!((1..=13).contains(&k) && u_half <= (u32::MAX >> 1) && d < 0x1000_0000);
+        let q = (u_half + d) >> (k - 1);
+        let lo = k - u32::from(q == 0);
+        let hi = u32::from(q >= 6) + u32::from(q >= 12);
+        lo + hi
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn crx_pk_mid_matches_scalar_reference() {
+        for k in 1..=13u32 {
+            let half = 1u32 << (k - 1);
+            let t3 = 3u32 << k;
+            let t6 = 6u32 << k;
+            let ds = [0, 1, half, t3 - 1, t3, t6, t6 + 1, 0x0FFF_FFFF];
+            for d in ds {
+                let mut us = vec![0u32, 1, 2, 3, u32::MAX - 1, u32::MAX];
+                for base in [half, t3, t6] {
+                    let rem = base.saturating_sub(d).saturating_mul(2);
+                    for off in [0u32, 1, 2] {
+                        us.push(rem.saturating_sub(off));
+                        us.push(rem.saturating_add(off));
+                    }
+                }
+                for u in us {
+                    let want = crx_pk_u64(k, u64::from(u >> 1) + u64::from(d));
+                    assert_eq!(crx_pk_mid(k, u >> 1, d), want, "k={k} u={u} d={d}");
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     fn ll_row_from(
         src: &[u8],
@@ -3568,6 +3605,88 @@ mod crx_fast {
             // SAFETY: `1 <= x < lim == pw - 1`, `prev.len() >= pw`, `out.len() == pw`.
             let (mut l, mut nw, mut t) = unsafe { (*op.add(x - 1), *pp.add(x - 1), *pp.add(x)) };
             while x < lim && pos <= safe_end {
+                // Two-pixel-per-refill fast path for the common `1 <= k <= 13`, `z < 12`,
+                // non-RLE, `0 <= l, t, nw < 2^28` interior. Each symbol consumes `1..=27` bits
+                // (`<= 54 <= 56` per pair) and each refill advances `cur_p` by `<= 7 <= 8` bytes.
+                let fast_lim = lim.min(x + (safe_end - pos) / 4);
+                if x + 1 < fast_lim {
+                    // SAFETY: `pos <= safe_end < src.len()`.
+                    let mut cur_p = unsafe { sp_ptr.add(pos) };
+                    let mut u_half = u >> 1;
+                    while x + 1 < fast_lim {
+                        // SAFETY: `x + 1 < fast_lim <= lim == pw - 1`, so `x + 2 < pw <= prev.len()`.
+                        let ne0 = unsafe { *pp.add(x + 1) };
+                        let z0 = buf.leading_zeros();
+                        if ((t ^ ne0) | (l ^ t)) == 0
+                            || z0 >= 12
+                            || k.wrapping_sub(1) > 12
+                            || ((l | t | nw) as u32) >= 0x1000_0000
+                        {
+                            break;
+                        }
+                        k = crx_pk_mid(k, u_half, (t - nw).unsigned_abs());
+                        let s0 = buf << z0;
+                        let u0_hi = (s0 >> (63 - k)) as u32;
+                        u = (z0.wrapping_sub(1) << k).wrapping_add(u0_hi);
+                        u_half = u >> 1;
+                        let kp1 = k + 1;
+                        buf = s0 << kp1;
+                        bl -= z0 + kp1;
+                        let zz0 = (u_half as i32) ^ -((u & 1) as i32);
+                        l = crx_med(l, t, nw).wrapping_add(zz0);
+                        // SAFETY: `x < fast_lim < out.len()`.
+                        unsafe { *op.add(x) = l };
+                        nw = t;
+                        t = ne0;
+                        x += 1;
+
+                        // SAFETY: `x < fast_lim <= lim == pw - 1`, so `x + 1 < pw <= prev.len()`.
+                        let ne1 = unsafe { *pp.add(x + 1) };
+                        let z1 = buf.leading_zeros();
+                        if ((t ^ ne1) | (l ^ t)) == 0
+                            || z1 >= 12
+                            || k.wrapping_sub(1) > 12
+                            || ((l | t) as u32) >= 0x1000_0000
+                        {
+                            // SAFETY: `cur_p <= sp_ptr + safe_end` and `29 <= bl <= 62`.
+                            unsafe {
+                                let word = u64::from_be(cur_p.cast::<u64>().read_unaligned());
+                                buf |= word >> bl;
+                                cur_p = cur_p.add(((63 - bl) >> 3) as usize);
+                                bl |= 56;
+                            }
+                            break;
+                        }
+                        k = crx_pk_mid(k, u_half, (t - nw).unsigned_abs());
+                        let s1 = buf << z1;
+                        let u1_hi = (s1 >> (63 - k)) as u32;
+                        u = (z1.wrapping_sub(1) << k).wrapping_add(u1_hi);
+                        u_half = u >> 1;
+                        let kp1 = k + 1;
+                        buf = s1 << kp1;
+                        bl -= z1 + kp1;
+                        // SAFETY: `cur_p <= sp_ptr + safe_end` and `2 <= bl <= 61`; advancing by
+                        // `<= 7 <= 8` bytes keeps `cur_p <= sp_ptr + safe_end` for `x + 1 < fast_lim`.
+                        unsafe {
+                            let word = u64::from_be(cur_p.cast::<u64>().read_unaligned());
+                            buf |= word >> bl;
+                            cur_p = cur_p.add(((63 - bl) >> 3) as usize);
+                            bl |= 56;
+                        }
+                        let zz1 = (u_half as i32) ^ -((u & 1) as i32);
+                        l = crx_med(l, t, nw).wrapping_add(zz1);
+                        // SAFETY: `x < fast_lim < out.len()`.
+                        unsafe { *op.add(x) = l };
+                        nw = t;
+                        t = ne1;
+                        x += 1;
+                    }
+                    // SAFETY: `cur_p` stayed within `sp_ptr..=sp_ptr.add(safe_end)`.
+                    pos = unsafe { cur_p.offset_from(sp_ptr) as usize };
+                    if x >= lim || pos > safe_end {
+                        break;
+                    }
+                }
                 // SAFETY: `x < pw - 1`, so `x + 1 < pw <= prev.len()`.
                 let ne = unsafe { *pp.add(x + 1) };
                 let z = buf.leading_zeros();
@@ -3610,10 +3729,10 @@ mod crx_fast {
                 let s = buf << z;
                 let u_hi = (s >> (63 - k)) as u32;
                 u = (z.wrapping_sub(1) << k).wrapping_add(u_hi);
-                let need = z + 1 + k;
-                buf <<= need;
-                bl -= need;
-                // SAFETY: `pos <= safe_end`, `bl` was `>= 56`, `1 <= need <= 56` so `bl <= 63`.
+                let kp1 = k + 1;
+                buf = s << kp1;
+                bl -= z + kp1;
+                // SAFETY: `pos <= safe_end`, `bl` was `>= 56`, `1 <= z + kp1 <= 56` so `bl <= 63`.
                 unsafe { refill_56(sp_ptr, &mut pos, &mut buf, &mut bl) };
                 let pr = crx_med(l, t, nw);
                 l = pr.saturating_add(crx_zz(u));

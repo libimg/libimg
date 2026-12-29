@@ -717,19 +717,27 @@ fn parse_legacy_olymp_makernote<S: ByteSource + ?Sized>(
 
 #[inline(always)]
 fn orf_predict(left: i32, up: i32, nw: i32) -> i32 {
-    let dl = (left - nw).abs();
-    let du = (up - nw).abs();
-    if (left < nw && nw < up) || (up < nw && nw < left) {
-        if dl > 32 || du > 32 {
-            left + up - nw
-        } else {
-            (left + up) >> 1
-        }
-    } else if dl > du {
-        left
-    } else {
-        up
-    }
+    // For valid 12/14-bit samples (`0..=16383`), `|dl_s * du_s| <= 16383^2 < i32::MAX`, so
+    // `dl_s * du_s < 0` is equivalent to `(left < nw && nw < up) || (up < nw && nw < left)`.
+    // Wrapping arithmetic keeps speculative deferred-check rows panic-free on corrupt input;
+    // the first out-of-range sample is always flagged and re-decoded via `decode_orf_row_slow`.
+    let dl_s = left.wrapping_sub(nw);
+    let du_s = up.wrapping_sub(nw);
+    let dl = dl_s.wrapping_abs();
+    let du = du_s.wrapping_abs();
+    let sum = left.wrapping_add(up);
+    let p_bet = core::hint::select_unpredictable(dl.max(du) > 32, sum.wrapping_sub(nw), sum >> 1);
+    let p_out = core::hint::select_unpredictable(dl > du, left, up);
+    core::hint::select_unpredictable(dl_s.wrapping_mul(du_s) < 0, p_bet, p_out)
+}
+
+#[inline(always)]
+fn orf_next_nb(mag: u32, c2: usize) -> u32 {
+    let ns = core::hint::select_unpredictable(c2 < 3, 2u32, 0u32);
+    // `mag | 3` matches `mag.leading_zeros()` for `mag >= 2` and forces `bit_len = 2` for
+    // `mag in 0..=1`, where `2 - ns <= 2 <= 2 + ns` still clamps identically to `2 + ns`.
+    let bit_len = 32 - (mag | 3).leading_zeros();
+    (bit_len - ns).clamp(2 + ns, 16)
 }
 
 #[inline(always)]
@@ -739,9 +747,7 @@ fn decode_orf_delta(
     c1: &mut i32,
     c2: &mut u32,
 ) -> ImgResult<i32> {
-    let ns = if *c2 < 3 { 2u32 } else { 0u32 };
-    let bit_len = 32 - c0.leading_zeros();
-    let nb = (2 + ns).max(bit_len.saturating_sub(ns)).min(16);
+    let nb = orf_next_nb(*c0, *c2 as usize);
 
     let (buf, left) = br.peek_buf(ORF_MAX_BITS_PER_PIXEL as u32);
     let (sign, low, mag) = if left >= ORF_MAX_BITS_PER_PIXEL as u32 {
@@ -785,8 +791,9 @@ fn decode_orf_delta(
     Ok((diff_hi << 2) | low)
 }
 
-#[inline]
-fn decode_orf_row(
+#[cold]
+#[inline(never)]
+fn decode_orf_row_slow(
     br: &mut MsbBitReader<'_>,
     prev: Option<&[u16]>,
     cur: &mut [u16],
@@ -836,6 +843,193 @@ fn decode_orf_row(
             left[p] = sample;
         }
     }
+    Ok(())
+}
+
+/// Top-aligned MSB bit reader with mask-free idempotent refill (`56 <= bl <= 63`) for ORF rows
+/// that have at least `width * 4 + 8` unread bytes remaining in `data`.
+struct OrfFastBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bl: u32,
+}
+
+impl OrfFastBits<'_> {
+    #[inline(always)]
+    fn refill(&mut self) {
+        let chunk = &self.data[self.pos..self.pos + 8];
+        let word = u64::from_be_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let bl = self.bl & 63;
+        self.buf |= word >> bl;
+        self.pos += ((63 - bl) >> 3) as usize;
+        self.bl = bl | 56;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_cold(&mut self, nb: u32) -> (i32, i32, u32) {
+        self.refill();
+        let buf = self.buf;
+        let sign_mask = (buf as i64 >> 63) as i32;
+        let low = ((buf >> 61) & 3) as i32;
+        let rem = buf << 3;
+        let z = (rem | (1u64 << 51)).leading_zeros();
+        if z < 12 {
+            let need = 4 + z + nb;
+            let top = (rem >> (67 - need)) as u32;
+            self.buf = buf << need;
+            self.bl -= need;
+            (sign_mask, low, (z.wrapping_sub(1) << nb).wrapping_add(top))
+        } else {
+            let esc = 16 - nb;
+            let high = if esc > 0 {
+                (((rem << 12) >> (64 - esc)) as u32) >> 1
+            } else {
+                0
+            };
+            let mid = ((rem << (12 + esc)) >> (64 - nb)) as u32;
+            self.buf = buf << ORF_MAX_BITS_PER_PIXEL;
+            self.bl -= ORF_MAX_BITS_PER_PIXEL as u32;
+            (sign_mask, low, (high << nb) | mid)
+        }
+    }
+
+    #[inline(always)]
+    fn decode_delta(&mut self, nb: &mut u32, c1: &mut i32, c2: &mut usize) -> i32 {
+        let k = *nb;
+        let buf = self.buf;
+        let rem = buf << 3;
+        let z = (rem | (1u64 << 51)).leading_zeros();
+        let need = 4 + z + k;
+        let (sign_mask, low, mag) = if (z < 12) & (need <= self.bl) {
+            // `rem` has `z` leading zeros, a `1` stop bit, then `k` bits of `mid`,
+            // so `rem >> (67 - need) == (1 << k) + mid` (`need in 6..=31`).
+            let top = (rem >> (67 - need)) as u32;
+            self.buf = buf << need;
+            self.bl -= need;
+            (
+                (buf as i64 >> 63) as i32,
+                ((buf >> 61) & 3) as i32,
+                (z.wrapping_sub(1) << k).wrapping_add(top),
+            )
+        } else {
+            self.step_cold(k)
+        };
+        // `mag < 12 * 2^16 = 786_432` and `|c1| < 85_000` by invariant, so `i32` cannot overflow.
+        let bias = *c1;
+        let diff_hi = ((mag as i32) ^ sign_mask) + bias;
+        *c1 = (diff_hi * 3 + bias) >> 5;
+        let nc2 = core::hint::select_unpredictable(mag > 16, 0, *c2 + 1);
+        *c2 = nc2;
+        *nb = orf_next_nb(mag, nc2);
+        (diff_hi << 2) | low
+    }
+}
+
+#[inline]
+fn decode_orf_row(
+    br: &mut MsbBitReader<'_>,
+    prev: Option<&[u16]>,
+    cur: &mut [u16],
+    max_val: i32,
+    base_offset: u64,
+) -> ImgResult<()> {
+    let width = cur.len();
+    let Some(up_row) = prev else {
+        return decode_orf_row_slow(br, None, cur, max_val, base_offset);
+    };
+    let (init_pos, init_buf, init_bl) = br.state();
+    let data = br.data();
+    // Each pixel consumes at most 31 bits (< 4 bytes); ensure `pos + 8 <= data.len()` for every
+    // refill in the row (plus `max_val` is `2^bits - 1` so `bad |= sample as u32` is exact).
+    let Some(need_bytes) = width.checked_mul(4).and_then(|n| n.checked_add(16)) else {
+        return decode_orf_row_slow(br, Some(up_row), cur, max_val, base_offset);
+    };
+    if width < 2
+        || up_row.len() < width
+        || init_bl > 63
+        || data.len().saturating_sub(init_pos) < need_bytes
+    {
+        return decode_orf_row_slow(br, Some(up_row), cur, max_val, base_offset);
+    }
+
+    let mut fb = OrfFastBits {
+        data,
+        pos: init_pos,
+        buf: init_buf,
+        bl: init_bl,
+    };
+    let (mut nb0, mut c1_0, mut c2_0) = (4u32, 0i32, 0usize);
+    let (mut nb1, mut c1_1, mut c2_1) = (4u32, 0i32, 0usize);
+
+    fb.refill();
+    let d0 = fb.decode_delta(&mut nb0, &mut c1_0, &mut c2_0);
+    let d1 = fb.decode_delta(&mut nb1, &mut c1_1, &mut c2_1);
+    let mut nw0 = i32::from(up_row[0]);
+    let mut nw1 = i32::from(up_row[1]);
+    let mut l0 = nw0.wrapping_add(d0);
+    let mut l1 = nw1.wrapping_add(d1);
+    cur[0] = l0 as u16;
+    cur[1] = l1 as u16;
+    let mut bad = (l0 as u32) | (l1 as u32);
+
+    let (up_quads, up_rem) = up_row[2..width].as_chunks::<4>();
+    let (cur_quads, cur_rem) = cur[2..width].as_chunks_mut::<4>();
+    for (uq, cq) in up_quads.iter().zip(cur_quads.iter_mut()) {
+        fb.refill();
+        let da = fb.decode_delta(&mut nb0, &mut c1_0, &mut c2_0);
+        let db = fb.decode_delta(&mut nb1, &mut c1_1, &mut c2_1);
+        let dc = fb.decode_delta(&mut nb0, &mut c1_0, &mut c2_0);
+        let dd = fb.decode_delta(&mut nb1, &mut c1_1, &mut c2_1);
+
+        let u0 = i32::from(uq[0]);
+        let u1 = i32::from(uq[1]);
+        l0 = orf_predict(l0, u0, nw0).wrapping_add(da);
+        l1 = orf_predict(l1, u1, nw1).wrapping_add(db);
+        let u2 = i32::from(uq[2]);
+        let u3 = i32::from(uq[3]);
+        let s0 = l0;
+        let s1 = l1;
+        l0 = orf_predict(l0, u2, u0).wrapping_add(dc);
+        l1 = orf_predict(l1, u3, u1).wrapping_add(dd);
+        nw0 = u2;
+        nw1 = u3;
+        bad |= (s0 as u32) | (s1 as u32) | (l0 as u32) | (l1 as u32);
+        *cq = [s0 as u16, s1 as u16, l0 as u16, l1 as u16];
+    }
+
+    if !cur_rem.is_empty() {
+        fb.refill();
+        for (i, (&u, slot)) in up_rem.iter().zip(cur_rem.iter_mut()).enumerate() {
+            let up = i32::from(u);
+            let s = if (i & 1) == 0 {
+                let d = fb.decode_delta(&mut nb0, &mut c1_0, &mut c2_0);
+                l0 = orf_predict(l0, up, nw0).wrapping_add(d);
+                nw0 = up;
+                l0
+            } else {
+                let d = fb.decode_delta(&mut nb1, &mut c1_1, &mut c2_1);
+                l1 = orf_predict(l1, up, nw1).wrapping_add(d);
+                nw1 = up;
+                l1
+            };
+            bad |= s as u32;
+            *slot = s as u16;
+        }
+    }
+
+    if bad > max_val as u32 {
+        return decode_orf_row_slow(br, Some(up_row), cur, max_val, base_offset);
+    }
+    let masked = if fb.bl == 0 {
+        0
+    } else {
+        fb.buf & (!0u64 << (64 - fb.bl))
+    };
+    br.set_state(fb.pos, masked, fb.bl);
     Ok(())
 }
 
@@ -1173,7 +1367,7 @@ fn decode_mixed_region(
                 if use_stream(&sp, s, mode) {
                     decode_orf_compressed_streamed(dctx.source, s, spec, dst, dctx.budget)
                 } else {
-                    let buf = read_chunk_bytes(dctx.source, s.offset, s.byte_count, dctx.budget)?;
+                    let buf = dctx.borrow_chunk(s.offset, s.byte_count)?;
                     decode_orf_compressed_slice(&buf, s.offset, spec, dst)
                 }
             }
@@ -1286,4 +1480,128 @@ pub(super) fn decode_roi(
     };
     let roi = Region::from_rect(rect)?;
     decode_region(dctx, meta, plan, roi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_bits(bits: &mut Vec<bool>, val: u32, n: u32) {
+        for i in (0..n).rev() {
+            bits.push(((val >> i) & 1) != 0);
+        }
+    }
+
+    fn pack_bits(bits: &[bool], pad_bytes: usize) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8) + pad_bytes];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                out[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        out
+    }
+
+    fn ref_predict(left: i32, up: i32, nw: i32) -> i32 {
+        let dl = (left - nw).abs();
+        let du = (up - nw).abs();
+        if (left < nw && nw < up) || (up < nw && nw < left) {
+            if dl > 32 || du > 32 {
+                left + up - nw
+            } else {
+                (left + up) >> 1
+            }
+        } else if dl > du {
+            left
+        } else {
+            up
+        }
+    }
+
+    #[test]
+    fn orf_fast_row_matches_slow_and_reports_first_oob_sample() {
+        let vals = [0, 1, 31, 32, 33, 64, 65, 2000, 4095, 16383];
+        for &l in &vals {
+            for &u in &vals {
+                for &nw in &vals {
+                    assert_eq!(orf_predict(l, u, nw), ref_predict(l, u, nw));
+                }
+            }
+        }
+        for c2 in 0..=5usize {
+            let ns = if c2 < 3 { 2u32 } else { 0u32 };
+            for mag in (0..=1024u32).chain([16383, 65535, 65536, 786_431, u32::MAX]) {
+                let bl = 32 - mag.leading_zeros();
+                let want = (2 + ns).max(bl.saturating_sub(ns)).min(16);
+                assert_eq!(orf_next_nb(mag, c2), want);
+            }
+        }
+
+        // Encode synthetic rows of even & odd widths (including a z == 12 escape symbol) and
+        // verify fast decode matches slow decode bit-for-bit, including exact reader state.
+        for width in [2usize, 3, 5, 6, 7, 13, 24] {
+            let mut bits = Vec::new();
+            let mut c0 = [0u32; 2];
+            let mut c2 = [0usize; 2];
+            for col in 0..width {
+                let p = col & 1;
+                let nb = orf_next_nb(c0[p], c2[p]);
+                let sign = if col < 2 { 0 } else { (col & 1) as u32 };
+                let low = (col % 4) as u32;
+                push_bits(&mut bits, sign, 1);
+                push_bits(&mut bits, low, 2);
+                let mag = if col == 4 && nb < 16 {
+                    // z == 12 escape: 12 zeros, (16 - nb) bits with high = 1 (shifted left by 1), mid = 3.
+                    push_bits(&mut bits, 0, 12);
+                    let esc = 16 - nb;
+                    let raw_esc = 2u32 & ((1u32 << esc) - 1);
+                    push_bits(&mut bits, raw_esc, esc);
+                    push_bits(&mut bits, 3, nb);
+                    ((raw_esc >> 1) << nb) | 3
+                } else {
+                    let z = ((col * 3) % 5) as u32;
+                    let mid = (col as u32) & ((1u32 << nb) - 1);
+                    push_bits(&mut bits, 0, z);
+                    push_bits(&mut bits, 1, 1);
+                    push_bits(&mut bits, mid, nb);
+                    (z << nb) | mid
+                };
+                c0[p] = mag;
+                c2[p] = if mag > 16 { 0 } else { c2[p] + 1 };
+            }
+            let data = pack_bits(&bits, width * 4 + 32);
+            let up: Vec<u16> = (0..width)
+                .map(|i| (2000 + ((i * 19) % 97)) as u16)
+                .collect();
+            let mut fast = vec![0u16; width];
+            let mut slow = vec![0u16; width];
+            let mut br_f = MsbBitReader::new(&data, "ORF compressed");
+            let mut br_s = MsbBitReader::new(&data, "ORF compressed");
+            decode_orf_row(&mut br_f, Some(&up), &mut fast, 4095, 77).unwrap();
+            decode_orf_row_slow(&mut br_s, Some(&up), &mut slow, 4095, 77).unwrap();
+            assert_eq!(fast, slow, "width={width}");
+            let (pf, _, blf) = br_f.state();
+            let (ps, _, bls) = br_s.state();
+            assert_eq!(pf * 8 - blf as usize, ps * 8 - bls as usize);
+        }
+
+        // Out-of-range sample in fast path must fall back and report the exact same error as slow.
+        let mut bits = Vec::new();
+        for _ in 0..8 {
+            push_bits(&mut bits, 0, 1);
+            push_bits(&mut bits, 3, 2);
+            push_bits(&mut bits, 0, 11);
+            push_bits(&mut bits, 1, 1);
+            push_bits(&mut bits, 15, 4);
+        }
+        let data = pack_bits(&bits, 64);
+        let up = vec![4090u16; 8];
+        let mut fast = vec![0u16; 8];
+        let mut slow = vec![0u16; 8];
+        let mut br_f = MsbBitReader::new(&data, "ORF compressed");
+        let mut br_s = MsbBitReader::new(&data, "ORF compressed");
+        let ef = decode_orf_row(&mut br_f, Some(&up), &mut fast, 4095, 99).unwrap_err();
+        let es = decode_orf_row_slow(&mut br_s, Some(&up), &mut slow, 4095, 99).unwrap_err();
+        assert_eq!(ef.to_string(), es.to_string());
+    }
 }

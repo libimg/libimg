@@ -10,7 +10,7 @@ use libimg_bench_schema::{
     TelemetryDb, TestSpec, ThroughputMetrics, TimingMetrics, TransportMetrics, TrialSpec,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -848,6 +848,178 @@ fn collect_sota_facets(rows: &[DashboardSotaRow]) -> DashboardSotaFacets {
     }
 }
 
+#[derive(Serialize)]
+struct DashboardTopPerformers<'a> {
+    best_jpeg: Option<&'a LeaderboardRow>,
+    best_alpha: Option<&'a LeaderboardRow>,
+    best_range: Option<&'a LeaderboardRow>,
+}
+
+#[derive(Serialize)]
+struct DashboardTrendPoint<'a> {
+    git_sha: &'a str,
+    date: &'a str,
+    mp_s: f64,
+    median_ns: u64,
+    run_id: &'a str,
+    binary_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct DashboardTrendSeries<'a> {
+    trial_id: &'a str,
+    binary_id: &'a str,
+    is_lib: bool,
+    points: Vec<DashboardTrendPoint<'a>>,
+}
+
+#[derive(Serialize)]
+struct DashboardMetaPayload<'a> {
+    schema_version: &'a str,
+    generated_at_utc: &'a str,
+    db_path: &'a str,
+    bundle_kind: &'static str,
+    trials_url: &'static str,
+    overview: &'a DashboardOverview,
+    runs: &'a [RunMetadata],
+    host_envs: &'a [DashboardHostEnv],
+    safety_rows: &'a [SafetyRow],
+    hypothesis_gates: &'a [HypothesisGateResult],
+    facets: &'a DashboardFacets,
+    sota_results: &'a [DashboardSotaRow],
+    sota_facets: &'a DashboardSotaFacets,
+    run_trial_counts: BTreeMap<&'a str, usize>,
+    top_performers: DashboardTopPerformers<'a>,
+    trend_series: Vec<DashboardTrendSeries<'a>>,
+}
+
+#[derive(Serialize)]
+struct DashboardTrialsPayload<'a> {
+    schema_version: &'a str,
+    generated_at_utc: &'a str,
+    bundle_kind: &'static str,
+    host_envs: &'a [DashboardHostEnv],
+    binaries: &'a [DashboardBinary],
+    inputs: &'a [DashboardInput],
+    tests: &'a [DashboardTest],
+    trials: &'a [DashboardTrialRecord],
+    corpus_rates: &'a [SqlCorpusRateRow],
+    wasm_bundles: &'a [WasmBundleRow],
+}
+
+fn is_non_pixel_probe_test_id(test_id: &str) -> bool {
+    let lower = test_id.to_ascii_lowercase();
+    lower.contains("range_coalesce")
+        || lower
+            .split(['.', '_', '-'])
+            .any(|tok| tok == "probe" || tok == "headerprobe")
+}
+
+fn build_top_performers(leaderboard: &[LeaderboardRow]) -> DashboardTopPerformers<'_> {
+    let cmp_desc = |a: &&LeaderboardRow, b: &&LeaderboardRow| b.src_mp_s.total_cmp(&a.src_mp_s);
+    let non_adv: Vec<&LeaderboardRow> = leaderboard
+        .iter()
+        .filter(|r| {
+            r.corpus_slice != "adversarial"
+                && !is_non_pixel_probe_test_id(&r.test_id)
+                && r.src_mp_s.is_finite()
+        })
+        .collect();
+
+    let mut jpeg: Vec<&LeaderboardRow> = non_adv
+        .iter()
+        .copied()
+        .filter(|r| r.format_family == "jpeg")
+        .collect();
+    jpeg.sort_by(cmp_desc);
+    let best_jpeg = jpeg
+        .iter()
+        .copied()
+        .find(|r| r.size_class == "S2")
+        .or_else(|| jpeg.first().copied());
+
+    let mut alpha: Vec<&LeaderboardRow> = non_adv
+        .iter()
+        .copied()
+        .filter(|r| r.input_id.contains("uialpha") || r.format_family == "png")
+        .collect();
+    alpha.sort_by(cmp_desc);
+    let best_alpha = alpha
+        .iter()
+        .copied()
+        .find(|r| r.input_id.contains("uialpha"))
+        .or_else(|| alpha.first().copied());
+
+    let mut range: Vec<&LeaderboardRow> = non_adv
+        .iter()
+        .copied()
+        .filter(|r| r.transport_profile == "T_range_http")
+        .collect();
+    range.sort_by(cmp_desc);
+    let best_range = range.first().copied();
+
+    DashboardTopPerformers {
+        best_jpeg,
+        best_alpha,
+        best_range,
+    }
+}
+
+fn build_trend_series(regression: &[RegressionRow]) -> Vec<DashboardTrendSeries<'_>> {
+    let mut by_series: BTreeMap<&str, Vec<&RegressionRow>> = BTreeMap::new();
+    for r in regression {
+        if !r.valid_for_ranking || !r.src_mp_s.is_finite() || r.src_mp_s <= 0.0 {
+            continue;
+        }
+        by_series.entry(r.trial_id.as_str()).or_default().push(r);
+    }
+    let mut ranked = Vec::new();
+    for (trial_id, mut list) in by_series {
+        list.sort_by(|a, b| a.trial_date_utc.cmp(&b.trial_date_utc));
+        let Some(first) = list.first().copied() else {
+            continue;
+        };
+        let mut points: Vec<DashboardTrendPoint<'_>> = Vec::new();
+        let mut idx_by_sha: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in list {
+            let date = r
+                .trial_date_utc
+                .get(..10)
+                .unwrap_or(r.trial_date_utc.as_str());
+            let pt = DashboardTrendPoint {
+                git_sha: &r.git_sha,
+                date,
+                mp_s: r.src_mp_s,
+                median_ns: r.median_ns,
+                run_id: &r.run_id,
+                binary_id: &r.binary_id,
+            };
+            if let Some(&idx) = idx_by_sha.get(r.git_sha.as_str()) {
+                points[idx] = pt;
+            } else {
+                idx_by_sha.insert(r.git_sha.as_str(), points.len());
+                points.push(pt);
+            }
+        }
+        if points.len() >= 2 {
+            ranked.push(DashboardTrendSeries {
+                trial_id,
+                binary_id: &first.binary_id,
+                is_lib: first.library_name.contains("libimg"),
+                points,
+            });
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.is_lib
+            .cmp(&a.is_lib)
+            .then_with(|| b.points.len().cmp(&a.points.len()))
+            .then_with(|| a.trial_id.cmp(b.trial_id))
+    });
+    ranked.truncate(30);
+    ranked
+}
+
 pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<DashboardExportSummary> {
     let payload = build_dashboard_payload(&opts.db_path)?;
     fs::create_dir_all(&opts.out_dir).with_context(|| {
@@ -857,6 +1029,56 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
         )
     })?;
 
+    let mut run_trial_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for tr in &payload.trials {
+        *run_trial_counts.entry(tr.run_id.as_str()).or_insert(0) += 1;
+    }
+    let primary_hosts = if payload.host_envs.is_empty() {
+        &[][..]
+    } else {
+        &payload.host_envs[..1]
+    };
+    let meta = DashboardMetaPayload {
+        schema_version: &payload.schema_version,
+        generated_at_utc: &payload.generated_at_utc,
+        db_path: &payload.db_path,
+        bundle_kind: "sota_meta",
+        trials_url: "./trials.json",
+        overview: &payload.overview,
+        runs: &payload.runs,
+        host_envs: primary_hosts,
+        safety_rows: &payload.safety_rows,
+        hypothesis_gates: &payload.hypothesis_gates,
+        facets: &payload.facets,
+        sota_results: &payload.sota_results,
+        sota_facets: &payload.sota_facets,
+        run_trial_counts,
+        top_performers: build_top_performers(&payload.leaderboard),
+        trend_series: build_trend_series(&payload.regression_series),
+    };
+    let trials_bundle = DashboardTrialsPayload {
+        schema_version: &payload.schema_version,
+        generated_at_utc: &payload.generated_at_utc,
+        bundle_kind: "trials",
+        host_envs: &payload.host_envs,
+        binaries: &payload.binaries,
+        inputs: &payload.inputs,
+        tests: &payload.tests,
+        trials: &payload.trials,
+        corpus_rates: &payload.corpus_rates,
+        wasm_bundles: &payload.wasm_bundles,
+    };
+
+    let meta_json = serde_json::to_string(&meta)?;
+    write_atomic(
+        &opts.out_dir.join("sota-meta.json"),
+        format!("{meta_json}\n").as_bytes(),
+    )?;
+    let trials_json = serde_json::to_string(&trials_bundle)?;
+    write_atomic(
+        &opts.out_dir.join("trials.json"),
+        format!("{trials_json}\n").as_bytes(),
+    )?;
     let json = serde_json::to_string(&payload)?;
     write_atomic(
         &opts.out_dir.join("data.json"),
@@ -1007,6 +1229,8 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
         "/" | "/index.html" => Some(("index.html", "text/html; charset=utf-8")),
         "/styles.css" => Some(("styles.css", "text/css")),
         "/app.js" => Some(("app.js", "application/javascript")),
+        "/sota-meta.json" => Some(("sota-meta.json", "application/json")),
+        "/trials.json" => Some(("trials.json", "application/json")),
         "/data.json" => Some(("data.json", "application/json")),
         _ => None,
     };
@@ -1208,6 +1432,56 @@ mod tests {
                 && DASHBOARD_APP_JS.contains("Pareto Frontier (Throughput vs WASM Brotli)"),
             "Overview pass count must be dynamic and #pareto-heading must update for WASM mode"
         );
+        assert!(
+            !DASHBOARD_APP_JS.contains("style:")
+                && !DASHBOARD_APP_JS.contains("setAttribute(\"style\""),
+            "app.js must avoid inline style attributes for strict style-src 'self' CSP"
+        );
+        assert!(
+            !DASHBOARD_APP_JS.contains("cache: \"no-store\"")
+                && DASHBOARD_APP_JS.contains("cache: \"no-cache\"")
+                && DASHBOARD_APP_JS.contains("./sota-meta.json")
+                && DASHBOARD_APP_JS.contains("./trials.json"),
+            "app.js must fetch sota-meta.json and lazy-load trials.json with cache: no-cache"
+        );
+        assert!(
+            DASHBOARD_APP_JS.contains("isNonPixelProbeTrial")
+                && DASHBOARD_APP_JS.contains("buildLog10Ticks")
+                && DASHBOARD_APP_JS.contains("placeParetoLabels")
+                && DASHBOARD_APP_JS.contains("normalizeRawVendor")
+                && DASHBOARD_APP_JS.contains("p.opp.parity_status")
+                && DASHBOARD_APP_JS.contains("exact vs opp")
+                && DASHBOARD_APP_JS.contains("SIMD==safe")
+                && DASHBOARD_APP_JS.contains("v8ExactKernels")
+                && !DASHBOARD_APP_JS.contains("${v8Kernels}/${v8Kernels} PASS"),
+            "app.js must preserve M21 W2 dashboard audit invariants"
+        );
+        assert!(
+            !DASHBOARD_APP_JS.to_ascii_lowercase().contains("competitor")
+                && !DASHBOARD_INDEX_HTML
+                    .to_ascii_lowercase()
+                    .contains("competitor"),
+            "dashboard assets must use reference/peer library terminology"
+        );
+        assert!(
+            DASHBOARD_INDEX_HTML.contains("Content-Security-Policy")
+                && DASHBOARD_INDEX_HTML.contains("style-src 'self'")
+                && DASHBOARD_INDEX_HTML.contains("rel=\"icon\"")
+                && DASHBOARD_INDEX_HTML.contains("name=\"description\"")
+                && DASHBOARD_INDEX_HTML.contains("property=\"og:title\""),
+            "index.html must include strict CSP, inline favicon, and SEO/OG metadata"
+        );
+        assert!(
+            DASHBOARD_STYLES_CSS.contains(":focus-visible")
+                && DASHBOARD_STYLES_CSS.contains("--accent: #0369a1;")
+                && !DASHBOARD_STYLES_CSS.contains("--subtle: #64748b;"),
+            "styles.css must enforce WCAG 2 AA contrast tokens and :focus-visible"
+        );
+        assert!(is_non_pixel_probe_test_id(
+            "t2.ci_fast_libimg_range_coalesce"
+        ));
+        assert!(is_non_pixel_probe_test_id("t1.header_probe_png"));
+        assert!(!is_non_pixel_probe_test_id("t1.full_real_cc0_decode"));
     }
 
     fn verify_js_delimiters_balanced(src: &str) {

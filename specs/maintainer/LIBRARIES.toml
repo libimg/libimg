@@ -1,0 +1,318 @@
+# Watched catalog of peer and reference imaging libraries for `libimg`.
+#
+# CLEAN-ROOM RULE:
+#   Every entry below is watched strictly via public prose release notes,
+#   changelogs, high-level public API documentation, and black-box execution
+#   of prebuilt binaries / shared libraries. NEVER read, copy, or disassemble
+#   implementation source code or commit diffs for any listed project,
+#   regardless of license.
+#
+# Fields:
+#   id                  - Stable identifier (matches sota_results engine prefix where applicable).
+#   name                - Human-readable project name.
+#   category            - Primary domain: "codecs" | "jxl" | "raw" | "color_science" | "pipeline" | "metadata" | "architecture".
+#   role                - "benchmark_oracle" | "parity_oracle" | "ecosystem_watch".
+#   upstream_license    - Informational upstream license summary (NOT a license for libimg).
+#   releases_url        - Public release notes / tags page (prose only; do not open source diffs).
+#   benchmarked_version - Exact version currently recorded in data/benchmarks.sqlite, or "" if not yet in sota_results.
+#   methodology         - "in_process" | "cli_subprocess" | "docs_only".
+#   sota_categories     - `libimg-bench sota` categories to re-run on a new stable release.
+#   cadence             - "weekly" | "biweekly" | "monthly".
+#   last_checked        - ISO-8601 UTC date of the most recent check.
+#   watch_focus         - What to look for in public release notes.
+
+schema_version = "libimg.maintainer.libraries.v1"
+
+[[libraries]]
+id = "image-rs"
+name = "image (image-rs)"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "MIT OR Apache-2.0"
+releases_url = "https://github.com/image-rs/image/releases"
+benchmarked_version = "0.25.10"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "weekly"
+last_checked = "2026-12-28"
+watch_focus = ["Rust imaging API ergonomics", "codec throughput", "format/limit coverage", "APNG/EXR/QOI/TIFF/WebP updates"]
+
+[[libraries]]
+id = "libpng"
+name = "libpng"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "libpng-2.0"
+releases_url = "https://github.com/pnggroup/libpng/releases"
+benchmarked_version = "1.6.59"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["PNG 3rd edition chunks (cICP/eXIf/mDCV/cLLI)", "APNG", "SIMD filter speed", "malformed-chunk advisories"]
+
+[[libraries]]
+id = "libjpeg-turbo"
+name = "libjpeg-turbo"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "IJG AND BSD-3-Clause AND Zlib"
+releases_url = "https://github.com/libjpeg-turbo/libjpeg-turbo/releases"
+benchmarked_version = "3.1.3"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["JPEG decode/encode throughput", "12-bit/lossless JPEG", "SIMD gains", "security advisories"]
+
+[[libraries]]
+id = "libwebp"
+name = "libwebp"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "BSD-3-Clause"
+releases_url = "https://chromium.googlesource.com/webm/libwebp/+refs"
+benchmarked_version = "1.6.0"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["VP8/VP8L throughput", "animated WebP", "container/Huffman advisories"]
+
+[[libraries]]
+id = "libtiff"
+name = "libtiff"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "libtiff"
+releases_url = "https://gitlab.com/libtiff/libtiff/-/releases"
+benchmarked_version = "4.7.2"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["BigTIFF", "tiled/strip predictors", "IFD-loop and allocation advisories"]
+
+[[libraries]]
+id = "giflib"
+name = "giflib"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "MIT"
+releases_url = "https://sourceforge.net/projects/giflib/files/"
+benchmarked_version = "6.1.3"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["GIF decode throughput", "animated frame/LZW edge-case advisories"]
+
+[[libraries]]
+id = "openexr"
+name = "OpenEXR"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "BSD-3-Clause"
+releases_url = "https://github.com/AcademySoftwareFoundation/openexr/releases"
+benchmarked_version = "3.4.16"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["PIZ/ZIP/DWAA/DWAB/HTJ2K compression", "multi-part/deep EXR", "OpenEXRCore throughput", "corrupt-chunk advisories"]
+
+[[libraries]]
+id = "libavif"
+name = "libavif"
+category = "codecs"
+role = "benchmark_oracle"
+upstream_license = "BSD-2-Clause"
+releases_url = "https://github.com/AOMediaCodec/libavif/releases"
+benchmarked_version = "1.4.2"
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "biweekly"
+last_checked = "2026-12-28"
+watch_focus = ["AVIF/ISOBMFF conformance", "ISO 21496-1 gain maps", "grid/alpha/10-12-bit", "decode throughput"]
+
+[[libraries]]
+id = "dav1d"
+name = "dav1d"
+category = "codecs"
+role = "ecosystem_watch"
+upstream_license = "BSD-2-Clause"
+releases_url = "https://code.videolan.org/videolan/dav1d/-/releases"
+benchmarked_version = ""
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["AV1 still-image decode speed (paired via libavif)", "8/10/12-bit SIMD benchmarks", "security advisories"]
+
+[[libraries]]
+id = "libjxl"
+name = "libjxl (djxl / cjxl)"
+category = "jxl"
+role = "benchmark_oracle"
+upstream_license = "BSD-3-Clause"
+releases_url = "https://github.com/libjxl/libjxl/releases"
+benchmarked_version = "0.11.2"
+methodology = "cli_subprocess"
+sota_categories = ["jxl"]
+cadence = "weekly"
+last_checked = "2026-12-28"
+watch_focus = ["Modular & VarDCT decode/encode speed", "ISO/IEC 18181 conformance", "ICC/XYB/HDR/gain-map support", "patches/splines/animation"]
+
+[[libraries]]
+id = "libheif"
+name = "libheif"
+category = "codecs"
+role = "ecosystem_watch"
+upstream_license = "LGPL-3.0-or-later"
+releases_url = "https://github.com/strukturag/libheif/releases"
+benchmarked_version = ""
+methodology = "cli_subprocess"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["HEIF/HEIC/MIAF container features", "ISO 21496-1 gain maps", "tiled decode API concepts", "ISOBMFF advisories"]
+
+[[libraries]]
+id = "libraw"
+name = "LibRaw"
+category = "raw"
+role = "benchmark_oracle"
+upstream_license = "LGPL-2.1-only OR CDDL-1.0"
+releases_url = "https://github.com/LibRaw/LibRaw/releases"
+benchmarked_version = "0.22.1"
+methodology = "in_process"
+sota_categories = ["raw"]
+cadence = "weekly"
+last_checked = "2026-12-28"
+watch_focus = ["Newly released camera models & RAW variants", "1T/8T unpack throughput", "DNG 1.6/1.7 tags", "malformed-RAW advisories"]
+
+[[libraries]]
+id = "darktable"
+name = "darktable (RawSpeed)"
+category = "raw"
+role = "benchmark_oracle"
+upstream_license = "GPL-3.0-or-later"
+releases_url = "https://github.com/darktable-org/darktable/releases"
+benchmarked_version = "5.4.1"
+methodology = "cli_subprocess"
+sota_categories = ["raw", "color_science"]
+cadence = "biweekly"
+last_checked = "2026-12-28"
+watch_focus = ["RawSpeed 1T/8T load-raw speed", "new camera RAW support", "demosaic/highlight/tone-map quality", "XMP sidecar compatibility"]
+
+[[libraries]]
+id = "rawtherapee"
+name = "RawTherapee"
+category = "color_science"
+role = "benchmark_oracle"
+upstream_license = "GPL-3.0-or-later"
+releases_url = "https://github.com/RawTherapee/RawTherapee/releases"
+benchmarked_version = "5.12"
+methodology = "cli_subprocess"
+sota_categories = ["color_science"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["Bayer/X-Trans demosaic quality & speed", "DCP color fidelity", "highlight reconstruction", "CA/defringe"]
+
+[[libraries]]
+id = "libvips"
+name = "libvips"
+category = "pipeline"
+role = "ecosystem_watch"
+upstream_license = "LGPL-2.1-or-later"
+releases_url = "https://github.com/libvips/libvips/releases"
+benchmarked_version = ""
+methodology = "cli_subprocess"
+sota_categories = ["codecs"]
+cadence = "biweekly"
+last_checked = "2026-12-28"
+watch_focus = ["Streaming/demand-driven pipeline ergonomics", "peak-RSS scaling", "CLI/binding conventions", "ICC & thumbnailing workflows"]
+
+[[libraries]]
+id = "zune-image"
+name = "zune-image / zune-jpeg"
+category = "codecs"
+role = "parity_oracle"
+upstream_license = "MIT OR Apache-2.0 OR Zlib"
+releases_url = "https://github.com/etemesi254/zune-image/releases"
+benchmarked_version = ""
+methodology = "in_process"
+sota_categories = ["codecs"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["Pure-Rust JPEG/codec differential parity", "Rust API & feature-flag ergonomics"]
+
+[[libraries]]
+id = "moxcms"
+name = "moxcms"
+category = "color_science"
+role = "parity_oracle"
+upstream_license = "BSD-3-Clause OR Apache-2.0"
+releases_url = "https://github.com/awxkee/moxcms/releases"
+benchmarked_version = ""
+methodology = "in_process"
+sota_categories = ["color_science"]
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["ICC v2/v4 & CICP differential parity", "soft-proofing / CMYK / BPC coverage"]
+
+[[libraries]]
+id = "fast-image-resize"
+name = "fast_image_resize"
+category = "pipeline"
+role = "ecosystem_watch"
+upstream_license = "MIT OR Apache-2.0"
+releases_url = "https://github.com/Cykooz/fast_image_resize/releases"
+benchmarked_version = ""
+methodology = "docs_only"
+sota_categories = []
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["Resampling API ergonomics", "alpha-premultiplication & color-space options", "SIMD throughput benchmarks"]
+
+[[libraries]]
+id = "imagemagick"
+name = "ImageMagick"
+category = "pipeline"
+role = "parity_oracle"
+upstream_license = "ImageMagick"
+releases_url = "https://github.com/ImageMagick/ImageMagick/releases"
+benchmarked_version = ""
+methodology = "cli_subprocess"
+sota_categories = []
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["Adversarial safety/resource-limit advisories", "format edge cases", "CLI parity checks"]
+
+[[libraries]]
+id = "ffmpeg"
+name = "FFmpeg"
+category = "pipeline"
+role = "parity_oracle"
+upstream_license = "LGPL-2.1-or-later"
+releases_url = "https://ffmpeg.org/download.html#releases"
+benchmarked_version = ""
+methodology = "cli_subprocess"
+sota_categories = []
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["Still-image/animated-sequence codec advisories", "CICP/HDR/color-transfer conventions", "adversarial safety matrix"]
+
+[[libraries]]
+id = "exiftool"
+name = "ExifTool"
+category = "metadata"
+role = "parity_oracle"
+upstream_license = "Artistic-1.0-Perl OR GPL-1.0-or-later"
+releases_url = "https://exiftool.org/history.html"
+benchmarked_version = ""
+methodology = "cli_subprocess"
+sota_categories = []
+cadence = "monthly"
+last_checked = "2026-12-28"
+watch_focus = ["New EXIF/IPTC/XMP/MakerNote tag definitions", "black-box metadata parity", "XMP sidecar interoperability"]

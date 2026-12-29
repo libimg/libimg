@@ -3062,31 +3062,601 @@ fn plane_roi_range(t0: usize, i0: usize, i1: usize, stride: usize, phase: usize)
     (first / 2, last / 2 + 1)
 }
 
-fn scatter_plane(buf: &[u16], job: PlaneJob, n_planes: u8, sroi: Region, out: &mut [u16]) {
+fn scatter_plane_band(
+    buf: &[u16],
+    job: PlaneJob,
+    n_planes: u8,
+    sroi: Region,
+    band_y0: usize,
+    band_h: usize,
+    band: &mut [u16],
+) {
     let rw = sroi.w as usize;
     let sx0 = sroi.x as usize;
     let sy0 = sroi.y as usize;
     let pw_out = job.px1 - job.px0;
+    let ph_out = job.py1 - job.py0;
+    let band_y1 = band_y0 + band_h;
     if n_planes == 1 {
         let dx = job.tile_sx + job.px0 - sx0;
         let dy = job.tile_sy + job.py0 - sy0;
-        for r in 0..(job.py1 - job.py0) {
-            let d0 = (dy + r) * rw + dx;
-            out[d0..d0 + pw_out].copy_from_slice(&buf[r * pw_out..(r + 1) * pw_out]);
+        let r0 = band_y0.saturating_sub(dy);
+        let r1 = band_y1.saturating_sub(dy).min(ph_out);
+        for r in r0..r1 {
+            let d0 = (dy + r - band_y0) * rw + dx;
+            band[d0..d0 + pw_out].copy_from_slice(&buf[r * pw_out..(r + 1) * pw_out]);
         }
     } else {
         let py_phase = job.plane_idx >> 1;
         let px_phase = job.plane_idx & 1;
         let dx0 = job.tile_sx + 2 * job.px0 + px_phase - sx0;
         let dy0 = job.tile_sy + 2 * job.py0 + py_phase - sy0;
-        for r in 0..(job.py1 - job.py0) {
+        let r0 = band_y0.saturating_sub(dy0).div_ceil(2);
+        let r1 = band_y1.saturating_sub(dy0).div_ceil(2).min(ph_out);
+        for r in r0..r1 {
             let srow = &buf[r * pw_out..(r + 1) * pw_out];
-            let drow = &mut out[(dy0 + 2 * r) * rw..(dy0 + 2 * r + 1) * rw];
+            let ly = dy0 + 2 * r - band_y0;
+            let drow = &mut band[ly * rw..(ly + 1) * rw];
             for (c, &v) in srow.iter().enumerate() {
                 drow[dx0 + 2 * c] = v;
             }
         }
     }
+}
+
+fn scatter_chunk_band(
+    bufs: &[Vec<u16>],
+    jobs: &[PlaneJob],
+    n_planes: u8,
+    sroi: Region,
+    band_y0: usize,
+    band_h: usize,
+    band: &mut [u16],
+) {
+    let rw = sroi.w as usize;
+    let sx0 = sroi.x as usize;
+    let sy0 = sroi.y as usize;
+    let band_y1 = band_y0 + band_h;
+    let mut i = 0usize;
+    while i < jobs.len() {
+        if n_planes == 4 && i + 1 < jobs.len() {
+            let j0 = jobs[i];
+            let j1 = jobs[i + 1];
+            if j0.tile_hit_idx == j1.tile_hit_idx
+                && (j0.plane_idx & 1) == 0
+                && j1.plane_idx == j0.plane_idx + 1
+                && (j0.px0, j0.px1, j0.py0, j0.py1) == (j1.px0, j1.px1, j1.py0, j1.py1)
+            {
+                let pw_out = j0.px1 - j0.px0;
+                let ph_out = j0.py1 - j0.py0;
+                let dx0 = j0.tile_sx + 2 * j0.px0 - sx0;
+                let dy0 = j0.tile_sy + 2 * j0.py0 + (j0.plane_idx >> 1) - sy0;
+                let r0 = band_y0.saturating_sub(dy0).div_ceil(2);
+                let r1 = band_y1.saturating_sub(dy0).div_ceil(2).min(ph_out);
+                let b0 = &bufs[i];
+                let b1 = &bufs[i + 1];
+                for r in r0..r1 {
+                    let s0 = &b0[r * pw_out..(r + 1) * pw_out];
+                    let s1 = &b1[r * pw_out..(r + 1) * pw_out];
+                    let ly = dy0 + 2 * r - band_y0;
+                    let d0 = ly * rw + dx0;
+                    let (pairs, _) = band[d0..d0 + 2 * pw_out].as_chunks_mut::<2>();
+                    for ((dst, &a), &b) in pairs.iter_mut().zip(s0).zip(s1) {
+                        *dst = [a, b];
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+        scatter_plane_band(&bufs[i], jobs[i], n_planes, sroi, band_y0, band_h, band);
+        i += 1;
+    }
+}
+
+fn scatter_chunk_par(
+    bufs: &[Vec<u16>],
+    jobs: &[PlaneJob],
+    n_planes: u8,
+    sroi: Region,
+    max_workers: usize,
+    exec_fn: &super::RawBandExecutor<'_>,
+    out: &mut [u16],
+) -> ImgResult<()> {
+    let rw = sroi.w as usize;
+    let rh = sroi.h as usize;
+    let n_bands = max_workers.min(rh.div_ceil(64)).max(1);
+    if n_bands <= 1 || out.len() < 131_072 {
+        scatter_chunk_band(bufs, jobs, n_planes, sroi, 0, rh, out);
+        return Ok(());
+    }
+    let step = rh.div_ceil(n_bands);
+    let mut y0s = Vec::with_capacity(n_bands);
+    let mut heights = Vec::with_capacity(n_bands);
+    let mut y = 0usize;
+    while y < rh {
+        let h = step.min(rh - y);
+        y0s.push(y);
+        heights.push(h as u32);
+        y += h;
+    }
+    let mut bands = super::split_row_bands(out, rw, &heights);
+    exec_fn(&mut bands, &|bi, band| {
+        scatter_chunk_band(
+            bufs,
+            jobs,
+            n_planes,
+            sroi,
+            y0s[bi],
+            heights[bi] as usize,
+            band,
+        );
+        Ok(())
+    })
+}
+
+fn build_crx_coarse_stream<'a>(
+    raw: &'a [u8],
+    plane: &CrxPlaneDesc,
+    dims: &[CrxLevelDims],
+    ov: CrxTileOverlap,
+    init: i32,
+    qp: Option<&QpMap>,
+) -> ImgResult<CrxRowSource<'a>> {
+    let levels = dims.len();
+    let band_slice = |b: CrxBandDesc| -> &'a [u8] {
+        let s = (b.offset - plane.offset) as usize;
+        &raw[s..s + b.size as usize]
+    };
+    let coarsest = dims[levels - 1];
+    let b0 = plane.bands[0];
+    let mut stream = CrxRowSource::Ll(Box::new(CrxLlStream::new(
+        band_slice(b0),
+        CrxLlSpec {
+            pw: coarsest.wl,
+            ph: coarsest.hl,
+            init,
+            use_rle: true,
+            esc: CRX_ESC_ZEROS,
+            esc_bits: CRX_ESC_BITS,
+            pad: b0.pad,
+        },
+        CrxDequant::new(b0, levels, qp)?,
+    )));
+    for step in 0..levels - 1 {
+        let lv_idx = levels - 1 - step;
+        let lv1 = lv_idx + 1;
+        let d = dims[lv_idx];
+        let bi_base = 1 + 3 * step;
+        let b_hl = plane.bands[bi_base];
+        let b_lh = plane.bands[bi_base + 1];
+        let b_hh = plane.bands[bi_base + 2];
+        let hl = CrxHpStream::new(
+            band_slice(b_hl),
+            d.wh,
+            d.hl,
+            b_hl.pad,
+            CrxDequant::new(b_hl, lv1, qp)?,
+        );
+        let lh = CrxHpStream::new(
+            band_slice(b_lh),
+            d.wl,
+            d.hh,
+            b_lh.pad,
+            CrxDequant::new(b_lh, lv1, qp)?,
+        );
+        let hh = CrxHpStream::new(
+            band_slice(b_hh),
+            d.wh,
+            d.hh,
+            b_hh.pad,
+            CrxDequant::new(b_hh, lv1, qp)?,
+        );
+        stream = CrxRowSource::Level(Box::new(CrxLevelStream::new(d, ov, stream, hl, lh, hh)));
+    }
+    Ok(stream)
+}
+
+/// Random-access level-0 2D inverse 5/3 synthesizer over pre-decoded `(LL0, HL0, LH0, HH0)` planes,
+/// bit-exact with [`CrxLevelStream::next_row`] for any starting output row `py_start`.
+struct CrxLevel0Synth<'a> {
+    d: CrxLevelDims,
+    ov: CrxTileOverlap,
+    ll: &'a [i32],
+    hl: &'a [i32],
+    lh: &'a [i32],
+    hh: &'a [i32],
+    lo: Vec<i32>,
+    hi_prev: Vec<i32>,
+    hi_cur: Vec<i32>,
+    e_prev: Vec<i32>,
+    e_cur: Vec<i32>,
+    hi_prev_idx: usize,
+    hi_cur_idx: usize,
+    out_y: usize,
+}
+
+impl<'a> CrxLevel0Synth<'a> {
+    fn new(
+        d: CrxLevelDims,
+        ov: CrxTileOverlap,
+        subs: [&'a [i32]; 4],
+        py_start: usize,
+        simd: bool,
+    ) -> Self {
+        let w = d.out_w;
+        let mut s = Self {
+            d,
+            ov,
+            ll: subs[0],
+            hl: subs[1],
+            lh: subs[2],
+            hh: subs[3],
+            lo: vec![0i32; w],
+            hi_prev: vec![0i32; w],
+            hi_cur: vec![0i32; w],
+            e_prev: vec![0i32; w],
+            e_cur: vec![0i32; w],
+            hi_prev_idx: usize::MAX,
+            hi_cur_idx: usize::MAX,
+            out_y: py_start,
+        };
+        s.compute_even(py_start / 2, simd);
+        s
+    }
+
+    #[inline]
+    fn fill_hi(
+        lh: &[i32],
+        hh: &[i32],
+        d: CrxLevelDims,
+        has_left: bool,
+        idx: usize,
+        simd: bool,
+        dst: &mut [i32],
+    ) {
+        inv53_1d(
+            &lh[idx * d.wl..(idx + 1) * d.wl],
+            &hh[idx * d.wh..(idx + 1) * d.wh],
+            has_left,
+            dst,
+            simd,
+        );
+    }
+
+    #[inline]
+    fn compute_even(&mut self, y: usize, simd: bool) {
+        let h_off = usize::from(self.ov.top);
+        let h_last = self.d.hh - 1;
+        let pi = if self.ov.top {
+            y.min(h_last)
+        } else if y > 0 {
+            (y - 1).min(h_last)
+        } else {
+            0
+        };
+        let ci = (y + h_off).min(h_last);
+        if pi == self.hi_cur_idx {
+            std::mem::swap(&mut self.hi_prev, &mut self.hi_cur);
+            std::mem::swap(&mut self.hi_prev_idx, &mut self.hi_cur_idx);
+        } else if pi != self.hi_prev_idx {
+            Self::fill_hi(
+                self.lh,
+                self.hh,
+                self.d,
+                self.ov.left,
+                pi,
+                simd,
+                &mut self.hi_prev,
+            );
+            self.hi_prev_idx = pi;
+        }
+        if ci != self.hi_cur_idx {
+            if ci == self.hi_prev_idx {
+                self.hi_cur.copy_from_slice(&self.hi_prev);
+            } else {
+                Self::fill_hi(
+                    self.lh,
+                    self.hh,
+                    self.d,
+                    self.ov.left,
+                    ci,
+                    simd,
+                    &mut self.hi_cur,
+                );
+            }
+            self.hi_cur_idx = ci;
+        }
+        let d = self.d;
+        inv53_1d(
+            &self.ll[y * d.wl..(y + 1) * d.wl],
+            &self.hl[y * d.wh..(y + 1) * d.wh],
+            self.ov.left,
+            &mut self.lo,
+            simd,
+        );
+        inv53_v_even(&self.lo, &self.hi_prev, &self.hi_cur, &mut self.e_cur, simd);
+    }
+
+    #[inline]
+    fn next_row(&mut self, simd: bool, dst: &mut [i32]) {
+        let oy = self.out_y;
+        self.out_y = oy + 1;
+        let w = self.d.out_w;
+        if (oy & 1) == 0 {
+            dst[..w].copy_from_slice(&self.e_cur);
+            return;
+        }
+        let y = oy.div_ceil(2);
+        let nl = self.d.out_h.div_ceil(2);
+        if y < nl || self.d.hl > nl {
+            std::mem::swap(&mut self.e_prev, &mut self.e_cur);
+            self.compute_even(y, simd);
+            inv53_v_odd(
+                &self.hi_prev,
+                &self.e_prev,
+                &self.e_cur,
+                &mut dst[..w],
+                simd,
+            );
+        } else {
+            let h_off = usize::from(self.ov.top);
+            let last_hi = ((nl - 1) + h_off).min(self.d.hh - 1);
+            if self.hi_cur_idx != last_hi {
+                Self::fill_hi(
+                    self.lh,
+                    self.hh,
+                    self.d,
+                    self.ov.left,
+                    last_hi,
+                    simd,
+                    &mut self.hi_cur,
+                );
+                self.hi_cur_idx = last_hi;
+            }
+            for ((d, &hi), &e) in dst[..w]
+                .iter_mut()
+                .zip(&self.hi_cur[..w])
+                .zip(&self.e_cur[..w])
+            {
+                *d = hi.saturating_add(e);
+            }
+        }
+    }
+}
+
+struct CrxSubbandParSpec<'a> {
+    tile: &'a CrxTileDesc,
+    cmp1: Cmp1Header,
+    job: PlaneJob,
+    qp: Option<&'a QpMap>,
+    out_bytes: u64,
+    base_live: u64,
+}
+
+/// Parallelize a single-tile, even-aligned 4-plane wavelet CR3 across all 16 level-0 subband
+/// streams (`4 planes × {LL0, HL0, LH0, HH0}`) plus concurrent output allocation, then run the
+/// level-0 inverse 5/3 lifting and paired Bayer interleave directly into `out` row bands.
+fn try_decode_single_tile_subbands_par(
+    dctx: DecodeCtx<'_>,
+    spec: CrxSubbandParSpec<'_>,
+    exec_fn: &super::RawBandExecutor<'_>,
+) -> ImgResult<Option<Vec<u16>>> {
+    let cmp1 = spec.cmp1;
+    let j = spec.job;
+    let levels = usize::from(cmp1.image_levels);
+    let dims = compute_level_dims(j.pw, j.ph, levels, j.ov);
+    let d0 = dims[0];
+    let ph_out = j.py1 - j.py0;
+    let pw_out = j.px1 - j.px0;
+    if d0.hh == 0 || d0.hl == 0 || d0.wl == 0 || d0.wh == 0 || d0.out_w == 0 || ph_out < 16 {
+        return Ok(None);
+    }
+    let nl = d0.out_h.div_ceil(2);
+    let cand = j.py1 / 2;
+    let max_even = if cand < nl || d0.hl > nl {
+        cand
+    } else {
+        nl - 1
+    };
+    let need_hl = (max_even + 1).min(d0.hl);
+    let need_hh = (max_even + usize::from(j.ov.top)).min(d0.hh - 1) + 1;
+    let per_plane_elems = (d0.wl as u64)
+        .saturating_mul(need_hl as u64)
+        .saturating_add((d0.wh as u64).saturating_mul(need_hl as u64))
+        .saturating_add((d0.wl as u64).saturating_mul(need_hh as u64))
+        .saturating_add((d0.wh as u64).saturating_mul(need_hh as u64));
+    let sub_bytes = per_plane_elems.saturating_mul(16); // 4 planes * 4 bytes/i32
+    let planes_bytes: u64 = spec.tile.planes[..4]
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.size));
+    let n_bands = dctx.exec.max_workers.min(ph_out.div_ceil(16)).max(1);
+    let phase1_work = ((j.pw + 16) as u64).saturating_mul(1024);
+    let phase2_work = (n_bands as u64).saturating_mul(((d0.out_w + 16) as u64).saturating_mul(64));
+    let total_live = spec
+        .base_live
+        .saturating_add(sub_bytes)
+        .saturating_add(planes_bytes.saturating_add(phase1_work).max(phase2_work));
+    if total_live > dctx.budget.max_live_bytes {
+        return Ok(None);
+    }
+
+    // Borrow each plane once so `IoMeter` byte & range-request counts match the 4-plane path.
+    let raws = [
+        dctx.borrow_chunk(spec.tile.planes[0].offset, spec.tile.planes[0].size)?,
+        dctx.borrow_chunk(spec.tile.planes[1].offset, spec.tile.planes[1].size)?,
+        dctx.borrow_chunk(spec.tile.planes[2].offset, spec.tile.planes[2].size)?,
+        dctx.borrow_chunk(spec.tile.planes[3].offset, spec.tile.planes[3].size)?,
+    ];
+    let bits = cmp1.bit_depth.bits();
+    let init = 1i32 << (bits - 1);
+    let max_val = ((1i32 << bits) - 1) as u16;
+    let simd = dctx.exec.simd_enabled;
+    let full_h = j.py1 == j.ph;
+    let bi_lv0 = 1 + 3 * (levels - 1);
+    let out_px = alloc_px_count(spec.out_bytes)?;
+
+    let slots: [std::sync::OnceLock<Vec<i32>>; 16] =
+        core::array::from_fn(|_| std::sync::OnceLock::new());
+    let out_slot: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    // Dispatch at most `max_workers` slices pulling from a shared atomic queue (heaviest `LL0`
+    // streams first, then `out` allocation, then `HL0/LH0/HH0`) so every worker stays busy and
+    // callers observing `bands.len() <= max_workers` remain satisfied.
+    let task_order: [usize; 17] = [0, 4, 8, 12, 16, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+    let next_task = std::sync::atomic::AtomicUsize::new(0);
+    let n_workers = dctx.exec.max_workers.min(task_order.len());
+    let mut stubs: Vec<&mut [u16]> = (0..n_workers).map(|_| &mut [][..]).collect();
+    exec_fn(&mut stubs, &|_, _| {
+        loop {
+            let ti = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ti >= task_order.len() {
+                return Ok(());
+            }
+            let id = task_order[ti];
+            if id == 16 {
+                let buf = try_alloc_vec_filled(out_px, 0u16, dctx.budget)?;
+                let _ = out_slot.set(buf);
+                continue;
+            }
+            let pi = id / 4;
+            let kind = id % 4;
+            let plane = &spec.tile.planes[pi];
+            let raw: &[u8] = &raws[pi];
+            let buf = if kind == 0 {
+                let mut stream =
+                    build_crx_coarse_stream(raw, plane, &dims[..levels], j.ov, init, spec.qp)?;
+                let mut row = vec![0i32; d0.wl];
+                let mut out_b = try_alloc_vec_cap(d0.wl * need_hl, dctx.budget)?;
+                for _ in 0..need_hl {
+                    stream.next_row(spec.qp, simd, &mut row)?;
+                    out_b.extend_from_slice(&row);
+                }
+                if full_h {
+                    stream.drain_and_finish(spec.qp, simd)?;
+                }
+                out_b
+            } else {
+                let (b, bw, bh, need) = match kind {
+                    1 => (plane.bands[bi_lv0], d0.wh, d0.hl, need_hl),
+                    2 => (plane.bands[bi_lv0 + 1], d0.wl, d0.hh, need_hh),
+                    _ => (plane.bands[bi_lv0 + 2], d0.wh, d0.hh, need_hh),
+                };
+                let s = (b.offset - plane.offset) as usize;
+                let mut hp = CrxHpStream::new(
+                    &raw[s..s + b.size as usize],
+                    bw,
+                    bh,
+                    b.pad,
+                    CrxDequant::new(b, 1, spec.qp)?,
+                );
+                let mut row = vec![0i32; bw];
+                let mut out_b = try_alloc_vec_cap(bw * need, dctx.budget)?;
+                for _ in 0..need {
+                    hp.next_row(spec.qp, simd, &mut row)?;
+                    out_b.extend_from_slice(&row);
+                }
+                if full_h {
+                    hp.drain_and_finish(spec.qp, simd, &mut row)?;
+                }
+                out_b
+            };
+            let _ = slots[id].set(buf);
+        }
+    })?;
+    drop(raws);
+
+    let mut subs: [&[i32]; 16] = [&[]; 16];
+    for (i, slot) in slots.iter().enumerate() {
+        subs[i] = slot.get().ok_or_else(|| {
+            ImgError::malformed("CRX parallel subband task produced no output", None)
+        })?;
+    }
+    let mut out = out_slot.into_inner().ok_or_else(|| {
+        ImgError::malformed("CRX parallel output allocation produced no buffer", None)
+    })?;
+
+    let n_b = cmp1.n_bands();
+    let lossless: [bool; 4] = core::array::from_fn(|pi| {
+        spec.tile.planes[pi].bands[..n_b]
+            .iter()
+            .all(|b| b.q_mult == 0 && b.q_base == 1)
+    });
+    let rw = pw_out * 2;
+    let step = ph_out.div_ceil(n_bands);
+    let mut py_ranges = Vec::with_capacity(n_bands);
+    let mut heights = Vec::with_capacity(n_bands);
+    let mut r = 0usize;
+    while r < ph_out {
+        let cnt = step.min(ph_out - r);
+        py_ranges.push((j.py0 + r, cnt));
+        heights.push((cnt * 2) as u32);
+        r += cnt;
+    }
+    let mut bands = super::split_row_bands(&mut out, rw, &heights);
+    exec_fn(&mut bands, &|bi, band| {
+        let (py_start, cnt) = py_ranges[bi];
+        let mut r0 = vec![0i32; j.pw];
+        let mut r1 = vec![0i32; j.pw];
+        let mut u0 = vec![0u16; pw_out];
+        let mut u1 = vec![0u16; pw_out];
+        for phase in 0..2usize {
+            let p0 = phase * 2;
+            let p1 = p0 + 1;
+            let mut s0 = CrxLevel0Synth::new(
+                d0,
+                j.ov,
+                [
+                    subs[p0 * 4],
+                    subs[p0 * 4 + 1],
+                    subs[p0 * 4 + 2],
+                    subs[p0 * 4 + 3],
+                ],
+                py_start,
+                simd,
+            );
+            let mut s1 = CrxLevel0Synth::new(
+                d0,
+                j.ov,
+                [
+                    subs[p1 * 4],
+                    subs[p1 * 4 + 1],
+                    subs[p1 * 4 + 2],
+                    subs[p1 * 4 + 3],
+                ],
+                py_start,
+                simd,
+            );
+            let off0 = spec.tile.planes[p0].offset;
+            let off1 = spec.tile.planes[p1].offset;
+            for lr in 0..cnt {
+                s0.next_row(simd, &mut r0);
+                s1.next_row(simd, &mut r1);
+                emit_crx_row(
+                    &r0[j.px0..j.px1],
+                    &mut u0,
+                    max_val,
+                    lossless[p0],
+                    off0,
+                    simd,
+                )?;
+                emit_crx_row(
+                    &r1[j.px0..j.px1],
+                    &mut u1,
+                    max_val,
+                    lossless[p1],
+                    off1,
+                    simd,
+                )?;
+                let ly = lr * 2 + phase;
+                let (pairs, _) = band[ly * rw..(ly + 1) * rw].as_chunks_mut::<2>();
+                for ((dst, &a), &b) in pairs.iter_mut().zip(&u0).zip(&u1) {
+                    *dst = [a, b];
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Some(out))
 }
 
 fn decode_region(
@@ -3281,24 +3851,62 @@ fn decode_region(
     dctx.budget
         .check_alloc_bytes(base_live.saturating_add(needed_scratch))?;
 
-    let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
-    if workers > 1
+    let out = if workers > 1
         && let Some(exec_fn) = dctx.exec.executor
     {
-        for chunk in jobs.chunks(workers) {
-            let mut bufs: Vec<Vec<u16>> = Vec::with_capacity(chunk.len());
-            for j in chunk {
-                bufs.push(try_alloc_vec_filled(
-                    (j.px1 - j.px0) * (j.py1 - j.py0),
-                    0u16,
-                    dctx.budget,
-                )?);
-            }
-            {
-                let mut slices: Vec<&mut [u16]> = bufs.iter_mut().map(Vec::as_mut_slice).collect();
-                exec_fn(&mut slices, &|i, dst| {
+        let single_aligned = hit_tiles.len() == 1
+            && cmp1.n_planes == 4
+            && jobs.len() == 4
+            && cmp1.image_levels >= 1
+            && dctx.exec.max_workers > 4
+            && jobs.iter().enumerate().all(|(i, j)| {
+                j.plane_idx == i
+                    && (j.px0, j.px1, j.py0, j.py1)
+                        == (jobs[0].px0, jobs[0].px1, jobs[0].py0, jobs[0].py1)
+            })
+            && jobs[0].tile_sx + 2 * jobs[0].px0 == sroi.x as usize
+            && jobs[0].tile_sy + 2 * jobs[0].py0 == sroi.y as usize
+            && (jobs[0].px1 - jobs[0].px0) * 2 == sroi.w as usize
+            && (jobs[0].py1 - jobs[0].py0) * 2 == sroi.h as usize;
+        let sub_out = if single_aligned {
+            try_decode_single_tile_subbands_par(
+                dctx,
+                CrxSubbandParSpec {
+                    tile: hit_tiles[0].0,
+                    cmp1,
+                    job: jobs[0],
+                    qp: qp_maps[0].as_ref(),
+                    out_bytes,
+                    base_live,
+                },
+                exec_fn,
+            )?
+        } else {
+            None
+        };
+        if let Some(out) = sub_out {
+            out
+        } else {
+            let out_px = alloc_px_count(out_bytes)?;
+            let mut out_opt: Option<Vec<u16>> = None;
+            for chunk in jobs.chunks(workers) {
+                let slots: Vec<std::sync::OnceLock<Vec<u16>>> = (0..chunk.len())
+                    .map(|_| std::sync::OnceLock::new())
+                    .collect();
+                let out_slot: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                // Overlap `out` allocation/zeroing on a spare worker when available, and allocate
+                // each plane buffer inside its own worker with `try_alloc_vec_cap` (no pre-zero).
+                let alloc_out_par = out_opt.is_none() && chunk.len() < dctx.exec.max_workers;
+                let n_tasks = chunk.len() + usize::from(alloc_out_par);
+                let mut stubs: Vec<&mut [u16]> = (0..n_tasks).map(|_| &mut [][..]).collect();
+                exec_fn(&mut stubs, &|i, _| {
+                    if i == chunk.len() {
+                        let _ = out_slot.set(try_alloc_vec_filled(out_px, 0u16, dctx.budget)?);
+                        return Ok(());
+                    }
                     let j = chunk[i];
-                    let out_w = j.px1 - j.px0;
+                    let cap = (j.px1 - j.px0) * (j.py1 - j.py0);
+                    let mut dst = try_alloc_vec_cap(cap, dctx.budget)?;
                     let plane = &hit_tiles[j.tile_hit_idx].0.planes[j.plane_idx];
                     let raw = dctx.borrow_chunk(plane.offset, plane.size)?;
                     decode_plane_rows(
@@ -3308,17 +3916,43 @@ fn decode_region(
                         j,
                         qp_maps[j.tile_hit_idx].as_ref(),
                         simd,
-                        |r, srow| {
-                            dst[r * out_w..(r + 1) * out_w].copy_from_slice(srow);
+                        |_, srow| {
+                            dst.extend_from_slice(srow);
                         },
-                    )
+                    )?;
+                    let _ = slots[i].set(dst);
+                    Ok(())
                 })?;
+                if alloc_out_par {
+                    out_opt = out_slot.into_inner();
+                }
+                let out_ref = match out_opt.as_mut() {
+                    Some(v) => v,
+                    None => out_opt.insert(try_alloc_vec_filled(out_px, 0u16, dctx.budget)?),
+                };
+                let mut bufs = Vec::with_capacity(chunk.len());
+                for slot in slots {
+                    bufs.push(slot.into_inner().ok_or_else(|| {
+                        ImgError::malformed("CRX parallel plane task produced no output", None)
+                    })?);
+                }
+                scatter_chunk_par(
+                    &bufs,
+                    chunk,
+                    cmp1.n_planes,
+                    sroi,
+                    dctx.exec.max_workers,
+                    exec_fn,
+                    out_ref,
+                )?;
             }
-            for (buf, &j) in bufs.iter().zip(chunk.iter()) {
-                scatter_plane(buf, j, cmp1.n_planes, sroi, &mut out);
+            match out_opt {
+                Some(v) => v,
+                None => try_alloc_vec_filled(out_px, 0u16, dctx.budget)?,
             }
         }
     } else {
+        let mut out = try_alloc_vec_filled(alloc_px_count(out_bytes)?, 0u16, dctx.budget)?;
         let rw = sroi.w as usize;
         let sx0 = sroi.x as usize;
         let sy0 = sroi.y as usize;
@@ -3381,7 +4015,8 @@ fn decode_region(
             }
             ji += 1;
         }
-    }
+        out
+    };
 
     let (seek_tier, tile_grid) = if cmp1.tile_cols > 1 || cmp1.tile_rows > 1 {
         (
@@ -3560,5 +4195,51 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn crx_level0_synth_random_access_matches_full_scan() {
+        for (pw, ph) in [(16usize, 10usize), (17, 11), (18, 12)] {
+            for top in [false, true] {
+                for bottom in [false, true] {
+                    for left in [false, true] {
+                        let ov = CrxTileOverlap {
+                            left,
+                            right: !left,
+                            top,
+                            bottom,
+                        };
+                        let d = compute_level_dims(pw, ph, 1, ov)[0];
+                        let fill = |n: usize, bias: i32| -> Vec<i32> {
+                            (0..n)
+                                .map(|i| (((i as i32) * 37 + bias) % 257) - 128)
+                                .collect()
+                        };
+                        let ll = fill(d.wl * d.hl, 11);
+                        let hl = fill(d.wh * d.hl, 29);
+                        let lh = fill(d.wl * d.hh, 53);
+                        let hh = fill(d.wh * d.hh, 97);
+                        let subs = [ll.as_slice(), hl.as_slice(), lh.as_slice(), hh.as_slice()];
+
+                        let mut full = CrxLevel0Synth::new(d, ov, subs, 0, false);
+                        let mut expected = vec![vec![0i32; pw]; ph];
+                        for row in &mut expected {
+                            full.next_row(false, row);
+                        }
+                        for py_start in 0..ph {
+                            let mut part = CrxLevel0Synth::new(d, ov, subs, py_start, false);
+                            let mut got = vec![0i32; pw];
+                            for (y, want) in expected.iter().enumerate().skip(py_start) {
+                                part.next_row(false, &mut got);
+                                assert_eq!(
+                                    &got, want,
+                                    "pw={pw} ph={ph} top={top} bot={bottom} left={left} start={py_start} y={y}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

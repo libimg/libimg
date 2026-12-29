@@ -572,8 +572,11 @@ impl HfGlobal {
                         pass_order_bytes = pass_order_bytes.saturating_add(size * 4);
                     }
                     pass_order_bytes = pass_order_bytes.saturating_add(3 * size * 4);
-                    max_perm_bytes =
-                        max_perm_bytes.max(size * (core::mem::size_of::<usize>() as u64));
+                    // `read_permutation_with_reader` + `decode_lehmer` briefly hold
+                    // `lehmer` (`size`), `bit` (`size + 1`), and `perm` (`size`).
+                    let perm_bytes =
+                        (3 * size + 1).saturating_mul(core::mem::size_of::<usize>() as u64);
+                    max_perm_bytes = max_perm_bytes.max(perm_bytes);
                 }
                 charge_live(live_bytes, pass_order_bytes, budget)?;
                 let transient = live_bytes

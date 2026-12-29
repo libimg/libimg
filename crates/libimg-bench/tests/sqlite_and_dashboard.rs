@@ -722,7 +722,14 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
         "dashboard export must open SQLite strictly read-only without creating -wal/-shm"
     );
 
-    for asset in ["index.html", "styles.css", "app.js", "data.json"] {
+    for asset in [
+        "index.html",
+        "styles.css",
+        "app.js",
+        "sota-meta.json",
+        "trials.json",
+        "data.json",
+    ] {
         assert!(
             out_dir.join(asset).is_file(),
             "missing exported bundle file {asset}"
@@ -731,6 +738,75 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
 
     let raw_json = fs::read_to_string(out_dir.join("data.json")).unwrap();
     let payload: DashboardPayload = serde_json::from_str(&raw_json).unwrap();
+    let meta_raw = fs::read_to_string(out_dir.join("sota-meta.json")).unwrap();
+    let meta_val: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+    assert_eq!(meta_val["schema_version"], DASHBOARD_SCHEMA_VERSION);
+    assert_eq!(meta_val["bundle_kind"], "sota_meta");
+    assert_eq!(meta_val["trials_url"], "./trials.json");
+    for omitted in [
+        "trials",
+        "leaderboard",
+        "regression_series",
+        "pareto_slices",
+        "stratum_rates",
+    ] {
+        assert!(
+            meta_val.get(omitted).is_none(),
+            "sota-meta.json must omit heavy array {omitted}"
+        );
+    }
+    assert!(
+        meta_raw.len() < raw_json.len() / 10,
+        "sota-meta.json ({}) should be <10% of data.json ({})",
+        meta_raw.len(),
+        raw_json.len()
+    );
+    assert_eq!(
+        meta_val["sota_results"].as_array().unwrap().len(),
+        payload.sota_results.len()
+    );
+    assert_eq!(
+        meta_val["safety_rows"].as_array().unwrap().len(),
+        payload.safety_rows.len()
+    );
+    let run_counts_sum: u64 = meta_val["run_trial_counts"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_u64().unwrap())
+        .sum();
+    assert_eq!(run_counts_sum, payload.trials.len() as u64);
+    assert_eq!(meta_val["host_envs"].as_array().unwrap().len(), 1);
+    assert!(!meta_val["trend_series"].as_array().unwrap().is_empty());
+    if let Some(best_range_tid) = meta_val["top_performers"]["best_range"]["test_id"].as_str() {
+        assert!(
+            !best_range_tid.contains("range_coalesce"),
+            "top_performers.best_range must exclude non-pixel range_coalesce probe"
+        );
+    }
+
+    let trials_raw = fs::read_to_string(out_dir.join("trials.json")).unwrap();
+    let trials_val: serde_json::Value = serde_json::from_str(&trials_raw).unwrap();
+    assert_eq!(trials_val["bundle_kind"], "trials");
+    assert_eq!(
+        trials_val["trials"].as_array().unwrap().len(),
+        payload.trials.len()
+    );
+    assert_eq!(
+        trials_val["binaries"].as_array().unwrap().len(),
+        payload.binaries.len()
+    );
+    for omitted in [
+        "leaderboard",
+        "regression_series",
+        "pareto_slices",
+        "stratum_rates",
+    ] {
+        assert!(
+            trials_val.get(omitted).is_none(),
+            "trials.json must omit duplicate array {omitted}"
+        );
+    }
     assert_eq!(payload.schema_version, DASHBOARD_SCHEMA_VERSION);
     assert!(!payload.runs.is_empty());
     assert!(!payload.host_envs.is_empty());
@@ -863,6 +939,36 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
     let served_payload: DashboardPayload = serde_json::from_str(&served_json).unwrap();
     assert_eq!(served_payload.trials.len(), payload.trials.len());
 
+    let mut r_meta = agent.get(&format!("{base}sota-meta.json")).call().unwrap();
+    assert_eq!(r_meta.status().as_u16(), 200);
+    assert_eq!(
+        r_meta
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let served_meta = r_meta.body_mut().read_to_string().unwrap();
+    assert_eq!(served_meta.len(), meta_raw.len());
+
+    let mut r_trials = agent.get(&format!("{base}trials.json")).call().unwrap();
+    assert_eq!(r_trials.status().as_u16(), 200);
+    assert_eq!(
+        r_trials
+            .headers()
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let trials_limit = u64::try_from(trials_raw.len()).unwrap().saturating_add(1);
+    let served_trials = r_trials
+        .body_mut()
+        .with_config()
+        .limit(trials_limit)
+        .read_to_string()
+        .unwrap();
+    assert_eq!(served_trials.len(), trials_raw.len());
+
     let mut r_health = agent.get(&format!("{base}healthz")).call().unwrap();
     assert_eq!(r_health.status().as_u16(), 200);
     assert_eq!(
@@ -928,6 +1034,8 @@ fn cli_dashboard_exports_bundle_without_serve() {
         .status()
         .unwrap();
     assert!(status.success());
+    assert!(out_dir.join("sota-meta.json").is_file());
+    assert!(out_dir.join("trials.json").is_file());
     assert!(out_dir.join("data.json").is_file());
     assert!(out_dir.join("index.html").is_file());
 }
