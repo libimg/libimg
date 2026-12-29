@@ -119,6 +119,21 @@ Each format family is isolated in its own feature-gated integration test binary:
 - `m20_wgpu_tiled_and_burst.rs` — 2D-tiled `wgpu` SmartRAW (24 built-in + 2
   direct WGSL shaders, halo/seam/VRAM-cap invariants, `GpuTileSizing`) and
   pure-image `merge_raw_burst` / `merge_raw_burst_f32` HDR/denoise tests
+- `m21_jxl_vardct_and_codecs.rs` — native JPEG XL lossy VarDCT/XYB,
+  `want_icc` embedded ICC, and QOI/EXR/AVIF/JXL regression tests
+- `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
+  tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
+  sub-pixel Burst HDR (29 built-in + 2 direct WGSL shaders), plus
+  `extract_raw_preview` (optional `LIBIMG_RAW37_DIR`), `HeaderRing`/`MultiSink`,
+  and `XmpDocument` ↔ `crs:` round-trips
+- `m21_w4_ultrahdr_dwa_and_mudroom.rs` — OpenEXR `DWAA`/`DWAB` encode/decode
+  (Huffman & DEFLATE, lossless RLE alpha, fuzz/budget bounds, optional
+  `LIBIMG_TEST_DUMP_DIR` / `LIBIMG_TEST_ORACLE_EXR_DIR` black-box interop),
+  ISO/TS 21496-1 UltraHDR gain maps (JPEG `APP2`/MPF + `hdrgm:` XMP, AVIF
+  `tmap`, JXL `jhgm`, HDR reconstruction, adversarial inputs),
+  `compute_cull_telemetry` / `cluster_hashes_hamming`, `LookProfile` OKLab
+  solver (`< 3 ms` in release) & `smooth_edit_deltas`, `SoftProofTransform`
+  (BPC, paper-white, CMYK LUT, OOG mask), and `sharpen_for_output_rgba_f32`
 
 ### `crates/libimg-bench/tests/`
 

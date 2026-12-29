@@ -726,7 +726,30 @@ fn native_preflight_isobmff_containers_jxlc_and_jxlp() {
     let jbrd_payload = b"JBRD1234"; // 8 bytes
     let colr_prof = b"prof12345"; // 5 bytes charged (minus 4-byte method)
     let colr_ricc = b"rICC123"; // 3 bytes charged
-    let jhgm_payload = b"gm-data"; // 7 bytes, sets has_gain_map
+    // Valid ISO/IEC 18181-2 `jhgm` v0 payload (61-byte single-channel ISO/TS 21496-1
+    // metadata + empty color_encoding/alt_icc + minimal 8x8 bare JXL codestream header).
+    let mut jhgm_iso = Vec::with_capacity(61);
+    jhgm_iso.extend_from_slice(&[0, 0, 0, 0, 0]); // min_ver=0, writer_ver=0, flags=0 (mono)
+    for (n, d) in [
+        (0u32, 1u32),
+        (2, 1),
+        (0, 1),
+        (2, 1),
+        (1, 1),
+        (1, 64),
+        (1, 64),
+    ] {
+        jhgm_iso.extend_from_slice(&n.to_be_bytes());
+        jhgm_iso.extend_from_slice(&d.to_be_bytes());
+    }
+    let mut jhgm_payload_vec = Vec::new();
+    jhgm_payload_vec.push(0); // jhgm version 0
+    jhgm_payload_vec.extend_from_slice(&(jhgm_iso.len() as u16).to_be_bytes());
+    jhgm_payload_vec.extend_from_slice(&jhgm_iso);
+    jhgm_payload_vec.push(0); // color_encoding len = 0
+    jhgm_payload_vec.extend_from_slice(&0u32.to_be_bytes()); // alt_icc len = 0
+    jhgm_payload_vec.extend_from_slice(&jxl_header_exact(8, 8));
+    let jhgm_payload = jhgm_payload_vec.as_slice();
     let jumb_inner = make_box(b"xml ", b"<nested/>"); // 17 bytes total, charged once
     let expected_meta = (exif_payload.len()
         + xml_payload.len()

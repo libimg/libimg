@@ -3149,7 +3149,7 @@ function renderLibraryDetail(payload, libName, root) {
 
 const SOTA_CATEGORY_META = {
   codecs: { label: "Classic Codecs", short: "Codecs", href: "#/leaderboard?category=codecs" },
-  jxl: { label: "Native JXL Modular", short: "JXL", href: "#/leaderboard?category=jxl" },
+  jxl: { label: "Native JXL", short: "JXL", href: "#/leaderboard?category=jxl" },
   raw: { label: "14-Vendor RAW", short: "RAW", href: "#/leaderboard?category=raw" },
   color_science: { label: "Color Science", short: "Color", href: "#/color" },
   wgpu_tiled: { label: "wgpu 51 MP SmartRAW", short: "wgpu", href: "#/color" },
@@ -3797,14 +3797,14 @@ function buildScoreboardCards(rows, matchups) {
     metricCls: allUnderCap ? "is-win" : "",
     sub: `Peak 51.1 MP tiled VRAM · max crop seam ${maxSeam !== null ? fmtSci(maxSeam) : "—"}`,
     footL: `${wgRows.length} GPU pipelines`,
-    footR: "24 WGSL →",
+    footR: "29 WGSL →",
   });
 
   // 6. Burst HDR
   const bRows = byCat("burst_hdr");
   const bRef = bRows.find((r) => r.workload_id === "burst_1f_ref" && Number.isFinite(r.psnr_db));
   const bBest = bRows
-    .filter((r) => r.workload_id !== "burst_1f_ref" && Number.isFinite(r.psnr_db))
+    .filter((r) => r.workload_id !== "burst_1f_ref" && Number.isFinite(r.psnr_db) && (!bRef || r.input_id === bRef.input_id))
     .sort((a, b) => b.psnr_db - a.psnr_db)[0];
   cards.push({
     cat: "burst_hdr",
@@ -4969,7 +4969,7 @@ function buildSotaExecutiveBlocks(payload, onRerender) {
         el("h1", { id: "sota-hero-title", className: "hero-title", text: "libimg SOTA Benchmark Scoreboard" }),
         el("p", {
           className: "hero-subtitle",
-          text: "Pinned head-to-head measurements across classic codecs, native lossless JXL, 14-vendor 37-RAW unpack, color-science quality & speed, 2D-tiled 51.1 MP wgpu SmartRAW, Burst HDR, WASM Brotli-9 caps, and Chrome V8 wasm32::simd128.",
+          text: "Pinned head-to-head measurements across classic codecs, EXR DWAA/DWAB & ISO 21496-1 UltraHDR, native Modular & VarDCT JXL, 14-vendor 37-RAW unpack & preview, color-science & Mudroom primitives, 2D-tiled 51.1 MP wgpu SmartRAW, Burst HDR, WASM Brotli-9 caps, and Chrome V8 wasm32::simd128.",
         })
       ),
       el(
