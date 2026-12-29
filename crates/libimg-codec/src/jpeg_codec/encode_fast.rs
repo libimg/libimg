@@ -7,7 +7,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use libimg_core::{
-    BitDepth, BudgetKind, ChannelLayout, ImageSpec, ImgError, ImgResult, ResourceBudget, SampleType,
+    BitDepth, BudgetKind, ChannelLayout, ImageSpec, ImgError, ImgResult, Orientation,
+    ResourceBudget, SampleType,
 };
 
 use super::{
@@ -218,28 +219,49 @@ pub fn encode_jpeg_with_simd(
     encode_jpeg_with_bands(spec, data, opts, gain_map, budget, simd_enabled, None)
 }
 
-/// Encode a baseline ITU-T T.81 (`SOF0`) JPEG like [`encode_jpeg_with_simd`], optionally
-/// dispatching MCU-row bands in parallel through `parallel = Some((max_workers, executor))`.
-///
-/// Each band encodes its unstuffed Huffman bitstream independently and the caller stitches the
-/// first MCU's DC differential per band, producing output **bit-exact** with single-threaded
-/// [`encode_jpeg_with_budget`] (no `DRI` restart-marker overhead). Falls back sequentially when
-/// `budget` cannot fit the parallel scratch reserve or when fewer than two bands apply; errors
-/// returned by `executor` propagate directly.
-pub fn encode_jpeg_with_bands(
-    spec: &ImageSpec,
+/// Validated JPEG encoder input dimensions, pixel layout, and optional metadata slices
+/// shared between baseline (`SOF0`) and progressive (`SOF2`) encoders.
+pub(super) struct ValidatedJpegInput<'a> {
+    pub(super) pixels: u64,
+    pub(super) width_u16: u16,
+    pub(super) height_u16: u16,
+    pub(super) in_channels: usize,
+    pub(super) mode: ScanMode,
+    pub(super) icc: Option<&'a [u8]>,
+    pub(super) exif: Option<&'a [u8]>,
+    pub(super) orientation: Option<Orientation>,
+    pub(super) has_metadata: bool,
+}
+
+/// Validate budget, 16-bit frame dimensions, quality, interleaved 8-bit format, input
+/// byte length, and optional metadata for `SOF0` (`progressive = false`) or `SOF2`.
+pub(super) fn validate_jpeg_encode_input<'a>(
+    spec: &'a ImageSpec,
     data: &[u8],
-    opts: JpegEncodeOptions,
+    quality: u8,
+    subsampling: JpegSubsampling,
     gain_map: Option<&GainMap>,
     budget: &ResourceBudget,
-    simd_enabled: bool,
-    parallel: Option<(usize, &JpegBandExecutor<'_>)>,
-) -> ImgResult<Vec<u8>> {
+    progressive: bool,
+) -> ImgResult<ValidatedJpegInput<'a>> {
     budget.validate()?;
     let pixels = budget.check_dimensions(spec.width, spec.height)?;
+    let (w_msg, h_msg, ovf_ctx) = if progressive {
+        (
+            "JPEG SOF2 width exceeds 16-bit limit",
+            "JPEG SOF2 height exceeds 16-bit limit",
+            "jpeg_prog_input_usize",
+        )
+    } else {
+        (
+            "JPEG SOF0 width exceeds 16-bit limit",
+            "JPEG SOF0 height exceeds 16-bit limit",
+            "jpeg_encode_input_usize",
+        )
+    };
     let width_u16 = u16::try_from(spec.width).map_err(|_| {
         ImgError::malformed_bounds(
-            "JPEG SOF0 width exceeds 16-bit limit",
+            w_msg,
             None,
             u64::from(JPEG_MAX_DIMENSION),
             u64::from(spec.width),
@@ -247,18 +269,18 @@ pub fn encode_jpeg_with_bands(
     })?;
     let height_u16 = u16::try_from(spec.height).map_err(|_| {
         ImgError::malformed_bounds(
-            "JPEG SOF0 height exceeds 16-bit limit",
+            h_msg,
             None,
             u64::from(JPEG_MAX_DIMENSION),
             u64::from(spec.height),
         )
     })?;
-    if !(1..=100).contains(&opts.quality) {
+    if !(1..=100).contains(&quality) {
         return Err(ImgError::malformed_bounds(
             "JPEG quality must be in 1..=100",
             None,
             100,
-            u64::from(opts.quality),
+            u64::from(quality),
         ));
     }
 
@@ -290,7 +312,7 @@ pub fn encode_jpeg_with_bands(
     let expected_u64 = spec.buffer_bytes_u64()?;
     budget.check_alloc_bytes(expected_u64)?;
     let expected = usize::try_from(expected_u64)
-        .map_err(|_| ImgError::overflow("jpeg_encode_input_usize", Some(expected_u64), None))?;
+        .map_err(|_| ImgError::overflow(ovf_ctx, Some(expected_u64), None))?;
     if data.len() != expected {
         return Err(ImgError::malformed_bounds(
             "JPEG encoder input byte length mismatch",
@@ -315,11 +337,61 @@ pub fn encode_jpeg_with_bands(
     let mode = if in_channels == 1 {
         ScanMode::Gray
     } else {
-        match opts.subsampling {
+        match subsampling {
             JpegSubsampling::S444 => ScanMode::S444,
             JpegSubsampling::S420 => ScanMode::S420,
         }
     };
+
+    Ok(ValidatedJpegInput {
+        pixels,
+        width_u16,
+        height_u16,
+        in_channels,
+        mode,
+        icc,
+        exif,
+        orientation,
+        has_metadata,
+    })
+}
+
+/// Encode a baseline ITU-T T.81 (`SOF0`) JPEG like [`encode_jpeg_with_simd`], optionally
+/// dispatching MCU-row bands in parallel through `parallel = Some((max_workers, executor))`.
+///
+/// Each band encodes its unstuffed Huffman bitstream independently and the caller stitches the
+/// first MCU's DC differential per band, producing output **bit-exact** with single-threaded
+/// [`encode_jpeg_with_budget`] (no `DRI` restart-marker overhead). Falls back sequentially when
+/// `budget` cannot fit the parallel scratch reserve or when fewer than two bands apply; errors
+/// returned by `executor` propagate directly.
+pub fn encode_jpeg_with_bands(
+    spec: &ImageSpec,
+    data: &[u8],
+    opts: JpegEncodeOptions,
+    gain_map: Option<&GainMap>,
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    parallel: Option<(usize, &JpegBandExecutor<'_>)>,
+) -> ImgResult<Vec<u8>> {
+    let ValidatedJpegInput {
+        pixels,
+        width_u16,
+        height_u16,
+        in_channels,
+        mode,
+        icc,
+        exif,
+        orientation,
+        has_metadata,
+    } = validate_jpeg_encode_input(
+        spec,
+        data,
+        opts.quality,
+        opts.subsampling,
+        gain_map,
+        budget,
+        false,
+    )?;
     let framing_bytes = if mode == ScanMode::Gray {
         GRAY_FRAMING_BYTES
     } else {

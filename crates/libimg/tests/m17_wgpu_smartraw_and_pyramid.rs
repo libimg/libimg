@@ -358,7 +358,9 @@ mod wgpu_smartraw {
         assert_eq!((out.width, out.height), (10, 7));
         assert_eq!(out.telemetry.transfer.readback_count, 1);
         assert_eq!(out.telemetry.transfer.vram_live_bytes, 0);
-        assert!(out.telemetry.transfer.compute_dispatches >= 9);
+        // 1 demosaic + 1 highlight + 1 fused rgba_mega (OpChain + ToneMap)
+        // + 2 separable Gaussian + 2 resample + 1 mipmap = 8 dispatches.
+        assert_eq!(out.telemetry.transfer.compute_dispatches, 8);
 
         // CPU reference.
         let mosaic =

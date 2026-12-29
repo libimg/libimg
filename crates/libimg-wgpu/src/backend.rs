@@ -31,7 +31,8 @@ use crate::shaders::{
     HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL,
     LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL, MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL,
     OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL,
-    RGBA_U8_TO_F32_WGSL, SHARPEN_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL,
+    RGBA_MEGA_WGSL, RGBA_U8_TO_F32_WGSL, SHARPEN_DIRECT_WGSL, SHARPEN_MEGA_DIRECT_WGSL,
+    SHARPEN_MEGA_WGSL, SHARPEN_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL,
     XTRANS_DIRECTIONAL_WGSL, XTRANS_MARKESTEIJN_WGSL, specialize_pointwise_workgroup,
     validate_all_shaders, validate_software_shaders,
 };
@@ -2123,6 +2124,7 @@ pub struct WgpuBackend {
     tuning: GpuTuning,
     pointwise_wg: [u32; 2],
     tonemap_wgsl: Option<String>,
+    rgba_mega_wgsl: Option<String>,
     u8_to_f32: CompiledPipeline,
     opchain: CompiledPipeline,
     f32_to_u8: CompiledPipeline,
@@ -2157,6 +2159,8 @@ pub struct WgpuBackend {
     #[cfg(not(target_arch = "wasm32"))]
     icc_softproof: OnceLock<CompiledPipeline>,
     sharpen: OnceLock<CompiledPipeline>,
+    rgba_mega: OnceLock<CompiledPipeline>,
+    sharpen_mega: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
@@ -2373,6 +2377,7 @@ impl WgpuBackend {
             tuning: GpuTuning::default(),
             pointwise_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
             tonemap_wgsl: None,
+            rgba_mega_wgsl: None,
             u8_to_f32,
             opchain,
             f32_to_u8,
@@ -2407,6 +2412,8 @@ impl WgpuBackend {
             #[cfg(not(target_arch = "wasm32"))]
             icc_softproof: OnceLock::new(),
             sharpen: OnceLock::new(),
+            rgba_mega: OnceLock::new(),
+            sharpen_mega: OnceLock::new(),
             queue,
             device,
             device_lease,
@@ -2474,9 +2481,11 @@ impl WgpuBackend {
                     &unary_bgl,
                 );
                 self.tonemap_wgsl = None;
+                self.rgba_mega_wgsl = None;
             } else {
                 let op_src = specialize_pointwise_workgroup("opchain", OPCHAIN_WGSL, pw_wg)?;
                 let tm_src = specialize_pointwise_workgroup("tonemap", TONEMAP_WGSL, pw_wg)?;
+                let mega_src = specialize_pointwise_workgroup("rgba_mega", RGBA_MEGA_WGSL, pw_wg)?;
                 self.opchain = compile_pipeline(
                     &self.device,
                     "libimg-opchain-tuned",
@@ -2485,8 +2494,10 @@ impl WgpuBackend {
                     &unary_bgl,
                 );
                 self.tonemap_wgsl = Some(tm_src);
+                self.rgba_mega_wgsl = Some(mega_src);
             }
             self.tonemap = OnceLock::new();
+            self.rgba_mega = OnceLock::new();
             self.pointwise_wg = pw_wg;
         }
         self.tuning = tuning;
@@ -2527,6 +2538,16 @@ impl WgpuBackend {
         self.tuning.effective_budget(budget)
     }
 
+    #[inline]
+    fn plan_limits(&self, external_guided: bool) -> PlanLimits {
+        PlanLimits {
+            max_wg_per_dim: self.limits.max_compute_workgroups_per_dimension,
+            pointwise_wg: self.pointwise_wg,
+            max_mega_bytes: self.max_storage_buffer_bytes(),
+            external_guided,
+        }
+    }
+
     /// Validate and plan `graph` against this backend's exact adapter dispatch limit,
     /// per-buffer storage limit, active tuned pointwise workgroup, and effective
     /// aggregate [`GpuTuning::memory_budget_bytes`].
@@ -2539,14 +2560,8 @@ impl WgpuBackend {
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphPlan> {
         let eff = self.effective_budget(budget);
-        let (plan, scratch) = graph.plan_with_limits(
-            width,
-            height,
-            format,
-            self.limits.max_compute_workgroups_per_dimension,
-            self.pointwise_wg,
-            &eff,
-        )?;
+        let (plan, scratch) =
+            graph.plan_with_limits_ext((width, height, format), self.plan_limits(false), &eff)?;
         self.check_plan_storage_limits(&plan, scratch)?;
         Ok(plan)
     }
@@ -3044,11 +3059,57 @@ impl WgpuBackend {
 
     fn sharpen_pipeline(&self) -> &CompiledPipeline {
         self.sharpen.get_or_init(|| {
+            let (label, src) = if self.uses_shared_workgroup_convolve() {
+                ("libimg-sharpen", SHARPEN_WGSL)
+            } else {
+                ("libimg-sharpen-direct", SHARPEN_DIRECT_WGSL)
+            };
             compile_pipeline(
                 &self.device,
-                "libimg-sharpen",
-                SHARPEN_WGSL,
+                label,
+                src,
                 "sharpen",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
+    fn rgba_mega_pipeline(&self) -> &CompiledPipeline {
+        self.rgba_mega.get_or_init(|| {
+            let src = self.rgba_mega_wgsl.as_deref().unwrap_or(RGBA_MEGA_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-rgba-mega",
+                src,
+                "rgba_mega",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    fn sharpen_mega_pipeline(&self) -> &CompiledPipeline {
+        self.sharpen_mega.get_or_init(|| {
+            let (label, src) = if self.uses_shared_workgroup_convolve() {
+                ("libimg-sharpen-mega", SHARPEN_MEGA_WGSL)
+            } else {
+                ("libimg-sharpen-mega-direct", SHARPEN_MEGA_DIRECT_WGSL)
+            };
+            compile_pipeline(
+                &self.device,
+                label,
+                src,
+                "sharpen_mega",
                 &[
                     bgl_uniform(0),
                     bgl_storage(1, true),
@@ -3071,7 +3132,19 @@ impl WgpuBackend {
     }
 
     fn warm_graph_pipelines(&self, graph: &GpuGraph) {
-        for op in &graph.ops {
+        for seg in partition_graph_segments(&graph.ops, self.max_storage_buffer_bytes()) {
+            let op = match seg {
+                GraphSegment::Single(idx) => &graph.ops[idx],
+                GraphSegment::FusedPointwise { .. } => {
+                    let _ = self.rgba_mega_pipeline();
+                    continue;
+                }
+                GraphSegment::FusedSharpen { .. } => {
+                    let _ = self.sharpen_pipeline();
+                    let _ = self.sharpen_mega_pipeline();
+                    continue;
+                }
+            };
             match op {
                 GpuGraphOp::OpChain(_) => {}
                 GpuGraphOp::ToneMap(_) | GpuGraphOp::ToneMapRolloff(_) => {
@@ -5932,6 +6005,10 @@ fn bytes_to_rgba_f32_vec(raw: &[u8], pixels: usize) -> ImgResult<Vec<[f32; 4]>> 
             raw.len() as u64,
         ));
     }
+    #[cfg(target_endian = "little")]
+    if let Ok(typed) = bytemuck::try_cast_slice::<u8, [f32; 4]>(raw) {
+        return Ok(typed.to_vec());
+    }
     let mut out = Vec::with_capacity(pixels);
     for chunk in raw.as_chunks::<16>().0 {
         out.push([
@@ -6365,43 +6442,31 @@ impl GpuGraph {
         max_wg_per_dim: u32,
         budget: &ResourceBudget,
     ) -> ImgResult<GpuGraphPlan> {
-        let (plan, _) = self.plan_with_limits(
-            width,
-            height,
-            format,
-            max_wg_per_dim,
-            [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+        let (plan, _) = self.plan_with_limits_ext(
+            (width, height, format),
+            PlanLimits {
+                max_wg_per_dim,
+                pointwise_wg: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D],
+                max_mega_bytes: MAX_MEGA_DATA_BYTES,
+                external_guided: false,
+            },
             budget,
         )?;
         Ok(plan)
     }
 
-    fn plan_with_limits(
-        &self,
-        width: u32,
-        height: u32,
-        format: GpuImageFormat,
-        max_wg_per_dim: u32,
-        pointwise_wg: [u32; 2],
-        budget: &ResourceBudget,
-    ) -> ImgResult<(GpuGraphPlan, GraphScratchSpec)> {
-        self.plan_with_limits_ext(
-            (width, height, format),
-            max_wg_per_dim,
-            pointwise_wg,
-            false,
-            budget,
-        )
-    }
-
     fn plan_with_limits_ext(
         &self,
         spec: (u32, u32, GpuImageFormat),
-        max_wg_per_dim: u32,
-        pointwise_wg: [u32; 2],
-        external_guided: bool,
+        limits: PlanLimits,
         budget: &ResourceBudget,
     ) -> ImgResult<(GpuGraphPlan, GraphScratchSpec)> {
+        let PlanLimits {
+            max_wg_per_dim,
+            pointwise_wg,
+            max_mega_bytes,
+            external_guided,
+        } = limits;
         let (width, height, format) = spec;
         if self.ops.len() > MAX_GPU_GRAPH_OPS {
             return Err(ImgError::malformed_bounds(
@@ -6430,7 +6495,81 @@ impl GpuGraph {
             Ok(())
         };
 
-        for (idx, op) in self.ops.iter().enumerate() {
+        let segments = partition_graph_segments(&self.ops, max_mega_bytes);
+        for seg in &segments {
+            let (idx, op) = match *seg {
+                GraphSegment::Single(idx) => (idx, &self.ops[idx]),
+                GraphSegment::FusedPointwise {
+                    start,
+                    end,
+                    data_bytes,
+                } => {
+                    for (i, stage) in self.ops[start..end].iter().enumerate() {
+                        validate_mega_op(start + i, stage, cur_fmt, budget)?;
+                    }
+                    let mb = align_up_copy(data_bytes.max(COPY_ALIGN))?;
+                    budget.check_alloc_bytes(mb)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(mb);
+                    add_aux(&mut aux_bytes, mb)?;
+                    add_aux(&mut scratch.shared_aux, mb)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d_for_wg(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            pointwise_wg,
+                            RGBA_MEGA_UNIFORM_BYTES,
+                        )?,
+                    )?;
+                    kernel_steps += 1;
+                    continue;
+                }
+                GraphSegment::FusedSharpen {
+                    sharpen_idx,
+                    end,
+                    data_bytes,
+                } => {
+                    let GpuGraphOp::Sharpen(ref p) = self.ops[sharpen_idx] else {
+                        return Err(ImgError::malformed(
+                            "internal GpuGraph fused sharpen segment mismatch",
+                            None,
+                        ));
+                    };
+                    require_graph_format(sharpen_idx, "Sharpen", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    for (i, stage) in self.ops[sharpen_idx + 1..end].iter().enumerate() {
+                        validate_mega_op(sharpen_idx + 1 + i, stage, cur_fmt, budget)?;
+                    }
+                    let dst_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                    scratch.a = scratch.a.max(dst_bytes);
+                    let mb = align_up_copy(data_bytes.max(COPY_ALIGN))?;
+                    budget.check_alloc_bytes(mb)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(mb);
+                    add_aux(&mut aux_bytes, mb)?;
+                    add_aux(&mut scratch.shared_aux, mb)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            SHARPEN_UNIFORM_BYTES,
+                        )?,
+                    )?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            SHARPEN_MEGA_UNIFORM_BYTES,
+                        )?,
+                    )?;
+                    kernel_steps += 2;
+                    continue;
+                }
+            };
             match op {
                 GpuGraphOp::OpChain(p) => {
                     require_graph_format(idx, "OpChain", cur_fmt, GpuImageFormat::RgbaF32)?;
@@ -6581,6 +6720,7 @@ impl GpuGraph {
                         .checked_mul(4)
                         .ok_or_else(|| ImgError::overflow("gpu_graph_weights", None, None))?;
                     add_aux(&mut aux_bytes, wb)?;
+                    add_aux(&mut scratch.shared_aux, wb)?;
                     add_aux(
                         &mut aux_bytes,
                         chunk_uniform_bytes_2d(cur_w, cur_h, max_wg_per_dim, 32)?,
@@ -6748,6 +6888,7 @@ impl GpuGraph {
                     let wb = align_up_copy(taps * 4)?;
                     scratch.max_aux_storage = scratch.max_aux_storage.max(wb);
                     add_aux(&mut aux_bytes, wb)?;
+                    add_aux(&mut scratch.shared_aux, wb)?;
                     let per_pass = chunk_uniform_bytes_2d(
                         cur_w,
                         cur_h,
@@ -6795,7 +6936,7 @@ impl GpuGraph {
         add_aux(&mut aux_bytes, scratch.total_bytes()?)?;
 
         let output_bytes = cur_fmt.checked_bytes(u64::from(cur_w) * u64::from(cur_h))?;
-        let needs_pong = graph_needs_pong(&self.ops, kernel_steps);
+        let needs_pong = segments_need_pong(&self.ops, &segments, kernel_steps);
         let scratch_slots = if needs_pong { 2u64 } else { 1u64 };
         let slot_bytes = if needs_pong {
             max_stage_bytes
@@ -6914,14 +7055,23 @@ enum PreparedGraphOp {
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
     Sharpen {
-        weights: TrackedGpuBuffer,
+        weights: Arc<TrackedGpuBuffer>,
+        h_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+        v_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
+    FusedPointwise {
+        mega_data: Arc<TrackedGpuBuffer>,
+        chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
+    FusedSharpen {
+        mega_data: Arc<TrackedGpuBuffer>,
         h_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
         v_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
     GuidedHighlight(Box<PreparedGuided>),
     Defringe(Box<PreparedDefringe>),
     SeparableConvolve {
-        weights: TrackedGpuBuffer,
+        weights: Arc<TrackedGpuBuffer>,
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
     LocalToneMap(Box<PreparedLtm>),
@@ -6953,7 +7103,11 @@ impl PreparedGraphOp {
             Self::SoftProof { chunk_uniforms, .. } => chunk_uniforms.len(),
             Self::Sharpen {
                 h_chunks, v_chunks, ..
+            }
+            | Self::FusedSharpen {
+                h_chunks, v_chunks, ..
             } => h_chunks.len() + v_chunks.len(),
+            Self::FusedPointwise { chunk_uniforms, .. } => chunk_uniforms.len(),
             Self::GuidedHighlight(g) => g.pass_count(),
             Self::Defringe(d) => d.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
@@ -6963,6 +7117,14 @@ impl PreparedGraphOp {
             } => h_chunks.len() + v_chunks.len(),
             Self::MaskedLerp { mask, .. } => mask.chunk_uniforms.len(),
         }
+    }
+
+    #[inline]
+    const fn supports_compact_roi(&self) -> bool {
+        matches!(
+            self,
+            Self::FusedPointwise { .. } | Self::FusedSharpen { .. }
+        )
     }
 }
 
@@ -7394,12 +7556,9 @@ impl WgpuBackend {
         let eff_budget = self.effective_budget(budget);
         let budget = &eff_budget;
         self.check_handle_owner(input)?;
-        let (plan, scratch_spec) = graph.plan_with_limits(
-            input.width,
-            input.height,
-            input.format,
-            self.limits.max_compute_workgroups_per_dimension,
-            self.pointwise_wg,
+        let (plan, scratch_spec) = graph.plan_with_limits_ext(
+            (input.width, input.height, input.format),
+            self.plan_limits(false),
             budget,
         )?;
         self.check_plan_storage_limits(&plan, scratch_spec)?;
@@ -7471,7 +7630,11 @@ impl WgpuBackend {
             ));
         }
 
-        let single_step = !graph_needs_pong(&graph.ops, plan.kernel_steps);
+        let single_step = !graph_needs_pong(
+            &graph.ops,
+            plan.kernel_steps,
+            self.max_storage_buffer_bytes(),
+        );
         let slot_bytes = if single_step {
             plan.output_bytes
         } else {
@@ -7725,6 +7888,40 @@ impl WgpuBackend {
         )
     }
 
+    /// Execute an `RGBA_F32` [`GpuGraph`] end-to-end through a persistent
+    /// pre-allocated [`PinnedStagingRing`] in a single command-encoder
+    /// submission and single `poll_wait` cycle (`MAP_WRITE` upload copy,
+    /// fused GPU-resident execution, `MAP_READ` readback copy, and upload
+    /// re-arm), accounting staging-ring occupancy and device buffers in one
+    /// VRAM ledger.
+    pub fn run_graph_rgba_f32_pinned(
+        &self,
+        staging: &mut PinnedStagingRing,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        let eff_budget = self.effective_budget(budget);
+        let px = self.validate_frame_dims(dims.0, dims.1, &eff_budget)?;
+        if src.len() as u64 != px {
+            return Err(ImgError::malformed_bounds(
+                "upload_rgba_f32 pixel count mismatch",
+                None,
+                px,
+                src.len() as u64,
+            ));
+        }
+        self.run_graph_raw_pinned(
+            staging,
+            (dims.0, dims.1, GpuImageFormat::RgbaF32),
+            bytemuck::cast_slice(src),
+            graph,
+            "run_graph_rgba_f32_pinned requires an RgbaF32 graph output",
+            &eff_budget,
+        )
+    }
+
     /// Execute a normalized single-plane CFA `f32` [`GpuGraph`] end-to-end through a
     /// persistent pre-allocated [`PinnedStagingRing`] (`MAP_WRITE` upload, single-submit
     /// GPU-resident execution, `MAP_READ` readback with upload re-armed in the same poll
@@ -7745,9 +7942,12 @@ impl WgpuBackend {
             ));
         }
         let eff_budget = self.effective_budget(budget);
-        let budget = &eff_budget;
-        let px =
-            self.validate_frame_dims_for_format(width, height, GpuImageFormat::BayerF32, budget)?;
+        let px = self.validate_frame_dims_for_format(
+            width,
+            height,
+            GpuImageFormat::BayerF32,
+            &eff_budget,
+        )?;
         if src_cfa.len() as u64 != px {
             return Err(ImgError::malformed_bounds(
                 "upload_bayer_f32 sample count mismatch",
@@ -7756,23 +7956,39 @@ impl WgpuBackend {
                 src_cfa.len() as u64,
             ));
         }
-        let (plan, max_ltm_plane_bytes) = graph.plan_with_limits(
-            width,
-            height,
-            GpuImageFormat::BayerF32,
-            self.limits.max_compute_workgroups_per_dimension,
-            self.pointwise_wg,
-            budget,
-        )?;
-        if plan.output_format != GpuImageFormat::RgbaF32 {
-            return Err(ImgError::malformed(
-                "run_graph_bayer_f32_pinned requires a graph that demosaics to RgbaF32",
+        self.run_graph_raw_pinned(
+            staging,
+            (width, height, GpuImageFormat::BayerF32),
+            bytemuck::cast_slice(src_cfa),
+            graph,
+            "run_graph_bayer_f32_pinned requires a graph that demosaics to RgbaF32",
+            &eff_budget,
+        )
+    }
+
+    fn run_graph_raw_pinned(
+        &self,
+        staging: &mut PinnedStagingRing,
+        spec: (u32, u32, GpuImageFormat),
+        bytes: &[u8],
+        graph: &GpuGraph,
+        format_err: &'static str,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        if staging.owner_backend_id != self.backend_id {
+            return Err(ImgError::unsupported(
+                "PinnedStagingRing was created on a different WgpuBackend device",
                 None,
             ));
         }
-        self.check_plan_storage_limits(&plan, max_ltm_plane_bytes)?;
+        let (width, height, format) = spec;
+        let (plan, scratch_spec) =
+            graph.plan_with_limits_ext(spec, self.plan_limits(false), budget)?;
+        if plan.output_format != GpuImageFormat::RgbaF32 {
+            return Err(ImgError::malformed(format_err, None));
+        }
+        self.check_plan_storage_limits(&plan, scratch_spec)?;
 
-        let bytes: &[u8] = bytemuck::cast_slice(src_cfa);
         let up_aligned = align_up_copy((bytes.len() as u64).max(COPY_ALIGN))?;
         let dn_aligned = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
         staging.ensure_capacity(self, up_aligned, dn_aligned, budget)?;
@@ -7805,6 +8021,15 @@ impl WgpuBackend {
             ));
         }
 
+        let (out_w, out_h) = (plan.output_width, plan.output_height);
+        let out_px = self.validate_frame_dims(out_w, out_h, budget)?;
+        let out_px_usize = usize::try_from(out_px)
+            .map_err(|_| ImgError::overflow("gpu_readback_pixels_usize", Some(out_px), None))?;
+        let out_byte_len = usize::try_from(plan.output_bytes).map_err(|_| {
+            ImgError::overflow("gpu_readback_bytes_usize", Some(plan.output_bytes), None)
+        })?;
+
+        self.warm_graph_pipelines(graph);
         let ledger = GpuVramLedger::new();
         let ring_res = LedgerReservation::acquire(&ledger, ring_bytes, budget)?;
 
@@ -7836,116 +8061,169 @@ impl WgpuBackend {
         staging.upload.buffer.unmap();
         staging.upload_mapped = false;
         ledger.record_h2d(up_aligned);
-        let mut up_enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("libimg-pinned-graph-up-enc"),
-            });
-        up_enc.copy_buffer_to_buffer(&staging.upload.buffer, 0, &in_buf.buffer, 0, up_aligned);
-        self.queue.submit(Some(up_enc.finish()));
-        self.poll_wait()?;
-        let t_upload_ns = elapsed_ns_nonzero(t_up.elapsed());
 
-        let in_handle = GpuImageHandle {
-            owner_backend_id: self.backend_id,
-            width,
-            height,
-            format: GpuImageFormat::BayerF32,
-            byte_len: bytes.len() as u64,
-            mappable_primary: false,
-            map_lock: RwLock::new(()),
-            buffer: in_buf,
-            _device_lease: Arc::clone(&self.device_lease),
+        let single_step = !graph_needs_pong(
+            &graph.ops,
+            plan.kernel_steps,
+            self.max_storage_buffer_bytes(),
+        );
+        let slot_bytes = if single_step {
+            plan.output_bytes
+        } else {
+            plan.max_stage_bytes
         };
-        let (out_handle, exec_tel) = self.execute_graph_in_ledger(
-            &in_handle,
-            graph,
-            GpuStagingMode::Staged,
-            GraphLedgerCtx {
-                ledger: &ledger,
-                reserve_input: false,
-                reserved_after_bytes: 0,
-            },
+        let slot_usage = storage_handle_usage(false);
+        let ping = self.alloc_buffer(
+            &ledger,
+            "libimg-graph-ping",
+            slot_bytes,
+            slot_usage,
+            BufAllocOpts::STORAGE,
             budget,
         )?;
-        in_handle.destroy();
-
-        let (out_w, out_h) = out_handle.dims();
-        let out_px = self.validate_frame_dims(out_w, out_h, budget)?;
-        let out_px_usize = usize::try_from(out_px)
-            .map_err(|_| ImgError::overflow("gpu_readback_pixels_usize", Some(out_px), None))?;
-        let out_byte_len = usize::try_from(out_handle.byte_len).map_err(|_| {
-            ImgError::overflow("gpu_readback_bytes_usize", Some(out_handle.byte_len), None)
-        })?;
-        let t_rb = Instant::now();
-        let pixels = {
-            let _gpu_guard = out_handle.lock_gpu_read();
-            let mut rb_enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("libimg-pinned-graph-rb-enc"),
-                });
-            rb_enc.copy_buffer_to_buffer(
-                &out_handle.buffer.buffer,
-                0,
-                &staging.readback.buffer,
-                0,
-                out_handle.byte_len,
-            );
-            self.queue.submit(Some(rb_enc.finish()));
-            let (r_tx, r_rx) = mpsc::channel();
-            staging.readback.buffer.slice(..dn_aligned).map_async(
-                wgpu::MapMode::Read,
-                move |res| {
-                    let _ = r_tx.send(res);
-                },
-            );
-            let (w_tx, w_rx) = mpsc::channel();
-            staging
-                .upload
-                .buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Write, move |res| {
-                    let _ = w_tx.send(res);
-                });
-            if let Err(poll_err) = self.poll_wait() {
-                staging.readback.buffer.unmap();
-                staging.upload.buffer.unmap();
-                staging.upload_mapped = false;
-                return Err(poll_err);
-            }
-            let w_res = recv_map_result(&w_rx, "pinned upload re-arm");
-            staging.upload_mapped = w_res.is_ok();
-            if let Err(r_err) = recv_map_result(&r_rx, "pinned readback map") {
-                staging.readback.buffer.unmap();
-                return Err(r_err);
-            }
-            let range_res = staging
-                .readback
-                .buffer
-                .slice(..dn_aligned)
-                .get_mapped_range()
-                .map_err(|err| {
-                    ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
-                });
-            let decoded = match range_res {
-                Ok(mapped) => {
-                    let res = bytes_to_rgba_f32_vec(&mapped[..out_byte_len], out_px_usize);
-                    drop(mapped);
-                    staging.readback.buffer.unmap();
-                    res?
-                }
-                Err(err) => {
-                    staging.readback.buffer.unmap();
-                    return Err(err);
-                }
-            };
-            ledger.record_d2h(out_handle.byte_len);
-            w_res?;
-            decoded
+        let pong = if single_step {
+            None
+        } else {
+            Some(self.alloc_buffer(
+                &ledger,
+                "libimg-graph-pong",
+                slot_bytes,
+                slot_usage,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?)
         };
+        let mask_base = if plan.max_mask_base_bytes > 0 {
+            Some(self.alloc_buffer(
+                &ledger,
+                "libimg-graph-mask-base",
+                plan.max_mask_base_bytes,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?)
+        } else {
+            None
+        };
+        let scratch_bufs = self.alloc_graph_scratch(&ledger, scratch_spec, budget)?;
+        let prepared = self.prepare_graph_ops(&ledger, width, height, graph, budget)?;
+        let total_passes = prepared
+            .iter()
+            .try_fold(0usize, |acc, op| acc.checked_add(op.pass_count()))
+            .ok_or_else(|| ImgError::overflow("gpu_graph_total_passes", None, None))?;
+        let ts_resources = self.try_alloc_timestamp_pair(&ledger, total_passes, 0, budget);
+        let t_upload_ns = elapsed_ns_nonzero(t_up.elapsed());
+
+        let t_sh = Instant::now();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("libimg-pinned-graph-enc"),
+            });
+        enc.copy_buffer_to_buffer(&staging.upload.buffer, 0, &in_buf.buffer, 0, up_aligned);
+        let mut ts_cursor = TimestampCursor {
+            query_set: ts_resources.as_ref().map(|(qs, _, _)| qs),
+            pass_idx: 0,
+            total_passes,
+        };
+        let final_slot = self.encode_graph_ops(
+            &mut enc,
+            &ledger,
+            GraphBuffers {
+                input: &in_buf.buffer,
+                input_is_rgba: format == GpuImageFormat::RgbaF32,
+                input_bytes: bytes.len() as u64,
+                ping: &ping.buffer,
+                pong: pong.as_ref().map(|b| &b.buffer),
+                mask_base: mask_base.as_ref().map(|b| &b.buffer),
+                scratch: scratch_bufs.as_refs(),
+                global_guided_grid: None,
+            },
+            &prepared,
+            &mut ts_cursor,
+        )?;
+        if total_passes > 0
+            && let Some((ref qs, ref resolve, ref rb)) = ts_resources
+        {
+            enc.resolve_query_set(qs, 0..2, &resolve.buffer, 0);
+            enc.copy_buffer_to_buffer(&resolve.buffer, 0, &rb.buffer, 0, 16);
+        }
+        let active = resolve_slot(
+            final_slot,
+            &in_buf.buffer,
+            &ping.buffer,
+            pong.as_ref().map(|b| &b.buffer),
+        )?;
+        enc.copy_buffer_to_buffer(active, 0, &staging.readback.buffer, 0, plan.output_bytes);
+        self.queue.submit(Some(enc.finish()));
+
+        let (r_tx, r_rx) = mpsc::channel();
+        staging
+            .readback
+            .buffer
+            .slice(..dn_aligned)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = r_tx.send(res);
+            });
+        let (w_tx, w_rx) = mpsc::channel();
+        staging
+            .upload
+            .buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Write, move |res| {
+                let _ = w_tx.send(res);
+            });
+        let ts_rx = arm_timestamp_map(ts_resources.as_ref(), total_passes);
+        if let Err(poll_err) = self.poll_wait() {
+            staging.readback.buffer.unmap();
+            staging.upload.buffer.unmap();
+            staging.upload_mapped = false;
+            if let Some((_, _, ref ts_rb)) = ts_resources {
+                ts_rb.buffer.unmap();
+            }
+            return Err(poll_err);
+        }
+        let t_shader_ns = elapsed_ns_nonzero(t_sh.elapsed());
+
+        let t_rb = Instant::now();
+        let t_gpu_ns = self.finish_timestamp_map(ts_resources, ts_rx);
+        let w_res = recv_map_result(&w_rx, "pinned upload re-arm");
+        staging.upload_mapped = w_res.is_ok();
+        if let Err(r_err) = recv_map_result(&r_rx, "pinned readback map") {
+            staging.readback.buffer.unmap();
+            return Err(r_err);
+        }
+        let range_res = staging
+            .readback
+            .buffer
+            .slice(..dn_aligned)
+            .get_mapped_range()
+            .map_err(|err| {
+                ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
+            });
+        let pixels = match range_res {
+            Ok(mapped) => {
+                let res = bytes_to_rgba_f32_vec(&mapped[..out_byte_len], out_px_usize);
+                drop(mapped);
+                staging.readback.buffer.unmap();
+                res?
+            }
+            Err(err) => {
+                staging.readback.buffer.unmap();
+                return Err(err);
+            }
+        };
+        ledger.record_d2h(plan.output_bytes);
+        w_res?;
         let t_readback_ns = elapsed_ns_nonzero(t_rb.elapsed());
-        out_handle.destroy();
+        drop(prepared);
+        drop(scratch_bufs);
+        drop(mask_base);
+        drop(pong);
+        drop(ping);
+        drop(in_buf);
         drop(ring_res);
         let transfer = ledger.snapshot();
         Ok(GpuGraphOutput {
@@ -7953,11 +8231,11 @@ impl WgpuBackend {
             height: out_h,
             pixels,
             telemetry: GpuStageTelemetry {
-                t_upload_ns: t_upload_ns.saturating_add(exec_tel.t_upload_ns),
-                t_shader_ns: exec_tel.t_shader_ns,
-                t_gpu_ns: exec_tel.t_gpu_ns,
+                t_upload_ns,
+                t_shader_ns,
+                t_gpu_ns,
                 t_readback_ns,
-                used_timestamp_query: exec_tel.used_timestamp_query,
+                used_timestamp_query: t_gpu_ns.is_some(),
                 used_zero_copy: false,
                 memory_architecture: self.memory_architecture(),
                 transfer,
@@ -7975,18 +8253,12 @@ impl WgpuBackend {
     ) -> ImgResult<GpuGraphOutput> {
         let eff_budget = self.effective_budget(budget);
         let budget = &eff_budget;
-        let (width, height, format) = spec;
-        let (plan, _) = graph.plan_with_limits(
-            width,
-            height,
-            format,
-            self.limits.max_compute_workgroups_per_dimension,
-            self.pointwise_wg,
-            budget,
-        )?;
+        let (plan, scratch_spec) =
+            graph.plan_with_limits_ext(spec, self.plan_limits(false), budget)?;
         if plan.output_format != GpuImageFormat::RgbaF32 {
             return Err(ImgError::malformed(format_err, None));
         }
+        self.check_plan_storage_limits(&plan, scratch_spec)?;
         let zero_copy = self.resolve_zero_copy(GpuStagingMode::Auto);
         let readback_staging_bytes = if zero_copy { 0u64 } else { plan.output_bytes };
         let readback_peak = plan
@@ -8004,6 +8276,28 @@ impl WgpuBackend {
                 budget.max_total_bytes,
                 run_total,
             ));
+        }
+
+        // Single-submit fast path: when staged readback fits concurrently under
+        // `max_live_bytes`, coalesce upload writes, compute passes, and the
+        // readback copy into 1 `queue.submit` + 1 poll (omitting the optional
+        // 32 B timestamp pair so `vram_peak_bytes <= estimated_peak_bytes +
+        // output_bytes`; `execute_graph` and `run_graph_*_pinned` retain
+        // `TIMESTAMP_QUERY`). Tight budgets keep the two-phase path below.
+        if !zero_copy
+            && !graph.is_empty()
+            && plan
+                .estimated_peak_bytes
+                .checked_add(readback_staging_bytes)
+                .is_some_and(|p| p <= budget.max_live_bytes)
+        {
+            return self.run_graph_raw_single_submit(
+                spec,
+                bytes,
+                graph,
+                (plan, scratch_spec),
+                budget,
+            );
         }
 
         let ledger = GpuVramLedger::new();
@@ -8643,13 +8937,56 @@ impl WgpuBackend {
         budget: &ResourceBudget,
         mut cache: Option<&mut CachedOpBuffers>,
     ) -> ImgResult<Vec<PreparedGraphOp>> {
-        #[cfg(target_arch = "wasm32")]
-        let _ = &mut cache;
         let (mut cur_w, mut cur_h) = dims;
-        let mut out = Vec::with_capacity(ops.len());
-        for (op_idx, op) in ops.iter().enumerate() {
-            #[cfg(target_arch = "wasm32")]
-            let _ = op_idx;
+        let segments = partition_graph_segments(ops, self.max_storage_buffer_bytes());
+        let mut out = Vec::with_capacity(segments.len());
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let is_last = seg_idx + 1 == segments.len();
+            let roi = if is_last { tctx.final_roi } else { None };
+            let (op_idx, op) = match *seg {
+                GraphSegment::Single(idx) => (idx, &ops[idx]),
+                GraphSegment::FusedPointwise { start, end, .. } => {
+                    let cached = cache.as_deref().and_then(|c| c.find_mega(start));
+                    let was_cached = cached.is_some();
+                    let (mega, chunk_uniforms) = self.prepare_fused_pointwise(
+                        ledger,
+                        (cur_w, cur_h, roi.unwrap_or([0, 0, cur_w, cur_h])),
+                        &ops[start..end],
+                        cached,
+                        budget,
+                    )?;
+                    if !was_cached && let Some(c) = cache.as_deref_mut() {
+                        c.mega.push((start, mega.clone()));
+                    }
+                    out.push(PreparedGraphOp::FusedPointwise {
+                        mega_data: mega.buf,
+                        chunk_uniforms,
+                    });
+                    continue;
+                }
+                GraphSegment::FusedSharpen {
+                    sharpen_idx, end, ..
+                } => {
+                    let cached = cache.as_deref().and_then(|c| c.find_mega(sharpen_idx));
+                    let was_cached = cached.is_some();
+                    let (mega, h_chunks, v_chunks) = self.prepare_fused_sharpen(
+                        ledger,
+                        (cur_w, cur_h, roi.unwrap_or([0, 0, cur_w, cur_h])),
+                        &ops[sharpen_idx..end],
+                        cached,
+                        budget,
+                    )?;
+                    if !was_cached && let Some(c) = cache.as_deref_mut() {
+                        c.mega.push((sharpen_idx, mega.clone()));
+                    }
+                    out.push(PreparedGraphOp::FusedSharpen {
+                        mega_data: mega.buf,
+                        h_chunks,
+                        v_chunks,
+                    });
+                    continue;
+                }
+            };
             match op {
                 GpuGraphOp::OpChain(params) => {
                     let chunks = self.dispatch_2d_chunks_for_wg(cur_w, cur_h, self.pointwise_wg);
@@ -8906,8 +9243,13 @@ impl WgpuBackend {
                     });
                 }
                 GpuGraphOp::Sharpen(params) => {
+                    let cached = cache.as_deref().and_then(|c| c.find_weights(op_idx));
+                    let was_cached = cached.is_some();
                     let (weights, h_chunks, v_chunks) =
-                        self.prepare_sharpen(ledger, (cur_w, cur_h), params, budget)?;
+                        self.prepare_sharpen(ledger, (cur_w, cur_h), params, cached, budget)?;
+                    if !was_cached && let Some(c) = cache.as_deref_mut() {
+                        c.weights.push((op_idx, Arc::clone(&weights)));
+                    }
                     out.push(PreparedGraphOp::Sharpen {
                         weights,
                         h_chunks,
@@ -8970,13 +9312,22 @@ impl WgpuBackend {
                 GpuGraphOp::SeparableConvolve { weights, border } => {
                     let radius = validate_convolve_weights(weights)?;
                     let mode = border_mode_code(*border);
-                    let wbuf = self.upload_storage_bytes(
-                        ledger,
-                        "libimg-graph-conv-w",
-                        bytemuck::cast_slice(weights),
-                        wgpu::BufferUsages::empty(),
-                        budget,
-                    )?;
+                    let wbuf = match cache.as_deref().and_then(|c| c.find_weights(op_idx)) {
+                        Some(buf) => buf,
+                        None => {
+                            let buf = Arc::new(self.upload_storage_bytes(
+                                ledger,
+                                "libimg-graph-conv-w",
+                                bytemuck::cast_slice(weights),
+                                wgpu::BufferUsages::empty(),
+                                budget,
+                            )?);
+                            if let Some(c) = cache.as_deref_mut() {
+                                c.weights.push((op_idx, Arc::clone(&buf)));
+                            }
+                            buf
+                        }
+                    };
                     let chunks = self.dispatch_2d_chunks(cur_w, cur_h);
                     let chunk_uniforms = self.upload_chunk_uniforms(
                         ledger,
@@ -9267,6 +9618,53 @@ impl WgpuBackend {
                     );
                     cur = dst_slot;
                 }
+                PreparedGraphOp::FusedPointwise {
+                    mega_data,
+                    chunk_uniforms,
+                } => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_convolve_chunks(
+                        encoder,
+                        ledger,
+                        (self.rgba_mega_pipeline(), "libimg-graph-rgba-mega"),
+                        (resolve(cur)?, resolve(dst_slot)?, &mega_data.buffer),
+                        chunk_uniforms,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
+                }
+                PreparedGraphOp::FusedSharpen {
+                    mega_data,
+                    h_chunks,
+                    v_chunks,
+                } => {
+                    let Some(sa) = bufs.scratch.a else {
+                        return Err(ImgError::malformed(
+                            "internal GpuGraph missing fused sharpen scratch buffer",
+                            None,
+                        ));
+                    };
+                    let dst_slot = next_slot(cur);
+                    let src_b = resolve(cur)?;
+                    let dst_b = resolve(dst_slot)?;
+                    self.dispatch_resample_chunks(
+                        encoder,
+                        ledger,
+                        (self.sharpen_pipeline(), "libimg-graph-sharpen-mega-h"),
+                        (src_b, sa, src_b, &mega_data.buffer),
+                        h_chunks,
+                        ts_cursor,
+                    );
+                    self.dispatch_resample_chunks(
+                        encoder,
+                        ledger,
+                        (self.sharpen_mega_pipeline(), "libimg-graph-sharpen-mega-v"),
+                        (src_b, dst_b, sa, &mega_data.buffer),
+                        v_chunks,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
+                }
                 PreparedGraphOp::GuidedHighlight(guided) => {
                     let dst_slot = next_slot(cur);
                     self.dispatch_guided_highlight(
@@ -9517,6 +9915,36 @@ impl WgpuBackend {
         let raw = self
             .map_read_vec(&scratch_ledger, &rb.buffer, 16, 16)
             .ok()?;
+        self.decode_timestamp_pair_ns(&raw)
+    }
+
+    fn finish_timestamp_map(
+        &self,
+        ts_resources: Option<(wgpu::QuerySet, TrackedGpuBuffer, TrackedGpuBuffer)>,
+        ts_rx: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    ) -> Option<u64> {
+        let (qs, resolve, rb) = ts_resources?;
+        drop(qs);
+        drop(resolve);
+        let rx = ts_rx?;
+        if recv_map_result(&rx, "timestamp map_async").is_err() {
+            rb.buffer.unmap();
+            return None;
+        }
+        let Ok(view) = rb.buffer.slice(..16).get_mapped_range() else {
+            rb.buffer.unmap();
+            return None;
+        };
+        let decoded = self.decode_timestamp_pair_ns(&view[..16]);
+        drop(view);
+        rb.buffer.unmap();
+        decoded
+    }
+
+    fn decode_timestamp_pair_ns(&self, raw: &[u8]) -> Option<u64> {
+        if raw.len() < 16 {
+            return None;
+        }
         let start = u64::from_le_bytes([
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
         ]);
@@ -9746,6 +10174,7 @@ fn estimate_mask_buffer_layout(mask: &Mask, max_wg_per_dim: u32) -> ImgResult<Ma
     })
 }
 
+#[derive(Clone, Copy)]
 struct GraphBuffers<'a> {
     input: &'a wgpu::Buffer,
     input_is_rgba: bool,
@@ -10470,28 +10899,430 @@ struct GraphScratchSpec {
     ca: u64,
     max_aux_storage: u64,
     per_exec_aux: u64,
-    /// Subset of `per_exec_aux` (immutable `CubeLut` tables and `SoftProof`
-    /// programs/dummy diag buffers) uploaded once and reused across tiles in
+    /// Subset of `per_exec_aux` (immutable `CubeLut` tables, `SoftProof`
+    /// programs/dummy diag buffers, convolution/sharpen weights, and packed
+    /// fused mega-pipeline buffers) uploaded once and reused across tiles in
     /// the final tiled execution pass.
     shared_aux: u64,
 }
 
-/// Tile-invariant `CubeLut` and `SoftProof` GPU buffers cached by op index
-/// across the final pass of a 2D-tiled graph execution.
+#[derive(Clone)]
+struct CachedMegaBuf {
+    buf: Arc<TrackedGpuBuffer>,
+    stage_count: u32,
+    table_off: u32,
+}
+
+/// Tile-invariant GPU auxiliary buffers cached by starting op index across the
+/// final pass of a 2D-tiled graph execution (and across warm calls on a
+/// [`GpuGraphWorkspace`]).
 #[derive(Default)]
 struct CachedOpBuffers {
     #[cfg(not(target_arch = "wasm32"))]
     cube_luts: Vec<(usize, Arc<TrackedGpuBuffer>)>,
     #[cfg(not(target_arch = "wasm32"))]
     soft_proofs: Vec<(usize, Arc<TrackedGpuBuffer>, Arc<TrackedGpuBuffer>)>,
+    weights: Vec<(usize, Arc<TrackedGpuBuffer>)>,
+    mega: Vec<(usize, CachedMegaBuf)>,
 }
 
-/// Return `true` when executing `ops` requires a second (`pong`) ping-pong
-/// stage slot. A single-op `Sharpen` runs 2 logical passes (`kernel_steps == 2`)
-/// but stages pass 0 in `scratch.a` and writes pass 1 directly into `ping`.
+impl CachedOpBuffers {
+    fn find_weights(&self, op_idx: usize) -> Option<Arc<TrackedGpuBuffer>> {
+        self.weights
+            .iter()
+            .find(|(i, _)| *i == op_idx)
+            .map(|(_, b)| Arc::clone(b))
+    }
+
+    fn find_mega(&self, op_idx: usize) -> Option<CachedMegaBuf> {
+        self.mega
+            .iter()
+            .find(|(i, _)| *i == op_idx)
+            .map(|(_, m)| m.clone())
+    }
+}
+
+/// Baseline WebGPU single-storage-buffer cap (128 MiB) bounding a fused
+/// `mega_data` program so adapter-independent [`GpuGraph::plan`] and
+/// [`WgpuBackend::plan_graph`] agree on standard adapters while `WgpuBackend`
+/// further clamps to [`WgpuBackend::max_storage_buffer_bytes`].
+const MAX_MEGA_DATA_BYTES: u64 = 128 * 1024 * 1024;
+const RGBA_MEGA_UNIFORM_BYTES: u64 = 48;
+const SHARPEN_MEGA_UNIFORM_BYTES: u64 = 64;
+const MEGA_OP_OPCHAIN: u32 = 1;
+const MEGA_OP_TONEMAP: u32 = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const MEGA_OP_CUBE_LUT: u32 = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const MEGA_OP_SOFTPROOF: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct PlanLimits {
+    max_wg_per_dim: u32,
+    pointwise_wg: [u32; 2],
+    max_mega_bytes: u64,
+    external_guided: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphSegment {
+    Single(usize),
+    /// Contiguous run `ops[start..end]` (`end - start >= 2`) of pointwise
+    /// `RgbaF32 -> RgbaF32` stages executed in one `rgba_mega` pass.
+    FusedPointwise {
+        start: usize,
+        end: usize,
+        data_bytes: u64,
+    },
+    /// `ops[sharpen_idx]` (`Sharpen`) whose vertical-blur + combine pass is
+    /// fused with trailing pointwise stages `ops[sharpen_idx + 1..end]`
+    /// (`end > sharpen_idx + 1`).
+    FusedSharpen {
+        sharpen_idx: usize,
+        end: usize,
+        data_bytes: u64,
+    },
+}
+
+/// Return the packed `u32` word count (4-word header + inline params + payload)
+/// when `op` is eligible for `rgba_mega` / `sharpen_mega` fusion.
+fn mega_stage_words(op: &GpuGraphOp) -> Option<u64> {
+    match op {
+        GpuGraphOp::OpChain(_) => Some(4 + 36),
+        GpuGraphOp::ToneMap(_) | GpuGraphOp::ToneMapRolloff(_) => Some(4 + 7),
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::CubeLut(p) => (p.lut.entries().len() as u64)
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(4 + 8)),
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::SoftProof(p) => (p.program.words().len() as u64).checked_add(4 + 21),
+        _ => None,
+    }
+}
+
+/// Partition `ops` into single-op and fused mega-pipeline segments without
+/// exceeding `max_mega_bytes.min(MAX_MEGA_DATA_BYTES)` per packed `mega_data`
+/// storage buffer.
+fn partition_graph_segments(ops: &[GpuGraphOp], max_mega_bytes: u64) -> Vec<GraphSegment> {
+    let cap = max_mega_bytes.min(MAX_MEGA_DATA_BYTES);
+    let mut out = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        if let GpuGraphOp::Sharpen(ref p) = ops[i] {
+            let mut words = u64::from(p.halo_radius()) * 2 + 1;
+            let mut j = i + 1;
+            while j < ops.len() {
+                let Some(sw) = mega_stage_words(&ops[j]) else {
+                    break;
+                };
+                let Some(next_words) = words.checked_add(sw) else {
+                    break;
+                };
+                if next_words.checked_mul(4).is_none_or(|b| b > cap) {
+                    break;
+                }
+                words = next_words;
+                j += 1;
+            }
+            if j > i + 1 {
+                out.push(GraphSegment::FusedSharpen {
+                    sharpen_idx: i,
+                    end: j,
+                    data_bytes: words * 4,
+                });
+                i = j;
+            } else {
+                out.push(GraphSegment::Single(i));
+                i += 1;
+            }
+        } else if let Some(w0) = mega_stage_words(&ops[i]) {
+            let mut words = w0;
+            let mut j = i + 1;
+            while j < ops.len() {
+                let Some(sw) = mega_stage_words(&ops[j]) else {
+                    break;
+                };
+                let Some(next_words) = words.checked_add(sw) else {
+                    break;
+                };
+                if next_words.checked_mul(4).is_none_or(|b| b > cap) {
+                    break;
+                }
+                words = next_words;
+                j += 1;
+            }
+            if j >= i + 2 {
+                out.push(GraphSegment::FusedPointwise {
+                    start: i,
+                    end: j,
+                    data_bytes: words * 4,
+                });
+                i = j;
+            } else {
+                out.push(GraphSegment::Single(i));
+                i += 1;
+            }
+        } else {
+            out.push(GraphSegment::Single(i));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn validate_mega_op(
+    idx: usize,
+    op: &GpuGraphOp,
+    cur_fmt: GpuImageFormat,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = budget;
+    match op {
+        GpuGraphOp::OpChain(p) => {
+            require_graph_format(idx, "OpChain", cur_fmt, GpuImageFormat::RgbaF32)?;
+            p.validate()
+        }
+        GpuGraphOp::ToneMap(p) => {
+            require_graph_format(idx, "ToneMap", cur_fmt, GpuImageFormat::RgbaF32)?;
+            validate_prepared_tonemap(p)
+        }
+        GpuGraphOp::ToneMapRolloff(p) => {
+            require_graph_format(idx, "ToneMapRolloff", cur_fmt, GpuImageFormat::RgbaF32)?;
+            validate_prepared_tonemap_rolloff(p)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::CubeLut(p) => {
+            require_graph_format(idx, "CubeLut", cur_fmt, GpuImageFormat::RgbaF32)?;
+            p.validate()?;
+            let lut_bytes = align_up_copy((p.lut.table_bytes() as u64).max(COPY_ALIGN))?;
+            budget.check_alloc_bytes(lut_bytes)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::SoftProof(p) => {
+            require_graph_format(idx, "SoftProof", cur_fmt, GpuImageFormat::RgbaF32)?;
+            p.validate()?;
+            let prog_bytes = align_up_copy((p.program.byte_len() as u64).max(COPY_ALIGN))?;
+            budget.check_alloc_bytes(prog_bytes)
+        }
+        _ => Err(ImgError::malformed(
+            "internal GpuGraph non-fusible op in mega segment",
+            None,
+        )),
+    }
+}
+
 #[inline]
-fn graph_needs_pong(ops: &[GpuGraphOp], kernel_steps: usize) -> bool {
-    kernel_steps > 1 && !matches!(ops, [GpuGraphOp::Sharpen(_)])
+fn read_le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn push_le_u32_range(dst: &mut Vec<u32>, buf: &[u8], start: usize, end: usize) {
+    for &chunk in buf[start..end].as_chunks::<4>().0 {
+        dst.push(u32::from_le_bytes(chunk));
+    }
+}
+
+/// Pack optional leading Gaussian `prefix_weights` followed by a 4-word-per-stage
+/// descriptor table and inline params/payloads for `stages` (reusing the exact
+/// standalone `encode_*_uniform` serializers so fused and standalone parameters
+/// cannot drift). Returns `(words, stage_count, table_off)`.
+fn pack_mega_stages(
+    prefix_weights: &[f32],
+    stages: &[GpuGraphOp],
+    budget: &ResourceBudget,
+) -> ImgResult<(Vec<u32>, u32, u32)> {
+    let mut total_words = prefix_weights.len() as u64;
+    for op in stages {
+        let sw = mega_stage_words(op).ok_or_else(|| {
+            ImgError::malformed("internal GpuGraph non-fusible op in mega segment", None)
+        })?;
+        total_words = total_words
+            .checked_add(sw)
+            .ok_or_else(|| ImgError::overflow("gpu_mega_words", None, None))?;
+    }
+    let total_bytes = total_words
+        .checked_mul(4)
+        .ok_or_else(|| ImgError::overflow("gpu_mega_bytes", None, None))?;
+    budget.check_alloc_bytes(total_bytes)?;
+    let _ = u32::try_from(total_words)
+        .map_err(|_| ImgError::overflow("gpu_mega_words_u32", Some(total_words), None))?;
+    let total_usize = usize::try_from(total_words)
+        .map_err(|_| ImgError::overflow("gpu_mega_words_usize", Some(total_words), None))?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(total_usize).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, total_bytes)
+    })?;
+    for &w in prefix_weights {
+        words.push(w.to_bits());
+    }
+    let table_off = words.len() as u32;
+    let stage_count = stages.len() as u32;
+    words.resize(words.len() + stages.len() * 4, 0);
+    for (s, op) in stages.iter().enumerate() {
+        let poff = words.len() as u32;
+        let (kind, doff, aux) = match op {
+            GpuGraphOp::OpChain(p) => {
+                p.validate()?;
+                let u = p.encode_uniform(0, 0, 0, 0);
+                push_le_u32_range(&mut words, &u, 0, 144);
+                (MEGA_OP_OPCHAIN, 0, read_le_u32(&u, 152))
+            }
+            GpuGraphOp::ToneMap(p) => {
+                validate_prepared_tonemap(p)?;
+                let u = encode_tonemap_uniform(p, 0, 0, 0, 0);
+                push_le_u32_range(&mut words, &u, 32, 48);
+                words.push(read_le_u32(&u, 12));
+                words.push(read_le_u32(&u, 24));
+                words.push(read_le_u32(&u, 28));
+                (MEGA_OP_TONEMAP, 0, read_le_u32(&u, 8))
+            }
+            GpuGraphOp::ToneMapRolloff(p) => {
+                validate_prepared_tonemap_rolloff(p)?;
+                let u = encode_tonemap_rolloff_uniform(p, 0, 0, 0, 0);
+                push_le_u32_range(&mut words, &u, 32, 48);
+                words.push(read_le_u32(&u, 12));
+                words.push(read_le_u32(&u, 24));
+                words.push(read_le_u32(&u, 28));
+                (MEGA_OP_TONEMAP, 0, read_le_u32(&u, 8))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            GpuGraphOp::CubeLut(p) => {
+                p.validate()?;
+                let u = encode_cube_lut_uniform(p, (0, 0), 0, 0);
+                words.push(read_le_u32(&u, 8));
+                push_le_u32_range(&mut words, &u, 32, 60);
+                let doff = words.len() as u32;
+                for &[r, g, b] in p.lut.entries() {
+                    words.push(r.to_bits());
+                    words.push(g.to_bits());
+                    words.push(b.to_bits());
+                }
+                (MEGA_OP_CUBE_LUT, doff, read_le_u32(&u, 12))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            GpuGraphOp::SoftProof(p) => {
+                p.validate()?;
+                let u = encode_softproof_uniform(p, (0, 0), false, 0, 0);
+                words.push(read_le_u32(&u, 12));
+                push_le_u32_range(&mut words, &u, 32, 112);
+                let doff = words.len() as u32;
+                words.extend_from_slice(p.program.words());
+                (MEGA_OP_SOFTPROOF, doff, read_le_u32(&u, 8))
+            }
+            _ => {
+                return Err(ImgError::malformed(
+                    "internal GpuGraph non-fusible op in mega segment",
+                    None,
+                ));
+            }
+        };
+        let h = table_off as usize + s * 4;
+        words[h] = kind;
+        words[h + 1] = poff;
+        words[h + 2] = doff;
+        words[h + 3] = aux;
+    }
+    debug_assert_eq!(words.len(), total_usize);
+    Ok((words, stage_count, table_off))
+}
+
+fn encode_rgba_mega_uniform(
+    dims: (u32, u32),
+    stage_meta: (u32, u32),
+    offset: (u32, u32),
+    roi: [u32; 4],
+) -> [u8; 48] {
+    let mut buf = [0u8; 48];
+    write_vec4_u32(&mut buf, 0, [dims.0, dims.1, stage_meta.0, stage_meta.1]);
+    write_vec4_u32(&mut buf, 16, [offset.0, offset.1, 0, 0]);
+    write_vec4_u32(&mut buf, 32, roi);
+    buf
+}
+
+fn encode_sharpen_mega_uniform(
+    params: &GpuSharpenParams,
+    dims: (u32, u32),
+    radius: u32,
+    offset: (u32, u32),
+    stage_meta: (u32, u32),
+    roi: [u32; 4],
+) -> [u8; 64] {
+    let base = encode_sharpen_uniform(params, dims, radius, true, offset.0, offset.1);
+    let mut buf = [0u8; 64];
+    buf[..48].copy_from_slice(&base);
+    write_vec4_u32(
+        &mut buf,
+        16,
+        [offset.0, offset.1, stage_meta.0, stage_meta.1],
+    );
+    write_vec4_u32(&mut buf, 48, roi);
+    buf
+}
+
+/// Return `true` when every op's prepared uniforms depend solely on padded tile
+/// dimensions `(pw, ph)` and `final_roi` (not on `origin_x`/`origin_y`, CFA
+/// phase, `inner`, or `full_w`/`full_h`), allowing consecutive matching tiles
+/// to reuse their prepared uniform buffers without re-allocation.
+fn graph_is_tile_origin_invariant(ops: &[GpuGraphOp]) -> bool {
+    ops.iter().all(|op| match op {
+        GpuGraphOp::OpChain(_)
+        | GpuGraphOp::ToneMap(_)
+        | GpuGraphOp::ToneMapRolloff(_)
+        | GpuGraphOp::Sharpen(_)
+        | GpuGraphOp::SeparableConvolve { .. }
+        | GpuGraphOp::RawDenoise(_)
+        | GpuGraphOp::DcpTransform(_)
+        | GpuGraphOp::LocalToneMap(_)
+        | GpuGraphOp::LocalToneMapRolloff(_) => true,
+        GpuGraphOp::HighlightRecover(p) => p.mode != GpuHighlightRecoveryMode::Guided,
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::CubeLut(_) | GpuGraphOp::SoftProof(_) => true,
+        _ => false,
+    })
+}
+
+fn arm_timestamp_map(
+    ts_resources: Option<&(wgpu::QuerySet, TrackedGpuBuffer, TrackedGpuBuffer)>,
+    total_passes: usize,
+) -> Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>> {
+    if total_passes == 0 {
+        return None;
+    }
+    let (_, _, rb) = ts_resources?;
+    let (tx, rx) = mpsc::channel();
+    rb.buffer
+        .slice(..16)
+        .map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+    Some(rx)
+}
+
+/// Return `true` when executing `segments` requires a second (`pong`) ping-pong
+/// stage slot. A lone `Sharpen` or `FusedSharpen` runs 2 logical passes
+/// (`kernel_steps == 2`) but stages pass 0 in `scratch.a` and writes pass 1
+/// directly into `ping`; a lone `FusedPointwise` has `kernel_steps == 1`.
+#[inline]
+fn segments_need_pong(ops: &[GpuGraphOp], segments: &[GraphSegment], kernel_steps: usize) -> bool {
+    if kernel_steps <= 1 {
+        return false;
+    }
+    !matches!(
+        segments,
+        [GraphSegment::FusedSharpen { .. }]
+            | [GraphSegment::Single(0)] if matches!(ops.first(), Some(GpuGraphOp::Sharpen(_)))
+    )
+}
+
+#[inline]
+fn graph_needs_pong(ops: &[GpuGraphOp], kernel_steps: usize, max_mega_bytes: u64) -> bool {
+    if kernel_steps <= 1 {
+        return false;
+    }
+    let segs = partition_graph_segments(ops, max_mega_bytes);
+    segments_need_pong(ops, &segs, kernel_steps)
 }
 
 impl GraphScratchSpec {
@@ -10548,6 +11379,9 @@ struct TileExecCtx {
     inner: [u32; 4],
     global_guided: Option<(u32, u32)>,
     auto_ca_override: Option<[f32; 2]>,
+    /// Optional `[roi_x, roi_y, dst_w, dst_h]` compact output rect applied when
+    /// the final prepared segment is `FusedPointwise` or `FusedSharpen`.
+    final_roi: Option<[u32; 4]>,
 }
 
 impl TileExecCtx {
@@ -10561,6 +11395,7 @@ impl TileExecCtx {
             inner: [0, 0, w, h],
             global_guided: None,
             auto_ca_override: None,
+            final_roi: None,
         }
     }
 
@@ -11852,9 +12687,7 @@ impl WgpuBackend {
         probe_budget.max_live_bytes = lim.vram_cap.min(probe_budget.max_total_bytes);
         let (tp, scratch) = graph.plan_with_limits_ext(
             (pw, ph, meta.in_fmt),
-            max_wg,
-            self.pointwise_wg,
-            use_guided_pre,
+            self.plan_limits(use_guided_pre),
             &probe_budget,
         )?;
         self.check_plan_storage_limits(&tp, scratch)?;
@@ -11864,7 +12697,8 @@ impl WgpuBackend {
                 .checked_bytes(u64::from(pw) * u64::from(ph))?
                 .max(COPY_ALIGN),
         )?;
-        let has_pong = graph_needs_pong(&graph.ops, tp.kernel_steps);
+        let has_pong =
+            graph_needs_pong(&graph.ops, tp.kernel_steps, self.max_storage_buffer_bytes());
         let slot_bytes = if has_pong {
             tp.max_stage_bytes
         } else {
@@ -12313,6 +13147,7 @@ impl WgpuBackend {
         let mut tile_in = try_alloc_host_filled(max_pad_px, T::zeroed(), budget)?;
         let mut tile_out = try_alloc_host_filled(max_in_px, [0.0f32; 4], budget)?;
 
+        self.warm_graph_pipelines(graph);
         let ledger = GpuVramLedger::new();
         let t_alloc = Instant::now();
         let in_buf = self.alloc_buffer(
@@ -12407,6 +13242,7 @@ impl WgpuBackend {
                         ],
                         global_guided: None,
                         auto_ca_override: None,
+                        final_roi: None,
                     };
                     let prepared = self.prepare_graph_ops_slice(
                         &ledger,
@@ -12561,6 +13397,7 @@ impl WgpuBackend {
                         inner: inner_arr,
                         global_guided: global_guided_dims,
                         auto_ca_override: None,
+                        final_roi: None,
                     };
                     let prepared = self.prepare_graph_ops_slice(
                         &ledger,
@@ -12670,7 +13507,10 @@ impl WgpuBackend {
 
         // Final pass: execute full graph per padded tile and read back only the inner rect.
         let is_multi = !plan.is_single_tile();
+        let origin_invariant = graph_is_tile_origin_invariant(&graph.ops);
         let mut shared_aux = CachedOpBuffers::default();
+        type TilePrepKey = (u32, u32, Option<[u32; 4]>);
+        let mut last_prepared: Option<(TilePrepKey, Vec<PreparedGraphOp>)> = None;
         for ty in 0..plan.tiles_y {
             for tx in 0..plan.tiles_x {
                 let (inner, pad) = tile_rects(&plan, tx, ty);
@@ -12681,29 +13521,48 @@ impl WgpuBackend {
                 let bytes: &[u8] = bytemuck::cast_slice(&tile_in[..pad_px]);
                 self.queue.write_buffer(&in_buf.buffer, 0, bytes);
                 ledger.record_h2d(bytes.len() as u64);
-                let tctx = TileExecCtx {
-                    is_tiled: is_multi,
-                    full_w: w,
-                    full_h: h,
-                    origin_x: pad.x,
-                    origin_y: pad.y,
-                    inner: [
-                        inner.x,
-                        inner.y,
-                        inner.x + inner.width,
-                        inner.y + inner.height,
-                    ],
-                    global_guided: global_guided_dims,
-                    auto_ca_override,
+                let final_roi = (is_multi
+                    && (pad.width != inner.width || pad.height != inner.height))
+                    .then_some([inner.x - pad.x, inner.y - pad.y, inner.width, inner.height]);
+                let prep_key = (pad.width, pad.height, final_roi);
+                let reuse_prepared =
+                    origin_invariant && last_prepared.as_ref().is_some_and(|(k, _)| *k == prep_key);
+                if !reuse_prepared {
+                    // Drop prior tile uniforms before allocating the next tile's
+                    // so two sets are never live simultaneously under tight VRAM caps.
+                    drop(last_prepared.take());
+                    let tctx = TileExecCtx {
+                        is_tiled: is_multi,
+                        full_w: w,
+                        full_h: h,
+                        origin_x: pad.x,
+                        origin_y: pad.y,
+                        inner: [
+                            inner.x,
+                            inner.y,
+                            inner.x + inner.width,
+                            inner.y + inner.height,
+                        ],
+                        global_guided: global_guided_dims,
+                        auto_ca_override,
+                        final_roi,
+                    };
+                    let built = self.prepare_graph_ops_slice_cached(
+                        &ledger,
+                        (pad.width, pad.height),
+                        &graph.ops,
+                        tctx,
+                        &gpu_budget,
+                        Some(&mut shared_aux),
+                    )?;
+                    last_prepared = Some((prep_key, built));
+                }
+                let Some((_, ref prepared)) = last_prepared else {
+                    return Err(ImgError::malformed(
+                        "internal GpuGraph missing prepared tile ops",
+                        None,
+                    ));
                 };
-                let prepared = self.prepare_graph_ops_slice_cached(
-                    &ledger,
-                    (pad.width, pad.height),
-                    &graph.ops,
-                    tctx,
-                    &gpu_budget,
-                    Some(&mut shared_aux),
-                )?;
                 t_upload += t_up.elapsed();
 
                 let t_sh = Instant::now();
@@ -12730,7 +13589,7 @@ impl WgpuBackend {
                         scratch: scratch_bufs.as_refs(),
                         global_guided_grid: global_guided_buf.as_ref().map(|b| &b.buffer),
                     },
-                    &prepared,
+                    prepared,
                     &mut ts,
                 )?;
                 let active = resolve_slot(
@@ -12744,7 +13603,13 @@ impl WgpuBackend {
                 let row_bytes = u64::from(inner.width) * 16;
                 let src_stride = u64::from(pad.width) * 16;
                 let inner_bytes = (in_px as u64) * 16;
-                if pad.width == inner.width && off_x == 0 {
+                let compacted = final_roi.is_some()
+                    && prepared
+                        .last()
+                        .is_some_and(PreparedGraphOp::supports_compact_roi);
+                if compacted {
+                    enc.copy_buffer_to_buffer(active, 0, &rb_buf.buffer, 0, inner_bytes);
+                } else if pad.width == inner.width && off_x == 0 {
                     enc.copy_buffer_to_buffer(
                         active,
                         off_y * src_stride,
@@ -12764,26 +13629,45 @@ impl WgpuBackend {
                     }
                 }
                 self.queue.submit(Some(enc.finish()));
-                self.poll_wait()?;
+                let (r_tx, r_rx) = mpsc::channel();
+                rb_buf
+                    .buffer
+                    .slice(..inner_bytes)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        let _ = r_tx.send(res);
+                    });
+                if let Err(err) = self.poll_wait() {
+                    rb_buf.buffer.unmap();
+                    return Err(err);
+                }
                 t_shader += t_sh.elapsed();
 
                 let t_rb = Instant::now();
+                if let Err(err) = recv_map_result(&r_rx, "tile readback map_async") {
+                    rb_buf.buffer.unmap();
+                    return Err(err);
+                }
                 let out_slice = &mut tile_out[..in_px];
-                self.map_read_with(
-                    &ledger,
-                    &rb_buf.buffer,
-                    inner_bytes,
-                    inner_bytes as usize,
-                    |raw| {
-                        bytemuck::cast_slice_mut(out_slice).copy_from_slice(raw);
-                        Ok(())
-                    },
-                )?;
+                let view = match rb_buf.buffer.slice(..inner_bytes).get_mapped_range() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        rb_buf.buffer.unmap();
+                        return Err(ImgError::unsupported(
+                            format!("wgpu get_mapped_range failed: {err}"),
+                            None,
+                        ));
+                    }
+                };
+                bytemuck::cast_slice_mut(out_slice).copy_from_slice(&view[..inner_bytes as usize]);
+                drop(view);
+                rb_buf.buffer.unmap();
+                ledger.record_d2h(inner_bytes);
                 t_readback += t_rb.elapsed();
                 emit_tile(inner, out_slice)?;
             }
         }
 
+        drop(last_prepared);
         drop(shared_aux);
         drop(global_guided_buf);
         drop(rb_buf);
@@ -13500,18 +14384,25 @@ impl WgpuBackend {
         ledger: &Arc<GpuVramLedger>,
         dims: (u32, u32),
         params: &GpuSharpenParams,
+        cached: Option<Arc<TrackedGpuBuffer>>,
         budget: &ResourceBudget,
-    ) -> ImgResult<(TrackedGpuBuffer, ChunkUniforms, ChunkUniforms)> {
+    ) -> ImgResult<(Arc<TrackedGpuBuffer>, ChunkUniforms, ChunkUniforms)> {
         params.validate()?;
-        let weights = params.kernel_weights();
-        let radius = validate_convolve_weights(&weights)?;
-        let wbuf = self.upload_storage_bytes(
-            ledger,
-            "libimg-graph-sharpen-w",
-            bytemuck::cast_slice(&weights),
-            wgpu::BufferUsages::empty(),
-            budget,
-        )?;
+        let (radius, wbuf) = match cached {
+            Some(buf) => (params.halo_radius(), buf),
+            None => {
+                let weights = params.kernel_weights();
+                let radius = validate_convolve_weights(&weights)?;
+                let buf = Arc::new(self.upload_storage_bytes(
+                    ledger,
+                    "libimg-graph-sharpen-w",
+                    bytemuck::cast_slice(&weights),
+                    wgpu::BufferUsages::empty(),
+                    budget,
+                )?);
+                (radius, buf)
+            }
+        };
         let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
         let h_chunks = self.upload_chunk_uniforms(
             ledger,
@@ -13528,6 +14419,305 @@ impl WgpuBackend {
             |ox, oy| encode_sharpen_uniform(params, dims, radius, true, ox, oy),
         )?;
         Ok((wbuf, h_chunks, v_chunks))
+    }
+
+    fn prepare_fused_pointwise(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        geom: (u32, u32, [u32; 4]),
+        stages: &[GpuGraphOp],
+        cached: Option<CachedMegaBuf>,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(CachedMegaBuf, ChunkUniforms)> {
+        let (w, h, roi) = geom;
+        let mega = match cached {
+            Some(m) => m,
+            None => {
+                let (words, stage_count, table_off) = pack_mega_stages(&[], stages, budget)?;
+                let buf = Arc::new(self.upload_storage_bytes(
+                    ledger,
+                    "libimg-graph-mega-data",
+                    bytemuck::cast_slice(&words),
+                    wgpu::BufferUsages::empty(),
+                    budget,
+                )?);
+                CachedMegaBuf {
+                    buf,
+                    stage_count,
+                    table_off,
+                }
+            }
+        };
+        let chunks = self.dispatch_2d_chunks_for_wg(roi[2], roi[3], self.pointwise_wg);
+        let meta = (mega.stage_count, mega.table_off);
+        let chunk_uniforms = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-mega-u",
+            &chunks,
+            budget,
+            |ox, oy| encode_rgba_mega_uniform((w, h), meta, (ox, oy), roi),
+        )?;
+        Ok((mega, chunk_uniforms))
+    }
+
+    fn prepare_fused_sharpen(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        geom: (u32, u32, [u32; 4]),
+        ops: &[GpuGraphOp],
+        cached: Option<CachedMegaBuf>,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(CachedMegaBuf, ChunkUniforms, ChunkUniforms)> {
+        let Some((GpuGraphOp::Sharpen(params), stages)) = ops.split_first() else {
+            return Err(ImgError::malformed(
+                "internal GpuGraph fused sharpen segment mismatch",
+                None,
+            ));
+        };
+        params.validate()?;
+        let (w, h, roi) = geom;
+        let (radius, mega) = match cached {
+            Some(m) => (params.halo_radius(), m),
+            None => {
+                let weights = params.kernel_weights();
+                let radius = validate_convolve_weights(&weights)?;
+                let (words, stage_count, table_off) = pack_mega_stages(&weights, stages, budget)?;
+                let buf = Arc::new(self.upload_storage_bytes(
+                    ledger,
+                    "libimg-graph-sharpen-mega-data",
+                    bytemuck::cast_slice(&words),
+                    wgpu::BufferUsages::empty(),
+                    budget,
+                )?);
+                (
+                    radius,
+                    CachedMegaBuf {
+                        buf,
+                        stage_count,
+                        table_off,
+                    },
+                )
+            }
+        };
+        let h_grid = self.dispatch_2d_chunks(w, h);
+        let h_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-sharpen-mega-hu",
+            &h_grid,
+            budget,
+            |ox, oy| encode_sharpen_uniform(params, (w, h), radius, false, ox, oy),
+        )?;
+        let v_grid = self.dispatch_2d_chunks(roi[2], roi[3]);
+        let meta = (mega.stage_count, mega.table_off);
+        let v_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-sharpen-mega-vu",
+            &v_grid,
+            budget,
+            |ox, oy| encode_sharpen_mega_uniform(params, (w, h), radius, (ox, oy), meta, roi),
+        )?;
+        Ok((mega, h_chunks, v_chunks))
+    }
+
+    fn run_graph_raw_single_submit(
+        &self,
+        spec: (u32, u32, GpuImageFormat),
+        bytes: &[u8],
+        graph: &GpuGraph,
+        planned: (GpuGraphPlan, GraphScratchSpec),
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        let (width, height, format) = spec;
+        let (plan, scratch_spec) = planned;
+        let out_dims = self.validated_rgba_out_dims(&plan, budget)?;
+        self.warm_graph_pipelines(graph);
+
+        let ledger = GpuVramLedger::new();
+        let t_up = Instant::now();
+        let in_buf = self.upload_storage_maybe_zero_copy(
+            &ledger,
+            "libimg-image-handle",
+            bytes,
+            false,
+            budget,
+        )?;
+        let single_step = !graph_needs_pong(
+            &graph.ops,
+            plan.kernel_steps,
+            self.max_storage_buffer_bytes(),
+        );
+        let slot_bytes = if single_step {
+            plan.output_bytes
+        } else {
+            plan.max_stage_bytes
+        };
+        let slot_usage = storage_handle_usage(false);
+        let ping = self.alloc_buffer(
+            &ledger,
+            "libimg-graph-ping",
+            slot_bytes,
+            slot_usage,
+            BufAllocOpts::STORAGE,
+            budget,
+        )?;
+        let pong = if single_step {
+            None
+        } else {
+            Some(self.alloc_buffer(
+                &ledger,
+                "libimg-graph-pong",
+                slot_bytes,
+                slot_usage,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?)
+        };
+        let mask_base = if plan.max_mask_base_bytes > 0 {
+            Some(self.alloc_buffer(
+                &ledger,
+                "libimg-graph-mask-base",
+                plan.max_mask_base_bytes,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                BufAllocOpts::STORAGE,
+                budget,
+            )?)
+        } else {
+            None
+        };
+        let scratch_bufs = self.alloc_graph_scratch(&ledger, scratch_spec, budget)?;
+        let prepared = self.prepare_graph_ops(&ledger, width, height, graph, budget)?;
+        let rb_aligned = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
+        let rb_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-graph-rb",
+            rb_aligned,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            BufAllocOpts::HOST_OR_UNIFORM,
+            budget,
+        )?;
+        let t_upload_ns = elapsed_ns_nonzero(t_up.elapsed());
+
+        let (pixels, t_shader_ns, t_readback_ns) = self.submit_and_readback_rgba_f32(
+            &ledger,
+            GraphBuffers {
+                input: &in_buf.buffer,
+                input_is_rgba: format == GpuImageFormat::RgbaF32,
+                input_bytes: bytes.len() as u64,
+                ping: &ping.buffer,
+                pong: pong.as_ref().map(|b| &b.buffer),
+                mask_base: mask_base.as_ref().map(|b| &b.buffer),
+                scratch: scratch_bufs.as_refs(),
+                global_guided_grid: None,
+            },
+            &prepared,
+            (&rb_buf.buffer, rb_aligned, plan.output_bytes),
+            out_dims,
+        )?;
+        drop(rb_buf);
+        drop(prepared);
+        drop(scratch_bufs);
+        drop(mask_base);
+        drop(pong);
+        drop(ping);
+        drop(in_buf);
+        let transfer = ledger.snapshot();
+        Ok(GpuGraphOutput {
+            width: plan.output_width,
+            height: plan.output_height,
+            pixels,
+            telemetry: GpuStageTelemetry {
+                t_upload_ns,
+                t_shader_ns,
+                t_gpu_ns: None,
+                t_readback_ns,
+                used_timestamp_query: false,
+                used_zero_copy: false,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
+        })
+    }
+
+    fn validated_rgba_out_dims(
+        &self,
+        plan: &GpuGraphPlan,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(usize, usize)> {
+        let out_px = self.validate_frame_dims(plan.output_width, plan.output_height, budget)?;
+        let out_px_usize = usize::try_from(out_px)
+            .map_err(|_| ImgError::overflow("gpu_readback_pixels_usize", Some(out_px), None))?;
+        let out_byte_len = usize::try_from(plan.output_bytes).map_err(|_| {
+            ImgError::overflow("gpu_readback_bytes_usize", Some(plan.output_bytes), None)
+        })?;
+        Ok((out_px_usize, out_byte_len))
+    }
+
+    fn submit_and_readback_rgba_f32(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        bufs: GraphBuffers<'_>,
+        prepared: &[PreparedGraphOp],
+        rb: (&wgpu::Buffer, u64, u64),
+        out_dims: (usize, usize),
+    ) -> ImgResult<(Vec<[f32; 4]>, u64, u64)> {
+        let (rb_buf, rb_aligned, out_bytes) = rb;
+        let (out_px_usize, out_byte_len) = out_dims;
+        let t_sh = Instant::now();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("libimg-graph-single-enc"),
+            });
+        let mut ts_cursor = TimestampCursor {
+            query_set: None,
+            pass_idx: 0,
+            total_passes: 0,
+        };
+        let final_slot = self.encode_graph_ops(&mut enc, ledger, bufs, prepared, &mut ts_cursor)?;
+        let active = resolve_slot(final_slot, bufs.input, bufs.ping, bufs.pong)?;
+        enc.copy_buffer_to_buffer(active, 0, rb_buf, 0, out_bytes);
+        self.queue.submit(Some(enc.finish()));
+
+        let (r_tx, r_rx) = mpsc::channel();
+        rb_buf
+            .slice(..rb_aligned)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = r_tx.send(res);
+            });
+        if let Err(err) = self.poll_wait() {
+            rb_buf.unmap();
+            return Err(err);
+        }
+        let t_shader_ns = elapsed_ns_nonzero(t_sh.elapsed());
+
+        let t_rb = Instant::now();
+        if let Err(err) = recv_map_result(&r_rx, "readback map_async") {
+            rb_buf.unmap();
+            return Err(err);
+        }
+        let range_res = rb_buf
+            .slice(..rb_aligned)
+            .get_mapped_range()
+            .map_err(|err| {
+                ImgError::unsupported(format!("wgpu get_mapped_range failed: {err}"), None)
+            });
+        let pixels = match range_res {
+            Ok(mapped) => {
+                let res = bytes_to_rgba_f32_vec(&mapped[..out_byte_len], out_px_usize);
+                drop(mapped);
+                rb_buf.unmap();
+                res?
+            }
+            Err(err) => {
+                rb_buf.unmap();
+                return Err(err);
+            }
+        };
+        ledger.record_d2h(out_bytes);
+        let t_readback_ns = elapsed_ns_nonzero(t_rb.elapsed());
+        Ok((pixels, t_shader_ns, t_readback_ns))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -15881,6 +17071,415 @@ struct BurstAlignCtx<'a> {
     ref_meta: &'a GpuBurstFrameMeta,
 }
 
+type WorkspacePrepKey = (u32, u32, [u32; 2], u64);
+
+/// Persistent, device-bound buffer and prepared-program workspace for repeated
+/// [`WgpuBackend::run_graph_rgba_f32_in_workspace`] calls.
+///
+/// Retains the input, ping/pong, `MaskedLerp` base, multi-pass scratch, and
+/// `MAP_READ` readback staging buffers alongside cached `CubeLut`, `SoftProof`,
+/// kernel-weight, fused `mega_data`, and chunk-uniform buffers. Warm calls
+/// with the same [`GpuGraph`] and frame dimensions execute with zero new GPU
+/// buffer allocations, zero auxiliary/uniform re-uploads, one command-encoder
+/// submission, and one `poll_wait` cycle.
+///
+/// Tighter subsequent [`ResourceBudget`]s automatically evict oversized or
+/// unused retained buffers (or clear and fall back to the two-phase
+/// drop-before-readback path when readback staging cannot coexist with
+/// `estimated_peak_bytes`). Dropping the workspace (or calling
+/// [`Self::clear`]) immediately destroys every retained GPU buffer.
+pub struct GpuGraphWorkspace {
+    owner_backend_id: u64,
+    in_buf: Option<TrackedGpuBuffer>,
+    ping: Option<TrackedGpuBuffer>,
+    pong: Option<TrackedGpuBuffer>,
+    mask_base: Option<TrackedGpuBuffer>,
+    scratch: GraphScratchBufs,
+    rb_buf: Option<TrackedGpuBuffer>,
+    cached_graph: Option<GpuGraph>,
+    cached_aux: CachedOpBuffers,
+    cached_prepared: Option<(WorkspacePrepKey, Vec<PreparedGraphOp>)>,
+    ledger: Arc<GpuVramLedger>,
+    // Must stay last so every retained `TrackedGpuBuffer` drops before
+    // `DeviceLease::drop` acquires `WGPU_LOADER_LIFECYCLE_LOCK`.
+    _device_lease: Arc<DeviceLease>,
+}
+
+impl GpuGraphWorkspace {
+    /// Return the total GPU buffer bytes currently retained by this workspace.
+    #[inline]
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.ledger.live_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Destroy all retained GPU buffers and cached graph programs immediately.
+    pub fn clear(&mut self) {
+        self.cached_prepared = None;
+        self.cached_aux = CachedOpBuffers::default();
+        self.cached_graph = None;
+        self.rb_buf = None;
+        self.scratch = GraphScratchBufs {
+            a: None,
+            b: None,
+            c: None,
+            ca: None,
+        };
+        self.mask_base = None;
+        self.pong = None;
+        self.ping = None;
+        self.in_buf = None;
+        self.ledger = GpuVramLedger::new();
+    }
+}
+
+#[inline]
+fn slot_projected_bytes(slot: &Option<TrackedGpuBuffer>, needed: u64) -> u64 {
+    match slot {
+        Some(b) if b.size >= needed => b.size,
+        _ => needed,
+    }
+}
+
+#[inline]
+fn trim_slot(slot: &mut Option<TrackedGpuBuffer>, needed: u64, exact: bool) {
+    let drop_it = match slot {
+        Some(b) => b.size < needed || (exact && b.size != needed),
+        None => false,
+    };
+    if drop_it {
+        *slot = None;
+    }
+}
+
+impl WgpuBackend {
+    /// Create an empty persistent [`GpuGraphWorkspace`] bound to this backend.
+    #[must_use]
+    pub fn create_graph_workspace(&self) -> GpuGraphWorkspace {
+        GpuGraphWorkspace {
+            owner_backend_id: self.backend_id,
+            in_buf: None,
+            ping: None,
+            pong: None,
+            mask_base: None,
+            scratch: GraphScratchBufs {
+                a: None,
+                b: None,
+                c: None,
+                ca: None,
+            },
+            rb_buf: None,
+            cached_graph: None,
+            cached_aux: CachedOpBuffers::default(),
+            cached_prepared: None,
+            ledger: GpuVramLedger::new(),
+            _device_lease: Arc::clone(&self.device_lease),
+        }
+    }
+
+    fn ensure_workspace_slot(
+        &self,
+        slot: &mut Option<TrackedGpuBuffer>,
+        ledger: &Arc<GpuVramLedger>,
+        spec: (&str, u64, wgpu::BufferUsages, BufAllocOpts),
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        let (label, needed, usage, opts) = spec;
+        if needed == 0 || slot.as_ref().is_some_and(|b| b.size >= needed) {
+            return Ok(());
+        }
+        *slot = None;
+        *slot = Some(self.alloc_buffer(ledger, label, needed, usage, opts, budget)?);
+        Ok(())
+    }
+
+    /// Execute an `RGBA_F32` [`GpuGraph`] end-to-end reusing persistent GPU
+    /// staging, ping/pong, scratch, and fused auxiliary/uniform buffers stored
+    /// in `workspace`.
+    ///
+    /// Per-call `telemetry.transfer.vram_peak_bytes` accounts for all live GPU
+    /// bytes retained by `workspace` during the call, `vram_live_bytes` reports
+    /// `0` transient leaks (inspect [`GpuGraphWorkspace::reserved_bytes`] for
+    /// persistent occupancy), and on warm hits `h2d_bytes` equals only the
+    /// uploaded input pixel bytes.
+    pub fn run_graph_rgba_f32_in_workspace(
+        &self,
+        workspace: &mut GpuGraphWorkspace,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        graph: &GpuGraph,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        if workspace.owner_backend_id != self.backend_id {
+            return Err(ImgError::unsupported(
+                "GpuGraphWorkspace was created on a different WgpuBackend device",
+                None,
+            ));
+        }
+        let eff_budget = self.effective_budget(budget);
+        let budget = &eff_budget;
+        let (width, height) = dims;
+        let px = self.validate_frame_dims(width, height, budget)?;
+        if src.len() as u64 != px {
+            return Err(ImgError::malformed_bounds(
+                "upload_rgba_f32 pixel count mismatch",
+                None,
+                px,
+                src.len() as u64,
+            ));
+        }
+        let spec = (width, height, GpuImageFormat::RgbaF32);
+        let (plan, scratch_spec) =
+            graph.plan_with_limits_ext(spec, self.plan_limits(false), budget)?;
+        if plan.output_format != GpuImageFormat::RgbaF32 {
+            return Err(ImgError::malformed(
+                "run_graph_rgba_f32_in_workspace requires an RgbaF32 graph output",
+                None,
+            ));
+        }
+        self.check_plan_storage_limits(&plan, scratch_spec)?;
+
+        let bytes: &[u8] = bytemuck::cast_slice(src);
+        let in_needed = align_up_copy((bytes.len() as u64).max(COPY_ALIGN))?;
+        let rb_needed = align_up_copy(plan.output_bytes.max(COPY_ALIGN))?;
+        let Some(single_peak) = plan.estimated_peak_bytes.checked_add(rb_needed) else {
+            return Err(ImgError::overflow("gpu_workspace_peak_bytes", None, None));
+        };
+        if single_peak > budget.max_live_bytes || single_peak > budget.max_total_bytes {
+            workspace.clear();
+            return self.run_graph_raw(
+                spec,
+                bytes,
+                graph,
+                "run_graph_rgba_f32_in_workspace requires an RgbaF32 graph output",
+                budget,
+            );
+        }
+        let out_dims = self.validated_rgba_out_dims(&plan, budget)?;
+        self.warm_graph_pipelines(graph);
+
+        let max_mega = self.max_storage_buffer_bytes();
+        let needs_pong = graph_needs_pong(&graph.ops, plan.kernel_steps, max_mega);
+        let slot_needed = if needs_pong {
+            plan.max_stage_bytes
+        } else {
+            plan.output_bytes
+        };
+        let pong_needed = if needs_pong { slot_needed } else { 0 };
+        let mask_needed = plan.max_mask_base_bytes;
+
+        let t_up = Instant::now();
+        let prep_key: WorkspacePrepKey = (width, height, self.pointwise_wg, max_mega);
+        if workspace.cached_graph.as_ref() != Some(graph) {
+            workspace.cached_prepared = None;
+            workspace.cached_aux = CachedOpBuffers::default();
+            workspace.cached_graph = None;
+        } else if workspace
+            .cached_prepared
+            .as_ref()
+            .is_some_and(|(k, _)| *k != prep_key)
+        {
+            workspace.cached_prepared = None;
+        }
+
+        let projected = [
+            slot_projected_bytes(&workspace.in_buf, in_needed),
+            slot_projected_bytes(&workspace.ping, slot_needed),
+            slot_projected_bytes(&workspace.pong, pong_needed),
+            slot_projected_bytes(&workspace.mask_base, mask_needed),
+            slot_projected_bytes(&workspace.scratch.a, scratch_spec.a),
+            slot_projected_bytes(&workspace.scratch.b, scratch_spec.b),
+            slot_projected_bytes(&workspace.scratch.c, scratch_spec.c),
+            slot_projected_bytes(&workspace.scratch.ca, scratch_spec.ca),
+            slot_projected_bytes(&workspace.rb_buf, rb_needed),
+            scratch_spec.per_exec_aux,
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add);
+        let exact_trim =
+            projected.is_none_or(|p| p > budget.max_live_bytes || p > budget.max_total_bytes);
+        trim_slot(&mut workspace.in_buf, in_needed, exact_trim);
+        trim_slot(&mut workspace.ping, slot_needed, exact_trim);
+        trim_slot(&mut workspace.pong, pong_needed, exact_trim);
+        trim_slot(&mut workspace.mask_base, mask_needed, exact_trim);
+        trim_slot(&mut workspace.scratch.a, scratch_spec.a, exact_trim);
+        trim_slot(&mut workspace.scratch.b, scratch_spec.b, exact_trim);
+        trim_slot(&mut workspace.scratch.c, scratch_spec.c, exact_trim);
+        trim_slot(&mut workspace.scratch.ca, scratch_spec.ca, exact_trim);
+        trim_slot(&mut workspace.rb_buf, rb_needed, exact_trim);
+
+        // Bound this call's retained + newly allocated bytes to `budget`
+        // without charging freed buffers from earlier calls against
+        // `budget.max_total_bytes`.
+        let retained_before = workspace.reserved_bytes();
+        let remaining_total = budget.max_total_bytes.saturating_sub(retained_before);
+        let mut alloc_budget = budget.clone();
+        alloc_budget.max_total_bytes = workspace
+            .ledger
+            .total_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(remaining_total);
+
+        let h2d_before = workspace.ledger.h2d_bytes.load(Ordering::Relaxed);
+        let rw_storage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let slot_usage = storage_handle_usage(false);
+        let st = wgpu::BufferUsages::STORAGE;
+        self.ensure_workspace_slot(
+            &mut workspace.in_buf,
+            &workspace.ledger,
+            ("libimg-ws-in", in_needed, rw_storage, BufAllocOpts::STORAGE),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.ping,
+            &workspace.ledger,
+            (
+                "libimg-ws-ping",
+                slot_needed,
+                slot_usage,
+                BufAllocOpts::STORAGE,
+            ),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.pong,
+            &workspace.ledger,
+            (
+                "libimg-ws-pong",
+                pong_needed,
+                slot_usage,
+                BufAllocOpts::STORAGE,
+            ),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.mask_base,
+            &workspace.ledger,
+            (
+                "libimg-ws-mask",
+                mask_needed,
+                rw_storage,
+                BufAllocOpts::STORAGE,
+            ),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.scratch.a,
+            &workspace.ledger,
+            ("libimg-ws-sa", scratch_spec.a, st, BufAllocOpts::STORAGE),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.scratch.b,
+            &workspace.ledger,
+            ("libimg-ws-sb", scratch_spec.b, st, BufAllocOpts::STORAGE),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.scratch.c,
+            &workspace.ledger,
+            ("libimg-ws-sc", scratch_spec.c, st, BufAllocOpts::STORAGE),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.scratch.ca,
+            &workspace.ledger,
+            (
+                "libimg-ws-sca",
+                scratch_spec.ca,
+                st | wgpu::BufferUsages::COPY_SRC,
+                BufAllocOpts::STORAGE,
+            ),
+            &alloc_budget,
+        )?;
+        self.ensure_workspace_slot(
+            &mut workspace.rb_buf,
+            &workspace.ledger,
+            (
+                "libimg-ws-rb",
+                rb_needed,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                BufAllocOpts::HOST_OR_UNIFORM,
+            ),
+            &alloc_budget,
+        )?;
+
+        if workspace.cached_prepared.is_none() {
+            let built = self.prepare_graph_ops_slice_cached(
+                &workspace.ledger,
+                (width, height),
+                &graph.ops,
+                TileExecCtx::full_frame(width, height),
+                &alloc_budget,
+                Some(&mut workspace.cached_aux),
+            )?;
+            workspace.cached_prepared = Some((prep_key, built));
+            if workspace.cached_graph.is_none() {
+                workspace.cached_graph = Some(graph.clone());
+            }
+        }
+        let aux_h2d = workspace
+            .ledger
+            .h2d_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(h2d_before);
+
+        let (Some(in_buf), Some(ping), Some(rb_buf), Some((_, prepared))) = (
+            workspace.in_buf.as_ref(),
+            workspace.ping.as_ref(),
+            workspace.rb_buf.as_ref(),
+            workspace.cached_prepared.as_ref(),
+        ) else {
+            return Err(ImgError::malformed(
+                "internal GpuGraphWorkspace missing required slot",
+                None,
+            ));
+        };
+
+        let call_ledger = GpuVramLedger::new();
+        let ws_res = LedgerReservation::acquire(&call_ledger, workspace.reserved_bytes(), budget)?;
+        self.queue.write_buffer(&in_buf.buffer, 0, bytes);
+        call_ledger.record_h2d((bytes.len() as u64).saturating_add(aux_h2d));
+        let t_upload_ns = elapsed_ns_nonzero(t_up.elapsed());
+
+        let (pixels, t_shader_ns, t_readback_ns) = self.submit_and_readback_rgba_f32(
+            &call_ledger,
+            GraphBuffers {
+                input: &in_buf.buffer,
+                input_is_rgba: true,
+                input_bytes: bytes.len() as u64,
+                ping: &ping.buffer,
+                pong: workspace.pong.as_ref().map(|b| &b.buffer),
+                mask_base: workspace.mask_base.as_ref().map(|b| &b.buffer),
+                scratch: workspace.scratch.as_refs(),
+                global_guided_grid: None,
+            },
+            prepared,
+            (&rb_buf.buffer, rb_needed, plan.output_bytes),
+            out_dims,
+        )?;
+        drop(ws_res);
+        let transfer = call_ledger.snapshot();
+        Ok(GpuGraphOutput {
+            width: plan.output_width,
+            height: plan.output_height,
+            pixels,
+            telemetry: GpuStageTelemetry {
+                t_upload_ns,
+                t_shader_ns,
+                t_gpu_ns: None,
+                t_readback_ns,
+                used_timestamp_query: false,
+                used_zero_copy: false,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16722,5 +18321,256 @@ mod tests {
             ..lut_lin
         });
         assert!(dcp.validate().is_err());
+    }
+
+    #[test]
+    fn partition_graph_segments_splits_at_storage_cap_and_tracks_pong() {
+        let op = GpuGraphOp::OpChain(GpuOpChainParams::default()); // 40 words = 160 B
+        let tm = GpuGraphOp::ToneMap(PreparedToneMap::new(ToneMapParams::default())); // 11 words = 44 B
+        let sp = GpuSharpenParams::unsharp_mask(1.5, 0.5, 0.0).unwrap();
+        let sh = GpuGraphOp::Sharpen(sp);
+        let sh_taps_bytes = (u64::from(sp.halo_radius()) * 2 + 1) * 4;
+
+        let pw_ops = vec![op.clone(), tm.clone(), op.clone()];
+        let full = partition_graph_segments(&pw_ops, MAX_MEGA_DATA_BYTES);
+        assert_eq!(
+            full,
+            vec![GraphSegment::FusedPointwise {
+                start: 0,
+                end: 3,
+                data_bytes: 160 + 44 + 160,
+            }]
+        );
+        assert!(!segments_need_pong(&pw_ops, &full, 1));
+
+        // Cap fits OpChain + ToneMap (204 B) but not the trailing OpChain (364 B).
+        let split = partition_graph_segments(&pw_ops, 204);
+        assert_eq!(
+            split,
+            vec![
+                GraphSegment::FusedPointwise {
+                    start: 0,
+                    end: 2,
+                    data_bytes: 204,
+                },
+                GraphSegment::Single(2),
+            ]
+        );
+        assert!(segments_need_pong(&pw_ops, &split, 2));
+
+        // Cap below any pair emits all singles.
+        let singles = partition_graph_segments(&pw_ops, 203);
+        assert_eq!(
+            singles,
+            vec![
+                GraphSegment::Single(0),
+                GraphSegment::Single(1),
+                GraphSegment::Single(2),
+            ]
+        );
+
+        // Sharpen + trailing pointwise fuses into 1 segment (2 passes, no pong).
+        let sh_ops = vec![sh.clone(), op.clone(), tm.clone()];
+        let sh_fused = partition_graph_segments(&sh_ops, MAX_MEGA_DATA_BYTES);
+        assert_eq!(
+            sh_fused,
+            vec![GraphSegment::FusedSharpen {
+                sharpen_idx: 0,
+                end: 3,
+                data_bytes: sh_taps_bytes + 160 + 44,
+            }]
+        );
+        assert!(!segments_need_pong(&sh_ops, &sh_fused, 2));
+
+        // Tight cap prevents fusing the trailing ToneMap -> needs pong.
+        let sh_split = partition_graph_segments(&sh_ops, sh_taps_bytes + 160);
+        assert_eq!(
+            sh_split,
+            vec![
+                GraphSegment::FusedSharpen {
+                    sharpen_idx: 0,
+                    end: 2,
+                    data_bytes: sh_taps_bytes + 160,
+                },
+                GraphSegment::Single(2),
+            ]
+        );
+        assert!(segments_need_pong(&sh_ops, &sh_split, 3));
+
+        // SeparableConvolve alone still requires pong.
+        let conv_ops = vec![GpuGraphOp::SeparableConvolve {
+            weights: vec![0.25, 0.5, 0.25],
+            border: BorderMode::Clamp,
+        }];
+        assert!(graph_needs_pong(&conv_ops, 2, MAX_MEGA_DATA_BYTES));
+    }
+
+    #[test]
+    fn sharpen_mega_shared_workgroup_matches_direct_with_roi() {
+        let gpu = WgpuBackend::new().expect("wgpu backend");
+        let budget = ResourceBudget::default();
+        let bgl = [
+            bgl_uniform(0),
+            bgl_storage(1, true),
+            bgl_storage(2, false),
+            bgl_storage(3, true),
+            bgl_storage(4, true),
+        ];
+        let sh_shared = compile_pipeline(&gpu.device, "t-sh-shared", SHARPEN_WGSL, "sharpen", &bgl);
+        let sh_direct = compile_pipeline(
+            &gpu.device,
+            "t-sh-direct",
+            SHARPEN_DIRECT_WGSL,
+            "sharpen",
+            &bgl,
+        );
+        let sm_shared = compile_pipeline(
+            &gpu.device,
+            "t-sm-shared",
+            SHARPEN_MEGA_WGSL,
+            "sharpen_mega",
+            &bgl,
+        );
+        let sm_direct = compile_pipeline(
+            &gpu.device,
+            "t-sm-direct",
+            SHARPEN_MEGA_DIRECT_WGSL,
+            "sharpen_mega",
+            &bgl,
+        );
+
+        let (w, h) = (53u32, 41u32);
+        let roi = [5u32, 7, 37, 23];
+        let src = sample_rgba(w, h);
+        let op = GpuOpChainParams {
+            gain_bias: Some(([1.15, 0.92, 1.08, 1.0], [0.02, -0.01, 0.03, 0.0])),
+            clamp: Some(([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0])),
+            ..GpuOpChainParams::default()
+        };
+        let tm = PreparedToneMap::new(ToneMapParams::default());
+
+        // Exercise both shared-memory path (sigma=1.5 -> r=5 <= 20, sigma=6.5 -> r=20)
+        // and direct global-memory fallback (sigma=8.0 -> r=24 > 20).
+        for (sigma, border, mode) in [
+            (1.5f32, BorderMode::Clamp, GpuSharpenMode::OutputLuma),
+            (6.5f32, BorderMode::Reflect, GpuSharpenMode::UnsharpMask),
+            (8.0f32, BorderMode::Zero, GpuSharpenMode::Clarity),
+        ] {
+            let sp = GpuSharpenParams {
+                mode,
+                sigma,
+                amount: 0.75,
+                threshold: 0.01,
+                halo_limit: Some(0.2),
+                clamp_output: true,
+                border,
+            };
+            let ops = [
+                GpuGraphOp::Sharpen(sp),
+                GpuGraphOp::OpChain(op),
+                GpuGraphOp::ToneMap(tm),
+            ];
+            let run_pair =
+                |h_pipe: &CompiledPipeline, v_pipe: &CompiledPipeline| -> Vec<[f32; 4]> {
+                    let ledger = GpuVramLedger::new();
+                    let src_b = gpu
+                        .upload_storage_bytes(
+                            &ledger,
+                            "t-src",
+                            bytemuck::cast_slice(&src),
+                            wgpu::BufferUsages::empty(),
+                            &budget,
+                        )
+                        .unwrap();
+                    let full_bytes = u64::from(w) * u64::from(h) * 16;
+                    let out_bytes = u64::from(roi[2]) * u64::from(roi[3]) * 16;
+                    let blur_b = gpu
+                        .alloc_buffer(
+                            &ledger,
+                            "t-blur",
+                            full_bytes,
+                            wgpu::BufferUsages::STORAGE,
+                            BufAllocOpts::STORAGE,
+                            &budget,
+                        )
+                        .unwrap();
+                    let dst_b = gpu
+                        .alloc_buffer(
+                            &ledger,
+                            "t-dst",
+                            out_bytes,
+                            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                            BufAllocOpts::STORAGE,
+                            &budget,
+                        )
+                        .unwrap();
+                    let rb_b = gpu
+                        .alloc_buffer(
+                            &ledger,
+                            "t-rb",
+                            out_bytes,
+                            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                            BufAllocOpts::HOST_OR_UNIFORM,
+                            &budget,
+                        )
+                        .unwrap();
+                    let (mega, h_chunks, v_chunks) = gpu
+                        .prepare_fused_sharpen(&ledger, (w, h, roi), &ops, None, &budget)
+                        .unwrap();
+                    let mut enc = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    let mut ts = TimestampCursor {
+                        query_set: None,
+                        pass_idx: 0,
+                        total_passes: 0,
+                    };
+                    gpu.dispatch_resample_chunks(
+                        &mut enc,
+                        &ledger,
+                        (h_pipe, "t-h"),
+                        (
+                            &src_b.buffer,
+                            &blur_b.buffer,
+                            &src_b.buffer,
+                            &mega.buf.buffer,
+                        ),
+                        &h_chunks,
+                        &mut ts,
+                    );
+                    gpu.dispatch_resample_chunks(
+                        &mut enc,
+                        &ledger,
+                        (v_pipe, "t-v"),
+                        (
+                            &src_b.buffer,
+                            &dst_b.buffer,
+                            &blur_b.buffer,
+                            &mega.buf.buffer,
+                        ),
+                        &v_chunks,
+                        &mut ts,
+                    );
+                    enc.copy_buffer_to_buffer(&dst_b.buffer, 0, &rb_b.buffer, 0, out_bytes);
+                    gpu.queue.submit(Some(enc.finish()));
+                    let raw = gpu
+                        .map_read_vec(&ledger, &rb_b.buffer, out_bytes, out_bytes as usize)
+                        .unwrap();
+                    bytes_to_rgba_f32_vec(&raw, (roi[2] * roi[3]) as usize).unwrap()
+                };
+            let a = run_pair(&sh_shared, &sm_shared);
+            let b = run_pair(&sh_direct, &sm_direct);
+            assert_eq!(a.len(), b.len());
+            let mut max_diff = 0.0f32;
+            for (pa, pb) in a.iter().zip(&b) {
+                for c in 0..4 {
+                    max_diff = max_diff.max((pa[c] - pb[c]).abs());
+                }
+            }
+            assert_eq!(
+                max_diff, 0.0,
+                "shared vs direct sharpen_mega mismatch for sigma={sigma} border={border:?} mode={mode:?}"
+            );
+        }
     }
 }

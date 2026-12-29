@@ -129,7 +129,7 @@ Each format family is isolated in its own feature-gated integration test binary:
   regression tests
 - `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
   tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
-  sub-pixel Burst HDR (now 32 built-in + 2 direct WGSL shaders with M23 W2), plus
+  sub-pixel Burst HDR (now 34 built-in + 4 direct WGSL shaders with M24 W2), plus
   `extract_raw_preview` (optional `LIBIMG_RAW37_DIR`), `HeaderRing`/`MultiSink`,
   and `XmpDocument` ↔ `crs:` round-trips
 - `m21_w4_ultrahdr_dwa_and_mudroom.rs` — OpenEXR `DWAA`/`DWAB` encode/decode
@@ -187,6 +187,18 @@ Each format family is isolated in its own feature-gated integration test binary:
   (`crates/libimg-agent/examples/mudroom_pipeline.rs`) and companion CLI script
   (`examples/mudroom_cli_pipeline.sh`), verifying `libimg.probe@v1`,
   `libimg.manifest@v1`, contact sheet, and 3-way XMP merge outputs
+- `m24_w1_prog_jpeg_and_png.rs` — `ImgContext` facade tests for progressive
+  `SOF2` JPEG encoding (`JpegProgressiveOptions`, round-trip, metadata, budget)
+  and ultra-fast PNG encoding (non-`wasm32`; paired with
+  `crates/libimg-codec/tests/encode_simd_parity.rs` and `libimg-io` fast
+  DEFLATE tests)
+- `m24_w2_wgpu_mega_and_hal.rs` — fused GPU `RgbaF32` mega-pipeline
+  (`rgba_mega` & `sharpen_mega` + barrier-free `Software` direct variants,
+  under `--features wgpu`) CPU↔GPU parity, dispatch-count reduction, `0.0`
+  tile-seam error on non-multiple dims (`73×53`) & tight VRAM caps, compact ROI
+  readback, `run_graph_rgba_f32_pinned`, `GpuGraphWorkspace` warm-reuse/shrink/
+  budget accounting, and `libimg-hal` M1–M6+ `TargetCapabilities`/`TuningProfile`
+  facade checks
 
 ### `crates/libimg-bench/tests/`
 

@@ -728,8 +728,9 @@ mod jpeg_progressive_parity {
     use std::sync::Arc;
 
     use libimg_codec::{
-        GainMap, GainMapImageFormat, GainMapKind, JpegEncodeOptions, JpegProgressiveOptions,
-        JpegSubsampling, check_container_preflight, decode_jpeg, encode_jpeg_progressive,
+        GainMap, GainMapImageFormat, GainMapKind, JPEG_ICC_MAX_CHUNK_BYTES, JpegEncodeOptions,
+        JpegMetadata, JpegProgressiveOptions, JpegSubsampling, check_container_preflight,
+        decode_jpeg, embed_jpeg_metadata, encode_jpeg_progressive,
         encode_jpeg_progressive_with_budget, encode_jpeg_progressive_with_simd,
         encode_jpeg_with_budget,
     };
@@ -1026,8 +1027,10 @@ mod jpeg_progressive_parity {
             assert_eq!(zune_decode(&sof2, true), zune_decode(&sof0, true));
         }
 
-        // 512 x 512 = 4,096 blocks of strong 0/255 4x4 step (large AC coeffs, no |c|==1/2 in
-        // refinement, forcing `REFINE_CAP_BITS = 2048` buffer flushes inside a single EOBRUN).
+        // 512 x 512 = 4,096 blocks of strong 0/255 4x4 step (16 nonzero AC coeffs/block):
+        // q=100 has min |c| = 33 (forcing ~32 `REFINE_CAP_BITS = 2048` flushes inside EOBRUN
+        // in both al=1 and al=0); q=95 has min |c| = 3 (3 >> 1 == 1 enters `new_mask` in
+        // al=1, and still forces ~32 `REFINE_CAP_BITS` flushes in al=0).
         let (rw, rh) = (512u32, 512u32);
         let rspec = ImageSpec::new(rw, rh, PixelFormat::GRAY8).unwrap();
         let mut step = vec![0u8; (rw * rh) as usize];
@@ -1186,17 +1189,161 @@ mod jpeg_progressive_parity {
             Err(ImgError::UnsupportedFeature { .. })
         ));
 
-        // ICC + Orientation preservation on SOF2.
-        let mut mspec = cspec;
+        // ICC + Orientation preservation on SOF2 (byte-exact vs `embed_jpeg_metadata`).
+        let def_budget = ResourceBudget::default();
         let mut icc = vec![0u8; 128];
         icc[0..4].copy_from_slice(&128u32.to_be_bytes());
         icc[36..40].copy_from_slice(b"acsp");
+
+        // Tight-budget SOF2 + 128 B ICC regression (W1 P2-1): must not double-count
+        // decoder `jcoef_bytes` via SOF2 preflight or allocate a duplicate `out` copy.
+        let mut icc_spec = cspec.clone();
+        icc_spec.color.icc_profile = Some(Arc::from(icc.as_slice()));
+        let expected_icc = embed_jpeg_metadata(
+            &full,
+            &JpegMetadata {
+                icc_profile: Some(&icc),
+                exif: None,
+                orientation: None,
+                gain_map: None,
+            },
+            &def_budget,
+        )
+        .unwrap();
+        let tight_icc_cap = coeff_bytes + full.len() as u64 + 512;
+        let tight_icc_budget = ResourceBudget {
+            max_live_bytes: tight_icc_cap,
+            max_total_bytes: tight_icc_cap,
+            ..def_budget
+        };
+        let tight_icc_out =
+            encode_jpeg_progressive_with_budget(&icc_spec, &cdata, opts, None, &tight_icc_budget)
+                .expect("tight SOF2 + 128 B ICC budget must succeed without jcoef double-count");
+        assert_eq!(tight_icc_out, expected_icc);
+
+        let exact_icc_cap = coeff_bytes + expected_icc.len() as u64;
+        let exact_icc_budget = ResourceBudget {
+            max_live_bytes: exact_icc_cap,
+            max_total_bytes: exact_icc_cap,
+            ..def_budget
+        };
+        assert_eq!(
+            encode_jpeg_progressive_with_budget(&icc_spec, &cdata, opts, None, &exact_icc_budget)
+                .unwrap(),
+            expected_icc
+        );
+        let short_icc_budget = ResourceBudget {
+            max_live_bytes: exact_icc_cap - 1,
+            max_total_bytes: exact_icc_cap - 1,
+            ..def_budget
+        };
+        assert!(matches!(
+            encode_jpeg_progressive_with_budget(&icc_spec, &cdata, opts, None, &short_icc_budget),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::TotalBytes,
+                ..
+            })
+        ));
+
+        // Multi-chunk ICC (> 65,519 B) + JPEG gain-map (MPF + primary/secondary XMP)
+        // match `embed_jpeg_metadata` byte-for-byte, and a large ICC also succeeds when
+        // `max_live_bytes` fits `max(coeff_bytes + bare_out, total_out)` after dropping planes.
+        let mut big_icc = vec![0x5Au8; JPEG_ICC_MAX_CHUNK_BYTES + 37];
+        let big_icc_len = (big_icc.len() as u32).to_be_bytes();
+        big_icc[0..4].copy_from_slice(&big_icc_len);
+        big_icc[36..40].copy_from_slice(b"acsp");
+        let mut big_spec = cspec.clone();
+        big_spec.color.icc_profile = Some(Arc::from(big_icc.as_slice()));
+        let expected_big = embed_jpeg_metadata(
+            &full,
+            &JpegMetadata {
+                icc_profile: Some(&big_icc),
+                exif: None,
+                orientation: None,
+                gain_map: None,
+            },
+            &def_budget,
+        )
+        .unwrap();
+        let big_live_only = ResourceBudget {
+            max_live_bytes: expected_big.len() as u64,
+            max_total_bytes: coeff_bytes + expected_big.len() as u64,
+            ..def_budget
+        };
+        assert_eq!(
+            encode_jpeg_progressive_with_budget(&big_spec, &cdata, opts, None, &big_live_only)
+                .unwrap(),
+            expected_big
+        );
+        let big_live_short = ResourceBudget {
+            max_live_bytes: expected_big.len() as u64 - 1,
+            max_total_bytes: coeff_bytes + expected_big.len() as u64,
+            ..def_budget
+        };
+        assert!(matches!(
+            encode_jpeg_progressive_with_budget(&big_spec, &cdata, opts, None, &big_live_short),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+
+        let sec_jpeg = encode_jpeg_with_budget(
+            &gspec,
+            &gdata,
+            JpegEncodeOptions::default(),
+            None,
+            &def_budget,
+        )
+        .unwrap();
+        let gm = GainMap {
+            kind: GainMapKind::UltraHdrXmp,
+            image_format: GainMapImageFormat::Jpeg,
+            image_data: Arc::from(sec_jpeg.as_slice()),
+            width: Some(32),
+            height: Some(32),
+            iso_21496: None,
+            xmp: Some(Arc::from(b"<x:xmpmeta hdrgm:Version=\"1.0\"/>".as_slice())),
+            primary_xmp: Some(Arc::from(
+                b"<x:xmpmeta Item:Semantic=\"GainMap\"/>".as_slice(),
+            )),
+            av1c: None,
+        };
+        let gm_out =
+            encode_jpeg_progressive_with_budget(&icc_spec, &cdata, opts, Some(&gm), &def_budget)
+                .unwrap();
+        let expected_gm = embed_jpeg_metadata(
+            &full,
+            &JpegMetadata {
+                icc_profile: Some(&icc),
+                exif: None,
+                orientation: None,
+                gain_map: Some(&gm),
+            },
+            &def_budget,
+        )
+        .unwrap();
+        assert_eq!(gm_out, expected_gm);
+
+        let mut mspec = cspec;
         mspec.color.icc_profile = Some(Arc::from(icc.as_slice()));
         mspec.orientation = Some(Orientation::Rotate90);
         let mout = encode_jpeg_progressive(&mspec, &cdata, opts).unwrap();
+        let expected_m = embed_jpeg_metadata(
+            &full,
+            &JpegMetadata {
+                icc_profile: Some(&icc),
+                exif: None,
+                orientation: Some(Orientation::Rotate90),
+                gain_map: None,
+            },
+            &def_budget,
+        )
+        .unwrap();
+        assert_eq!(mout, expected_m);
         let mst = scan_markers(&mout);
         assert_eq!((mst.sof2, mst.sos, mst.eoi), (1, 10, 1));
-        let mdec = decode_jpeg(&mout, &ResourceBudget::default()).unwrap();
+        let mdec = decode_jpeg(&mout, &def_budget).unwrap();
         assert_eq!(mdec.spec.color.icc_profile.as_deref(), Some(icc.as_slice()));
         assert_eq!(mdec.spec.orientation, Some(Orientation::Rotate90));
     }

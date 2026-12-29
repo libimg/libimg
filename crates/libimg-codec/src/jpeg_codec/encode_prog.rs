@@ -12,19 +12,25 @@
 
 use core::cmp::Reverse;
 
-use libimg_core::{
-    BitDepth, BudgetKind, ChannelLayout, ImageSpec, ImgError, ImgResult, ResourceBudget, SampleType,
-};
+use libimg_core::{BudgetKind, ImageSpec, ImgError, ImgResult, ResourceBudget};
 
 use super::encode_fast::{
-    FastBitWriter, JFIF_APP0_PAYLOAD, JPEG_MAX_DIMENSION, JpegEncodeOptions, JpegSubsampling,
-    McuScratch, Raster, ScanJob, ScanMode, alloc_vec_cap, build_packed_huff_lut, coeff_bits,
-    make_comp_tables, precheck_metadata, quantize_mcu, write_dht, write_dqt, write_sof,
+    FastBitWriter, JFIF_APP0_PAYLOAD, JpegEncodeOptions, JpegSubsampling, McuScratch, Raster,
+    ScanJob, ScanMode, ValidatedJpegInput, alloc_vec_cap, build_packed_huff_lut, coeff_bits,
+    make_comp_tables, quantize_mcu, validate_jpeg_encode_input, write_dht, write_dqt, write_sof,
     write_sos_params,
 };
-use super::{JpegMetadata, embed_jpeg_metadata, write_app_segment};
-use crate::exif::strip_exif_prefix;
-use crate::gainmap::GainMap;
+use super::{
+    JPEG_ICC_MAX_CHUNK_BYTES, JPEG_ICC_MAX_TOTAL_BYTES, JPEG_MAX_SEGMENT_PAYLOAD, JpegMetadata,
+    write_app_segment,
+};
+use crate::ContainerKind;
+use crate::exif::{JPEG_EXIF_PREFIX, prepare_exif_for_encode_with_budget};
+use crate::gainmap::{
+    GainMap, GainMapImageFormat, ISO_21496_1_URN, JPEG_ICC_PREFIX, JPEG_XMP_PREFIX,
+    MPF_APP2_SEGMENT_LEN, build_mpf_app2_segment, parse_iso_21496_1, scan_jpeg_metadata,
+};
+use crate::preflight;
 
 /// Maximum `EOBRUN` representable by ITU-T T.81 `EOB14` (`(1 << 14) + ((1 << 14) - 1)`).
 const MAX_EOBRUN: u32 = 0x7FFF;
@@ -253,91 +259,25 @@ pub fn encode_jpeg_progressive_with_simd(
     budget: &ResourceBudget,
     simd_enabled: bool,
 ) -> ImgResult<Vec<u8>> {
-    budget.validate()?;
-    let pixels = budget.check_dimensions(spec.width, spec.height)?;
-    let width_u16 = u16::try_from(spec.width).map_err(|_| {
-        ImgError::malformed_bounds(
-            "JPEG SOF2 width exceeds 16-bit limit",
-            None,
-            u64::from(JPEG_MAX_DIMENSION),
-            u64::from(spec.width),
-        )
-    })?;
-    let height_u16 = u16::try_from(spec.height).map_err(|_| {
-        ImgError::malformed_bounds(
-            "JPEG SOF2 height exceeds 16-bit limit",
-            None,
-            u64::from(JPEG_MAX_DIMENSION),
-            u64::from(spec.height),
-        )
-    })?;
-    if !(1..=100).contains(&opts.quality) {
-        return Err(ImgError::malformed_bounds(
-            "JPEG quality must be in 1..=100",
-            None,
-            100,
-            u64::from(opts.quality),
-        ));
-    }
-
-    spec.format.validate()?;
-    if spec.format.is_planar
-        || spec.format.sample_type != SampleType::U8
-        || spec.format.bit_depth != BitDepth::B8
-    {
-        return Err(ImgError::unsupported(
-            format!(
-                "JPEG encoder requires interleaved 8-bit U8 pixels, got {:?} {:?} (planar={})",
-                spec.format.sample_type, spec.format.bit_depth, spec.format.is_planar
-            ),
-            None,
-        ));
-    }
-    let in_channels = match spec.format.layout {
-        ChannelLayout::Gray => 1usize,
-        ChannelLayout::Rgb => 3usize,
-        ChannelLayout::Rgba => 4usize,
-        other => {
-            return Err(ImgError::unsupported(
-                format!("JPEG encoder requires Gray, Rgb, or Rgba layout, got {other:?}"),
-                None,
-            ));
-        }
-    };
-
-    let expected_u64 = spec.buffer_bytes_u64()?;
-    budget.check_alloc_bytes(expected_u64)?;
-    let expected = usize::try_from(expected_u64)
-        .map_err(|_| ImgError::overflow("jpeg_prog_input_usize", Some(expected_u64), None))?;
-    if data.len() != expected {
-        return Err(ImgError::malformed_bounds(
-            "JPEG encoder input byte length mismatch",
-            None,
-            expected_u64,
-            data.len() as u64,
-        ));
-    }
-
-    let icc = spec.color.icc_profile.as_deref().filter(|b| !b.is_empty());
-    let exif = spec
-        .exif
-        .as_deref()
-        .filter(|b| !strip_exif_prefix(b).is_empty());
-    let orientation = spec.orientation;
-    let has_exif = exif.is_some() || orientation.is_some_and(|o| !o.is_identity());
-    let has_metadata = icc.is_some() || has_exif || gain_map.is_some();
-    if has_metadata {
-        precheck_metadata(icc, exif, has_exif, gain_map, budget)?;
-    }
-
-    let mode = if in_channels == 1 {
-        ScanMode::Gray
-    } else {
-        match opts.subsampling {
-            JpegSubsampling::S444 => ScanMode::S444,
-            JpegSubsampling::S420 => ScanMode::S420,
-        }
-    };
+    let ValidatedJpegInput {
+        pixels,
+        width_u16,
+        height_u16,
+        in_channels,
+        mode,
+        icc,
+        exif,
+        orientation,
+        has_metadata,
+    } = validate_jpeg_encode_input(
+        spec,
+        data,
+        opts.quality,
+        opts.subsampling,
+        gain_map,
+        budget,
+        true,
+    )?;
     let scans = if mode == ScanMode::Gray {
         GRAY_SCANS
     } else {
@@ -467,22 +407,343 @@ pub fn encode_jpeg_progressive_with_simd(
     if !has_metadata {
         return Ok(out);
     }
-    out.shrink_to_fit();
-    let meta_budget = ResourceBudget {
-        max_live_bytes: budget.max_live_bytes.min(rem_total),
-        max_total_bytes: rem_total,
-        ..*budget
-    };
-    embed_jpeg_metadata(
-        &out,
+    // Splice metadata in-place directly after `SOI + APP0` without re-running primary
+    // `SOF2` decode preflight (which would double-count decoder `jcoef_bytes` after
+    // `planes` were dropped) and without allocating a second full copy of `out`.
+    attach_fresh_jpeg_metadata_in_place(
+        &mut out,
         &JpegMetadata {
             icc_profile: icc,
             exif,
             orientation,
             gain_map,
         },
-        &meta_budget,
-    )
+        budget,
+        rem_total,
+    )?;
+    Ok(out)
+}
+
+fn write_app_segment_into(dst: &mut [u8], pos: &mut usize, marker: u8, prefix: &[u8], body: &[u8]) {
+    let seg_len = (2 + prefix.len() + body.len()) as u16;
+    let len_bytes = seg_len.to_be_bytes();
+    dst[*pos..*pos + 4].copy_from_slice(&[0xFF, marker, len_bytes[0], len_bytes[1]]);
+    *pos += 4;
+    dst[*pos..*pos + prefix.len()].copy_from_slice(prefix);
+    *pos += prefix.len();
+    dst[*pos..*pos + body.len()].copy_from_slice(body);
+    *pos += body.len();
+}
+
+/// Insert APP1/APP2/MPF metadata (and optional trailing secondary gain-map JPEG) in-place
+/// into a freshly encoded `SOI + JFIF APP0 + ... + EOI` bitstream, matching
+/// `embed_jpeg_metadata` byte-for-byte while avoiding primary `SOF2` decode-preflight
+/// `jcoef_bytes` double-counting and avoiding a duplicate `out` buffer allocation.
+fn attach_fresh_jpeg_metadata_in_place(
+    out: &mut Vec<u8>,
+    metadata: &JpegMetadata<'_>,
+    budget: &ResourceBudget,
+    rem_total: u64,
+) -> ImgResult<()> {
+    const APP0_END: usize = 2 + 4 + JFIF_APP0_PAYLOAD.len();
+    let old_len = out.len();
+    debug_assert!(old_len >= APP0_END + 2 && out.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+    let old_len_u64 = old_len as u64;
+    let meta_budget = ResourceBudget {
+        max_live_bytes: budget.max_live_bytes.min(rem_total),
+        max_total_bytes: rem_total,
+        ..*budget
+    };
+    meta_budget.validate()?;
+
+    let mut new_meta_bytes = 0u64;
+    let icc_chunks = if let Some(icc) = metadata.icc_profile {
+        if icc.is_empty() {
+            return Err(ImgError::malformed(
+                "JPEG ICC profile must be non-empty",
+                None,
+            ));
+        }
+        if icc.len() > JPEG_ICC_MAX_TOTAL_BYTES {
+            return Err(ImgError::malformed_bounds(
+                "ICC profile exceeds JPEG 255-chunk APP2 limit",
+                None,
+                JPEG_ICC_MAX_TOTAL_BYTES as u64,
+                icc.len() as u64,
+            ));
+        }
+        let chunks = icc.len().div_ceil(JPEG_ICC_MAX_CHUNK_BYTES);
+        new_meta_bytes = new_meta_bytes
+            .checked_add((icc.len() + chunks * 14) as u64)
+            .ok_or_else(|| ImgError::overflow("jpeg_embed_icc_bytes", None, None))?;
+        meta_budget.check_metadata_bytes(new_meta_bytes)?;
+        chunks
+    } else {
+        0
+    };
+
+    let replace_exif = metadata.exif.is_some() || metadata.orientation.is_some();
+    let prepared_exif = if replace_exif {
+        if let Some(raw) = metadata.exif {
+            meta_budget.check_metadata_bytes(raw.len() as u64)?;
+        }
+        // Account for the already-live `out` buffer while synthesizing EXIF scratch.
+        out.shrink_to_fit();
+        let exif_rem_live = budget.max_live_bytes.saturating_sub(old_len_u64);
+        let exif_rem_total = rem_total.saturating_sub(old_len_u64);
+        let exif_opt = if exif_rem_live == 0 {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                old_len_u64.saturating_add(1),
+            ));
+        } else if exif_rem_total == 0 {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::TotalBytes,
+                rem_total,
+                old_len_u64.saturating_add(1),
+            ));
+        } else {
+            let exif_budget = ResourceBudget {
+                max_live_bytes: exif_rem_live.min(exif_rem_total),
+                max_total_bytes: exif_rem_total,
+                ..*budget
+            };
+            prepare_exif_for_encode_with_budget(metadata.exif, metadata.orientation, &exif_budget)?
+        };
+        if let Some(ref e) = exif_opt {
+            let max_exif = JPEG_MAX_SEGMENT_PAYLOAD - JPEG_EXIF_PREFIX.len();
+            if e.len() > max_exif {
+                return Err(ImgError::malformed_bounds(
+                    "EXIF payload exceeds single JPEG APP1 segment limit",
+                    None,
+                    max_exif as u64,
+                    e.len() as u64,
+                ));
+            }
+            new_meta_bytes = new_meta_bytes
+                .checked_add((e.len() + JPEG_EXIF_PREFIX.len()) as u64)
+                .ok_or_else(|| ImgError::overflow("jpeg_embed_exif_bytes", None, None))?;
+        }
+        exif_opt
+    } else {
+        None
+    };
+
+    let mut primary_iso: Option<&[u8]> = None;
+    let mut primary_xmp: Option<&[u8]> = None;
+    let mut secondary_jpeg: Option<(&[u8], Option<&[u8]>)> = None;
+    if let Some(gm) = metadata.gain_map {
+        if gm.image_format != GainMapImageFormat::Jpeg {
+            return Err(ImgError::unsupported(
+                format!(
+                    "cannot embed {:?} gain-map bitstream into a JPEG container",
+                    gm.image_format
+                ),
+                None,
+            ));
+        }
+        let sec_raw = gm.image_data.as_ref();
+        meta_budget.check_chunk_bytes(sec_raw.len() as u64)?;
+        let sec_report = preflight::check_container_preflight(sec_raw, &meta_budget)?;
+        if sec_report.container != ContainerKind::Jpeg {
+            return Err(ImgError::malformed(
+                "gain-map image_data is not a valid JPEG bitstream",
+                None,
+            ));
+        }
+        let sec_scan = scan_jpeg_metadata(sec_raw, &meta_budget)?;
+
+        if let Some(ref iso) = gm.iso_21496 {
+            let _ = parse_iso_21496_1(iso)?;
+            let to_write = if sec_scan.iso_21496.is_some() {
+                &iso[..4]
+            } else {
+                iso.as_ref()
+            };
+            let max_iso = JPEG_MAX_SEGMENT_PAYLOAD - ISO_21496_1_URN.len();
+            if to_write.len() > max_iso {
+                return Err(ImgError::malformed_bounds(
+                    "ISO 21496-1 payload exceeds JPEG APP2 segment limit",
+                    None,
+                    max_iso as u64,
+                    to_write.len() as u64,
+                ));
+            }
+            new_meta_bytes = new_meta_bytes
+                .checked_add((to_write.len() + ISO_21496_1_URN.len()) as u64)
+                .ok_or_else(|| ImgError::overflow("jpeg_embed_iso_bytes", None, None))?;
+            primary_iso = Some(to_write);
+        }
+
+        if let Some(ref pxmp) = gm.primary_xmp {
+            let max_xmp = JPEG_MAX_SEGMENT_PAYLOAD - JPEG_XMP_PREFIX.len();
+            if pxmp.len() > max_xmp {
+                return Err(ImgError::malformed_bounds(
+                    "primary XMP payload exceeds JPEG APP1 segment limit",
+                    None,
+                    max_xmp as u64,
+                    pxmp.len() as u64,
+                ));
+            }
+            new_meta_bytes = new_meta_bytes
+                .checked_add((pxmp.len() + JPEG_XMP_PREFIX.len()) as u64)
+                .ok_or_else(|| ImgError::overflow("jpeg_embed_xmp_bytes", None, None))?;
+            primary_xmp = Some(pxmp.as_ref());
+        }
+
+        let inject_xmp = if let Some(ref xmp) = gm.xmp
+            && sec_scan.gain_map_xmp.is_none()
+        {
+            let max_xmp = JPEG_MAX_SEGMENT_PAYLOAD - JPEG_XMP_PREFIX.len();
+            if xmp.len() > max_xmp {
+                return Err(ImgError::malformed_bounds(
+                    "gain-map XMP payload exceeds JPEG APP1 segment limit",
+                    None,
+                    max_xmp as u64,
+                    xmp.len() as u64,
+                ));
+            }
+            new_meta_bytes = new_meta_bytes
+                .checked_add((JPEG_XMP_PREFIX.len() + xmp.len()) as u64)
+                .ok_or_else(|| ImgError::overflow("jpeg_sec_xmp_meta_bytes", None, None))?;
+            Some(xmp.as_ref())
+        } else {
+            None
+        };
+        new_meta_bytes = new_meta_bytes
+            .checked_add((MPF_APP2_SEGMENT_LEN - 4) as u64)
+            .ok_or_else(|| ImgError::overflow("jpeg_embed_mpf_bytes", None, None))?;
+        secondary_jpeg = Some((sec_raw, inject_xmp));
+    }
+
+    meta_budget.check_metadata_bytes(new_meta_bytes)?;
+
+    let exif_seg_len = prepared_exif
+        .as_ref()
+        .map_or(0, |e| 4 + JPEG_EXIF_PREFIX.len() + e.len());
+    let pxmp_seg_len = primary_xmp.map_or(0, |x| 4 + JPEG_XMP_PREFIX.len() + x.len());
+    let icc_seg_len = metadata
+        .icc_profile
+        .map_or(0, |icc| icc.len() + icc_chunks * 18);
+    let iso_seg_len = primary_iso.map_or(0, |i| 4 + ISO_21496_1_URN.len() + i.len());
+    let mpf_seg_len = if secondary_jpeg.is_some() {
+        MPF_APP2_SEGMENT_LEN
+    } else {
+        0
+    };
+
+    let mpf_seg_offset = (APP0_END as u64)
+        .checked_add(exif_seg_len as u64)
+        .and_then(|v| v.checked_add(pxmp_seg_len as u64))
+        .and_then(|v| v.checked_add(icc_seg_len as u64))
+        .and_then(|v| v.checked_add(iso_seg_len as u64))
+        .ok_or_else(|| ImgError::overflow("jpeg_embed_mpf_offset", None, None))?;
+    let insert_len_u64 = (mpf_seg_offset - APP0_END as u64)
+        .checked_add(mpf_seg_len as u64)
+        .ok_or_else(|| ImgError::overflow("jpeg_embed_insert_len", None, None))?;
+    let primary_out_len = old_len_u64
+        .checked_add(insert_len_u64)
+        .ok_or_else(|| ImgError::overflow("jpeg_embed_primary_len", None, None))?;
+    let sec_len = match secondary_jpeg {
+        Some((sec_raw, Some(xmp))) => (sec_raw.len() as u64)
+            .checked_add((4 + JPEG_XMP_PREFIX.len() + xmp.len()) as u64)
+            .ok_or_else(|| ImgError::overflow("jpeg_sec_xmp_len", None, None))?,
+        Some((sec_raw, None)) => sec_raw.len() as u64,
+        None => 0,
+    };
+    let total_out_len = primary_out_len
+        .checked_add(sec_len)
+        .ok_or_else(|| ImgError::overflow("jpeg_embed_total_len", None, None))?;
+    let exif_scratch = prepared_exif.as_ref().map_or(0u64, |e| e.len() as u64);
+    let peak_bytes = total_out_len
+        .checked_add(exif_scratch)
+        .ok_or_else(|| ImgError::overflow("jpeg_embed_peak_len", None, None))?;
+    if peak_bytes > budget.max_live_bytes {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            peak_bytes,
+        ));
+    }
+    if peak_bytes > rem_total {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            rem_total,
+            peak_bytes,
+        ));
+    }
+    meta_budget.check_alloc_bytes(peak_bytes)?;
+
+    let mpf_bytes = if secondary_jpeg.is_some() {
+        let primary_u32 = u32::try_from(primary_out_len).map_err(|_| {
+            ImgError::malformed("JPEG primary image exceeds 32-bit MPF size limit", None)
+        })?;
+        let sec_u32 = u32::try_from(sec_len).map_err(|_| {
+            ImgError::malformed("JPEG gain-map image exceeds 32-bit MPF size limit", None)
+        })?;
+        let mpf_tiff_base = mpf_seg_offset + 8;
+        let rel_off = u32::try_from(primary_out_len - mpf_tiff_base).map_err(|_| {
+            ImgError::malformed("JPEG MPF secondary offset exceeds 32-bit limit", None)
+        })?;
+        Some(build_mpf_app2_segment(primary_u32, sec_u32, rel_off))
+    } else {
+        None
+    };
+
+    let total_out_usize = usize::try_from(total_out_len)
+        .map_err(|_| ImgError::overflow("jpeg_embed_usize", Some(total_out_len), None))?;
+    let primary_out_usize = primary_out_len as usize;
+    let insert_len = insert_len_u64 as usize;
+    let additional = total_out_usize - old_len;
+    out.try_reserve_exact(additional).map_err(|_| {
+        ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            meta_budget.max_live_bytes,
+            total_out_len,
+        )
+    })?;
+    if insert_len > 0 {
+        out.resize(primary_out_usize, 0);
+        out.copy_within(APP0_END..old_len, APP0_END + insert_len);
+        let mut pos = APP0_END;
+        if let Some(ref exif) = prepared_exif {
+            write_app_segment_into(out, &mut pos, 0xE1, JPEG_EXIF_PREFIX, exif);
+        }
+        if let Some(pxmp) = primary_xmp {
+            write_app_segment_into(out, &mut pos, 0xE1, JPEG_XMP_PREFIX, pxmp);
+        }
+        if let Some(icc) = metadata.icc_profile {
+            let count_u8 = icc_chunks as u8;
+            let mut icc_hdr = [0u8; 14];
+            icc_hdr[..JPEG_ICC_PREFIX.len()].copy_from_slice(JPEG_ICC_PREFIX);
+            icc_hdr[13] = count_u8;
+            for (idx, chunk) in icc.chunks(JPEG_ICC_MAX_CHUNK_BYTES).enumerate() {
+                icc_hdr[12] = (idx + 1) as u8;
+                write_app_segment_into(out, &mut pos, 0xE2, &icc_hdr, chunk);
+            }
+        }
+        if let Some(iso) = primary_iso {
+            write_app_segment_into(out, &mut pos, 0xE2, ISO_21496_1_URN, iso);
+        }
+        if let Some(ref mpf) = mpf_bytes {
+            out[pos..pos + mpf.len()].copy_from_slice(mpf);
+            pos += mpf.len();
+        }
+        debug_assert_eq!(pos, APP0_END + insert_len);
+    }
+    drop(prepared_exif);
+    if let Some((sec_raw, inject_xmp)) = secondary_jpeg {
+        if let Some(xmp) = inject_xmp {
+            out.extend_from_slice(&sec_raw[..2]);
+            write_app_segment(out, 0xE1, JPEG_XMP_PREFIX, xmp);
+            out.extend_from_slice(&sec_raw[2..]);
+        } else {
+            out.extend_from_slice(sec_raw);
+        }
+    }
+    debug_assert_eq!(out.len(), total_out_usize);
+    Ok(())
 }
 
 struct CoeffPlane {
@@ -945,12 +1206,14 @@ fn emit_scan(
             ah,
             al,
         } => {
+            debug_assert_eq!(ah, al + 1);
             let plane = &frame.planes[comp];
             let mut freqs = [0u64; 256];
             run_ac_refine::<_, false>(
                 plane,
                 usize::from(ss),
                 usize::from(se),
+                u32::from(ah),
                 u32::from(al),
                 frame.restart_interval,
                 &mut AcCountSink { freqs: &mut freqs },
@@ -967,6 +1230,7 @@ fn emit_scan(
                 plane,
                 usize::from(ss),
                 usize::from(se),
+                u32::from(ah),
                 u32::from(al),
                 frame.restart_interval,
                 &mut AcEmitSink { bw, lut: &tbl.lut },
@@ -1236,10 +1500,12 @@ fn run_ac_refine<S: AcSink, const STORE: bool>(
     plane: &CoeffPlane,
     ss: usize,
     se: usize,
+    ah: u32,
     al: u32,
     ri: usize,
     sink: &mut S,
 ) -> ImgResult<()> {
+    debug_assert_eq!(ah, al + 1);
     debug_assert_eq!(STORE, S::STORE_BITS);
     let bmask = band_mask(ss, se);
     let mut eobrun = 0u32;

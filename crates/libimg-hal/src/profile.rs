@@ -297,9 +297,18 @@ impl TargetCapabilities {
                 isa.dotprod |= hints.dotprod;
                 isa.i8mm |= hints.i8mm;
                 isa.sme |= hints.sme;
+                isa.crc |= hints.crc;
+                isa.sve2 |= hints.sve2;
             }
             #[cfg(not(target_arch = "aarch64"))]
-            let _ = (hints.fp16, hints.dotprod, hints.i8mm, hints.sme);
+            let _ = (
+                hints.fp16,
+                hints.dotprod,
+                hints.i8mm,
+                hints.sme,
+                hints.crc,
+                hints.sve2,
+            );
             topo
         };
 
@@ -1433,7 +1442,7 @@ fn derive_gpu_tuning(
         MemoryArchitecture::Software => u64::MAX,
         MemoryArchitecture::Unified => {
             let mut base: u64 = if zero_copy { 262_144 } else { 524_288 };
-            if let Some(cores) = gpu.core_count {
+            if let Some(cores) = gpu.core_count.filter(|&c| c > 0) {
                 if cores >= 32 {
                     base /= 2;
                 } else if cores >= 16 {
@@ -1449,7 +1458,7 @@ fn derive_gpu_tuning(
         }
         MemoryArchitecture::Discrete => {
             let mut base: u64 = 1_048_576;
-            if let Some(cores) = gpu.core_count {
+            if let Some(cores) = gpu.core_count.filter(|&c| c > 0) {
                 if cores >= 64 {
                     base = 524_288;
                 } else if cores >= 32 {
@@ -1466,7 +1475,8 @@ fn derive_gpu_tuning(
     let mem_budget = match gpu.memory_architecture {
         MemoryArchitecture::Unified => gpu
             .unified_memory_bytes
-            .or(system_memory_bytes)
+            .filter(|&b| b > 0)
+            .or(system_memory_bytes.filter(|&b| b > 0))
             .map(|m| m / 2),
         MemoryArchitecture::Software => system_memory_bytes.map(|m| m / 2),
         MemoryArchitecture::Discrete => None,
@@ -1520,12 +1530,23 @@ const fn sanitize_cacheline(bytes: usize) -> usize {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const MAX_MACOS_PERFLEVELS: usize = 8;
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct MacOsArmHints {
     fp16: bool,
     dotprod: bool,
     i8mm: bool,
     sme: bool,
+    crc: bool,
+    sve2: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn parse_sysctl_flag(val: &str) -> bool {
+    val.parse::<u64>().is_ok_and(|v| v > 0)
 }
 
 #[cfg(target_os = "macos")]
@@ -1537,20 +1558,54 @@ fn probe_macos_sysctl(fallback_logical: usize) -> (CpuTopology, MacOsArmHints) {
         "hw.memsize",
         "hw.logicalcpu",
         "hw.physicalcpu",
+        "hw.nperflevels",
         "hw.perflevel0.name",
         "hw.perflevel0.logicalcpu",
+        "hw.perflevel0.physicalcpu",
         "hw.perflevel0.l1dcachesize",
         "hw.perflevel0.l2cachesize",
         "hw.perflevel1.name",
         "hw.perflevel1.logicalcpu",
+        "hw.perflevel1.physicalcpu",
+        "hw.perflevel1.l1dcachesize",
+        "hw.perflevel1.l2cachesize",
         "hw.perflevel2.name",
         "hw.perflevel2.logicalcpu",
+        "hw.perflevel2.physicalcpu",
+        "hw.perflevel2.l1dcachesize",
+        "hw.perflevel2.l2cachesize",
         "hw.perflevel3.name",
         "hw.perflevel3.logicalcpu",
+        "hw.perflevel3.physicalcpu",
+        "hw.perflevel3.l1dcachesize",
+        "hw.perflevel3.l2cachesize",
+        "hw.perflevel4.name",
+        "hw.perflevel4.logicalcpu",
+        "hw.perflevel4.physicalcpu",
+        "hw.perflevel4.l1dcachesize",
+        "hw.perflevel4.l2cachesize",
+        "hw.perflevel5.name",
+        "hw.perflevel5.logicalcpu",
+        "hw.perflevel5.physicalcpu",
+        "hw.perflevel5.l1dcachesize",
+        "hw.perflevel5.l2cachesize",
+        "hw.perflevel6.name",
+        "hw.perflevel6.logicalcpu",
+        "hw.perflevel6.physicalcpu",
+        "hw.perflevel6.l1dcachesize",
+        "hw.perflevel6.l2cachesize",
+        "hw.perflevel7.name",
+        "hw.perflevel7.logicalcpu",
+        "hw.perflevel7.physicalcpu",
+        "hw.perflevel7.l1dcachesize",
+        "hw.perflevel7.l2cachesize",
         "hw.optional.arm.FEAT_FP16",
         "hw.optional.arm.FEAT_DotProd",
         "hw.optional.arm.FEAT_I8MM",
         "hw.optional.arm.FEAT_SME",
+        "hw.optional.arm.FEAT_SME2",
+        "hw.optional.arm.FEAT_CRC32",
+        "hw.optional.arm.FEAT_SVE2",
     ];
     let Ok(output) = std::process::Command::new("/usr/sbin/sysctl")
         .arg("-i")
@@ -1576,14 +1631,16 @@ fn probe_macos_sysctl(fallback_logical: usize) -> (CpuTopology, MacOsArmHints) {
 fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, MacOsArmHints) {
     let mut logical: Option<usize> = None;
     let mut physical: Option<usize> = None;
+    let mut nperflevels: Option<usize> = None;
     let mut cacheline: Option<usize> = None;
     let mut l1d: Option<u64> = None;
     let mut l2: Option<u64> = None;
-    let mut p0_l1d: Option<u64> = None;
-    let mut p0_l2: Option<u64> = None;
     let mut memsize: Option<u64> = None;
-    let mut perf_counts = [0usize; 4];
-    let mut perf_is_eff: [Option<bool>; 4] = [None; 4];
+    let mut perf_logical = [0usize; MAX_MACOS_PERFLEVELS];
+    let mut perf_physical = [0usize; MAX_MACOS_PERFLEVELS];
+    let mut perf_l1d = [None::<u64>; MAX_MACOS_PERFLEVELS];
+    let mut perf_l2 = [None::<u64>; MAX_MACOS_PERFLEVELS];
+    let mut perf_is_eff: [Option<bool>; MAX_MACOS_PERFLEVELS] = [None; MAX_MACOS_PERFLEVELS];
     let mut hints = MacOsArmHints::default();
 
     for line in output.lines() {
@@ -1595,33 +1652,50 @@ fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, Ma
         match key {
             "hw.logicalcpu" => logical = val.parse::<usize>().ok().filter(|&v| v > 0),
             "hw.physicalcpu" => physical = val.parse::<usize>().ok().filter(|&v| v > 0),
+            "hw.nperflevels" => nperflevels = val.parse::<usize>().ok().filter(|&v| v > 0),
             "hw.cachelinesize" => cacheline = val.parse::<usize>().ok(),
             "hw.l1dcachesize" => l1d = val.parse::<u64>().ok().filter(|&v| v > 0),
             "hw.l2cachesize" => l2 = val.parse::<u64>().ok().filter(|&v| v > 0),
-            "hw.perflevel0.l1dcachesize" => p0_l1d = val.parse::<u64>().ok().filter(|&v| v > 0),
-            "hw.perflevel0.l2cachesize" => p0_l2 = val.parse::<u64>().ok().filter(|&v| v > 0),
             "hw.memsize" => memsize = val.parse::<u64>().ok().filter(|&v| v > 0),
-            "hw.optional.arm.FEAT_FP16" => hints.fp16 = val == "1",
-            "hw.optional.arm.FEAT_DotProd" => hints.dotprod = val == "1",
-            "hw.optional.arm.FEAT_I8MM" => hints.i8mm = val == "1",
-            "hw.optional.arm.FEAT_SME" => hints.sme = val == "1",
+            "hw.optional.arm.FEAT_FP16" => hints.fp16 |= parse_sysctl_flag(val),
+            "hw.optional.arm.FEAT_DotProd" => hints.dotprod |= parse_sysctl_flag(val),
+            "hw.optional.arm.FEAT_I8MM" => hints.i8mm |= parse_sysctl_flag(val),
+            "hw.optional.arm.FEAT_SME" | "hw.optional.arm.FEAT_SME2" => {
+                hints.sme |= parse_sysctl_flag(val);
+            }
+            "hw.optional.arm.FEAT_CRC32" => hints.crc |= parse_sysctl_flag(val),
+            "hw.optional.arm.FEAT_SVE2" => hints.sve2 |= parse_sysctl_flag(val),
             _ => {
                 if let Some(rest) = key.strip_prefix("hw.perflevel")
                     && let Some((idx_s, field)) = rest.split_once('.')
                     && let Ok(idx) = idx_s.parse::<usize>()
-                    && idx < perf_counts.len()
+                    && idx < MAX_MACOS_PERFLEVELS
                 {
                     match field {
                         "logicalcpu" => {
                             if let Ok(n) = val.parse::<usize>() {
-                                perf_counts[idx] = n;
+                                perf_logical[idx] = n;
                             }
+                        }
+                        "physicalcpu" => {
+                            if let Ok(n) = val.parse::<usize>() {
+                                perf_physical[idx] = n;
+                            }
+                        }
+                        "l1dcachesize" => {
+                            perf_l1d[idx] = val.parse::<u64>().ok().filter(|&v| v > 0);
+                        }
+                        "l2cachesize" => {
+                            perf_l2[idx] = val.parse::<u64>().ok().filter(|&v| v > 0);
                         }
                         "name" => {
                             let lower = val.to_ascii_lowercase();
                             if lower.contains("efficiency") {
                                 perf_is_eff[idx] = Some(true);
-                            } else if lower.contains("performance") || lower.contains("super") {
+                            } else if lower.contains("performance")
+                                || lower.contains("super")
+                                || lower.contains("prime")
+                            {
                                 perf_is_eff[idx] = Some(false);
                             }
                         }
@@ -1632,10 +1706,17 @@ fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, Ma
         }
     }
 
+    let active_levels = nperflevels.map_or(MAX_MACOS_PERFLEVELS, |n| n.min(MAX_MACOS_PERFLEVELS));
     let mut p_cores = 0usize;
     let mut e_cores = 0usize;
-    for idx in 0..perf_counts.len() {
-        let count = perf_counts[idx];
+    let mut p_l1d: Option<u64> = None;
+    let mut p_l2: Option<u64> = None;
+    for idx in 0..active_levels {
+        let count = if perf_logical[idx] > 0 {
+            perf_logical[idx]
+        } else {
+            perf_physical[idx]
+        };
         if count == 0 {
             continue;
         }
@@ -1644,6 +1725,12 @@ fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, Ma
             e_cores = e_cores.saturating_add(count);
         } else {
             p_cores = p_cores.saturating_add(count);
+            if p_l1d.is_none() {
+                p_l1d = perf_l1d[idx];
+            }
+            if p_l2.is_none() {
+                p_l2 = perf_l2[idx];
+            }
         }
     }
 
@@ -1667,8 +1754,8 @@ fn parse_macos_sysctl(output: &str, fallback_logical: usize) -> (CpuTopology, Ma
         performance_cores,
         efficiency_cores,
         cacheline_bytes: cacheline.map_or(default_cacheline_bytes(), sanitize_cacheline),
-        l1d_cache_bytes: p0_l1d.or(l1d),
-        l2_cache_bytes: p0_l2.or(l2),
+        l1d_cache_bytes: p_l1d.or(perf_l1d[0]).or(l1d),
+        l2_cache_bytes: p_l2.or(perf_l2[0]).or(l2),
         system_memory_bytes: memsize,
     };
     (topo, hints)
@@ -2112,7 +2199,8 @@ impl TuningProfile {
             && matches!(
                 tier,
                 GpuComputeTier::UnifiedStatic | GpuComputeTier::UnifiedDynamic
-            );
+            )
+            && gpu.is_none_or(|g| g.supports_mappable_primary_buffers);
         let (tile_edge, align, slots, base_staging) = match tier {
             GpuComputeTier::Software => (64, 64u64, 1u32, MIB),
             GpuComputeTier::Discrete => (128, 256u64, 2u32, 32 * MIB),
@@ -2262,6 +2350,124 @@ impl GpuBufferPlan {
             workgroup_2d: self.workgroup_2d,
             max_tile_vram_bytes: self.max_in_flight_bytes.filter(|&b| b > 0),
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TargetCapabilities {
+    /// Return a deterministic, strictly ascending `1..=logical_cores` thread-scaling
+    /// ladder for benchmarking homogeneous and hybrid (P/E or Super+P+E) topologies.
+    ///
+    /// Always includes powers of two up to `logical_cores`, the folded P-core count
+    /// (on hybrid CPUs), [`CpuWorkloadKind::LatencyBarrier`]'s preferred thread count,
+    /// and `logical_cores` itself (deduplicated).
+    #[must_use]
+    pub fn thread_scaling_ladder(&self) -> Vec<usize> {
+        let logical = self.topology.logical_cores.max(1);
+        let mut ladder = Vec::with_capacity(12);
+        let mut t = 1usize;
+        while t <= logical {
+            ladder.push(t);
+            let Some(next) = t.checked_mul(2) else {
+                break;
+            };
+            t = next;
+        }
+        if self.topology.is_hybrid() {
+            let p = self.topology.performance_cores.clamp(1, logical);
+            ladder.push(p);
+        }
+        ladder.push(
+            self.preferred_threads_for(CpuWorkloadKind::LatencyBarrier)
+                .clamp(1, logical),
+        );
+        ladder.push(logical);
+        ladder.sort_unstable();
+        ladder.dedup();
+        ladder
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SimulationTarget {
+    /// Apple Silicon M-series generation number (`1..=6`) for this offline preset.
+    #[must_use]
+    #[inline]
+    pub const fn generation(self) -> u8 {
+        match self {
+            Self::M1 | Self::M1Pro | Self::M1Max | Self::M1Ultra => 1,
+            Self::M2 | Self::M2Pro | Self::M2Max30Core | Self::M2Max38Core | Self::M2Ultra => 2,
+            Self::M3 | Self::M3Pro | Self::M3Max | Self::M3Ultra => 3,
+            Self::M4 | Self::M4Pro | Self::M4Max => 4,
+            Self::M5 | Self::M5Pro | Self::M5Max | Self::M5Ultra => 5,
+            Self::M6 | Self::M6MaxPlaceholder => 6,
+        }
+    }
+
+    /// Match a macOS `machdep.cpu.brand_string` (e.g. `"Apple M6"`, `"Apple M2 Max"`)
+    /// to the closest offline [`SimulationTarget`] preset using strict ASCII token
+    /// boundaries (so `"Apple M10"` is parsed as generation `10`, never `"Apple M1"`).
+    ///
+    /// Strictly for offline roofline preset selection (e.g. `scripts/bench_apple_silicon.sh`);
+    /// **never** consulted by [`TargetCapabilities::detect`]. Unmodeled higher tiers and
+    /// future M6+ generations map to the closest same-class M-series preset (`M4 Ultra` ->
+    /// `M4Max`, `M6 Pro/Max/Ultra` and `M7+ Pro/Max/Ultra` -> `M6MaxPlaceholder`, `M7+`
+    /// base -> `M6`). Returns `None` for non-Apple, non-M-series, or malformed strings.
+    #[must_use]
+    pub fn match_apple_brand(brand: &str, gpu_cores: Option<u32>) -> Option<Self> {
+        let lower = brand.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (i, &tok) in tokens.iter().enumerate() {
+            if tok != "apple" {
+                continue;
+            }
+            let Some(&model) = tokens.get(i + 1) else {
+                continue;
+            };
+            let Some(digits) = model.strip_prefix('m') else {
+                continue;
+            };
+            if digits.is_empty()
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            let Ok(gen_num) = digits.parse::<u32>() else {
+                continue;
+            };
+            let tier = tokens.get(i + 2).copied().unwrap_or("");
+            let matched = match (gen_num, tier) {
+                (1, "ultra") => Self::M1Ultra,
+                (1, "max") => Self::M1Max,
+                (1, "pro") => Self::M1Pro,
+                (1, _) => Self::M1,
+                (2, "ultra") => Self::M2Ultra,
+                (2, "max") if gpu_cores == Some(30) => Self::M2Max30Core,
+                (2, "max") => Self::M2Max38Core,
+                (2, "pro") => Self::M2Pro,
+                (2, _) => Self::M2,
+                (3, "ultra") => Self::M3Ultra,
+                (3, "max") => Self::M3Max,
+                (3, "pro") => Self::M3Pro,
+                (3, _) => Self::M3,
+                (4, "max" | "ultra") => Self::M4Max,
+                (4, "pro") => Self::M4Pro,
+                (4, _) => Self::M4,
+                (5, "ultra") => Self::M5Ultra,
+                (5, "max") => Self::M5Max,
+                (5, "pro") => Self::M5Pro,
+                (5, _) => Self::M5,
+                (6.., "pro" | "max" | "ultra") => Self::M6MaxPlaceholder,
+                (6.., _) => Self::M6,
+                (0, _) => continue,
+            };
+            return Some(matched);
+        }
+        None
     }
 }
 
@@ -2825,6 +3031,239 @@ hw.optional.arm.FEAT_SME: 1
             let mut homo = TargetCapabilities::portable_default();
             homo.topology = CpuTopology::portable(8);
             assert_eq!(homo.preferred_threads_for(CpuWorkloadKind::Background), 2);
+        }
+    }
+
+    #[test]
+    fn macos_sysctl_handles_m6_plus_eight_tiers_cache_fallback_and_isa_hints() {
+        // M6 3-tier (2S+4P+6E) with physicalcpu fallback on perflevel1, missing p0 cache,
+        // FEAT_SME=1 + FEAT_SME2=0 (must not clear), CRC32, SVE2, and nperflevels=3 ignoring
+        // a stale perflevel3 entry.
+        let m6_like = "\
+hw.cachelinesize: 128
+hw.l1dcachesize: 65536
+hw.l2cachesize: 4194304
+hw.memsize: 34359738368
+hw.logicalcpu: 12
+hw.physicalcpu: 12
+hw.nperflevels: 3
+hw.perflevel0.name: Super
+hw.perflevel0.logicalcpu: 2
+hw.perflevel1.name: Performance
+hw.perflevel1.physicalcpu: 4
+hw.perflevel1.l1dcachesize: 131072
+hw.perflevel1.l2cachesize: 16777216
+hw.perflevel2.name: Efficiency
+hw.perflevel2.logicalcpu: 6
+hw.perflevel2.l1dcachesize: 65536
+hw.perflevel3.name: Performance
+hw.perflevel3.logicalcpu: 99
+hw.optional.arm.FEAT_SME: 1
+hw.optional.arm.FEAT_SME2: 0
+hw.optional.arm.FEAT_CRC32: 1
+hw.optional.arm.FEAT_SVE2: 1
+";
+        let (topo, hints) = parse_macos_sysctl(m6_like, 1);
+        assert_eq!(topo.logical_cores, 12);
+        assert_eq!(topo.performance_cores, 6);
+        assert_eq!(topo.efficiency_cores, 6);
+        assert_eq!(topo.l1d_cache_bytes, Some(131_072));
+        assert_eq!(topo.l2_cache_bytes, Some(16_777_216));
+        assert!(hints.sme && hints.crc && hints.sve2);
+
+        // FEAT_SME2 alone implies sme; 6-tier synthetic future M7+ with Prime & perflevel5,
+        // plus perflevel0 marked Efficiency (cache picked from first active non-efficiency tier).
+        let multi = "\
+hw.nperflevels: 6
+hw.perflevel0.name: Efficiency
+hw.perflevel0.logicalcpu: 4
+hw.perflevel0.l1dcachesize: 65536
+hw.perflevel0.l2cachesize: 4194304
+hw.perflevel1.name: Prime
+hw.perflevel1.logicalcpu: 2
+hw.perflevel1.l1dcachesize: 262144
+hw.perflevel1.l2cachesize: 33554432
+hw.perflevel2.name: Super
+hw.perflevel2.logicalcpu: 4
+hw.perflevel4.name: Performance
+hw.perflevel4.logicalcpu: 8
+hw.perflevel5.name: Efficiency
+hw.perflevel5.logicalcpu: 6
+hw.optional.arm.FEAT_SME2: 1
+";
+        let (mt, mh) = parse_macos_sysctl(multi, 1);
+        assert_eq!(mt.logical_cores, 24);
+        assert_eq!(mt.performance_cores, 14);
+        assert_eq!(mt.efficiency_cores, 10);
+        assert_eq!(mt.l1d_cache_bytes, Some(262_144));
+        assert_eq!(mt.l2_cache_bytes, Some(33_554_432));
+        assert!(mh.sme && !mh.crc && !mh.sve2);
+
+        // M5 Ultra 2-tier (12S+24P) folds to 36P+0E (not hybrid).
+        let m5u = "\
+hw.logicalcpu: 36
+hw.physicalcpu: 36
+hw.nperflevels: 2
+hw.perflevel0.name: Super
+hw.perflevel0.logicalcpu: 12
+hw.perflevel1.name: Performance
+hw.perflevel1.logicalcpu: 24
+";
+        let (ut, _) = parse_macos_sysctl(m5u, 1);
+        assert_eq!((ut.performance_cores, ut.efficiency_cores), (36, 0));
+        assert!(!ut.is_hybrid());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hal_zero_sentinels_zero_copy_guard_ladder_and_brand_matching() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut host = TargetCapabilities::portable_default();
+        host.topology.system_memory_bytes = Some(64 * GIB);
+
+        // `Some(0)` unified_memory_bytes falls back to system_memory_bytes; `Some(0)`
+        // core_count matches `None` instead of penalizing crossover as `<= 8` cores.
+        let g_none = GpuCapabilities {
+            memory_architecture: MemoryArchitecture::Unified,
+            is_apple_gpu: true,
+            supports_mappable_primary_buffers: true,
+            core_count: None,
+            unified_memory_bytes: None,
+            ..GpuCapabilities::default()
+        };
+        let g_zero = GpuCapabilities {
+            core_count: Some(0),
+            unified_memory_bytes: Some(0),
+            ..g_none
+        };
+        let p_none = TuningProfile::for_capabilities(&host.with_gpu(g_none));
+        let p_zero = TuningProfile::for_capabilities(&host.with_gpu(g_zero));
+        assert_eq!(p_zero.gpu_memory_budget_bytes, Some(32 * GIB));
+        assert_eq!(p_zero.gpu_crossover_pixels, p_none.gpu_crossover_pixels);
+
+        // Overriding `zero_copy_preferred = true` cannot bypass a Unified GPU lacking
+        // `MAPPABLE_PRIMARY_BUFFERS`.
+        let g_no_map = GpuCapabilities {
+            supports_mappable_primary_buffers: false,
+            ..g_none
+        };
+        let forced = TuningProfile::for_capabilities(&host.with_gpu(g_no_map))
+            .with_overrides(TuningOverrides {
+                zero_copy_preferred: Some(true),
+                ..TuningOverrides::default()
+            })
+            .unwrap();
+        let plan = forced.gpu_buffer_plan(Some(&g_no_map));
+        assert!(!plan.zero_copy_preferred);
+        assert_eq!(plan.staging_slots, 2);
+        assert_eq!(plan.staging_ring_bytes, 16 * 1024 * 1024);
+
+        // Thread scaling ladders are strictly ascending, deduplicated, and include P & N.
+        assert_eq!(
+            TargetCapabilities::portable_default().thread_scaling_ladder(),
+            vec![1]
+        );
+        if !cfg!(target_arch = "wasm32") {
+            assert_eq!(
+                SimulationTarget::M6.capabilities().thread_scaling_ladder(),
+                vec![1, 2, 4, 6, 8, 12]
+            );
+            assert_eq!(
+                SimulationTarget::M2Max38Core
+                    .capabilities()
+                    .thread_scaling_ladder(),
+                vec![1, 2, 4, 8, 12]
+            );
+            assert_eq!(
+                SimulationTarget::M5Ultra
+                    .capabilities()
+                    .thread_scaling_ladder(),
+                vec![1, 2, 4, 8, 16, 32, 36]
+            );
+            let mut small = TargetCapabilities::portable_default();
+            small.topology.logical_cores = 6;
+            small.topology.performance_cores = 2;
+            small.topology.efficiency_cores = 4;
+            assert_eq!(small.thread_scaling_ladder(), vec![1, 2, 4, 6]);
+            for target in SimulationTarget::ALL {
+                let caps = target.capabilities();
+                let ladder = caps.thread_scaling_ladder();
+                assert_eq!(ladder.first().copied(), Some(1));
+                assert_eq!(ladder.last().copied(), Some(caps.topology.logical_cores));
+                assert!(ladder.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+
+        // Generation monotonicity & strict token-boundary offline brand matching.
+        let mut prev_gen = 1u8;
+        for target in SimulationTarget::ALL {
+            let g = target.generation();
+            assert!((1..=6).contains(&g) && g >= prev_gen);
+            prev_gen = g;
+        }
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M1", None),
+            Some(SimulationTarget::M1)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M2 Max", Some(30)),
+            Some(SimulationTarget::M2Max30Core)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M2 Max", Some(38)),
+            Some(SimulationTarget::M2Max38Core)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M2 Max", None),
+            Some(SimulationTarget::M2Max38Core)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M4 Ultra", None),
+            Some(SimulationTarget::M4Max)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M5 Ultra", None),
+            Some(SimulationTarget::M5Ultra)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M6", None),
+            Some(SimulationTarget::M6)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M6 Pro", None),
+            Some(SimulationTarget::M6MaxPlaceholder)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M7", None),
+            Some(SimulationTarget::M6)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M7 Max", None),
+            Some(SimulationTarget::M6MaxPlaceholder)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M10", None),
+            Some(SimulationTarget::M6)
+        );
+        assert_eq!(
+            SimulationTarget::match_apple_brand("Apple M10 Ultra", None),
+            Some(SimulationTarget::M6MaxPlaceholder)
+        );
+        for non_match in [
+            "",
+            "Apple",
+            "Apple M0",
+            "Apple M01",
+            "Apple A18 Pro",
+            "Apple M1x",
+            "AMD EPYC 9654",
+            "Intel(R) Core(TM) i9-9980HK",
+        ] {
+            assert_eq!(
+                SimulationTarget::match_apple_brand(non_match, None),
+                None,
+                "unexpected match for {non_match:?}"
+            );
         }
     }
 }

@@ -579,3 +579,442 @@ fn doctor_sanitizes_machine_id_and_persists_reversible_host_map_via_env() {
     assert_eq!(rev_entry["sanitized_id"].as_str(), Some(machine_id));
     assert_eq!(rev_entry["raw_hostname"].as_str(), Some(raw_host));
 }
+
+#[cfg(unix)]
+#[test]
+fn apple_silicon_runner_dry_run_validation_and_synthetic_bundle() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = repo_root();
+    let script = root.join("scripts/bench_apple_silicon.sh");
+    let script_text = fs::read_to_string(&script).unwrap();
+
+    // 1. VALID_TARGETS stays in exact sync with `SimulationTarget::ALL`, and
+    //    the script avoids bash 4+ constructs unsupported by macOS /bin/bash 3.2.
+    let valid_line = script_text
+        .lines()
+        .find_map(|l| l.strip_prefix("VALID_TARGETS=\"")?.strip_suffix('"'))
+        .expect("VALID_TARGETS declaration present");
+    let script_targets: Vec<&str> = valid_line.split_whitespace().collect();
+    let hal_targets: Vec<&str> = libimg::SimulationTarget::ALL
+        .iter()
+        .map(|t| t.id())
+        .collect();
+    assert_eq!(script_targets, hal_targets);
+    for forbidden in ["declare -A", "mapfile", "readarray", "|&", "&>>", "coproc"] {
+        assert!(
+            !script_text.contains(forbidden),
+            "bench_apple_silicon.sh must stay bash 3.2 compatible (found {forbidden})"
+        );
+    }
+    let syntax = Command::new("bash")
+        .arg("-n")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "bash -n failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let run_script = |args: &[&str], fixture: Option<&Path>| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script).args(args).current_dir(tmp.path());
+        if let Some(fx) = fixture {
+            cmd.env("LIBIMG_APPLE_FIXTURE_DIR", fx);
+        } else {
+            cmd.env_remove("LIBIMG_APPLE_FIXTURE_DIR");
+        }
+        cmd.output().unwrap()
+    };
+
+    // 2. Strict upfront CLI validation & tracked-DB / repo-root / symlink guards.
+    let data_dir = root.join("data");
+    let sym_out = tmp.path().join("sym_out");
+    fs::create_dir_all(&sym_out).unwrap();
+    symlink(
+        data_dir.join("benchmarks.sqlite"),
+        sym_out.join("benchmarks.sqlite"),
+    )
+    .unwrap();
+    let bad_cases: Vec<Vec<String>> = vec![
+        vec!["--out".into(), String::new(), "--dry-run".into()],
+        vec!["--cache".into(), String::new(), "--dry-run".into()],
+        vec!["--target".into(), "m99-bogus".into(), "--dry-run".into()],
+        vec![
+            "--seed".into(),
+            "18446744073709551616".into(),
+            "--dry-run".into(),
+        ],
+        vec!["--seed".into(), "-1".into(), "--dry-run".into()],
+        vec!["--run-id".into(), "../bad".into(), "--dry-run".into()],
+        vec!["--sota-only".into(), "--no-sota".into(), "--dry-run".into()],
+        vec![
+            "--thread-scaling".into(),
+            "auto".into(),
+            "--no-sota".into(),
+            "--dry-run".into(),
+        ],
+        vec![
+            "--thread-scaling".into(),
+            "1,2,2".into(),
+            "--dry-run".into(),
+        ],
+        vec!["--thread-scaling".into(), "0,2".into(), "--dry-run".into()],
+        vec!["--thread-scaling".into(), "1,,2".into(), "--dry-run".into()],
+        vec!["--thread-scaling".into(), "*".into(), "--dry-run".into()],
+        vec![
+            "--sota-categories".into(),
+            "wasm_bundle".into(),
+            "--dry-run".into(),
+        ],
+        vec![
+            "--sota-categories".into(),
+            "jxl,jxl".into(),
+            "--dry-run".into(),
+        ],
+        vec!["--sota-categories".into(), ",,,".into(), "--dry-run".into()],
+        vec!["--sota-categories".into(), "*".into(), "--dry-run".into()],
+        vec!["--sota-runs".into(), "0".into(), "--dry-run".into()],
+        vec!["--sota-runs".into(), String::new(), "--dry-run".into()],
+        vec!["--sota-warmup".into(), "-1".into(), "--dry-run".into()],
+        vec!["--probe-runs".into(), "0".into(), "--dry-run".into()],
+        vec![
+            "--out".into(),
+            data_dir.to_string_lossy().into_owned(),
+            "--dry-run".into(),
+        ],
+        vec![
+            "--out".into(),
+            root.to_string_lossy().into_owned(),
+            "--dry-run".into(),
+        ],
+        vec![
+            "--out".into(),
+            sym_out.to_string_lossy().into_owned(),
+            "--dry-run".into(),
+        ],
+    ];
+    for args in &bad_cases {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_script(&refs, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {:?}: stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Brand detection parity with `SimulationTarget::match_apple_brand` +
+    //    multi-tier M6 (2S+4P+6E), M5 Ultra (12S+24P), M10, M4 Ultra, M2 Max 30c/38c,
+    //    and Rosetta 2 warning in `--dry-run` (must not create `--out`).
+    let brand_cases = [
+        ("Apple M1", None),
+        ("Apple M2 Max", Some(30u32)),
+        ("Apple M2 Max", Some(38u32)),
+        ("Apple M4 Ultra", None),
+        ("Apple M5 Ultra", None),
+        ("Apple M6", None),
+        ("Apple M6 Pro", None),
+        ("Apple M7", None),
+        ("Apple M10", None),
+        ("Apple M10 Ultra", None),
+        ("Apple A18 Pro", None),
+        ("Apple M0", None),
+    ];
+    let dry_out = tmp.path().join("must_not_exist");
+    let dry_out_s = dry_out.to_str().unwrap();
+    for (idx, (brand, cores)) in brand_cases.iter().enumerate() {
+        let fx = tmp.path().join(format!("fx_brand_{idx}"));
+        fs::create_dir_all(&fx).unwrap();
+        fs::write(
+            fx.join("sysctl.txt"),
+            format!("machdep.cpu.brand_string: {brand}\nhw.logicalcpu: 8\n"),
+        )
+        .unwrap();
+        if let Some(c) = cores {
+            fs::write(
+                fx.join("spdisplays.txt"),
+                format!("      Chipset Model: {brand}\n      Total Number of Cores: {c}\n"),
+            )
+            .unwrap();
+        }
+        let expected = libimg::SimulationTarget::match_apple_brand(brand, *cores)
+            .map_or("m2-max-38c", |t| t.id());
+        let out = run_script(
+            &["--out", dry_out_s, "--sota-only", "--offline", "--dry-run"],
+            Some(&fx),
+        );
+        assert!(out.status.success(), "dry-run failed for {brand}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("sim_target={expected} ")),
+            "brand {brand:?} cores={cores:?}: expected {expected}, got:\n{stdout}"
+        );
+        assert!(!dry_out.exists(), "--dry-run must not create --out");
+    }
+
+    // M5 Ultra 12S+24P + Rosetta 2 warning + relative CARGO_TARGET_DIR resolution.
+    let fx_m5u = tmp.path().join("fx_m5u");
+    fs::create_dir_all(&fx_m5u).unwrap();
+    fs::write(
+        fx_m5u.join("sysctl.txt"),
+        "\
+machdep.cpu.brand_string: Apple M5 Ultra
+sysctl.proc_translated: 1
+hw.logicalcpu: 36
+hw.physicalcpu: 36
+hw.nperflevels: 2
+hw.perflevel0.name: Super
+hw.perflevel0.logicalcpu: 12
+hw.perflevel1.name: Performance
+hw.perflevel1.logicalcpu: 24
+",
+    )
+    .unwrap();
+    let rel_out = Command::new("bash")
+        .arg(&script)
+        .current_dir(tmp.path())
+        .env("LIBIMG_APPLE_FIXTURE_DIR", &fx_m5u)
+        .env("CARGO_TARGET_DIR", "rel_tgt")
+        .args([
+            "--out",
+            dry_out_s,
+            "--seed",
+            "18446744073709551615",
+            "--run-id",
+            "run-m5u-dry",
+            "--sota-only",
+            "--offline",
+            "--thread-scaling",
+            "auto",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(rel_out.status.success());
+    let rel_stdout = String::from_utf8_lossy(&rel_out.stdout);
+    let rel_stderr = String::from_utf8_lossy(&rel_out.stderr);
+    assert!(rel_stdout.contains("topology=36L/36P/0E pref_mt=36 rosetta=1"));
+    assert!(rel_stdout.contains("auto_ladder=1,2,4,8,16,32,36"));
+    assert!(rel_stdout.contains("--mt-threads 36"));
+    assert!(rel_stdout.contains("--run-id run-m5u-dry-t36"));
+    assert!(
+        rel_stdout.contains(
+            tmp.path()
+                .join("rel_tgt/release/libimg-bench")
+                .to_str()
+                .unwrap()
+        )
+    );
+    assert!(rel_stderr.contains("Rosetta 2"));
+
+    // 4. End-to-end synthetic M6 (2S+4P+6E) bundle using the real `libimg-bench`
+    //    binary, `--thread-scaling 1,2`, and mock `sips`/`dcraw_emu` probes
+    //    (verifying case-insensitive matching, bomb/symlink exclusion, empty_output,
+    //    STRICT SQLite schema, shared host_env_sha256, and idempotent re-run).
+    let fx_m6 = tmp.path().join("fx_m6");
+    fs::create_dir_all(&fx_m6).unwrap();
+    fs::write(
+        fx_m6.join("sysctl.txt"),
+        "\
+machdep.cpu.brand_string: Apple M6
+sysctl.proc_translated: 0
+hw.cachelinesize: 128
+hw.pagesize: 16384
+hw.memsize: 34359738368
+hw.logicalcpu: 12
+hw.physicalcpu: 12
+hw.nperflevels: 3
+hw.perflevel0.name: Super
+hw.perflevel0.logicalcpu: 2
+hw.perflevel1.name: Performance
+hw.perflevel1.physicalcpu: 4
+hw.perflevel1.l1dcachesize: 131072
+hw.perflevel1.l2cachesize: 16777216
+hw.perflevel2.name: Efficiency
+hw.perflevel2.logicalcpu: 6
+hw.optional.arm.FEAT_FP16: 1
+hw.optional.arm.FEAT_DotProd: 1
+hw.optional.arm.FEAT_I8MM: 1
+hw.optional.arm.FEAT_SME2: 1
+hw.optional.arm.FEAT_CRC32: 1
+",
+    )
+    .unwrap();
+    fs::write(
+        fx_m6.join("spdisplays.txt"),
+        "\
+      Chipset Model: Apple M6
+      Vendor: Apple (0x106b)
+      Total Number of Cores: 12
+      Metal Support: Metal 4
+",
+    )
+    .unwrap();
+    fs::write(
+        fx_m6.join("sw_vers.txt"),
+        "ProductName: macOS\nProductVersion: 27.0\nBuildVersion: 26A100\n",
+    )
+    .unwrap();
+    fs::write(fx_m6.join("enable_external_probes"), "").unwrap();
+
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(cache.join("real")).unwrap();
+    fs::create_dir_all(cache.join("synthetic")).unwrap();
+    fs::create_dir_all(cache.join("bombs")).unwrap();
+    fs::write(cache.join("real/SAMPLE.DNG"), b"fake-dng-payload").unwrap();
+    fs::write(cache.join("synthetic/pic.JPEG"), b"fake-jpeg").unwrap();
+    fs::write(cache.join("synthetic/empty.png"), b"trigger-empty").unwrap();
+    fs::write(cache.join("bombs/evil.png"), b"must-not-probe").unwrap();
+    symlink(cache.join("real/SAMPLE.DNG"), cache.join("real/linked.dng")).unwrap();
+
+    let mock_bin = tmp.path().join("mock_bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let write_exe = |name: &str, body: &str| {
+        let p = mock_bin.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_exe(
+        "sips",
+        "#!/usr/bin/env bash\n\
+         if [[ \"${1-}\" == \"--version\" ]]; then echo 'sips-mock 1.0'; exit 0; fi\n\
+         src=\"$4\"; dst=\"$6\"\n\
+         if [[ \"$src\" == *empty.png ]]; then : > \"$dst\"; exit 0; fi\n\
+         printf 'BM-mock' > \"$dst\"\n",
+    );
+    write_exe(
+        "dcraw_emu",
+        "#!/usr/bin/env bash\n\
+         if [[ $# -eq 0 ]]; then echo 'dcraw_emu-mock 0.21'; exit 0; fi\n\
+         dst=\"$7\"\n\
+         printf 'P6-mock' > \"$dst\"\n",
+    );
+    let path_env = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let bundle = tmp.path().join("bundle_m6");
+    let bench_exe = env!("CARGO_BIN_EXE_libimg-bench");
+    for pass in 0..2 {
+        let out = Command::new("bash")
+            .arg(&script)
+            .current_dir(tmp.path())
+            .env("PATH", &path_env)
+            .env("LIBIMG_APPLE_FIXTURE_DIR", &fx_m6)
+            .args([
+                "--out",
+                bundle.to_str().unwrap(),
+                "--cache",
+                cache.to_str().unwrap(),
+                "--bench-bin",
+                bench_exe,
+                "--run-id",
+                "run-m6-synth",
+                "--sota-only",
+                "--offline",
+                "--sota-categories",
+                "burst_hdr",
+                "--sota-runs",
+                "1",
+                "--sota-warmup",
+                "0",
+                "--thread-scaling",
+                "2,1",
+                "--probe-runs",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "synthetic M6 pass {pass} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let htel: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle.join("host_telemetry.json")).unwrap())
+            .unwrap();
+    assert_eq!(htel["schema"], "libimg.apple_silicon.host_telemetry.v1");
+    assert_eq!(htel["sim_target"], "m6");
+    assert_eq!(htel["topology"]["performance_cores"], 6);
+    assert_eq!(htel["topology"]["efficiency_cores"], 6);
+    assert_eq!(htel["topology"]["preferred_mt_threads"], 6);
+    assert_eq!(htel["topology"]["l1d_cache_bytes"], 131_072);
+    assert_eq!(
+        htel["topology"]["thread_scaling_ladder"],
+        serde_json::json!([1, 2, 4, 6, 8, 12])
+    );
+    assert_eq!(htel["isa"]["sme"], true);
+    assert_eq!(htel["isa"]["sme2"], true);
+    assert_eq!(htel["isa"]["crc32"], true);
+    assert_eq!(htel["metal_gpus"][0]["core_count"], 12);
+    assert_eq!(htel["metal_gpus"][0]["metal_support"], "Metal 4");
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle.join("bundle_manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        manifest["schema"],
+        "libimg.apple_silicon.bundle_manifest.v1"
+    );
+    assert_eq!(manifest["benchmarks_sqlite"]["integrity_check"], "ok");
+    assert_eq!(
+        manifest["thread_scaling"]["threads"],
+        serde_json::json!([1, 2])
+    );
+    assert_eq!(
+        manifest["benchmarks_sqlite"]["sota_run_ids"],
+        serde_json::json!(["run-m6-synth", "run-m6-synth-t1", "run-m6-synth-t2"])
+    );
+    let host_sha = manifest["host_env_sha256"].as_str().unwrap();
+    assert_eq!(host_sha.len(), 64);
+    assert_eq!(manifest["external_sqlite"]["integrity_check"], "ok");
+    assert_eq!(
+        manifest["external_sqlite"]["schema"],
+        "libimg.macos_external_probe.v3"
+    );
+    // 3 sips (empty.png, pic.JPEG, SAMPLE.DNG) + 1 dcraw_emu (SAMPLE.DNG) = 4,
+    // idempotent across 2 passes; bombs/evil.png and real/linked.dng excluded.
+    assert_eq!(manifest["external_sqlite"]["external_probes"], 4);
+
+    let bcon = rusqlite::Connection::open(bundle.join("benchmarks.sqlite")).unwrap();
+    let distinct_hosts: i64 = bcon
+        .query_row(
+            "SELECT COUNT(DISTINCT host_env_sha256) FROM sota_results",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(distinct_hosts, 1);
+
+    let econ = rusqlite::Connection::open(bundle.join("macos_external.sqlite")).unwrap();
+    let empty_err: String = econ
+        .query_row(
+            "SELECT error FROM external_probes WHERE engine_id='sips_imageio' AND file='synthetic/empty.png'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(empty_err, "empty_output");
+    let (fam, meth, med_ns, sha): (String, String, i64, String) = econ
+        .query_row(
+            "SELECT format_family, methodology, median_ns, host_env_sha256 FROM external_probes WHERE engine_id='sips_imageio' AND file='synthetic/pic.JPEG'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(fam, "jpg");
+    assert_eq!(meth, "cli_subprocess");
+    assert!(med_ns >= 0);
+    assert_eq!(sha, host_sha);
+}

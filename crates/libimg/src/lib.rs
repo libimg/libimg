@@ -1344,5 +1344,6 @@ pub use libimg_ops::{
 pub use libimg_wgpu::{GpuCubeLutParams, GpuSoftProofOutput, GpuSoftProofParams};
 #[cfg(feature = "wgpu")]
 pub use libimg_wgpu::{
-    GpuSharpenMode, GpuSharpenParams, MAX_GPU_SHARPEN_AMOUNT, MAX_GPU_SHARPEN_SIGMA,
+    GpuGraphWorkspace, GpuSharpenMode, GpuSharpenParams, MAX_GPU_SHARPEN_AMOUNT,
+    MAX_GPU_SHARPEN_SIGMA,
 };

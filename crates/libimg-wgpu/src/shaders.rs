@@ -68,24 +68,9 @@ fn rgba_u8_to_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// Fused pointwise `OpChain` compute kernel:
-/// `srgb_to_linear -> gain_bias -> color_matrix_3x3 (or 4x4 affine) -> linear_to_srgb -> clamp`,
-/// plus premultiply/unpremultiply alpha stages and bit-level NaN/Inf sanitization.
-pub const OPCHAIN_WGSL: &str = r#"
-struct OpChainParams {
-    m_row0: vec4<f32>,
-    m_row1: vec4<f32>,
-    m_row2: vec4<f32>,
-    m_row3: vec4<f32>,
-    gain: vec4<f32>,
-    bias: vec4<f32>,
-    matrix_bias: vec4<f32>,
-    clamp_min: vec4<f32>,
-    clamp_max: vec4<f32>,
-    dims_flags: vec4<u32>,
-    wg_offset: vec4<u32>,
-}
-
+macro_rules! opchain_core_wgsl {
+    () => {
+        r#"
 const FLAG_SRGB_TO_LINEAR: u32 = 1u;
 const FLAG_GAIN_BIAS: u32 = 2u;
 const FLAG_COLOR_MATRIX: u32 = 4u;
@@ -93,21 +78,6 @@ const FLAG_LINEAR_TO_SRGB: u32 = 8u;
 const FLAG_CLAMP: u32 = 16u;
 const FLAG_PREMUL: u32 = 32u;
 const FLAG_UNPREMUL: u32 = 64u;
-
-@group(0) @binding(0) var<uniform> params: OpChainParams;
-@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
-
-fn is_finite_f32(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
-}
-
-fn sanitize_f32(x: f32) -> f32 {
-    if (!is_finite_f32(x)) {
-        return 0.0;
-    }
-    return x;
-}
 
 fn sanitize_vec4(v: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(
@@ -155,16 +125,20 @@ fn linear_to_srgb_ch(x: f32) -> f32 {
     return sanitize_f32(1.055 * pow(max(x, 0.0), 1.0 / 2.4) - 0.055);
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn opchain(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x + params.wg_offset.x;
-    let y = gid.y + params.wg_offset.y;
-    if (x >= params.dims_flags.x || y >= params.dims_flags.y) {
-        return;
-    }
-    let idx = y * params.dims_flags.x + x;
-    let flags = params.dims_flags.z;
-    var px = src_rgba[idx];
+fn apply_opchain_px(
+    px_in: vec4<f32>,
+    flags: u32,
+    m_row0: vec4<f32>,
+    m_row1: vec4<f32>,
+    m_row2: vec4<f32>,
+    m_row3: vec4<f32>,
+    gain: vec4<f32>,
+    bias: vec4<f32>,
+    matrix_bias: vec4<f32>,
+    clamp_min: vec4<f32>,
+    clamp_max: vec4<f32>,
+) -> vec4<f32> {
+    var px = px_in;
 
     if ((flags & FLAG_SRGB_TO_LINEAR) != 0u) {
         px = vec4<f32>(
@@ -175,15 +149,15 @@ fn opchain(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
     if ((flags & FLAG_GAIN_BIAS) != 0u) {
-        px = sanitize_vec4(px) * params.gain + params.bias;
+        px = sanitize_vec4(px) * gain + bias;
     }
     if ((flags & FLAG_COLOR_MATRIX) != 0u) {
         let s = sanitize_vec4(px);
         px = vec4<f32>(
-            dot(params.m_row0, s) + params.matrix_bias.x,
-            dot(params.m_row1, s) + params.matrix_bias.y,
-            dot(params.m_row2, s) + params.matrix_bias.z,
-            dot(params.m_row3, s) + params.matrix_bias.w,
+            dot(m_row0, s) + matrix_bias.x,
+            dot(m_row1, s) + matrix_bias.y,
+            dot(m_row2, s) + matrix_bias.z,
+            dot(m_row3, s) + matrix_bias.w,
         );
     }
     if ((flags & FLAG_PREMUL) != 0u) {
@@ -214,15 +188,78 @@ fn opchain(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if ((flags & FLAG_CLAMP) != 0u) {
         px = vec4<f32>(
-            clamp_safe_f32(px.x, params.clamp_min.x, params.clamp_max.x),
-            clamp_safe_f32(px.y, params.clamp_min.y, params.clamp_max.y),
-            clamp_safe_f32(px.z, params.clamp_min.z, params.clamp_max.z),
-            clamp_safe_f32(px.w, params.clamp_min.w, params.clamp_max.w),
+            clamp_safe_f32(px.x, clamp_min.x, clamp_max.x),
+            clamp_safe_f32(px.y, clamp_min.y, clamp_max.y),
+            clamp_safe_f32(px.z, clamp_min.z, clamp_max.z),
+            clamp_safe_f32(px.w, clamp_min.w, clamp_max.w),
         );
     }
-    dst_rgba[idx] = sanitize_vec4(px);
+    return sanitize_vec4(px);
 }
-"#;
+"#
+    };
+}
+
+/// Fused pointwise `OpChain` compute kernel:
+/// `srgb_to_linear -> gain_bias -> color_matrix_3x3 (or 4x4 affine) -> linear_to_srgb -> clamp`,
+/// plus premultiply/unpremultiply alpha stages and bit-level NaN/Inf sanitization.
+pub const OPCHAIN_WGSL: &str = concat!(
+    r#"
+struct OpChainParams {
+    m_row0: vec4<f32>,
+    m_row1: vec4<f32>,
+    m_row2: vec4<f32>,
+    m_row3: vec4<f32>,
+    gain: vec4<f32>,
+    bias: vec4<f32>,
+    matrix_bias: vec4<f32>,
+    clamp_min: vec4<f32>,
+    clamp_max: vec4<f32>,
+    dims_flags: vec4<u32>,
+    wg_offset: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: OpChainParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_f32(x: f32) -> f32 {
+    if (!is_finite_f32(x)) {
+        return 0.0;
+    }
+    return x;
+}
+"#,
+    opchain_core_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn opchain(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= params.dims_flags.x || y >= params.dims_flags.y) {
+        return;
+    }
+    let idx = y * params.dims_flags.x + x;
+    dst_rgba[idx] = apply_opchain_px(
+        src_rgba[idx],
+        params.dims_flags.z,
+        params.m_row0,
+        params.m_row1,
+        params.m_row2,
+        params.m_row3,
+        params.gain,
+        params.bias,
+        params.matrix_bias,
+        params.clamp_min,
+        params.clamp_max,
+    );
+}
+"#
+);
 
 /// Sparse `64x64` active-tile masked blend compute kernel (`Empty` tiles are never dispatched).
 ///
@@ -816,32 +853,13 @@ fn rgba_f32_to_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// Scene-referred global tone-mapping compute kernel matching `libimg_ops::PreparedToneMap`
-/// (`0 = Reinhard`, `1 = Aces`, `2 = AgX`, `3 = Filmic`, `4 = AgXSoft`, `5 = AgXPunchy`,
-/// `6 = FilmicShoulder`, `7 = FlatLog`), preserving alpha verbatim.
-///
-/// `params.dims_curve`: `(width, height, curve_code, param_a_bits)`.
-/// `params.wg_offset`: `(offset_x, offset_y, param_b_bits, param_c_bits)`.
-/// `params.coeffs`: `(exposure_gain, inv_white_sq, white_scale, chroma_preserve)`.
-pub const TONEMAP_WGSL: &str = r#"
-struct ToneMapParams {
-    dims_curve: vec4<u32>,
-    wg_offset: vec4<u32>,
-    coeffs: vec4<f32>,
-}
-
-@group(0) @binding(0) var<uniform> params: ToneMapParams;
-@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
-
+macro_rules! tonemap_core_wgsl {
+    () => {
+        r#"
 const MAX_SCENE_LINEAR: f32 = 1.0e12;
 const AGX_MIN_EV: f32 = -12.47393;
 const AGX_MAX_EV: f32 = 4.026069;
 const AGX_INV_EV_SPAN: f32 = 1.0 / (AGX_MAX_EV - AGX_MIN_EV);
-
-fn is_finite_f32(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
-}
 
 fn sanitize_scaled(x: f32, gain: f32) -> f32 {
     let xb = bitcast<u32>(x);
@@ -1107,33 +1125,18 @@ fn eval_luma_preserving(
     );
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x + params.wg_offset.x;
-    let y = gid.y + params.wg_offset.y;
-    if (x >= params.dims_curve.x || y >= params.dims_curve.y) {
-        return;
-    }
-    let idx = y * params.dims_curve.x + x;
-    let px = src_rgba[idx];
-    let gain = params.coeffs.x;
-    let inv_white_sq = params.coeffs.y;
-    let white_scale = params.coeffs.z;
-    let cp = params.coeffs.w;
-    let curve = params.dims_curve.z;
-    let extra = vec3<f32>(
-        bitcast<f32>(params.dims_curve.w),
-        bitcast<f32>(params.wg_offset.z),
-        bitcast<f32>(params.wg_offset.w),
-    );
+fn apply_tonemap_px(px: vec4<f32>, curve: u32, coeffs: vec4<f32>, extra: vec3<f32>) -> vec4<f32> {
+    let gain = coeffs.x;
+    let inv_white_sq = coeffs.y;
+    let white_scale = coeffs.z;
+    let cp = coeffs.w;
 
     let r = sanitize_scaled(px.x, gain);
     let g = sanitize_scaled(px.y, gain);
     let b = sanitize_scaled(px.z, gain);
     if (r == g && g == b) {
         let v = eval_scalar(r, curve, inv_white_sq, white_scale, extra);
-        dst_rgba[idx] = vec4<f32>(v, v, v, px.w);
-        return;
+        return vec4<f32>(v, v, v, px.w);
     }
     let rgb = vec3<f32>(r, g, b);
     var out_rgb: vec3<f32>;
@@ -1146,9 +1149,54 @@ fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lp = eval_luma_preserving(rgb, curve, inv_white_sq, white_scale, extra);
         out_rgb = clamp(pc * (1.0 - cp) + lp * cp, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    dst_rgba[idx] = vec4<f32>(out_rgb, px.w);
+    return vec4<f32>(out_rgb, px.w);
 }
-"#;
+"#
+    };
+}
+
+/// Scene-referred global tone-mapping compute kernel matching `libimg_ops::PreparedToneMap`
+/// (`0 = Reinhard`, `1 = Aces`, `2 = AgX`, `3 = Filmic`, `4 = AgXSoft`, `5 = AgXPunchy`,
+/// `6 = FilmicShoulder`, `7 = FlatLog`, `8 = Sigmoid`), preserving alpha verbatim.
+///
+/// `params.dims_curve`: `(width, height, curve_code, param_a_bits)`.
+/// `params.wg_offset`: `(offset_x, offset_y, param_b_bits, param_c_bits)`.
+/// `params.coeffs`: `(exposure_gain, inv_white_sq, white_scale, chroma_preserve)`.
+pub const TONEMAP_WGSL: &str = concat!(
+    r#"
+struct ToneMapParams {
+    dims_curve: vec4<u32>,
+    wg_offset: vec4<u32>,
+    coeffs: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: ToneMapParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+"#,
+    tonemap_core_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn tonemap(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= params.dims_curve.x || y >= params.dims_curve.y) {
+        return;
+    }
+    let idx = y * params.dims_curve.x + x;
+    let extra = vec3<f32>(
+        bitcast<f32>(params.dims_curve.w),
+        bitcast<f32>(params.wg_offset.z),
+        bitcast<f32>(params.wg_offset.w),
+    );
+    dst_rgba[idx] = apply_tonemap_px(src_rgba[idx], params.dims_curve.z, params.coeffs, extra);
+}
+"#
+);
 
 /// Separable 1D horizontal resampling driven by `libimg_ops::ResampleTable` (`Bilinear`,
 /// `Bicubic`, `Lanczos3`), caching up to `64` taps per destination column in `var<workgroup>`
@@ -6280,35 +6328,9 @@ fn burst_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// Adobe Cube LUT v1.0 (`.cube`) 1D and 3D compute shader (`RgbaF32 -> RgbaF32`),
-/// matching `libimg_ops::CubeLut::apply_rgba_f32_with_options`.
-///
-/// Supports 1D linear and 3D tetrahedral (6-simplex) / trilinear interpolation
-/// (red fastest, green middle, blue slowest), `LinearSrgb` and `Srgb` working
-/// encodings, arbitrary finite `[domain_min, domain_max]` (overflow-safe for
-/// full-range `f32` spans), convex `strength` blending in `[0, 1]`, and exact
-/// alpha preservation.
-pub const CUBE_LUT_WGSL: &str = r#"
-struct CubeLutParams {
-    // x = width, y = height, z = size (N >= 2), w = flags:
-    //   bit 0: is_3d, bit 1: is_trilinear, bit 2: is_srgb, bit 3: unit_domain
-    dims: vec4<u32>,
-    wg_offset: vec4<u32>,
-    // xyz = domain_min, w = strength in [0, 1]
-    domain_min: vec4<f32>,
-    // xyz = domain_max, w = unused
-    domain_max: vec4<f32>,
-}
-
-@group(0) @binding(0) var<uniform> params: CubeLutParams;
-@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> lut_data: array<f32>;
-
-fn is_finite_f32(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
-}
-
+macro_rules! cube_lut_core_wgsl {
+    () => {
+        r#"
 fn clamp_finite(x: f32) -> f32 {
     let bits = bitcast<u32>(x);
     if ((bits & 0x7f800000u) != 0x7f800000u) {
@@ -6327,7 +6349,7 @@ fn lerp_convex(a: f32, b: f32, t: f32) -> f32 {
     return a * (1.0 - t) + b * t;
 }
 
-fn linear_to_srgb_ch(x: f32) -> f32 {
+fn lut_linear_to_srgb_ch(x: f32) -> f32 {
     if (!is_finite_f32(x) || x <= 0.0) {
         return 0.0;
     }
@@ -6341,7 +6363,7 @@ fn linear_to_srgb_ch(x: f32) -> f32 {
     return v;
 }
 
-fn srgb_to_linear_ch(x: f32) -> f32 {
+fn lut_srgb_to_linear_ch(x: f32) -> f32 {
     if (!is_finite_f32(x) || x <= 0.0) {
         return 0.0;
     }
@@ -6382,14 +6404,14 @@ fn normalize_ch(v: f32, lo: f32, hi: f32, unit_domain: bool) -> f32 {
 
 fn load_rgb(entry: u32) -> vec3<f32> {
     let b = entry * 3u;
-    return vec3<f32>(lut_data[b], lut_data[b + 1u], lut_data[b + 2u]);
+    return vec3<f32>(lut_f32(b), lut_f32(b + 1u), lut_f32(b + 2u));
 }
 
-fn eval_lut(rgb: vec3<f32>, n: u32, flags: u32) -> vec3<f32> {
+fn eval_lut(rgb: vec3<f32>, n: u32, flags: u32, dmin: vec3<f32>, dmax: vec3<f32>) -> vec3<f32> {
     let unit_domain = (flags & 8u) != 0u;
-    let ur = normalize_ch(rgb.x, params.domain_min.x, params.domain_max.x, unit_domain);
-    let ug = normalize_ch(rgb.y, params.domain_min.y, params.domain_max.y, unit_domain);
-    let ub = normalize_ch(rgb.z, params.domain_min.z, params.domain_max.z, unit_domain);
+    let ur = normalize_ch(rgb.x, dmin.x, dmax.x, unit_domain);
+    let ug = normalize_ch(rgb.y, dmin.y, dmax.y, unit_domain);
+    let ub = normalize_ch(rgb.z, dmin.z, dmax.z, unit_domain);
     let last = n - 1u;
     let last_f = f32(last);
 
@@ -6424,9 +6446,9 @@ fn eval_lut(rgb: vec3<f32>, n: u32, flags: u32) -> vec3<f32> {
     }
 
     if ((flags & 1u) == 0u) {
-        let r = clamp_finite(lerp_convex(lut_data[ir * 3u], lut_data[(ir + 1u) * 3u], dr));
-        let g = clamp_finite(lerp_convex(lut_data[ig * 3u + 1u], lut_data[(ig + 1u) * 3u + 1u], dg));
-        let b = clamp_finite(lerp_convex(lut_data[ib * 3u + 2u], lut_data[(ib + 1u) * 3u + 2u], db));
+        let r = clamp_finite(lerp_convex(lut_f32(ir * 3u), lut_f32((ir + 1u) * 3u), dr));
+        let g = clamp_finite(lerp_convex(lut_f32(ig * 3u + 1u), lut_f32((ig + 1u) * 3u + 1u), dg));
+        let b = clamp_finite(lerp_convex(lut_f32(ib * 3u + 2u), lut_f32((ib + 1u) * 3u + 2u), db));
         return vec3<f32>(r, g, b);
     }
 
@@ -6492,6 +6514,97 @@ fn eval_lut(rgb: vec3<f32>, n: u32, flags: u32) -> vec3<f32> {
     return vec3<f32>(clamp_finite(out.x), clamp_finite(out.y), clamp_finite(out.z));
 }
 
+fn apply_cube_lut_px(
+    px: vec4<f32>,
+    n: u32,
+    flags: u32,
+    domain_min: vec4<f32>,
+    domain_max: vec3<f32>,
+) -> vec4<f32> {
+    let is_srgb = (flags & 4u) != 0u;
+    let strength = domain_min.w;
+
+    if (!is_srgb && strength == 1.0) {
+        let out = eval_lut(px.xyz, n, flags, domain_min.xyz, domain_max);
+        return vec4<f32>(out, px.w);
+    }
+
+    let src = vec3<f32>(
+        select(0.0, px.x, is_finite_f32(px.x)),
+        select(0.0, px.y, is_finite_f32(px.y)),
+        select(0.0, px.z, is_finite_f32(px.z)),
+    );
+    if (strength == 0.0) {
+        return vec4<f32>(src, px.w);
+    }
+
+    var mapped: vec3<f32>;
+    if (is_srgb) {
+        let enc = vec3<f32>(
+            lut_linear_to_srgb_ch(src.x),
+            lut_linear_to_srgb_ch(src.y),
+            lut_linear_to_srgb_ch(src.z),
+        );
+        let raw = eval_lut(enc, n, flags, domain_min.xyz, domain_max);
+        mapped = vec3<f32>(
+            lut_srgb_to_linear_ch(raw.x),
+            lut_srgb_to_linear_ch(raw.y),
+            lut_srgb_to_linear_ch(raw.z),
+        );
+    } else {
+        mapped = eval_lut(src, n, flags, domain_min.xyz, domain_max);
+    }
+
+    if (strength == 1.0) {
+        return vec4<f32>(mapped, px.w);
+    }
+    return vec4<f32>(
+        clamp_finite(lerp_convex(src.x, mapped.x, strength)),
+        clamp_finite(lerp_convex(src.y, mapped.y, strength)),
+        clamp_finite(lerp_convex(src.z, mapped.z, strength)),
+        px.w,
+    );
+}
+"#
+    };
+}
+
+/// Adobe Cube LUT v1.0 (`.cube`) 1D and 3D compute shader (`RgbaF32 -> RgbaF32`),
+/// matching `libimg_ops::CubeLut::apply_rgba_f32_with_options`.
+///
+/// Supports 1D linear and 3D tetrahedral (6-simplex) / trilinear interpolation
+/// (red fastest, green middle, blue slowest), `LinearSrgb` and `Srgb` working
+/// encodings, arbitrary finite `[domain_min, domain_max]` (overflow-safe for
+/// full-range `f32` spans), convex `strength` blending in `[0, 1]`, and exact
+/// alpha preservation.
+pub const CUBE_LUT_WGSL: &str = concat!(
+    r#"
+struct CubeLutParams {
+    // x = width, y = height, z = size (N >= 2), w = flags:
+    //   bit 0: is_3d, bit 1: is_trilinear, bit 2: is_srgb, bit 3: unit_domain
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    // xyz = domain_min, w = strength in [0, 1]
+    domain_min: vec4<f32>,
+    // xyz = domain_max, w = unused
+    domain_max: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: CubeLutParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> lut_data: array<f32>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn lut_f32(off: u32) -> f32 {
+    return lut_data[off];
+}
+"#,
+    cube_lut_core_wgsl!(),
+    r#"
 @compute @workgroup_size(16, 16, 1)
 fn cube_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x + params.wg_offset.x;
@@ -6502,88 +6615,20 @@ fn cube_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let idx = y * w + x;
-    let px = src_rgba[idx];
-    let n = params.dims.z;
-    let flags = params.dims.w;
-    let is_srgb = (flags & 4u) != 0u;
-    let strength = params.domain_min.w;
-
-    if (!is_srgb && strength == 1.0) {
-        let out = eval_lut(px.xyz, n, flags);
-        dst_rgba[idx] = vec4<f32>(out, px.w);
-        return;
-    }
-
-    let src = vec3<f32>(
-        select(0.0, px.x, is_finite_f32(px.x)),
-        select(0.0, px.y, is_finite_f32(px.y)),
-        select(0.0, px.z, is_finite_f32(px.z)),
-    );
-    if (strength == 0.0) {
-        dst_rgba[idx] = vec4<f32>(src, px.w);
-        return;
-    }
-
-    var mapped: vec3<f32>;
-    if (is_srgb) {
-        let enc = vec3<f32>(
-            linear_to_srgb_ch(src.x),
-            linear_to_srgb_ch(src.y),
-            linear_to_srgb_ch(src.z),
-        );
-        let raw = eval_lut(enc, n, flags);
-        mapped = vec3<f32>(
-            srgb_to_linear_ch(raw.x),
-            srgb_to_linear_ch(raw.y),
-            srgb_to_linear_ch(raw.z),
-        );
-    } else {
-        mapped = eval_lut(src, n, flags);
-    }
-
-    if (strength == 1.0) {
-        dst_rgba[idx] = vec4<f32>(mapped, px.w);
-        return;
-    }
-    dst_rgba[idx] = vec4<f32>(
-        clamp_finite(lerp_convex(src.x, mapped.x, strength)),
-        clamp_finite(lerp_convex(src.y, mapped.y, strength)),
-        clamp_finite(lerp_convex(src.z, mapped.z, strength)),
-        px.w,
+    dst_rgba[idx] = apply_cube_lut_px(
+        src_rgba[idx],
+        params.dims.z,
+        params.dims.w,
+        params.domain_min,
+        params.domain_max.xyz,
     );
 }
-"#;
+"#
+);
 
-/// Exact ICC v2/v4 `source -> proof -> display` soft-proofing compute shader
-/// executing a flattened `libimg_ops::SoftProofProgram` (`RgbaF32 -> RgbaF32`).
-///
-/// Matches `libimg_ops::SoftProofTransform::apply_rgba_f32` across RGB/Gray
-/// matrix-shapers, legacy `lut8`/`lut16`, `mAB`/`mBA` multi-LUTs, 1D/3D/4D CMYK
-/// CLUTs (tetrahedral & trilinear), `sqrt`-indexed curves with exact steep-knee
-/// analytic fallbacks, ISO 18619 BPC, paper-white simulation, CIE76 `ΔE*ab`
-/// gamut round-trip checks, optional straight-space out-of-gamut overlay, and
-/// optional packed per-pixel diagnostic output (`bit 31 = oog`,
-/// `bits 0..31 = non-negative f32 ΔE*ab`).
-pub const ICC_SOFTPROOF_WGSL: &str = r#"
-struct SoftProofParams {
-    // x = width, y = height, z = flags, w = disp_inv stage offset
-    // flags: bit 0 premultiplied, bit 1 has_src_abs, bit 2 has_bpc,
-    //        bit 3 has_disp_scale, bit 4 disp_is_gray, bit 5 has_overlay,
-    //        bit 6 write_diag
-    dims: vec4<u32>,
-    wg_offset: vec4<u32>,
-    // [src_fwd, proof_inv, proof_fwd_rel, proof_inv_rel (0xffffffff = none)]
-    stages: vec4<u32>,
-    // xyz = src_to_proof_abs, w = gamut_delta_e_threshold
-    src_abs: vec4<f32>,
-    // xyz = bpc offset, w = bpc scale
-    bpc: vec4<f32>,
-    // xyz = proof_to_disp_scale, w = proof_black_y
-    disp_scale: vec4<f32>,
-    // xyz = overlay RGB, w = overlay opacity in [0, 1]
-    overlay: vec4<f32>,
-}
-
+macro_rules! icc_softproof_core_wgsl {
+    () => {
+        r#"
 const STAGE_NONE: u32 = 0xffffffffu;
 const D50_X: f32 = 0.9642;
 const D50_Y: f32 = 1.0;
@@ -6599,30 +6644,6 @@ const STEEP_EXACT_CUTOFF: f32 = 1.0 / 256.0;
 const MATRIX_GAMUT_EPS: f32 = 1e-4;
 const LOG10_E: f32 = 0.4342944819032518;
 
-@group(0) @binding(0) var<uniform> params: SoftProofParams;
-@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> program: array<u32>;
-@group(0) @binding(4) var<storage, read_write> diag_out: array<u32>;
-
-fn is_finite_f32(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
-}
-
-fn sanitize_unit(v: f32) -> f32 {
-    let bits = bitcast<u32>(v);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        return 0.0;
-    }
-    if (bits == 0x7f800000u) {
-        return 1.0;
-    }
-    if ((bits & 0x80000000u) != 0u) {
-        return 0.0;
-    }
-    return min(v, 1.0);
-}
-
 fn sanitize_nonneg_xyz(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         select(0.0, max(v.x, 0.0), is_finite_f32(v.x)),
@@ -6632,7 +6653,7 @@ fn sanitize_nonneg_xyz(v: vec3<f32>) -> vec3<f32> {
 }
 
 fn prog_f32(off: u32) -> f32 {
-    return bitcast<f32>(program[off]);
+    return bitcast<f32>(prog_u32(off));
 }
 
 fn safe_pow(base: f32, exponent: f32) -> f32 {
@@ -6752,15 +6773,15 @@ fn eval_curve(off: u32, x: f32) -> f32 {
     if (off == 0u) {
         return u;
     }
-    let kind = program[off];
+    let kind = prog_u32(off);
     if (kind == 0u) {
         return u;
     }
-    let data_off = program[off + 2u];
-    let len = program[off + 3u];
+    let data_off = prog_u32(off + 2u);
+    let len = prog_u32(off + 3u);
     var t = u;
     if (kind == 2u) {
-        let fb = program[off + 1u];
+        let fb = prog_u32(off + 1u);
         let use_fb = (fb != 0u && u < STEEP_EXACT_CUTOFF)
             || (fb == 4u && abs(u - prog_f32(off + 7u)) < STEEP_EXACT_CUTOFF);
         if (use_fb) {
@@ -6775,7 +6796,7 @@ fn apply_curves(v_in: vec4<f32>, base_off: u32, count: u32, clamp_out: bool) -> 
     var a = array<f32, 4>(v_in.x, v_in.y, v_in.z, v_in.w);
     let n = min(count, 4u);
     for (var c = 0u; c < n; c = c + 1u) {
-        let r = eval_curve(program[base_off + c], a[c]);
+        let r = eval_curve(prog_u32(base_off + c), a[c]);
         a[c] = select(r, sanitize_unit(r), clamp_out);
     }
     return vec4<f32>(a[0], a[1], a[2], a[3]);
@@ -6792,12 +6813,12 @@ fn mul_stage_mat(stage_off: u32, v: vec3<f32>) -> vec3<f32> {
 
 fn clut_sample(data_off: u32, fmt: u32, idx: u32) -> f32 {
     if (fmt == 1u) {
-        let w = program[data_off + (idx >> 1u)];
+        let w = prog_u32(data_off + (idx >> 1u));
         let raw = (w >> ((idx & 1u) * 16u)) & 0xffffu;
         return f32(raw) * (1.0 / 65535.0);
     }
     if (fmt == 2u) {
-        let w = program[data_off + (idx >> 2u)];
+        let w = prog_u32(data_off + (idx >> 2u));
         let raw = (w >> ((idx & 3u) * 8u)) & 0xffu;
         return f32(raw) * (1.0 / 255.0);
     }
@@ -6898,15 +6919,15 @@ fn interp_cube_3d(
 }
 
 fn eval_clut(stage_off: u32, v: vec4<f32>, trilinear: bool) -> vec4<f32> {
-    let clut_meta = program[stage_off + 27u];
+    let clut_meta = prog_u32(stage_off + 27u);
     let in_ch = clut_meta & 0xffu;
     let out_ch = (clut_meta >> 8u) & 0xffu;
     let fmt = (clut_meta >> 16u) & 0xffu;
-    let g0 = program[stage_off + 28u];
-    let g1 = program[stage_off + 29u];
-    let g2 = program[stage_off + 30u];
-    let g3 = program[stage_off + 31u];
-    let data_off = program[stage_off + 32u];
+    let g0 = prog_u32(stage_off + 28u);
+    let g1 = prog_u32(stage_off + 29u);
+    let g2 = prog_u32(stage_off + 30u);
+    let g3 = prog_u32(stage_off + 31u);
+    let data_off = prog_u32(stage_off + 32u);
     if (in_ch == 1u) {
         let gx = grid_coord(v.x, g0);
         let b0 = gx.i0 * out_ch;
@@ -6972,7 +6993,7 @@ fn eval_clut(stage_off: u32, v: vec4<f32>, trilinear: bool) -> vec4<f32> {
 //                  4 = matrix (+ bias), 5 = CLUT.
 fn eval_lut_stage(stage_off: u32, flags: u32, v_in: vec4<f32>) -> vec4<f32> {
     var v = v_in;
-    let counts = program[stage_off + 26u];
+    let counts = prog_u32(stage_off + 26u);
     let a_len = counts & 0xffu;
     let m_len = (counts >> 8u) & 0xffu;
     let b_len = (counts >> 16u) & 0xffu;
@@ -7085,8 +7106,8 @@ fn lab_v4_norm_to_xyz(lab: vec3<f32>) -> vec3<f32> {
 // Unified forward (kind 0..=2: device -> XYZ) and inverse (kind 3..=5: XYZ -> device)
 // stage evaluator so the entry point invokes `eval_lut_stage` and `apply_curves` once.
 fn eval_pcs_stage(stage_off: u32, input: vec4<f32>) -> vec4<f32> {
-    let kind = program[stage_off];
-    let flags = program[stage_off + 1u];
+    let kind = prog_u32(stage_off);
+    let flags = prog_u32(stage_off + 1u);
     if (kind == 2u || kind == 5u) {
         var inp: vec4<f32>;
         if (kind == 2u) {
@@ -7186,18 +7207,21 @@ fn outside_matrix_gamut(v: f32) -> bool {
     return !is_finite_f32(v) || v < -MATRIX_GAMUT_EPS || v > (1.0 + MATRIX_GAMUT_EPS);
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let x = gid.x + params.wg_offset.x;
-    let y = gid.y + params.wg_offset.y;
-    let w = params.dims.x;
-    let h = params.dims.y;
-    if (x >= w || y >= h) {
-        return;
-    }
-    let idx = y * w + x;
-    let px = src_rgba[idx];
-    let flags = params.dims.z;
+struct SoftProofResult {
+    rgba: vec4<f32>,
+    diag: u32,
+}
+
+fn apply_softproof_px(
+    px: vec4<f32>,
+    flags: u32,
+    disp_inv: u32,
+    stages: vec4<u32>,
+    src_abs: vec4<f32>,
+    bpc: vec4<f32>,
+    disp_scale: vec4<f32>,
+    overlay: vec4<f32>,
+) -> SoftProofResult {
     let premul = (flags & 1u) != 0u;
     let alpha = sanitize_unit(px.w);
 
@@ -7211,8 +7235,8 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let need_gamut = (flags & 96u) != 0u;
-    let has_rel = params.stages.w != STAGE_NONE;
-    let rel_off = select(params.stages.y, params.stages.w, has_rel);
+    let has_rel = stages.w != STAGE_NONE;
+    let rel_off = select(stages.y, stages.w, has_rel);
     var xyz = vec3<f32>(0.0);
     var proof_xyz = vec3<f32>(0.0);
     var rt_xyz = vec3<f32>(0.0);
@@ -7230,21 +7254,21 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((phase == 3u || phase == 4u) && !need_rel_rt) {
             continue;
         }
-        var st_off = params.stages.x;
+        var st_off = stages.x;
         var st_in = cur;
         if (phase == 1u) {
-            st_off = params.stages.y;
+            st_off = stages.y;
             st_in = vec4<f32>(xyz, 0.0);
         } else if (phase == 2u || phase == 4u) {
-            st_off = params.stages.z;
+            st_off = stages.z;
         } else if (phase == 3u) {
             st_off = rel_off;
             st_in = vec4<f32>(xyz, 0.0);
         } else if (phase == 5u) {
-            st_off = params.dims.w;
+            st_off = disp_inv;
             var dxyz = proof_xyz;
             if ((flags & 8u) != 0u) {
-                dxyz = dxyz * params.disp_scale.xyz;
+                dxyz = dxyz * disp_scale.xyz;
             }
             st_in = vec4<f32>(dxyz, 0.0);
         }
@@ -7252,10 +7276,10 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (phase == 0u) {
             xyz = res.xyz;
             if ((flags & 2u) != 0u) {
-                xyz = xyz * params.src_abs.xyz;
+                xyz = xyz * src_abs.xyz;
             }
             if ((flags & 4u) != 0u) {
-                xyz = max(xyz * params.bpc.w + params.bpc.xyz, vec3<f32>(0.0));
+                xyz = max(xyz * bpc.w + bpc.xyz, vec3<f32>(0.0));
             }
         } else if (phase == 1u || phase == 3u) {
             cur = res;
@@ -7263,13 +7287,13 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
             proof_xyz = res.xyz;
             rt_xyz = proof_xyz;
             if (need_gamut) {
-                if (program[rel_off] == 3u) {
+                if (prog_u32(rel_off) == 3u) {
                     is_mat_rel = true;
                     let lin = mul_stage_mat(rel_off, xyz);
                     outside = outside_matrix_gamut(lin.x)
                         || outside_matrix_gamut(lin.y)
                         || outside_matrix_gamut(lin.z);
-                    check_de = outside || params.disp_scale.w > 1e-5;
+                    check_de = outside || disp_scale.w > 1e-5;
                 } else {
                     check_de = true;
                 }
@@ -7285,7 +7309,7 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
     var de = 0.0;
     var oog = false;
     if (check_de) {
-        let thresh = params.src_abs.w;
+        let thresh = src_abs.w;
         de = delta_e_76_xyz_d50(xyz, rt_xyz);
         if (is_mat_rel && thresh == 0.0) {
             oog = outside || de > 1e-3;
@@ -7299,8 +7323,8 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
         drgb = vec3<f32>(disp.x, disp.x, disp.x);
     }
     if ((flags & 32u) != 0u && oog) {
-        let oa = params.overlay.w;
-        drgb = drgb * (1.0 - oa) + params.overlay.xyz * oa;
+        let oa = overlay.w;
+        drgb = drgb * (1.0 - oa) + overlay.xyz * oa;
     }
     if (premul) {
         if (alpha == 0.0) {
@@ -7309,61 +7333,64 @@ fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
             drgb = drgb * alpha;
         }
     }
-    dst_rgba[idx] = vec4<f32>(
-        sanitize_unit(drgb.x),
-        sanitize_unit(drgb.y),
-        sanitize_unit(drgb.z),
-        alpha,
-    );
+    var diag = 0u;
     if ((flags & 64u) != 0u) {
         let de_clean = select(0.0, max(de, 0.0), is_finite_f32(de));
-        diag_out[idx] = (bitcast<u32>(de_clean) & 0x7fffffffu) | select(0u, 0x80000000u, oog);
+        diag = (bitcast<u32>(de_clean) & 0x7fffffffu) | select(0u, 0x80000000u, oog);
     }
+    return SoftProofResult(
+        vec4<f32>(
+            sanitize_unit(drgb.x),
+            sanitize_unit(drgb.y),
+            sanitize_unit(drgb.z),
+            alpha,
+        ),
+        diag,
+    );
 }
-"#;
+"#
+    };
+}
 
-/// Two-pass `var<workgroup>`-tiled separable Gaussian sharpen & clarity compute
-/// shader (`RgbaF32 -> RgbaF32`, `14,500 B` shared memory for `radius <= 20`,
-/// direct global-memory fallback for `radius > 20`).
+/// Exact ICC v2/v4 `source -> proof -> display` soft-proofing compute shader
+/// executing a flattened `libimg_ops::SoftProofProgram` (`RgbaF32 -> RgbaF32`).
 ///
-/// - Pass 0 (`pass == 0`): horizontal Gaussian blur from `src_rgba` into
-///   `dst_rgba` (Rec.709 luminance of `[0, 1]`-sanitized RGB for `OutputLuma`
-///   and `Clarity`; finite-sanitized RGB for `UnsharpMask`).
-/// - Pass 1 (`pass == 1`): vertical Gaussian blur from `blur_buf` fused with
-///   the sharpen/clarity combine against `src_rgba` into `dst_rgba`, preserving
-///   alpha.
-pub const SHARPEN_WGSL: &str = r#"
-struct SharpenParams {
-    // x = width, y = height, z = radius, w = flags:
-    //   bits 0..2: mode (0 = OutputLuma, 1 = UnsharpMask, 2 = Clarity)
-    //   bit 2: pass (0 = horizontal blur, 1 = vertical blur + combine)
-    //   bits 3..5: border (0 = Clamp, 1 = Zero, 2 = Reflect101)
-    //   bit 5: has_halo_limit
-    //   bit 6: clamp_output
+/// Matches `libimg_ops::SoftProofTransform::apply_rgba_f32` across RGB/Gray
+/// matrix-shapers, legacy `lut8`/`lut16`, `mAB`/`mBA` multi-LUTs, 1D/3D/4D CMYK
+/// CLUTs (tetrahedral & trilinear), `sqrt`-indexed curves with exact steep-knee
+/// analytic fallbacks, ISO 18619 BPC, paper-white simulation, CIE76 `ΔE*ab`
+/// gamut round-trip checks, optional straight-space out-of-gamut overlay, and
+/// optional packed per-pixel diagnostic output (`bit 31 = oog`,
+/// `bits 0..31 = non-negative f32 ΔE*ab`).
+pub const ICC_SOFTPROOF_WGSL: &str = concat!(
+    r#"
+struct SoftProofParams {
+    // x = width, y = height, z = flags, w = disp_inv stage offset
+    // flags: bit 0 premultiplied, bit 1 has_src_abs, bit 2 has_bpc,
+    //        bit 3 has_disp_scale, bit 4 disp_is_gray, bit 5 has_overlay,
+    //        bit 6 write_diag
     dims: vec4<u32>,
     wg_offset: vec4<u32>,
-    // x = amount, y = threshold, z = halo_limit, w = unused
-    knobs: vec4<f32>,
+    // [src_fwd, proof_inv, proof_fwd_rel, proof_inv_rel (0xffffffff = none)]
+    stages: vec4<u32>,
+    // xyz = src_to_proof_abs, w = gamut_delta_e_threshold
+    src_abs: vec4<f32>,
+    // xyz = bpc offset, w = bpc scale
+    bpc: vec4<f32>,
+    // xyz = proof_to_disp_scale, w = proof_black_y
+    disp_scale: vec4<f32>,
+    // xyz = overlay RGB, w = overlay opacity in [0, 1]
+    overlay: vec4<f32>,
 }
 
-const TILE: u32 = 16u;
-const MAX_SHARED_RADIUS: u32 = 20u;
-const SHARED_STRIDE: u32 = 56u; // TILE + 2 * MAX_SHARED_RADIUS
-
-@group(0) @binding(0) var<uniform> params: SharpenParams;
+@group(0) @binding(0) var<uniform> params: SoftProofParams;
 @group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> blur_buf: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> weights: array<f32>;
+@group(0) @binding(3) var<storage, read> program: array<u32>;
+@group(0) @binding(4) var<storage, read_write> diag_out: array<u32>;
 
-var<workgroup> shared_tile: array<vec4<f32>, 896>; // 16 * 56 * 16 B = 14,336 B
-var<workgroup> shared_weights: array<f32, 41>;     // 164 B
-
-fn sanitize_f32(x: f32) -> f32 {
-    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
-        return 0.0;
-    }
-    return x;
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
 }
 
 fn sanitize_unit(v: f32) -> f32 {
@@ -7380,6 +7407,44 @@ fn sanitize_unit(v: f32) -> f32 {
     return min(v, 1.0);
 }
 
+fn prog_u32(off: u32) -> u32 {
+    return program[off];
+}
+"#,
+    icc_softproof_core_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let w = params.dims.x;
+    let h = params.dims.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let idx = y * w + x;
+    let flags = params.dims.z;
+    let out = apply_softproof_px(
+        src_rgba[idx],
+        flags,
+        params.dims.w,
+        params.stages,
+        params.src_abs,
+        params.bpc,
+        params.disp_scale,
+        params.overlay,
+    );
+    dst_rgba[idx] = out.rgba;
+    if ((flags & 64u) != 0u) {
+        diag_out[idx] = out.diag;
+    }
+}
+"#
+);
+
+macro_rules! sharpen_core_wgsl {
+    () => {
+        r#"
 fn resolve_border(coord: i32, len: i32, mode: u32) -> i32 {
     if (coord >= 0 && coord < len) {
         return coord;
@@ -7493,6 +7558,78 @@ fn combine_pixel(orig: vec4<f32>, blur: vec4<f32>, flags: u32, radius: u32) -> v
     );
 }
 
+"#
+    };
+}
+
+macro_rules! sharpen_header_wgsl {
+    () => {
+        r#"
+struct SharpenParams {
+    // x = width, y = height, z = radius, w = flags:
+    //   bits 0..2: mode (0 = OutputLuma, 1 = UnsharpMask, 2 = Clarity)
+    //   bit 2: pass (0 = horizontal blur, 1 = vertical blur + combine)
+    //   bits 3..5: border (0 = Clamp, 1 = Zero, 2 = Reflect101)
+    //   bit 5: has_halo_limit
+    //   bit 6: clamp_output
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    // x = amount, y = threshold, z = halo_limit, w = unused
+    knobs: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: SharpenParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> blur_buf: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> weights: array<f32>;
+
+fn sanitize_f32(x: f32) -> f32 {
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if (bits == 0x7f800000u) {
+        return 1.0;
+    }
+    if ((bits & 0x80000000u) != 0u) {
+        return 0.0;
+    }
+    return min(v, 1.0);
+}
+"#
+    };
+}
+
+/// Two-pass `var<workgroup>`-tiled separable Gaussian sharpen & clarity compute
+/// shader (`RgbaF32 -> RgbaF32`, `14,500 B` shared memory for `radius <= 20`,
+/// direct global-memory fallback for `radius > 20`).
+///
+/// - Pass 0 (`pass == 0`): horizontal Gaussian blur from `src_rgba` into
+///   `dst_rgba` (Rec.709 luminance of `[0, 1]`-sanitized RGB for `OutputLuma`
+///   and `Clarity`; finite-sanitized RGB for `UnsharpMask`).
+/// - Pass 1 (`pass == 1`): vertical Gaussian blur from `blur_buf` fused with
+///   the sharpen/clarity combine against `src_rgba` into `dst_rgba`, preserving
+///   alpha.
+pub const SHARPEN_WGSL: &str = concat!(
+    sharpen_header_wgsl!(),
+    r#"
+const TILE: u32 = 16u;
+const MAX_SHARED_RADIUS: u32 = 20u;
+const SHARED_STRIDE: u32 = 56u; // TILE + 2 * MAX_SHARED_RADIUS
+
+var<workgroup> shared_tile: array<vec4<f32>, 896>; // 16 * 56 * 16 B = 14,336 B
+var<workgroup> shared_weights: array<f32, 41>;     // 164 B
+"#,
+    sharpen_core_wgsl!(),
+    r#"
 @compute @workgroup_size(16, 16, 1)
 fn sharpen(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -7581,7 +7718,402 @@ fn sharpen(
         dst_rgba[idx] = combine_pixel(src_rgba[idx], acc, flags, radius);
     }
 }
-"#;
+"#
+);
+
+/// Barrier-free direct-memory `sharpen` variant for CPU-executed `Software`
+/// adapters (avoids `workgroupBarrier()` coroutine overhead on Lavapipe while
+/// sharing the exact `sharpen_core_wgsl!` math and bind-group layout).
+pub(crate) const SHARPEN_DIRECT_WGSL: &str = concat!(
+    sharpen_header_wgsl!(),
+    sharpen_core_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn sharpen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = params.dims.x;
+    let h = params.dims.y;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let radius = params.dims.z;
+    let flags = params.dims.w;
+    let is_vert = (flags & 4u) != 0u;
+    let border = (flags >> 3u) & 3u;
+    let luma_only = (flags & 3u) != 1u;
+    let taps = 2u * radius + 1u;
+    let ri = i32(radius);
+    var acc = vec4<f32>(0.0);
+    if (!is_vert) {
+        let wi = i32(w);
+        let xi = i32(x);
+        for (var k = 0u; k < taps; k = k + 1u) {
+            let sx = resolve_border(xi + i32(k) - ri, wi, border);
+            acc = acc + fetch_h(sx, y, w, luma_only) * weights[k];
+        }
+        dst_rgba[y * w + x] = acc;
+    } else {
+        let hi = i32(h);
+        let yi = i32(y);
+        for (var k = 0u; k < taps; k = k + 1u) {
+            let sy = resolve_border(yi + i32(k) - ri, hi, border);
+            acc = acc + fetch_v(x, sy, w) * weights[k];
+        }
+        let idx = y * w + x;
+        dst_rgba[idx] = combine_pixel(src_rgba[idx], acc, flags, radius);
+    }
+}
+"#
+);
+
+macro_rules! mega_helpers_wgsl {
+    () => {
+        r#"
+const MEGA_OP_OPCHAIN: u32 = 1u;
+const MEGA_OP_TONEMAP: u32 = 2u;
+const MEGA_OP_CUBE_LUT: u32 = 3u;
+const MEGA_OP_SOFTPROOF: u32 = 4u;
+
+var<private> mega_lut_base: u32 = 0u;
+var<private> mega_sp_base: u32 = 0u;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_f32(x: f32) -> f32 {
+    if (!is_finite_f32(x)) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if (bits == 0x7f800000u) {
+        return 1.0;
+    }
+    if ((bits & 0x80000000u) != 0u) {
+        return 0.0;
+    }
+    return min(v, 1.0);
+}
+
+fn mega_f32(off: u32) -> f32 {
+    return bitcast<f32>(mega_data[off]);
+}
+
+fn mega_vec4_f32(off: u32) -> vec4<f32> {
+    return vec4<f32>(
+        bitcast<f32>(mega_data[off]),
+        bitcast<f32>(mega_data[off + 1u]),
+        bitcast<f32>(mega_data[off + 2u]),
+        bitcast<f32>(mega_data[off + 3u]),
+    );
+}
+
+fn mega_vec4_u32(off: u32) -> vec4<u32> {
+    return vec4<u32>(
+        mega_data[off],
+        mega_data[off + 1u],
+        mega_data[off + 2u],
+        mega_data[off + 3u],
+    );
+}
+
+fn lut_f32(off: u32) -> f32 {
+    return bitcast<f32>(mega_data[mega_lut_base + off]);
+}
+
+fn prog_u32(off: u32) -> u32 {
+    return mega_data[mega_sp_base + off];
+}
+"#
+    };
+}
+
+macro_rules! mega_dispatch_wgsl {
+    () => {
+        r#"
+// Execute `stage_count` packed pointwise `RgbaF32 -> RgbaF32` stages in registers.
+// Each 4-word header at `table_off + s * 4` is `(kind, param_off, data_off, aux)`.
+fn run_mega_stages(px_in: vec4<f32>, stage_count: u32, table_off: u32) -> vec4<f32> {
+    var px = px_in;
+    for (var s = 0u; s < stage_count; s = s + 1u) {
+        let h = table_off + s * 4u;
+        let kind = mega_data[h];
+        let poff = mega_data[h + 1u];
+        let doff = mega_data[h + 2u];
+        let aux = mega_data[h + 3u];
+        if (kind == MEGA_OP_OPCHAIN) {
+            px = apply_opchain_px(
+                px,
+                aux,
+                mega_vec4_f32(poff),
+                mega_vec4_f32(poff + 4u),
+                mega_vec4_f32(poff + 8u),
+                mega_vec4_f32(poff + 12u),
+                mega_vec4_f32(poff + 16u),
+                mega_vec4_f32(poff + 20u),
+                mega_vec4_f32(poff + 24u),
+                mega_vec4_f32(poff + 28u),
+                mega_vec4_f32(poff + 32u),
+            );
+        } else if (kind == MEGA_OP_TONEMAP) {
+            let coeffs = mega_vec4_f32(poff);
+            let extra = vec3<f32>(
+                mega_f32(poff + 4u),
+                mega_f32(poff + 5u),
+                mega_f32(poff + 6u),
+            );
+            px = apply_tonemap_px(px, aux, coeffs, extra);
+        } else if (kind == MEGA_OP_CUBE_LUT) {
+            mega_lut_base = doff;
+            let n = mega_data[poff];
+            let dmin = mega_vec4_f32(poff + 1u);
+            let dmax = vec3<f32>(
+                mega_f32(poff + 5u),
+                mega_f32(poff + 6u),
+                mega_f32(poff + 7u),
+            );
+            px = apply_cube_lut_px(px, n, aux, dmin, dmax);
+        } else if (kind == MEGA_OP_SOFTPROOF) {
+            mega_sp_base = doff;
+            let disp_inv = mega_data[poff];
+            let stages = mega_vec4_u32(poff + 1u);
+            let src_abs = mega_vec4_f32(poff + 5u);
+            let bpc = mega_vec4_f32(poff + 9u);
+            let disp_scale = mega_vec4_f32(poff + 13u);
+            let overlay = mega_vec4_f32(poff + 17u);
+            px = apply_softproof_px(
+                px,
+                aux,
+                disp_inv,
+                stages,
+                src_abs,
+                bpc,
+                disp_scale,
+                overlay,
+            ).rgba;
+        }
+    }
+    return px;
+}
+"#
+    };
+}
+
+/// Fused multi-stage pointwise `RgbaF32 -> RgbaF32` mega-pipeline compute shader
+/// (`0 B` `var<workgroup>`, zero intermediate global VRAM roundtrips).
+///
+/// Executes any contiguous sequence of `OpChain`, `ToneMap` / `ToneMapRolloff`,
+/// 1D/3D `.cube` `CubeLut`, and exact ICC v2/v4 `SoftProof` stages packed into a
+/// single `mega_data` storage buffer, sharing the exact WGSL math cores of the
+/// standalone shaders. Supports optional compact ROI output (`params.roi =
+/// (roi_x, roi_y, dst_w, dst_h)`) so the final pass of a halo-overlapped 2D
+/// tile skips halo pixels and writes a single contiguous readback span.
+pub const RGBA_MEGA_WGSL: &str = concat!(
+    r#"
+struct RgbaMegaParams {
+    // x = src_width, y = src_height, z = stage_count, w = stage_table_off
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = 0, w = 0
+    wg_offset: vec4<u32>,
+    // x = roi_x, y = roi_y, z = dst_width, w = dst_height
+    roi: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: RgbaMegaParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> mega_data: array<u32>;
+"#,
+    mega_helpers_wgsl!(),
+    opchain_core_wgsl!(),
+    tonemap_core_wgsl!(),
+    cube_lut_core_wgsl!(),
+    icc_softproof_core_wgsl!(),
+    mega_dispatch_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn rgba_mega(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let gx = gid.x + params.wg_offset.x;
+    let gy = gid.y + params.wg_offset.y;
+    let dst_w = params.roi.z;
+    let dst_h = params.roi.w;
+    if (gx >= dst_w || gy >= dst_h) {
+        return;
+    }
+    let x = params.roi.x + gx;
+    let y = params.roi.y + gy;
+    let w = params.dims.x;
+    if (x >= w || y >= params.dims.y) {
+        return;
+    }
+    let px = src_rgba[y * w + x];
+    dst_rgba[gy * dst_w + gx] = run_mega_stages(px, params.dims.z, params.dims.w);
+}
+"#
+);
+
+macro_rules! sharpen_mega_header_wgsl {
+    () => {
+        r#"
+struct SharpenMegaParams {
+    // x = src_width, y = src_height, z = radius, w = sharpen flags
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = stage_count, w = stage_table_off
+    wg_offset: vec4<u32>,
+    // x = amount, y = threshold, z = halo_limit, w = unused
+    knobs: vec4<f32>,
+    // x = roi_x, y = roi_y, z = dst_width, w = dst_height
+    roi: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: SharpenMegaParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> blur_buf: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> mega_data: array<u32>;
+"#
+    };
+}
+
+/// Fused `var<workgroup>`-tiled `Sharpen` vertical-blur + combine + trailing
+/// pointwise `RgbaF32` mega-pipeline shader (`14,500 B` shared memory for
+/// `radius <= 20`, direct global-memory fallback for `radius > 20`).
+///
+/// Gaussian kernel weights reside at `mega_data[0..2*radius+1]` (so Pass 0 of
+/// [`SHARPEN_WGSL`] binds the same buffer directly with zero extra allocation),
+/// followed by the packed pointwise epilogue (`OpChain`, `ToneMap`,
+/// `ToneMapRolloff`, `CubeLut`, `SoftProof`) at `params.wg_offset.w`. Supports
+/// compact ROI output via `params.roi = (roi_x, roi_y, dst_w, dst_h)`.
+pub const SHARPEN_MEGA_WGSL: &str = concat!(
+    sharpen_mega_header_wgsl!(),
+    r#"
+const TILE: u32 = 16u;
+const MAX_SHARED_RADIUS: u32 = 20u;
+
+var<workgroup> shared_tile: array<vec4<f32>, 896>; // 16 * 56 * 16 B = 14,336 B
+var<workgroup> shared_weights: array<f32, 41>;     // 164 B
+"#,
+    mega_helpers_wgsl!(),
+    opchain_core_wgsl!(),
+    tonemap_core_wgsl!(),
+    cube_lut_core_wgsl!(),
+    icc_softproof_core_wgsl!(),
+    sharpen_core_wgsl!(),
+    mega_dispatch_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn sharpen_mega(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let w = params.dims.x;
+    let h = params.dims.y;
+    let radius = params.dims.z;
+    let flags = params.dims.w;
+    let border = (flags >> 3u) & 3u;
+    let taps = 2u * radius + 1u;
+    let gx = gid.x + params.wg_offset.x;
+    let gy = gid.y + params.wg_offset.y;
+    let dst_w = params.roi.z;
+    let dst_h = params.roi.w;
+    let x = params.roi.x + gx;
+    let y = params.roi.y + gy;
+    let hi = i32(h);
+    let ri = i32(radius);
+    var acc = vec4<f32>(0.0);
+
+    if (radius <= MAX_SHARED_RADIUS) {
+        let tid = lid.y * TILE + lid.x;
+        if (tid < taps) {
+            shared_weights[tid] = mega_f32(tid);
+        }
+        let span = TILE + 2u * radius;
+        let base_y = i32(params.roi.y + wid.y * TILE + params.wg_offset.y) - ri;
+        if (gx < dst_w && x < w) {
+            for (var row = lid.y; row < span; row = row + TILE) {
+                let sy = resolve_border(base_y + i32(row), hi, border);
+                shared_tile[row * TILE + lid.x] = fetch_v(x, sy, w);
+            }
+        }
+        workgroupBarrier();
+        if (gx >= dst_w || gy >= dst_h || x >= w || y >= h) {
+            return;
+        }
+        for (var k = 0u; k < taps; k = k + 1u) {
+            acc = acc + shared_tile[(lid.y + k) * TILE + lid.x] * shared_weights[k];
+        }
+    } else {
+        if (gx >= dst_w || gy >= dst_h || x >= w || y >= h) {
+            return;
+        }
+        let yi = i32(y);
+        for (var k = 0u; k < taps; k = k + 1u) {
+            let sy = resolve_border(yi + i32(k) - ri, hi, border);
+            acc = acc + fetch_v(x, sy, w) * mega_f32(k);
+        }
+    }
+
+    let sharpened = combine_pixel(src_rgba[y * w + x], acc, flags, radius);
+    dst_rgba[gy * dst_w + gx] = run_mega_stages(sharpened, params.wg_offset.z, params.wg_offset.w);
+}
+"#
+);
+
+/// Barrier-free direct-memory `sharpen_mega` variant for CPU-executed `Software`
+/// adapters (avoids `workgroupBarrier()` coroutine overhead on Lavapipe while
+/// sharing the exact `sharpen_mega` math and bind-group layout).
+pub(crate) const SHARPEN_MEGA_DIRECT_WGSL: &str = concat!(
+    sharpen_mega_header_wgsl!(),
+    mega_helpers_wgsl!(),
+    opchain_core_wgsl!(),
+    tonemap_core_wgsl!(),
+    cube_lut_core_wgsl!(),
+    icc_softproof_core_wgsl!(),
+    sharpen_core_wgsl!(),
+    mega_dispatch_wgsl!(),
+    r#"
+@compute @workgroup_size(16, 16, 1)
+fn sharpen_mega(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let gx = gid.x + params.wg_offset.x;
+    let gy = gid.y + params.wg_offset.y;
+    let dst_w = params.roi.z;
+    let dst_h = params.roi.w;
+    if (gx >= dst_w || gy >= dst_h) {
+        return;
+    }
+    let w = params.dims.x;
+    let h = params.dims.y;
+    let x = params.roi.x + gx;
+    let y = params.roi.y + gy;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let radius = params.dims.z;
+    let flags = params.dims.w;
+    let border = (flags >> 3u) & 3u;
+    let taps = 2u * radius + 1u;
+    let hi = i32(h);
+    let yi = i32(y);
+    let ri = i32(radius);
+    var acc = vec4<f32>(0.0);
+    for (var k = 0u; k < taps; k = k + 1u) {
+        let sy = resolve_border(yi + i32(k) - ri, hi, border);
+        acc = acc + fetch_v(x, sy, w) * mega_f32(k);
+    }
+    let sharpened = combine_pixel(src_rgba[y * w + x], acc, flags, radius);
+    dst_rgba[gy * dst_w + gx] = run_mega_stages(sharpened, params.wg_offset.z, params.wg_offset.w);
+}
+"#
+);
 
 /// Static metadata for a built-in WGSL compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7786,6 +8318,18 @@ pub const ALL_SHADERS: &[ShaderDescriptor] = &[
         source: SHARPEN_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
+    ShaderDescriptor {
+        name: "rgba_mega",
+        entry_point: "rgba_mega",
+        source: RGBA_MEGA_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "sharpen_mega",
+        entry_point: "sharpen_mega",
+        source: SHARPEN_MEGA_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
 ];
 
 /// Summary of a WGSL compute module that passed `naga` parsing and strict WebGPU validation.
@@ -7920,6 +8464,18 @@ pub(crate) const SOFTWARE_DIRECT_SHADERS: &[ShaderDescriptor] = &[
         source: CONVOLVE_V_DIRECT_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
+    ShaderDescriptor {
+        name: "sharpen_direct",
+        entry_point: "sharpen",
+        source: SHARPEN_DIRECT_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "sharpen_mega_direct",
+        entry_point: "sharpen_mega",
+        source: SHARPEN_MEGA_DIRECT_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
 ];
 
 /// Validate the barrier-free direct convolution shaders used on `Software` GPU adapters.
@@ -8000,7 +8556,7 @@ mod tests {
 
     #[test]
     fn every_builtin_wgsl_shader_passes_strict_naga_validation() {
-        let expected: [(&str, usize, bool); 32] = [
+        let expected: [(&str, usize, bool); 34] = [
             ("rgba_u8_to_f32", 3, false),
             ("opchain", 3, false),
             ("masked_lerp_rgba_f32", 7, false),
@@ -8033,6 +8589,8 @@ mod tests {
             ("cube_lut", 4, false),
             ("icc_softproof", 5, false),
             ("sharpen", 5, true),
+            ("rgba_mega", 4, false),
+            ("sharpen_mega", 5, true),
         ];
         assert_eq!(ALL_SHADERS.len(), expected.len());
 
@@ -8078,12 +8636,27 @@ mod tests {
         }
 
         validate_software_shaders().expect("validate_software_shaders must succeed");
-        for desc in SOFTWARE_DIRECT_SHADERS {
+        let expected_direct = [
+            ("convolve_h_direct", 4usize),
+            ("convolve_v_direct", 4),
+            ("sharpen_direct", 5),
+            ("sharpen_mega_direct", 5),
+        ];
+        assert_eq!(SOFTWARE_DIRECT_SHADERS.len(), expected_direct.len());
+        for (desc, &(exp_name, exp_bindings)) in
+            SOFTWARE_DIRECT_SHADERS.iter().zip(&expected_direct)
+        {
+            assert_eq!(desc.name, exp_name);
             let s = validate_wgsl(desc.name, desc.source).expect("direct shader valid");
-            assert_eq!(s.global_binding_count, 4);
+            assert_eq!(s.global_binding_count, exp_bindings, "{exp_name} bindings");
             assert_eq!(s.workgroup_storage_bytes, 0);
             assert!(!desc.source.contains("workgroupBarrier"));
         }
+        let sm = validate_wgsl("sharpen_mega", SHARPEN_MEGA_WGSL).expect("sharpen_mega valid");
+        assert_eq!(sm.workgroup_storage_bytes, 14_500);
+        let tuned_mega = specialize_pointwise_workgroup("rgba_mega", RGBA_MEGA_WGSL, [32, 16])
+            .expect("rgba_mega specializes cleanly for Apple [32, 16]");
+        assert!(tuned_mega.contains("@compute @workgroup_size(32, 16, 1)"));
     }
 
     #[test]
