@@ -90,7 +90,8 @@ Each format family is isolated in its own feature-gated integration test binary:
 
 - `m6_color_metadata_sequence.rs` — ICC/CICP color conversion (`moxcms`
   oracles), EXIF orientation & `auto_orient`, JPEG/AVIF `GainMap` (ISO 21496-1 /
-  Ultra HDR XMP) round-trips, and `ImageSequence` animation tests
+  Ultra HDR XMP, incl. AVIF `ftyp` `tmap`, `pixi`, and `grpl`/`altr` v0)
+  round-trips, and `ImageSequence` animation tests
 - `m6_raw_formats.rs` — end-to-end vendor camera RAW (`CR2`, `NEF`, `ARW`,
   `ORF`, `RW2`, `RAF`) dispatch, streaming parity, and adversarial/budget tests
 - `m6_plugins.rs` — in-process `CodecPlugin` registration/priority/override and
@@ -119,8 +120,13 @@ Each format family is isolated in its own feature-gated integration test binary:
 - `m20_wgpu_tiled_and_burst.rs` — 2D-tiled `wgpu` SmartRAW (24 built-in + 2
   direct WGSL shaders, halo/seam/VRAM-cap invariants, `GpuTileSizing`) and
   pure-image `merge_raw_burst` / `merge_raw_burst_f32` HDR/denoise tests
-- `m21_jxl_vardct_and_codecs.rs` — native JPEG XL lossy VarDCT/XYB,
-  `want_icc` embedded ICC, and QOI/EXR/AVIF/JXL regression tests
+- `m21_jxl_vardct_and_codecs.rs` — native JPEG XL lossy VarDCT/XYB (incl.
+  SIMD/parallel `decode_jxl_with_simd` / `decode_jxl_with_bands` /
+  `ImgContext::decode_jxl_with` bit-exact parity, tight-budget sequential
+  fallback, and error propagation; paired with
+  `jxl_codec::vardct::tests::is_srgb_oetf_matches_apply_oetf_dispatch` and JXL
+  VarDCT `simd_parity` tests), `want_icc` embedded ICC, and QOI/EXR/AVIF/JXL
+  regression tests
 - `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
   tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
   sub-pixel Burst HDR (29 built-in + 2 direct WGSL shaders), plus
@@ -155,7 +161,9 @@ Each format family is isolated in its own feature-gated integration test binary:
   `crates/libimg-agent/tests/m22_w2_probe_and_export.rs` covering 45 MP DNG
   zero-mosaic-read `probe --agent` NDJSON, burst/bracket clustering,
   `LIBIMG_AGENT=1`, MCP `probe`, single-decode multi-branch `srcset` & UltraHDR
-  exports, `MetadataPolicy` redaction, deterministic JSON/NDJSON manifests, and
+  exports (incl. 1-ch vs. 3-ch `multichannel_gain_map` /
+  `--multichannel-gain-map` and canonical `content_hash` compatibility),
+  `MetadataPolicy` redaction, deterministic JSON/NDJSON manifests, and
   optional `LIBIMG_TEST_W2_DUMP_DIR` black-box dump)
 
 ### `crates/libimg-bench/tests/`

@@ -3692,10 +3692,23 @@ function makeQualityBadges(r) {
   );
 }
 
-function buildScoreboardCards(rows, matchups) {
+function findPriorSotaRun(payload, activeRunId, predicate) {
+  if (!payload || !payload.sotaByRunId) return null;
+  const entries = [...payload.sotaByRunId.entries()];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const [rid, rList] = entries[i];
+    if (rid === activeRunId || !rList.length) continue;
+    if (predicate(rList)) {
+      return { runId: rid, sha8: String(rList[0].git_sha || rid).slice(0, 8), rows: rList };
+    }
+  }
+  return null;
+}
+
+function buildScoreboardCards(rows, matchups, payload = null) {
+  const activeRunId = rows[0]?.run_id || null;
   const byCat = (c) => rows.filter((r) => r.category === c);
   const findM = (id) => matchups.find((m) => m.id === id);
-  const findMPrefix = (p) => matchups.find((m) => m.id.startsWith(p));
 
   const cards = [];
 
@@ -3744,26 +3757,39 @@ function buildScoreboardCards(rows, matchups) {
   });
 
   // 3. 14-Vendor RAW (Olympus & OM System grouped into one vendor lineage)
-  const rRows = byCat("raw");
+  const ownRawRows = byCat("raw");
+  const rawFb = ownRawRows.length === 0
+    ? findPriorSotaRun(payload, activeRunId, (rs) => rs.some((r) => r.category === "raw"))
+    : null;
+  const rRows = rawFb ? rawFb.rows.filter((r) => r.category === "raw") : ownRawRows;
+  const rMatchups = rawFb ? computeSotaMatchups(rRows) : matchups;
   const rInputs = new Set(rRows.map((r) => r.input_id)).size;
   const rMakes = new Set(rRows.map((r) => r.vendor).filter(Boolean)).size;
   const rVendors = new Set(rRows.map((r) => normalizeRawVendor(r.vendor)).filter(Boolean)).size;
-  const mLibRaw = findMPrefix("raw-simd1-vs-libraw");
-  const mRs = findMPrefix("raw-simd1-vs-rawspeed");
-  const mRawMt = findM("raw-mt-vs-simd1");
+  const mLibRaw = rMatchups.find((m) => m.id.startsWith("raw-simd1-vs-libraw"));
+  const mRs = rMatchups.find((m) => m.id.startsWith("raw-simd1-vs-rawspeed"));
+  const mRawMt = rMatchups.find((m) => m.id === "raw-mt-vs-simd1");
+  const vendorTitle = rMakes !== rVendors
+    ? `${rVendors} vendor groups (${rMakes} make labels in SQLite; Olympus & OM System grouped; 14 vendor RAW formats + DNG)`
+    : null;
   cards.push({
     cat: "raw",
-    badge: mLibRaw ? `${mLibRaw.wins}W/${mLibRaw.losses}L 1T` : `${rVendors} vendors`,
-    badgeVar: mLibRaw && mLibRaw.geomean >= 1 ? "pass" : "accent",
+    href: rawFb ? `#/leaderboard?category=raw&run=${encodeURIComponent(rawFb.runId)}` : null,
+    badge: rawFb
+      ? `from ${rawFb.sha8}`
+      : (mLibRaw ? `${mLibRaw.wins}W/${mLibRaw.losses}L 1T` : `${rVendors} vendors`),
+    badgeVar: rawFb ? "warn" : (mLibRaw && mLibRaw.geomean >= 1 ? "pass" : "accent"),
     metric: mLibRaw ? fmtSpeedup(mLibRaw.geomean) : `${rInputs} RAWs`,
     metricCls: mLibRaw && mLibRaw.geomean >= 1 ? "is-win" : "is-accent",
     sub: mLibRaw
-      ? `1T vs LibRaw${mRs ? ` · ${fmtSpeedup(mRs.geomean)} vs RawSpeed` : ""}${mRawMt ? ` · 8T ${fmtSpeedup(mRawMt.geomean)}` : ""}`
+      ? (rawFb
+          ? `${mLibRaw.wins}W/${mLibRaw.losses}L 1T vs LibRaw${mRs ? ` · ${fmtSpeedup(mRs.geomean)} vs RawSpeed` : ""} (prior run)`
+          : `1T vs LibRaw${mRs ? ` · ${fmtSpeedup(mRs.geomean)} vs RawSpeed` : ""}${mRawMt ? ` · 8T ${fmtSpeedup(mRawMt.geomean)}` : ""}`)
       : `Safe 1T / SIMD 1T / SIMD 8T${mRawMt ? ` (${fmtSpeedup(mRawMt.geomean)})` : ""}`,
     footL: `${rInputs} RAWs · ${rVendors} vendors`,
-    footLTitle: rMakes !== rVendors
-      ? `${rVendors} vendor groups (${rMakes} make labels in SQLite; Olympus & OM System grouped; 14 vendor RAW formats + DNG)`
-      : null,
+    footLTitle: rawFb
+      ? `No raw rows in ${activeRunId} (see run notes); showing preserved ${rawFb.runId} (${rawFb.sha8}).${vendorTitle ? ` ${vendorTitle}` : ""}`
+      : vendorTitle,
     footR: `${rRows.length} rows →`,
   });
 
@@ -3790,18 +3816,36 @@ function buildScoreboardCards(rows, matchups) {
 
   // 5. wgpu 51.1 MP
   const wgRows = byCat("wgpu_tiled").filter((r) => r.engine_id === "libimg-wgpu-tiled");
-  const maxVram = wgRows.reduce((acc, r) => Math.max(acc, Number(r.peak_vram_bytes) || 0), 0);
+  const wgHasCap = wgRows.some((r) => r.vram_cap_bytes);
+  const wgFb = !wgHasCap
+    ? findPriorSotaRun(payload, activeRunId, (rs) =>
+        rs.some((r) => r.category === "wgpu_tiled" && r.engine_id === "libimg-wgpu-tiled" && r.vram_cap_bytes)
+      )
+    : null;
+  const wgCapRows = wgFb
+    ? wgFb.rows.filter((r) => r.category === "wgpu_tiled" && r.engine_id === "libimg-wgpu-tiled")
+    : wgRows;
+  const maxVram = wgCapRows.reduce((acc, r) => Math.max(acc, Number(r.peak_vram_bytes) || 0), 0);
   const seams = wgRows.map((r) => r.seam_max_err).filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
   const maxSeam = seams.length ? Math.max(...seams.map(Number)) : null;
-  const allUnderCap = wgRows.length > 0 && wgRows.every((r) => !r.vram_cap_bytes || (r.peak_vram_bytes || 0) <= r.vram_cap_bytes);
+  const allUnderCap = wgCapRows.length > 0 && wgCapRows.every((r) => !r.vram_cap_bytes || (r.peak_vram_bytes || 0) <= r.vram_cap_bytes);
   cards.push({
     cat: "wgpu_tiled",
-    badge: wgRows.length ? (allUnderCap ? "all ≤ cap" : "over cap") : "0 rows",
-    badgeVar: allUnderCap ? "pass" : "warn",
+    badge: wgFb
+      ? `from ${wgFb.sha8}`
+      : (wgRows.length ? (wgHasCap ? (allUnderCap ? "all ≤ cap" : "over cap") : "synth only") : "0 rows"),
+    badgeVar: wgFb ? "warn" : (allUnderCap && wgHasCap ? "pass" : "warn"),
     metric: maxVram > 0 ? fmtBytes(maxVram) : `${wgRows.length} runs`,
     metricCls: allUnderCap ? "is-win" : "",
-    sub: `Peak 51.1 MP tiled VRAM · max crop seam ${maxSeam !== null ? fmtSci(maxSeam) : "—"}`,
-    footL: `${wgRows.length} GPU pipelines`,
+    sub: wgFb
+      ? `Peak 51.1 MP VRAM (from ${wgFb.sha8}) · synth seam ${maxSeam !== null ? fmtSci(maxSeam) : "—"}`
+      : (wgHasCap
+          ? `Peak 51.1 MP tiled VRAM · max crop seam ${maxSeam !== null ? fmtSci(maxSeam) : "—"}`
+          : `Peak synth tiled VRAM · max seam ${maxSeam !== null ? fmtSci(maxSeam) : "—"}`),
+    footL: wgFb ? `${wgRows.length} synth · ${wgCapRows.length} @ ${wgFb.sha8}` : `${wgRows.length} GPU pipelines`,
+    footLTitle: wgFb
+      ? `Active run ${activeRunId} recorded ${wgRows.length} synthetic wgpu pipelines; 51.1 MP capped VRAM shown from preserved ${wgFb.runId} (${wgFb.sha8}).`
+      : null,
     footR: "29 WGSL →",
   });
 
@@ -3886,7 +3930,7 @@ function buildScoreboardCards(rows, matchups) {
       pill.classList.add("pill-sm");
       return el(
         "a",
-        { className: "score-card", href: meta.href, dataset: { category: c.cat } },
+        { className: "score-card", href: c.href || meta.href, dataset: { category: c.cat } },
         el("div", { className: "score-card-head" }, el("span", { className: "score-card-title", text: meta.label }), pill),
         el("div", { className: `score-card-metric ${c.metricCls || ""}`.trim(), text: c.metric }),
         el("div", { className: "score-card-sub", text: c.sub }),
@@ -5008,9 +5052,16 @@ function buildSotaExecutiveBlocks(payload, onRerender) {
     buildLongitudinalTrendCard(payload)
   );
 
+  const activeRunMeta = (payload.runs || []).find((r) => r.run_id === activeRunId);
+  const partialNote =
+    activeRunMeta?.notes && !rows.some((r) => r.category === "raw")
+      ? el("div", { className: "method-note", id: "sota-run-note", text: `Run note (${activeRunId}): ${activeRunMeta.notes}` })
+      : null;
+
   return [
     hero,
-    buildScoreboardCards(rows, matchups),
+    ...(partialNote ? [partialNote] : []),
+    buildScoreboardCards(rows, matchups, payload),
     buildWinLossMatrix(matchups),
     charts,
   ];
@@ -5493,7 +5544,7 @@ function renderColorAndGpuView(payload, root) {
       el(
         "section",
         { className: "sota-chart-card", id: "chart-wgpu-vram" },
-        el("div", { className: "sota-chart-head" }, el("div", null, el("h3", { className: "sota-chart-title", text: "2D-Tiled wgpu Peak VRAM vs Cap" }), el("p", { className: "sota-chart-sub", text: "Streaming 51.1 MP Fuji GFX 50S & parity crops (red tick = configured VRAM cap)" }))),
+        el("div", { className: "sota-chart-head" }, el("div", null, el("h3", { className: "sota-chart-title", text: "2D-Tiled wgpu Peak VRAM vs Cap" }), el("p", { className: "sota-chart-sub", text: wg.some((r) => r.vram_cap_bytes) ? "Streaming 51.1 MP Fuji GFX 50S & parity crops (red tick = configured VRAM cap)" : "Synthetic parity charts in active run (select a prior SOTA run on Scoreboard for 51.1 MP Fuji GFX 50S capped rows)" }))),
         el("div", { className: "sota-svg-wrap" }, renderWgpuVramSvg(rows))
       )
     ),
