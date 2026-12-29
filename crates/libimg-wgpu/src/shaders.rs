@@ -6280,6 +6280,1309 @@ fn burst_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Adobe Cube LUT v1.0 (`.cube`) 1D and 3D compute shader (`RgbaF32 -> RgbaF32`),
+/// matching `libimg_ops::CubeLut::apply_rgba_f32_with_options`.
+///
+/// Supports 1D linear and 3D tetrahedral (6-simplex) / trilinear interpolation
+/// (red fastest, green middle, blue slowest), `LinearSrgb` and `Srgb` working
+/// encodings, arbitrary finite `[domain_min, domain_max]` (overflow-safe for
+/// full-range `f32` spans), convex `strength` blending in `[0, 1]`, and exact
+/// alpha preservation.
+pub const CUBE_LUT_WGSL: &str = r#"
+struct CubeLutParams {
+    // x = width, y = height, z = size (N >= 2), w = flags:
+    //   bit 0: is_3d, bit 1: is_trilinear, bit 2: is_srgb, bit 3: unit_domain
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    // xyz = domain_min, w = strength in [0, 1]
+    domain_min: vec4<f32>,
+    // xyz = domain_max, w = unused
+    domain_max: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: CubeLutParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> lut_data: array<f32>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn clamp_finite(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    if ((bits & 0x7f800000u) != 0x7f800000u) {
+        return x;
+    }
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if ((bits & 0x80000000u) == 0u) {
+        return bitcast<f32>(0x7f7fffffu);
+    }
+    return bitcast<f32>(0xff7fffffu);
+}
+
+fn lerp_convex(a: f32, b: f32, t: f32) -> f32 {
+    return a * (1.0 - t) + b * t;
+}
+
+fn linear_to_srgb_ch(x: f32) -> f32 {
+    if (!is_finite_f32(x) || x <= 0.0) {
+        return 0.0;
+    }
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    let v = 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+    if (x <= 1.0) {
+        return min(v, 1.0);
+    }
+    return v;
+}
+
+fn srgb_to_linear_ch(x: f32) -> f32 {
+    if (!is_finite_f32(x) || x <= 0.0) {
+        return 0.0;
+    }
+    if (x <= 0.04045) {
+        return x * (1.0 / 12.92);
+    }
+    let base = (x + 0.055) / 1.055;
+    let v = pow(base, 2.4);
+    if (x <= 1.0) {
+        return min(v, 1.0);
+    }
+    return clamp_finite(v);
+}
+
+fn normalize_ch(v: f32, lo: f32, hi: f32, unit_domain: bool) -> f32 {
+    if (!is_finite_f32(v)) {
+        return 0.0;
+    }
+    if (unit_domain) {
+        return clamp(v, 0.0, 1.0);
+    }
+    if (v <= lo) {
+        return 0.0;
+    }
+    if (v >= hi) {
+        return 1.0;
+    }
+    let span = hi - lo;
+    if (is_finite_f32(span) && span > 0.0) {
+        return clamp((v - lo) / span, 0.0, 1.0);
+    }
+    let hspan = hi * 0.5 - lo * 0.5;
+    if (is_finite_f32(hspan) && hspan > 0.0) {
+        return clamp((v * 0.5 - lo * 0.5) / hspan, 0.0, 1.0);
+    }
+    return 0.0;
+}
+
+fn load_rgb(entry: u32) -> vec3<f32> {
+    let b = entry * 3u;
+    return vec3<f32>(lut_data[b], lut_data[b + 1u], lut_data[b + 2u]);
+}
+
+fn eval_lut(rgb: vec3<f32>, n: u32, flags: u32) -> vec3<f32> {
+    let unit_domain = (flags & 8u) != 0u;
+    let ur = normalize_ch(rgb.x, params.domain_min.x, params.domain_max.x, unit_domain);
+    let ug = normalize_ch(rgb.y, params.domain_min.y, params.domain_max.y, unit_domain);
+    let ub = normalize_ch(rgb.z, params.domain_min.z, params.domain_max.z, unit_domain);
+    let last = n - 1u;
+    let last_f = f32(last);
+
+    let sr = ur * last_f;
+    var ir = u32(floor(sr));
+    var dr = 0.0;
+    if (ir >= last) {
+        ir = last - 1u;
+        dr = 1.0;
+    } else {
+        dr = clamp(sr - f32(ir), 0.0, 1.0);
+    }
+
+    let sg = ug * last_f;
+    var ig = u32(floor(sg));
+    var dg = 0.0;
+    if (ig >= last) {
+        ig = last - 1u;
+        dg = 1.0;
+    } else {
+        dg = clamp(sg - f32(ig), 0.0, 1.0);
+    }
+
+    let sb = ub * last_f;
+    var ib = u32(floor(sb));
+    var db = 0.0;
+    if (ib >= last) {
+        ib = last - 1u;
+        db = 1.0;
+    } else {
+        db = clamp(sb - f32(ib), 0.0, 1.0);
+    }
+
+    if ((flags & 1u) == 0u) {
+        let r = clamp_finite(lerp_convex(lut_data[ir * 3u], lut_data[(ir + 1u) * 3u], dr));
+        let g = clamp_finite(lerp_convex(lut_data[ig * 3u + 1u], lut_data[(ig + 1u) * 3u + 1u], dg));
+        let b = clamp_finite(lerp_convex(lut_data[ib * 3u + 2u], lut_data[(ib + 1u) * 3u + 2u], db));
+        return vec3<f32>(r, g, b);
+    }
+
+    let ox = 1u;
+    let oy = n;
+    let oz = n * n;
+    let base = ir + ig * oy + ib * oz;
+
+    if ((flags & 2u) != 0u) {
+        let c000 = load_rgb(base);
+        let c100 = load_rgb(base + ox);
+        let c010 = load_rgb(base + oy);
+        let c110 = load_rgb(base + ox + oy);
+        let c001 = load_rgb(base + oz);
+        let c101 = load_rgb(base + ox + oz);
+        let c011 = load_rgb(base + oy + oz);
+        let c111 = load_rgb(base + ox + oy + oz);
+        let omr = 1.0 - dr;
+        let omg = 1.0 - dg;
+        let omb = 1.0 - db;
+        let c00 = c000 * omr + c100 * dr;
+        let c10 = c010 * omr + c110 * dr;
+        let c01 = c001 * omr + c101 * dr;
+        let c11 = c011 * omr + c111 * dr;
+        let c0 = c00 * omg + c10 * dg;
+        let c1 = c01 * omg + c11 * dg;
+        let out = c0 * omb + c1 * db;
+        return vec3<f32>(clamp_finite(out.x), clamp_finite(out.y), clamp_finite(out.z));
+    }
+
+    var i1 = 0u;
+    var i2 = 0u;
+    var w0 = 0.0;
+    var w1 = 0.0;
+    var w2 = 0.0;
+    var w3 = 0.0;
+    if (dr >= dg) {
+        if (dg >= db) {
+            i1 = ox; i2 = ox + oy;
+            w0 = 1.0 - dr; w1 = dr - dg; w2 = dg - db; w3 = db;
+        } else if (dr >= db) {
+            i1 = ox; i2 = ox + oz;
+            w0 = 1.0 - dr; w1 = dr - db; w2 = db - dg; w3 = dg;
+        } else {
+            i1 = oz; i2 = ox + oz;
+            w0 = 1.0 - db; w1 = db - dr; w2 = dr - dg; w3 = dg;
+        }
+    } else if (dr >= db) {
+        i1 = oy; i2 = ox + oy;
+        w0 = 1.0 - dg; w1 = dg - dr; w2 = dr - db; w3 = db;
+    } else if (dg >= db) {
+        i1 = oy; i2 = oy + oz;
+        w0 = 1.0 - dg; w1 = dg - db; w2 = db - dr; w3 = dr;
+    } else {
+        i1 = oz; i2 = oy + oz;
+        w0 = 1.0 - db; w1 = db - dg; w2 = dg - dr; w3 = dr;
+    }
+    let a = load_rgb(base);
+    let b = load_rgb(base + i1);
+    let c = load_rgb(base + i2);
+    let d = load_rgb(base + ox + oy + oz);
+    let out = w0 * a + w1 * b + w2 * c + w3 * d;
+    return vec3<f32>(clamp_finite(out.x), clamp_finite(out.y), clamp_finite(out.z));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cube_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let w = params.dims.x;
+    let h = params.dims.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let idx = y * w + x;
+    let px = src_rgba[idx];
+    let n = params.dims.z;
+    let flags = params.dims.w;
+    let is_srgb = (flags & 4u) != 0u;
+    let strength = params.domain_min.w;
+
+    if (!is_srgb && strength == 1.0) {
+        let out = eval_lut(px.xyz, n, flags);
+        dst_rgba[idx] = vec4<f32>(out, px.w);
+        return;
+    }
+
+    let src = vec3<f32>(
+        select(0.0, px.x, is_finite_f32(px.x)),
+        select(0.0, px.y, is_finite_f32(px.y)),
+        select(0.0, px.z, is_finite_f32(px.z)),
+    );
+    if (strength == 0.0) {
+        dst_rgba[idx] = vec4<f32>(src, px.w);
+        return;
+    }
+
+    var mapped: vec3<f32>;
+    if (is_srgb) {
+        let enc = vec3<f32>(
+            linear_to_srgb_ch(src.x),
+            linear_to_srgb_ch(src.y),
+            linear_to_srgb_ch(src.z),
+        );
+        let raw = eval_lut(enc, n, flags);
+        mapped = vec3<f32>(
+            srgb_to_linear_ch(raw.x),
+            srgb_to_linear_ch(raw.y),
+            srgb_to_linear_ch(raw.z),
+        );
+    } else {
+        mapped = eval_lut(src, n, flags);
+    }
+
+    if (strength == 1.0) {
+        dst_rgba[idx] = vec4<f32>(mapped, px.w);
+        return;
+    }
+    dst_rgba[idx] = vec4<f32>(
+        clamp_finite(lerp_convex(src.x, mapped.x, strength)),
+        clamp_finite(lerp_convex(src.y, mapped.y, strength)),
+        clamp_finite(lerp_convex(src.z, mapped.z, strength)),
+        px.w,
+    );
+}
+"#;
+
+/// Exact ICC v2/v4 `source -> proof -> display` soft-proofing compute shader
+/// executing a flattened `libimg_ops::SoftProofProgram` (`RgbaF32 -> RgbaF32`).
+///
+/// Matches `libimg_ops::SoftProofTransform::apply_rgba_f32` across RGB/Gray
+/// matrix-shapers, legacy `lut8`/`lut16`, `mAB`/`mBA` multi-LUTs, 1D/3D/4D CMYK
+/// CLUTs (tetrahedral & trilinear), `sqrt`-indexed curves with exact steep-knee
+/// analytic fallbacks, ISO 18619 BPC, paper-white simulation, CIE76 `ΔE*ab`
+/// gamut round-trip checks, optional straight-space out-of-gamut overlay, and
+/// optional packed per-pixel diagnostic output (`bit 31 = oog`,
+/// `bits 0..31 = non-negative f32 ΔE*ab`).
+pub const ICC_SOFTPROOF_WGSL: &str = r#"
+struct SoftProofParams {
+    // x = width, y = height, z = flags, w = disp_inv stage offset
+    // flags: bit 0 premultiplied, bit 1 has_src_abs, bit 2 has_bpc,
+    //        bit 3 has_disp_scale, bit 4 disp_is_gray, bit 5 has_overlay,
+    //        bit 6 write_diag
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    // [src_fwd, proof_inv, proof_fwd_rel, proof_inv_rel (0xffffffff = none)]
+    stages: vec4<u32>,
+    // xyz = src_to_proof_abs, w = gamut_delta_e_threshold
+    src_abs: vec4<f32>,
+    // xyz = bpc offset, w = bpc scale
+    bpc: vec4<f32>,
+    // xyz = proof_to_disp_scale, w = proof_black_y
+    disp_scale: vec4<f32>,
+    // xyz = overlay RGB, w = overlay opacity in [0, 1]
+    overlay: vec4<f32>,
+}
+
+const STAGE_NONE: u32 = 0xffffffffu;
+const D50_X: f32 = 0.9642;
+const D50_Y: f32 = 1.0;
+const D50_Z: f32 = 0.8249;
+const PCS_XYZ_FROM_NORM: f32 = 65535.0 / 32768.0;
+const PCS_XYZ_TO_NORM: f32 = 32768.0 / 65535.0;
+const LAB_V2_TO_V4: f32 = 65535.0 / 65280.0;
+const LAB_V4_TO_V2: f32 = 65280.0 / 65535.0;
+const LAB_EPSILON: f32 = 216.0 / 24389.0;
+const LAB_KAPPA: f32 = 24389.0 / 27.0;
+const LAB_DELTA: f32 = 6.0 / 29.0;
+const STEEP_EXACT_CUTOFF: f32 = 1.0 / 256.0;
+const MATRIX_GAMUT_EPS: f32 = 1e-4;
+const LOG10_E: f32 = 0.4342944819032518;
+
+@group(0) @binding(0) var<uniform> params: SoftProofParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> program: array<u32>;
+@group(0) @binding(4) var<storage, read_write> diag_out: array<u32>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if (bits == 0x7f800000u) {
+        return 1.0;
+    }
+    if ((bits & 0x80000000u) != 0u) {
+        return 0.0;
+    }
+    return min(v, 1.0);
+}
+
+fn sanitize_nonneg_xyz(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        select(0.0, max(v.x, 0.0), is_finite_f32(v.x)),
+        select(0.0, max(v.y, 0.0), is_finite_f32(v.y)),
+        select(0.0, max(v.z, 0.0), is_finite_f32(v.z)),
+    );
+}
+
+fn prog_f32(off: u32) -> f32 {
+    return bitcast<f32>(program[off]);
+}
+
+fn safe_pow(base: f32, exponent: f32) -> f32 {
+    if (!is_finite_f32(base) || !is_finite_f32(exponent)) {
+        return 0.0;
+    }
+    if (exponent == 0.0) {
+        return 1.0;
+    }
+    if (base <= 0.0) {
+        return 0.0;
+    }
+    let v = pow(base, exponent);
+    return select(1.0, v, is_finite_f32(v));
+}
+
+fn safe_div_unit(num: f32, den: f32) -> f32 {
+    if (den == 0.0) {
+        if (num > 0.0) {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    return num / den;
+}
+
+fn eval_steep_fallback(fb: u32, off: u32, y_in: f32) -> f32 {
+    let y = sanitize_unit(y_in);
+    let p0 = prog_f32(off + 4u);
+    let a = prog_f32(off + 5u);
+    let b = prog_f32(off + 6u);
+    let c = prog_f32(off + 7u);
+    let d = prog_f32(off + 8u);
+    let e = prog_f32(off + 9u);
+    let f = prog_f32(off + 10u);
+    var x = y;
+    if (fb == 1u || fb == 2u) {
+        x = safe_pow(y, p0);
+    } else if (fb == 3u) {
+        if (y <= 0.0) { x = 0.0; } else { x = safe_div_unit(safe_pow(y, p0) - b, a); }
+    } else if (fb == 4u) {
+        if (y <= c) { x = 0.0; } else { x = safe_div_unit(safe_pow(y - c, p0) - b, a); }
+    } else if (fb == 5u) {
+        if (d >= 1.0) {
+            x = safe_div_unit(y, c);
+        } else if (d <= 0.0) {
+            if (y <= 0.0) { x = 0.0; } else { x = safe_div_unit(safe_pow(y, p0) - b, a); }
+        } else if (y < c * d) {
+            x = safe_div_unit(y, c);
+        } else {
+            x = safe_div_unit(safe_pow(y, p0) - b, a);
+        }
+    } else if (fb == 6u) {
+        if (d >= 1.0) {
+            x = safe_div_unit(y - f, c);
+        } else if (d <= 0.0) {
+            if (y <= e) { x = 0.0; } else { x = safe_div_unit(safe_pow(y - e, p0) - b, a); }
+        } else if (y < c * d + f) {
+            x = safe_div_unit(y - f, c);
+        } else if (y > e) {
+            x = safe_div_unit(safe_pow(y - e, p0) - b, a);
+        } else {
+            x = d;
+        }
+    } else if (fb == 7u) {
+        // SMPTE ST 2084 PQ inverse EOTF.
+        if (y <= 0.0) {
+            x = 0.0;
+        } else {
+            let m1 = 2610.0 / 16384.0;
+            let m2 = (2523.0 / 4096.0) * 128.0;
+            let c1 = 3424.0 / 4096.0;
+            let c2 = (2413.0 / 4096.0) * 32.0;
+            let c3 = (2392.0 / 4096.0) * 32.0;
+            let lp = pow(y, m1);
+            x = pow(max((c1 + c2 * lp) / (1.0 + c3 * lp), 0.0), m2);
+        }
+    } else if (fb == 8u) {
+        // ITU-R BT.2100 HLG inverse OOTF (gamma 1.2) + OETF.
+        let scene = safe_pow(y, 1.0 / 1.2);
+        if (scene <= 1.0 / 12.0) {
+            x = sqrt(max(3.0 * scene, 0.0));
+        } else {
+            let ha = 0.17883277;
+            let hb = 1.0 - 4.0 * ha;
+            let hc = 0.55991073;
+            x = ha * log(max(12.0 * scene - hb, 1e-12)) + hc;
+        }
+    } else if (fb == 9u) {
+        x = safe_pow(y * (48.0 / 52.37), 1.0 / 2.6);
+    } else if (fb == 10u) {
+        if (y < 0.01) { x = 0.0; } else { x = 1.0 + (log(y) * LOG10_E) * 0.5; }
+    } else if (fb == 11u) {
+        if (y < 0.00316227766) { x = 0.0; } else { x = 1.0 + (log(y) * LOG10_E) * 0.4; }
+    }
+    return sanitize_unit(x);
+}
+
+fn interp_f32_table(data_off: u32, len: u32, u: f32) -> f32 {
+    if (len == 0u) {
+        return u;
+    }
+    if (len == 1u) {
+        return prog_f32(data_off);
+    }
+    let last = len - 1u;
+    let s = clamp(u * f32(last), 0.0, f32(last));
+    let idx = min(u32(floor(s)), last - 1u);
+    let frac = clamp(s - f32(idx), 0.0, 1.0);
+    let a = prog_f32(data_off + idx);
+    let b = prog_f32(data_off + idx + 1u);
+    return a + (b - a) * frac;
+}
+
+fn eval_curve(off: u32, x: f32) -> f32 {
+    let u = sanitize_unit(x);
+    if (off == 0u) {
+        return u;
+    }
+    let kind = program[off];
+    if (kind == 0u) {
+        return u;
+    }
+    let data_off = program[off + 2u];
+    let len = program[off + 3u];
+    var t = u;
+    if (kind == 2u) {
+        let fb = program[off + 1u];
+        let use_fb = (fb != 0u && u < STEEP_EXACT_CUTOFF)
+            || (fb == 4u && abs(u - prog_f32(off + 7u)) < STEEP_EXACT_CUTOFF);
+        if (use_fb) {
+            return eval_steep_fallback(fb, off, u);
+        }
+        t = sqrt(u);
+    }
+    return interp_f32_table(data_off, len, t);
+}
+
+fn apply_curves(v_in: vec4<f32>, base_off: u32, count: u32, clamp_out: bool) -> vec4<f32> {
+    var a = array<f32, 4>(v_in.x, v_in.y, v_in.z, v_in.w);
+    let n = min(count, 4u);
+    for (var c = 0u; c < n; c = c + 1u) {
+        let r = eval_curve(program[base_off + c], a[c]);
+        a[c] = select(r, sanitize_unit(r), clamp_out);
+    }
+    return vec4<f32>(a[0], a[1], a[2], a[3]);
+}
+
+fn mul_stage_mat(stage_off: u32, v: vec3<f32>) -> vec3<f32> {
+    let m = stage_off + 2u;
+    return vec3<f32>(
+        prog_f32(m) * v.x + prog_f32(m + 1u) * v.y + prog_f32(m + 2u) * v.z,
+        prog_f32(m + 3u) * v.x + prog_f32(m + 4u) * v.y + prog_f32(m + 5u) * v.z,
+        prog_f32(m + 6u) * v.x + prog_f32(m + 7u) * v.y + prog_f32(m + 8u) * v.z,
+    );
+}
+
+fn clut_sample(data_off: u32, fmt: u32, idx: u32) -> f32 {
+    if (fmt == 1u) {
+        let w = program[data_off + (idx >> 1u)];
+        let raw = (w >> ((idx & 1u) * 16u)) & 0xffffu;
+        return f32(raw) * (1.0 / 65535.0);
+    }
+    if (fmt == 2u) {
+        let w = program[data_off + (idx >> 2u)];
+        let raw = (w >> ((idx & 3u) * 8u)) & 0xffu;
+        return f32(raw) * (1.0 / 255.0);
+    }
+    return prog_f32(data_off + idx);
+}
+
+struct GridCoord {
+    i0: u32,
+    step: u32,
+    frac: f32,
+}
+
+fn grid_coord(u: f32, n: u32) -> GridCoord {
+    if (n <= 1u) {
+        return GridCoord(0u, 0u, 0.0);
+    }
+    let last = n - 1u;
+    let s = clamp(sanitize_unit(u) * f32(last), 0.0, f32(last));
+    let i0 = min(u32(floor(s)), last - 1u);
+    return GridCoord(i0, 1u, clamp(s - f32(i0), 0.0, 1.0));
+}
+
+fn interp_cube_3d(
+    data_off: u32,
+    fmt: u32,
+    base: u32,
+    steps: vec3<u32>,
+    frac: vec3<f32>,
+    out_ch: u32,
+    trilinear: bool,
+) -> vec4<f32> {
+    let ox = steps.x;
+    let oy = steps.y;
+    let oz = steps.z;
+    let dx = frac.x;
+    let dy = frac.y;
+    let dz = frac.z;
+    var out = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    let nc = min(out_ch, 4u);
+    if (trilinear) {
+        for (var c = 0u; c < nc; c = c + 1u) {
+            let b = base + c;
+            let c000 = clut_sample(data_off, fmt, b);
+            let c100 = clut_sample(data_off, fmt, b + ox);
+            let c010 = clut_sample(data_off, fmt, b + oy);
+            let c110 = clut_sample(data_off, fmt, b + ox + oy);
+            let c001 = clut_sample(data_off, fmt, b + oz);
+            let c101 = clut_sample(data_off, fmt, b + ox + oz);
+            let c011 = clut_sample(data_off, fmt, b + oy + oz);
+            let c111 = clut_sample(data_off, fmt, b + ox + oy + oz);
+            let c00 = c000 + (c100 - c000) * dx;
+            let c10 = c010 + (c110 - c010) * dx;
+            let c01 = c001 + (c101 - c001) * dx;
+            let c11 = c011 + (c111 - c011) * dx;
+            let c0 = c00 + (c10 - c00) * dy;
+            let c1 = c01 + (c11 - c01) * dy;
+            out[c] = c0 + (c1 - c0) * dz;
+        }
+    } else {
+        var i1 = 0u;
+        var i2 = 0u;
+        var w0 = 0.0;
+        var w1 = 0.0;
+        var w2 = 0.0;
+        var w3 = 0.0;
+        if (dx >= dy) {
+            if (dy >= dz) {
+                i1 = ox; i2 = ox + oy;
+                w0 = 1.0 - dx; w1 = dx - dy; w2 = dy - dz; w3 = dz;
+            } else if (dx >= dz) {
+                i1 = ox; i2 = ox + oz;
+                w0 = 1.0 - dx; w1 = dx - dz; w2 = dz - dy; w3 = dy;
+            } else {
+                i1 = oz; i2 = ox + oz;
+                w0 = 1.0 - dz; w1 = dz - dx; w2 = dx - dy; w3 = dy;
+            }
+        } else if (dx >= dz) {
+            i1 = oy; i2 = ox + oy;
+            w0 = 1.0 - dy; w1 = dy - dx; w2 = dx - dz; w3 = dz;
+        } else if (dy >= dz) {
+            i1 = oy; i2 = oy + oz;
+            w0 = 1.0 - dy; w1 = dy - dz; w2 = dz - dx; w3 = dx;
+        } else {
+            i1 = oz; i2 = oy + oz;
+            w0 = 1.0 - dz; w1 = dz - dy; w2 = dy - dx; w3 = dx;
+        }
+        let i3 = ox + oy + oz;
+        for (var c = 0u; c < nc; c = c + 1u) {
+            let b = base + c;
+            let v0 = clut_sample(data_off, fmt, b);
+            let v1 = clut_sample(data_off, fmt, b + i1);
+            let v2 = clut_sample(data_off, fmt, b + i2);
+            let v3 = clut_sample(data_off, fmt, b + i3);
+            out[c] = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
+        }
+    }
+    return vec4<f32>(out[0], out[1], out[2], out[3]);
+}
+
+fn eval_clut(stage_off: u32, v: vec4<f32>, trilinear: bool) -> vec4<f32> {
+    let clut_meta = program[stage_off + 27u];
+    let in_ch = clut_meta & 0xffu;
+    let out_ch = (clut_meta >> 8u) & 0xffu;
+    let fmt = (clut_meta >> 16u) & 0xffu;
+    let g0 = program[stage_off + 28u];
+    let g1 = program[stage_off + 29u];
+    let g2 = program[stage_off + 30u];
+    let g3 = program[stage_off + 31u];
+    let data_off = program[stage_off + 32u];
+    if (in_ch == 1u) {
+        let gx = grid_coord(v.x, g0);
+        let b0 = gx.i0 * out_ch;
+        let b1 = (gx.i0 + gx.step) * out_ch;
+        var out = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        let nc = min(out_ch, 4u);
+        for (var c = 0u; c < nc; c = c + 1u) {
+            let s0 = clut_sample(data_off, fmt, b0 + c);
+            let s1 = clut_sample(data_off, fmt, b1 + c);
+            out[c] = s0 + (s1 - s0) * gx.frac;
+        }
+        return vec4<f32>(out[0], out[1], out[2], out[3]);
+    }
+    if (in_ch == 3u || in_ch == 4u) {
+        let gx = grid_coord(v.x, g0);
+        let gy = grid_coord(v.y, g1);
+        let gz = grid_coord(v.z, g2);
+        var sz = out_ch;
+        var k_off = 0u;
+        var k_step = 0u;
+        var dk = 0.0;
+        var n_slices = 1u;
+        if (in_ch == 4u) {
+            let gk = grid_coord(v.w, g3);
+            sz = g3 * out_ch;
+            k_off = gk.i0 * out_ch;
+            k_step = out_ch;
+            dk = gk.frac;
+            if (gk.step != 0u && dk != 0.0) {
+                n_slices = 2u;
+            }
+        }
+        let sy = g2 * sz;
+        let sx = g1 * sy;
+        let base0 = gx.i0 * sx + gy.i0 * sy + gz.i0 * sz + k_off;
+        let steps = vec3<u32>(gx.step * sx, gy.step * sy, gz.step * sz);
+        let frac = vec3<f32>(gx.frac, gy.frac, gz.frac);
+        var v0 = vec4<f32>(0.0);
+        for (var ks = 0u; ks < n_slices; ks = ks + 1u) {
+            let slice = interp_cube_3d(
+                data_off,
+                fmt,
+                base0 + ks * k_step,
+                steps,
+                frac,
+                out_ch,
+                trilinear,
+            );
+            if (ks == 0u) {
+                v0 = slice;
+            } else {
+                v0 = v0 + (slice - v0) * dk;
+            }
+        }
+        return v0;
+    }
+    return vec4<f32>(0.0);
+}
+
+// Single-call-site 5-step LUT interpreter (avoids exponential function-inlining
+// blowup in SPIR-V/NIR/MSL compilers across Legacy, mAB, and mBA stages).
+// Opcode encoding: 0 = nop, 1 = curves_a, 2 = curves_m, 3 = curves_b,
+//                  4 = matrix (+ bias), 5 = CLUT.
+fn eval_lut_stage(stage_off: u32, flags: u32, v_in: vec4<f32>) -> vec4<f32> {
+    var v = v_in;
+    let counts = program[stage_off + 26u];
+    let a_len = counts & 0xffu;
+    let m_len = (counts >> 8u) & 0xffu;
+    let b_len = (counts >> 16u) & 0xffu;
+    let trilinear = (flags & 512u) != 0u;
+    let has_mat = (flags & 16u) != 0u;
+    let has_clut = (flags & 32u) != 0u;
+    let has_a = (flags & 64u) != 0u;
+    let has_b = (flags & 256u) != 0u;
+    var ops = array<u32, 5>(0u, 0u, 0u, 0u, 0u);
+    var n_ops = 0u;
+    if ((flags & 4u) == 0u) {
+        // Legacy lut8 / lut16: pre-matrix -> in_curves -> CLUT -> out_curves.
+        if (has_mat) { ops[n_ops] = 4u; n_ops = n_ops + 1u; }
+        if (has_a) { ops[n_ops] = 1u; n_ops = n_ops + 1u; }
+        ops[n_ops] = 5u; n_ops = n_ops + 1u;
+        if (has_b) { ops[n_ops] = 3u; n_ops = n_ops + 1u; }
+    } else if ((flags & 8u) != 0u) {
+        // mAB: A -> CLUT -> M -> Matrix -> B.
+        if (has_clut) {
+            ops[n_ops] = 1u; n_ops = n_ops + 1u;
+            ops[n_ops] = 5u; n_ops = n_ops + 1u;
+        }
+        if (has_mat) {
+            ops[n_ops] = 2u; n_ops = n_ops + 1u;
+            ops[n_ops] = 4u; n_ops = n_ops + 1u;
+        }
+        if (has_b) { ops[n_ops] = 3u; n_ops = n_ops + 1u; }
+    } else {
+        // mBA: B -> Matrix -> M -> CLUT -> A.
+        if (has_b) { ops[n_ops] = 3u; n_ops = n_ops + 1u; }
+        if (has_mat) {
+            ops[n_ops] = 4u; n_ops = n_ops + 1u;
+            ops[n_ops] = 2u; n_ops = n_ops + 1u;
+        }
+        if (has_clut) {
+            ops[n_ops] = 5u; n_ops = n_ops + 1u;
+            ops[n_ops] = 1u; n_ops = n_ops + 1u;
+        }
+    }
+    for (var s = 0u; s < n_ops; s = s + 1u) {
+        let op = ops[s];
+        if (op <= 3u) {
+            var coff = stage_off + 14u;
+            var clen = a_len;
+            if (op == 2u) {
+                coff = stage_off + 18u;
+                clen = m_len;
+            } else if (op == 3u) {
+                coff = stage_off + 22u;
+                clen = b_len;
+            }
+            v = apply_curves(v, coff, clen, true);
+        } else if (op == 4u) {
+            let mv = mul_stage_mat(stage_off, v.xyz);
+            v.x = sanitize_unit(mv.x + prog_f32(stage_off + 11u));
+            v.y = sanitize_unit(mv.y + prog_f32(stage_off + 12u));
+            v.z = sanitize_unit(mv.z + prog_f32(stage_off + 13u));
+        } else {
+            v = eval_clut(stage_off, v, trilinear);
+        }
+    }
+    return v;
+}
+
+fn lab_f(t: f32) -> f32 {
+    if (t > LAB_EPSILON) {
+        let r = pow(t, 1.0 / 3.0);
+        if (is_finite_f32(r) && r > 0.0) {
+            return r - (r - t / (r * r)) * (1.0 / 3.0);
+        }
+        return r;
+    }
+    return (LAB_KAPPA * t + 16.0) * (1.0 / 116.0);
+}
+
+fn lab_f_inv(t: f32) -> f32 {
+    if (t > LAB_DELTA) {
+        return t * t * t;
+    }
+    return (116.0 * t - 16.0) * (1.0 / LAB_KAPPA);
+}
+
+fn xyz_to_lab_v4_norm(xyz: vec3<f32>) -> vec3<f32> {
+    let fx = lab_f(max(xyz.x * (1.0 / D50_X), 0.0));
+    let fy = lab_f(max(xyz.y * (1.0 / D50_Y), 0.0));
+    let fz = lab_f(max(xyz.z * (1.0 / D50_Z), 0.0));
+    let l = 116.0 * fy - 16.0;
+    let a = 500.0 * (fx - fy);
+    let b = 200.0 * (fy - fz);
+    return vec3<f32>(
+        sanitize_unit(l * 0.01),
+        sanitize_unit((a + 128.0) * (1.0 / 255.0)),
+        sanitize_unit((b + 128.0) * (1.0 / 255.0)),
+    );
+}
+
+fn lab_v4_norm_to_xyz(lab: vec3<f32>) -> vec3<f32> {
+    let l = lab.x * 100.0;
+    let a = lab.y * 255.0 - 128.0;
+    let b = lab.z * 255.0 - 128.0;
+    let fy = (l + 16.0) * (1.0 / 116.0);
+    let fx = fy + a * (1.0 / 500.0);
+    let fz = fy - b * (1.0 / 200.0);
+    let xr = lab_f_inv(fx);
+    let yr = select(l * (1.0 / LAB_KAPPA), fy * fy * fy, l > LAB_KAPPA * LAB_EPSILON);
+    let zr = lab_f_inv(fz);
+    return vec3<f32>(max(xr * D50_X, 0.0), max(yr * D50_Y, 0.0), max(zr * D50_Z, 0.0));
+}
+
+// Unified forward (kind 0..=2: device -> XYZ) and inverse (kind 3..=5: XYZ -> device)
+// stage evaluator so the entry point invokes `eval_lut_stage` and `apply_curves` once.
+fn eval_pcs_stage(stage_off: u32, input: vec4<f32>) -> vec4<f32> {
+    let kind = program[stage_off];
+    let flags = program[stage_off + 1u];
+    if (kind == 2u || kind == 5u) {
+        var inp: vec4<f32>;
+        if (kind == 2u) {
+            inp = vec4<f32>(
+                sanitize_unit(input.x),
+                sanitize_unit(input.y),
+                sanitize_unit(input.z),
+                sanitize_unit(input.w),
+            );
+        } else {
+            let xyz = sanitize_nonneg_xyz(input.xyz);
+            var p: vec3<f32>;
+            if ((flags & 1u) != 0u) {
+                p = xyz_to_lab_v4_norm(xyz);
+                if ((flags & 2u) != 0u) {
+                    p = clamp(p * LAB_V4_TO_V2, vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+            } else {
+                p = vec3<f32>(
+                    sanitize_unit(xyz.x * PCS_XYZ_TO_NORM),
+                    sanitize_unit(xyz.y * PCS_XYZ_TO_NORM),
+                    sanitize_unit(xyz.z * PCS_XYZ_TO_NORM),
+                );
+            }
+            inp = vec4<f32>(p, 0.0);
+        }
+        let raw = eval_lut_stage(stage_off, flags, inp);
+        if (kind == 2u) {
+            var p = raw.xyz;
+            var xyz: vec3<f32>;
+            if ((flags & 1u) != 0u) {
+                if ((flags & 2u) != 0u) {
+                    p = clamp(p * LAB_V2_TO_V4, vec3<f32>(0.0), vec3<f32>(1.0));
+                }
+                xyz = lab_v4_norm_to_xyz(p);
+            } else {
+                xyz = p * PCS_XYZ_FROM_NORM;
+            }
+            return vec4<f32>(sanitize_nonneg_xyz(xyz), 0.0);
+        }
+        return vec4<f32>(
+            sanitize_unit(raw.x),
+            sanitize_unit(raw.y),
+            sanitize_unit(raw.z),
+            sanitize_unit(raw.w),
+        );
+    }
+
+    var cin = vec4<f32>(0.0);
+    let is_rgb = kind == 0u || kind == 3u;
+    let is_inv = kind >= 3u;
+    if (kind == 0u) {
+        cin = vec4<f32>(
+            sanitize_unit(input.x),
+            sanitize_unit(input.y),
+            sanitize_unit(input.z),
+            0.0,
+        );
+    } else if (kind == 1u) {
+        cin.x = sanitize_unit(input.x);
+    } else if (kind == 3u) {
+        cin = vec4<f32>(mul_stage_mat(stage_off, sanitize_nonneg_xyz(input.xyz)), 0.0);
+    } else {
+        let xyz = sanitize_nonneg_xyz(input.xyz);
+        cin.x = select(xyz.y, xyz_to_lab_v4_norm(xyz).x, (flags & 1u) != 0u);
+    }
+    let cout = apply_curves(cin, stage_off + 14u, select(1u, 3u, is_rgb), is_inv);
+    if (kind == 0u) {
+        return vec4<f32>(sanitize_nonneg_xyz(mul_stage_mat(stage_off, cout.xyz)), 0.0);
+    }
+    if (kind == 1u) {
+        var xyz: vec3<f32>;
+        if ((flags & 1u) != 0u) {
+            xyz = lab_v4_norm_to_xyz(vec3<f32>(cout.x, 128.0 / 255.0, 128.0 / 255.0));
+        } else {
+            xyz = vec3<f32>(cout.x * D50_X, cout.x * D50_Y, cout.x * D50_Z);
+        }
+        return vec4<f32>(sanitize_nonneg_xyz(xyz), 0.0);
+    }
+    if (kind == 3u) {
+        return vec4<f32>(cout.xyz, 0.0);
+    }
+    return vec4<f32>(cout.x, 0.0, 0.0, 0.0);
+}
+
+fn delta_e_76_xyz_d50(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let la = xyz_to_lab_v4_norm(a);
+    let lb = xyz_to_lab_v4_norm(b);
+    let dl = (la.x - lb.x) * 100.0;
+    let da = (la.y - lb.y) * 255.0;
+    let db = (la.z - lb.z) * 255.0;
+    let de = sqrt(dl * dl + da * da + db * db);
+    return select(0.0, de, is_finite_f32(de));
+}
+
+fn outside_matrix_gamut(v: f32) -> bool {
+    return !is_finite_f32(v) || v < -MATRIX_GAMUT_EPS || v > (1.0 + MATRIX_GAMUT_EPS);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn icc_softproof(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let w = params.dims.x;
+    let h = params.dims.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let idx = y * w + x;
+    let px = src_rgba[idx];
+    let flags = params.dims.z;
+    let premul = (flags & 1u) != 0u;
+    let alpha = sanitize_unit(px.w);
+
+    var rgb = px.xyz;
+    if (premul) {
+        if (alpha > 0.0) {
+            rgb = vec3<f32>(px.x / alpha, px.y / alpha, px.z / alpha);
+        } else {
+            rgb = vec3<f32>(0.0);
+        }
+    }
+
+    let need_gamut = (flags & 96u) != 0u;
+    let has_rel = params.stages.w != STAGE_NONE;
+    let rel_off = select(params.stages.y, params.stages.w, has_rel);
+    var xyz = vec3<f32>(0.0);
+    var proof_xyz = vec3<f32>(0.0);
+    var rt_xyz = vec3<f32>(0.0);
+    var cur = vec4<f32>(rgb, 0.0);
+    var disp = vec4<f32>(0.0);
+    var check_de = false;
+    var is_mat_rel = false;
+    var outside = false;
+    var need_rel_rt = false;
+
+    // 6-phase loop sharing a single `eval_pcs_stage` call site:
+    //   0: src_fwd, 1: proof_inv, 2: proof_fwd_rel,
+    //   3: proof_inv_rel (optional), 4: proof_fwd_rel for rt (optional), 5: disp_inv.
+    for (var phase = 0u; phase < 6u; phase = phase + 1u) {
+        if ((phase == 3u || phase == 4u) && !need_rel_rt) {
+            continue;
+        }
+        var st_off = params.stages.x;
+        var st_in = cur;
+        if (phase == 1u) {
+            st_off = params.stages.y;
+            st_in = vec4<f32>(xyz, 0.0);
+        } else if (phase == 2u || phase == 4u) {
+            st_off = params.stages.z;
+        } else if (phase == 3u) {
+            st_off = rel_off;
+            st_in = vec4<f32>(xyz, 0.0);
+        } else if (phase == 5u) {
+            st_off = params.dims.w;
+            var dxyz = proof_xyz;
+            if ((flags & 8u) != 0u) {
+                dxyz = dxyz * params.disp_scale.xyz;
+            }
+            st_in = vec4<f32>(dxyz, 0.0);
+        }
+        let res = eval_pcs_stage(st_off, st_in);
+        if (phase == 0u) {
+            xyz = res.xyz;
+            if ((flags & 2u) != 0u) {
+                xyz = xyz * params.src_abs.xyz;
+            }
+            if ((flags & 4u) != 0u) {
+                xyz = max(xyz * params.bpc.w + params.bpc.xyz, vec3<f32>(0.0));
+            }
+        } else if (phase == 1u || phase == 3u) {
+            cur = res;
+        } else if (phase == 2u) {
+            proof_xyz = res.xyz;
+            rt_xyz = proof_xyz;
+            if (need_gamut) {
+                if (program[rel_off] == 3u) {
+                    is_mat_rel = true;
+                    let lin = mul_stage_mat(rel_off, xyz);
+                    outside = outside_matrix_gamut(lin.x)
+                        || outside_matrix_gamut(lin.y)
+                        || outside_matrix_gamut(lin.z);
+                    check_de = outside || params.disp_scale.w > 1e-5;
+                } else {
+                    check_de = true;
+                }
+                need_rel_rt = check_de && has_rel;
+            }
+        } else if (phase == 4u) {
+            rt_xyz = res.xyz;
+        } else {
+            disp = res;
+        }
+    }
+
+    var de = 0.0;
+    var oog = false;
+    if (check_de) {
+        let thresh = params.src_abs.w;
+        de = delta_e_76_xyz_d50(xyz, rt_xyz);
+        if (is_mat_rel && thresh == 0.0) {
+            oog = outside || de > 1e-3;
+        } else {
+            oog = de > thresh;
+        }
+    }
+
+    var drgb = disp.xyz;
+    if ((flags & 16u) != 0u) {
+        drgb = vec3<f32>(disp.x, disp.x, disp.x);
+    }
+    if ((flags & 32u) != 0u && oog) {
+        let oa = params.overlay.w;
+        drgb = drgb * (1.0 - oa) + params.overlay.xyz * oa;
+    }
+    if (premul) {
+        if (alpha == 0.0) {
+            drgb = vec3<f32>(0.0);
+        } else {
+            drgb = drgb * alpha;
+        }
+    }
+    dst_rgba[idx] = vec4<f32>(
+        sanitize_unit(drgb.x),
+        sanitize_unit(drgb.y),
+        sanitize_unit(drgb.z),
+        alpha,
+    );
+    if ((flags & 64u) != 0u) {
+        let de_clean = select(0.0, max(de, 0.0), is_finite_f32(de));
+        diag_out[idx] = (bitcast<u32>(de_clean) & 0x7fffffffu) | select(0u, 0x80000000u, oog);
+    }
+}
+"#;
+
+/// Two-pass `var<workgroup>`-tiled separable Gaussian sharpen & clarity compute
+/// shader (`RgbaF32 -> RgbaF32`, `14,500 B` shared memory for `radius <= 20`,
+/// direct global-memory fallback for `radius > 20`).
+///
+/// - Pass 0 (`pass == 0`): horizontal Gaussian blur from `src_rgba` into
+///   `dst_rgba` (Rec.709 luminance of `[0, 1]`-sanitized RGB for `OutputLuma`
+///   and `Clarity`; finite-sanitized RGB for `UnsharpMask`).
+/// - Pass 1 (`pass == 1`): vertical Gaussian blur from `blur_buf` fused with
+///   the sharpen/clarity combine against `src_rgba` into `dst_rgba`, preserving
+///   alpha.
+pub const SHARPEN_WGSL: &str = r#"
+struct SharpenParams {
+    // x = width, y = height, z = radius, w = flags:
+    //   bits 0..2: mode (0 = OutputLuma, 1 = UnsharpMask, 2 = Clarity)
+    //   bit 2: pass (0 = horizontal blur, 1 = vertical blur + combine)
+    //   bits 3..5: border (0 = Clamp, 1 = Zero, 2 = Reflect101)
+    //   bit 5: has_halo_limit
+    //   bit 6: clamp_output
+    dims: vec4<u32>,
+    wg_offset: vec4<u32>,
+    // x = amount, y = threshold, z = halo_limit, w = unused
+    knobs: vec4<f32>,
+}
+
+const TILE: u32 = 16u;
+const MAX_SHARED_RADIUS: u32 = 20u;
+const SHARED_STRIDE: u32 = 56u; // TILE + 2 * MAX_SHARED_RADIUS
+
+@group(0) @binding(0) var<uniform> params: SharpenParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> blur_buf: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> weights: array<f32>;
+
+var<workgroup> shared_tile: array<vec4<f32>, 896>; // 16 * 56 * 16 B = 14,336 B
+var<workgroup> shared_weights: array<f32, 41>;     // 164 B
+
+fn sanitize_f32(x: f32) -> f32 {
+    if ((bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if (bits == 0x7f800000u) {
+        return 1.0;
+    }
+    if ((bits & 0x80000000u) != 0u) {
+        return 0.0;
+    }
+    return min(v, 1.0);
+}
+
+fn resolve_border(coord: i32, len: i32, mode: u32) -> i32 {
+    if (coord >= 0 && coord < len) {
+        return coord;
+    }
+    if (mode == 1u) {
+        return -1;
+    }
+    if (mode == 2u) {
+        if (len <= 1) {
+            return 0;
+        }
+        let two_p = 2 * (len - 1);
+        var idx = coord % two_p;
+        if (idx < 0) {
+            idx = idx + two_p;
+        }
+        if (idx >= len) {
+            idx = two_p - idx;
+        }
+        return idx;
+    }
+    return clamp(coord, 0, len - 1);
+}
+
+fn fetch_h(sx: i32, sy: u32, w: u32, luma_only: bool) -> vec4<f32> {
+    if (sx < 0) {
+        return vec4<f32>(0.0);
+    }
+    let px = src_rgba[sy * w + u32(sx)];
+    if (luma_only) {
+        let r = sanitize_unit(px.x);
+        let g = sanitize_unit(px.y);
+        let b = sanitize_unit(px.z);
+        return vec4<f32>(0.2126 * r + 0.7152 * g + 0.0722 * b, 0.0, 0.0, 0.0);
+    }
+    return vec4<f32>(sanitize_f32(px.x), sanitize_f32(px.y), sanitize_f32(px.z), 0.0);
+}
+
+fn fetch_v(sx: u32, sy: i32, w: u32) -> vec4<f32> {
+    if (sy < 0) {
+        return vec4<f32>(0.0);
+    }
+    return blur_buf[u32(sy) * w + sx];
+}
+
+fn combine_pixel(orig: vec4<f32>, blur: vec4<f32>, flags: u32, radius: u32) -> vec4<f32> {
+    let mode = flags & 3u;
+    let amount = params.knobs.x;
+    let thresh = params.knobs.y;
+    let halo = params.knobs.z;
+    let has_halo = (flags & 32u) != 0u;
+    let clamp_out = (flags & 64u) != 0u;
+
+    if (mode == 1u) {
+        // Per-channel RGB unsharp mask (matches libimg_ir::unsharp when unclamped/no halo).
+        if (amount == 0.0 || radius == 0u) {
+            if (clamp_out) {
+                return vec4<f32>(
+                    sanitize_unit(orig.x),
+                    sanitize_unit(orig.y),
+                    sanitize_unit(orig.z),
+                    orig.w,
+                );
+            }
+            return orig;
+        }
+        var o = array<f32, 3>(sanitize_f32(orig.x), sanitize_f32(orig.y), sanitize_f32(orig.z));
+        var b = array<f32, 3>(blur.x, blur.y, blur.z);
+        var out = array<f32, 3>(o[0], o[1], o[2]);
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            let diff = o[c] - b[c];
+            if (abs(diff) >= thresh) {
+                var delta = amount * diff;
+                if (has_halo) {
+                    delta = clamp(delta, -halo, halo);
+                }
+                out[c] = o[c] + delta;
+            }
+            if (clamp_out) {
+                out[c] = sanitize_unit(out[c]);
+            }
+        }
+        return vec4<f32>(out[0], out[1], out[2], orig.w);
+    }
+
+    let r = sanitize_unit(orig.x);
+    let g = sanitize_unit(orig.y);
+    let b = sanitize_unit(orig.z);
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let diff = luma - blur.x;
+    let ad = abs(diff);
+    var delta = 0.0;
+    if (ad > thresh) {
+        var gain = amount;
+        if (mode == 2u) {
+            // Midtone-weighted clarity bell: peaks at 1.0 for luma = 0.5, 0.0 at 0 and 1.
+            gain = amount * (4.0 * luma * (1.0 - luma));
+        }
+        let mag = (ad - thresh) * gain;
+        var signed_d = select(-mag, mag, diff >= 0.0);
+        if (has_halo) {
+            signed_d = clamp(signed_d, -halo, halo);
+        }
+        delta = signed_d;
+    }
+    return vec4<f32>(
+        clamp(r + delta, 0.0, 1.0),
+        clamp(g + delta, 0.0, 1.0),
+        clamp(b + delta, 0.0, 1.0),
+        orig.w,
+    );
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn sharpen(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let w = params.dims.x;
+    let h = params.dims.y;
+    let radius = params.dims.z;
+    let flags = params.dims.w;
+    let is_vert = (flags & 4u) != 0u;
+    let border = (flags >> 3u) & 3u;
+    let luma_only = (flags & 3u) != 1u;
+    let taps = 2u * radius + 1u;
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let wi = i32(w);
+    let hi = i32(h);
+    let ri = i32(radius);
+
+    if (radius <= MAX_SHARED_RADIUS) {
+        let tid = lid.y * TILE + lid.x;
+        if (tid < taps) {
+            shared_weights[tid] = weights[tid];
+        }
+        let span = TILE + 2u * radius;
+        if (!is_vert) {
+            let base_x = i32(wid.x * TILE + params.wg_offset.x) - ri;
+            let row_base = lid.y * SHARED_STRIDE;
+            if (y < h) {
+                for (var col = lid.x; col < span; col = col + TILE) {
+                    let sx = resolve_border(base_x + i32(col), wi, border);
+                    shared_tile[row_base + col] = fetch_h(sx, y, w, luma_only);
+                }
+            }
+            workgroupBarrier();
+            if (x >= w || y >= h) {
+                return;
+            }
+            var acc = vec4<f32>(0.0);
+            for (var k = 0u; k < taps; k = k + 1u) {
+                acc = acc + shared_tile[row_base + lid.x + k] * shared_weights[k];
+            }
+            dst_rgba[y * w + x] = acc;
+            return;
+        } else {
+            let base_y = i32(wid.y * TILE + params.wg_offset.y) - ri;
+            if (x < w) {
+                for (var row = lid.y; row < span; row = row + TILE) {
+                    let sy = resolve_border(base_y + i32(row), hi, border);
+                    shared_tile[row * TILE + lid.x] = fetch_v(x, sy, w);
+                }
+            }
+            workgroupBarrier();
+            if (x >= w || y >= h) {
+                return;
+            }
+            var acc = vec4<f32>(0.0);
+            for (var k = 0u; k < taps; k = k + 1u) {
+                acc = acc + shared_tile[(lid.y + k) * TILE + lid.x] * shared_weights[k];
+            }
+            let idx = y * w + x;
+            dst_rgba[idx] = combine_pixel(src_rgba[idx], acc, flags, radius);
+            return;
+        }
+    }
+
+    if (x >= w || y >= h) {
+        return;
+    }
+    var acc = vec4<f32>(0.0);
+    if (!is_vert) {
+        let xi = i32(x);
+        for (var k = 0u; k < taps; k = k + 1u) {
+            let sx = resolve_border(xi + i32(k) - ri, wi, border);
+            acc = acc + fetch_h(sx, y, w, luma_only) * weights[k];
+        }
+        dst_rgba[y * w + x] = acc;
+    } else {
+        let yi = i32(y);
+        for (var k = 0u; k < taps; k = k + 1u) {
+            let sy = resolve_border(yi + i32(k) - ri, hi, border);
+            acc = acc + fetch_v(x, sy, w) * weights[k];
+        }
+        let idx = y * w + x;
+        dst_rgba[idx] = combine_pixel(src_rgba[idx], acc, flags, radius);
+    }
+}
+"#;
+
 /// Static metadata for a built-in WGSL compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderDescriptor {
@@ -6463,6 +7766,24 @@ pub const ALL_SHADERS: &[ShaderDescriptor] = &[
         name: "burst_merge",
         entry_point: "burst_merge",
         source: BURST_MERGE_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "cube_lut",
+        entry_point: "cube_lut",
+        source: CUBE_LUT_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "icc_softproof",
+        entry_point: "icc_softproof",
+        source: ICC_SOFTPROOF_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "sharpen",
+        entry_point: "sharpen",
+        source: SHARPEN_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
 ];
@@ -6679,7 +8000,7 @@ mod tests {
 
     #[test]
     fn every_builtin_wgsl_shader_passes_strict_naga_validation() {
-        let expected: [(&str, usize, bool); 29] = [
+        let expected: [(&str, usize, bool); 32] = [
             ("rgba_u8_to_f32", 3, false),
             ("opchain", 3, false),
             ("masked_lerp_rgba_f32", 7, false),
@@ -6709,6 +8030,9 @@ mod tests {
             ("dcp_transform", 4, false),
             ("burst_align", 5, true),
             ("burst_merge", 7, false),
+            ("cube_lut", 4, false),
+            ("icc_softproof", 5, false),
+            ("sharpen", 5, true),
         ];
         assert_eq!(ALL_SHADERS.len(), expected.len());
 

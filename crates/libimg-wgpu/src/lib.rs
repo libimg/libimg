@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 //! Safe, portable WebGPU/Vulkan/Metal/DX12 compute backend for `libimg`, combining:
-//! - [`shaders`]: 29 static WGSL compute shaders (`rgba_u8_to_f32`, fused `opchain`, sparse
+//! - [`shaders`]: 32 static WGSL compute shaders (`rgba_u8_to_f32`, fused `opchain`, sparse
 //!   active-tile `masked_lerp_rgba_f32`, `var<workgroup>`-tiled separable `convolve_h`/`convolve_v`,
 //!   `rgba_f32_to_u8`, `tonemap`, separable `resample_h`/`resample_v`, `mipmap_2x2`, SmartRAW
 //!   `hot_pixel`/`bayer_demosaic`/`bayer_rcd`/`bayer_amaze`/`highlight_recover`/
 //!   `guided_highlight`/`dcp_transform`/`defringe`/`cfa_denoise`/`xtrans_demosaic`/
 //!   `xtrans_directional`/`xtrans_markesteijn`/`raw_denoise`, guided-filter local tone mapping
-//!   `ltm_prep`/`ltm_box_h`/`ltm_box_v`/`ltm_apply`, and Burst HDR `burst_align`/`burst_merge`)
+//!   `ltm_prep`/`ltm_box_h`/`ltm_box_v`/`ltm_apply`, Burst HDR `burst_align`/`burst_merge`,
+//!   1D/3D `.cube` LUT `cube_lut`, exact ICC v2/v4 `icc_softproof`, and
+//!   `var<workgroup>`-tiled separable `sharpen`)
 //!   validated at compile/init boundaries via `naga::front::wgsl::parse_str` +
 //!   `naga::valid::Validator` (and verified for Metal MSL translation in tests).
 //! - [`backend`]: [`WgpuBackend`] executing GPU-resident [`GpuImageHandle`] / [`GpuGraph`] and
@@ -26,22 +28,25 @@ pub use backend::{
     GpuDefringeParams, GpuExecOutput, GpuGraph, GpuGraphOp, GpuGraphOutput, GpuGraphPlan,
     GpuHighlightRecoverParams, GpuHighlightRecoveryMode, GpuHotPixelParams, GpuHsvLut,
     GpuHsvLutEncoding, GpuImageFormat, GpuImageHandle, GpuMemoryArchitecture, GpuOpChainParams,
-    GpuRawDenoiseParams, GpuSparseDispatchStats, GpuStage, GpuStageTelemetry, GpuStagingMode,
-    GpuTileConfig, GpuTilePlan, GpuTileRect, GpuTiledOutput, GpuTimingBreakdown, GpuTransferStats,
-    GpuTuning, GpuXTransAlgorithm, GpuXTransDemosaicParams, GpuXTransPattern, MAX_CONVOLVE_RADIUS,
-    MAX_GPU_BURST_ALIGN_RADIUS, MAX_GPU_BURST_BLOCK_SIZE, MAX_GPU_BURST_EV_ABS,
-    MAX_GPU_BURST_FRAMES, MAX_GPU_DCP_HSV_ENTRIES, MAX_GPU_DCP_TONE_CURVE_LEN, MAX_GPU_GRAPH_OPS,
+    GpuRawDenoiseParams, GpuSharpenMode, GpuSharpenParams, GpuSparseDispatchStats, GpuStage,
+    GpuStageTelemetry, GpuStagingMode, GpuTileConfig, GpuTilePlan, GpuTileRect, GpuTiledOutput,
+    GpuTimingBreakdown, GpuTransferStats, GpuTuning, GpuXTransAlgorithm, GpuXTransDemosaicParams,
+    GpuXTransPattern, MAX_CONVOLVE_RADIUS, MAX_GPU_BURST_ALIGN_RADIUS, MAX_GPU_BURST_BLOCK_SIZE,
+    MAX_GPU_BURST_EV_ABS, MAX_GPU_BURST_FRAMES, MAX_GPU_DCP_HSV_ENTRIES,
+    MAX_GPU_DCP_TONE_CURVE_LEN, MAX_GPU_GRAPH_OPS, MAX_GPU_SHARPEN_AMOUNT, MAX_GPU_SHARPEN_SIGMA,
     PackedU8Input, PinnedStagingRing, WgpuBackend, WgpuConfig, lower_compiled_opchain,
     lower_opchain_unfused, probe_adapter, probe_default_adapter,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::{GpuCubeLutParams, GpuSoftProofOutput, GpuSoftProofParams};
 pub use shaders::{
     ALL_SHADERS, BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, BURST_ALIGN_WGSL,
-    BURST_MERGE_WGSL, CFA_DENOISE_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_WGSL, DCP_TRANSFORM_WGSL,
-    DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL, HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL,
-    LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL,
-    MAX_SHARED_BOX_RADIUS, MAX_SHARED_CONVOLVE_RADIUS, MAX_WORKGROUP_STORAGE_BYTES,
-    MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL,
-    RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, ShaderDescriptor, TONEMAP_WGSL, ValidatedShader,
-    WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL, XTRANS_DIRECTIONAL_WGSL, XTRANS_MARKESTEIJN_WGSL,
-    validate_all_shaders, validate_wgsl,
+    BURST_MERGE_WGSL, CFA_DENOISE_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_WGSL, CUBE_LUT_WGSL,
+    DCP_TRANSFORM_WGSL, DEFRINGE_WGSL, GUIDED_HIGHLIGHT_WGSL, HIGHLIGHT_RECOVER_WGSL,
+    HOT_PIXEL_WGSL, ICC_SOFTPROOF_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL,
+    LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL, MAX_SHARED_BOX_RADIUS, MAX_SHARED_CONVOLVE_RADIUS,
+    MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL,
+    RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL, RGBA_U8_TO_F32_WGSL, SHARPEN_WGSL, ShaderDescriptor,
+    TONEMAP_WGSL, ValidatedShader, WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL,
+    XTRANS_DIRECTIONAL_WGSL, XTRANS_MARKESTEIJN_WGSL, validate_all_shaders, validate_wgsl,
 };

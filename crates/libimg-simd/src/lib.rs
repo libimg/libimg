@@ -3604,6 +3604,107 @@ pub fn jxl_epf_row_f32(
     scalar::jxl_epf_row_f32(src, dst, sigma_row, params);
 }
 
+/// Apply one mirror-padded 3×3 ISO/IEC 18181-1 §J.1 Gaborish deblocking row filter
+/// (`(r0 * k0 + adj * k1) + diag * k2`) over `min(rm, r0, rp, dst)` elements.
+///
+/// FMA-free and bit-exact with [`scalar::jxl_gaborish_row_f32`].
+#[inline]
+pub fn jxl_gaborish_row_f32(
+    rm: &[f32],
+    r0: &[f32],
+    rp: &[f32],
+    k0: f32,
+    k1: f32,
+    k2: f32,
+    dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_gaborish_row_f32(rm, r0, rp, k0, k1, k2, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_gaborish_row_f32(rm, r0, rp, k0, k1, k2, dst) };
+            return;
+        }
+    }
+    scalar::jxl_gaborish_row_f32(rm, r0, rp, k0, k1, k2, dst);
+}
+
+/// Compute an 8×8 separable inverse DCT-II of `block`, replace non-finite outputs with `+0.0`,
+/// and store the 8×8 result into `dst` at row stride `dst_stride`.
+///
+/// No-op when `dst_stride < 8` or `dst` cannot hold `7 * dst_stride + 8` elements.
+/// FMA-free and bit-exact with [`scalar::jxl_idct_8x8_store_f32`].
+#[inline]
+pub fn jxl_idct_8x8_store_f32(block: &[f32; 64], dst: &mut [f32], dst_stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_idct_8x8_store_f32(block, dst, dst_stride) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_idct_8x8_store_f32(block, dst, dst_stride) };
+            return;
+        }
+    }
+    scalar::jxl_idct_8x8_store_f32(block, dst, dst_stride);
+}
+
+/// Copy a `dims = (width, height)` `f32` block from `src` (stride `src_stride`) into `dst`
+/// (stride `dst_stride`), optionally transposing (`src[x * src_stride + y]`), replacing any
+/// non-finite sample with `+0.0`.
+///
+/// No-op when either dimension is zero or either buffer/stride is out of bounds.
+/// Bit-exact with [`scalar::jxl_sanitize_store_f32`].
+#[inline]
+pub fn jxl_sanitize_store_f32(
+    src: &[f32],
+    src_stride: usize,
+    dst: &mut [f32],
+    dst_stride: usize,
+    dims: (usize, usize),
+    transposed: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::jxl_kernels::jxl_sanitize_store_f32(
+                    src, src_stride, dst, dst_stride, dims, transposed,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::jxl_kernels::jxl_sanitize_store_f32(
+                    src, src_stride, dst, dst_stride, dims, transposed,
+                )
+            };
+            return;
+        }
+    }
+    scalar::jxl_sanitize_store_f32(src, src_stride, dst, dst_stride, dims, transposed);
+}
+
 // ============================================================================
 // JPEG, WebP VP8, and PNG encode kernels (bit-exact scalar / AVX2 / NEON)
 // ============================================================================

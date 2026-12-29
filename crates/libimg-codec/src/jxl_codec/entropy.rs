@@ -1564,6 +1564,33 @@ pub(super) fn write_prefix_entropy_header(
     }
 }
 
+// Placed after all production items so `wasm32` line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+impl EntropyCode {
+    /// Construct a reader reusing a caller-owned LZ77 window allocation (cleared first).
+    pub(super) fn reader_with_window<'a>(
+        &'a self,
+        br: &mut BitReader<'_>,
+        dist_multiplier: u32,
+        budget: &'a ResourceBudget,
+        mut window: Vec<u32>,
+    ) -> ImgResult<EntropyReader<'a>> {
+        window.clear();
+        let mut r = self.reader(br, dist_multiplier, budget)?;
+        r.window = window;
+        Ok(r)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EntropyReader<'_> {
+    /// Return the LZ77 history buffer for reuse across subsequent streams.
+    #[inline]
+    pub(super) fn into_window(self) -> Vec<u32> {
+        self.window
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

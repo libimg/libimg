@@ -115,6 +115,7 @@ pub struct JpegBandSlot {
     tail_acc: u32,
     tail_bits: u32,
     overflowed: bool,
+    done: bool,
 }
 
 impl Default for JpegBandSlot {
@@ -127,6 +128,7 @@ impl Default for JpegBandSlot {
             tail_acc: 0,
             tail_bits: 0,
             overflowed: false,
+            done: false,
         }
     }
 }
@@ -581,7 +583,20 @@ fn try_encode_parallel(
         .min((scratch_cap - slots_overhead) / active_bands as u64);
 
     let task = |idx: usize, band: &mut [JpegBandSlot]| -> ImgResult<()> {
-        let slot = &mut band[0];
+        if idx >= active_bands {
+            return Err(ImgError::malformed_bounds(
+                "JpegBandExecutor passed out-of-range band index",
+                None,
+                active_bands as u64,
+                idx as u64,
+            ));
+        }
+        let Some(slot) = band.first_mut() else {
+            return Err(ImgError::malformed(
+                "JpegBandExecutor passed empty band slot slice",
+                None,
+            ));
+        };
         let r_start = idx * rows_per_band;
         let r_end = (r_start + rows_per_band).min(mcu_rows);
         encode_band(
@@ -593,6 +608,7 @@ fn try_encode_parallel(
             &shared_used,
             slot,
         );
+        slot.done = true;
         Ok(())
     };
     {
@@ -600,7 +616,7 @@ fn try_encode_parallel(
         exec(&mut refs, &task)?;
     }
 
-    if slots.iter().any(|s| s.overflowed) {
+    if slots.iter().any(|s| !s.done || s.overflowed) {
         return Ok(None);
     }
 
@@ -1723,5 +1739,71 @@ mod tests {
         // `round()` and Q4/f32 `round_ties_even()` can move one pixel by up to 4 LSB.
         assert!(max_diff <= 4, "444 q95 max_diff={max_diff}");
         assert!(mean_diff < 0.25, "444 q95 mean_diff={mean_diff}");
+    }
+
+    #[test]
+    fn band_executor_guards_skipped_oob_and_empty_slots() {
+        let (w, h) = (128u32, 128u32); // 8x8 = 64 MCUs in 4:2:0
+        let mut data = vec![0u8; (w * h * 3) as usize];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let spec = ImageSpec::new(w, h, PixelFormat::RGB8).unwrap();
+        let opts = JpegEncodeOptions::default();
+        let budget = ResourceBudget::default();
+        let seq = encode_jpeg_with_budget(&spec, &data, opts, None, &budget).unwrap();
+
+        // Skipping a band slot must fall back to sequential (never emit a truncated JPEG).
+        let skip_exec = |bands: &mut [&mut [JpegBandSlot]], task: &JpegBandTask<'_>| {
+            if let Some(first) = bands.first_mut() {
+                task(0, first)?;
+            }
+            Ok(())
+        };
+        let skipped = encode_jpeg_with_bands(
+            &spec,
+            &data,
+            opts,
+            None,
+            &budget,
+            false,
+            Some((4, &skip_exec)),
+        )
+        .unwrap();
+        assert_eq!(skipped, seq);
+
+        // Out-of-range band index must return MalformedContainer instead of panicking.
+        let oob_exec = |bands: &mut [&mut [JpegBandSlot]], task: &JpegBandTask<'_>| {
+            let n = bands.len();
+            task(n, bands[0])
+        };
+        let oob_err = encode_jpeg_with_bands(
+            &spec,
+            &data,
+            opts,
+            None,
+            &budget,
+            false,
+            Some((4, &oob_exec)),
+        )
+        .unwrap_err();
+        assert!(matches!(oob_err, ImgError::MalformedContainer { .. }));
+
+        // Empty slot slice must return MalformedContainer instead of panicking.
+        let empty_exec = |_bands: &mut [&mut [JpegBandSlot]], task: &JpegBandTask<'_>| {
+            let mut empty: [JpegBandSlot; 0] = [];
+            task(0, &mut empty)
+        };
+        let empty_err = encode_jpeg_with_bands(
+            &spec,
+            &data,
+            opts,
+            None,
+            &budget,
+            false,
+            Some((4, &empty_exec)),
+        )
+        .unwrap_err();
+        assert!(matches!(empty_err, ImgError::MalformedContainer { .. }));
     }
 }

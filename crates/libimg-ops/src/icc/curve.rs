@@ -813,3 +813,214 @@ fn invert_samples_sqrt(samples: &[f32], live: &mut LiveBudget<'_>) -> ImgResult<
     }
     Ok(Arc::new(out))
 }
+
+// Appended at EOF so `wasm32` line numbers in `minimal`/`web_default` remain
+// byte-identical (`+0 B`).
+#[cfg(not(target_arch = "wasm32"))]
+const CURVE_DESC_WORDS: usize = 12;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_steep_fallback(fb: SteepFallback) -> (u32, [f32; 7]) {
+    let mut p = [0.0f32; 7];
+    match fb {
+        SteepFallback::None => (0, p),
+        SteepFallback::GammaInv(exp) => {
+            p[0] = exp as f32;
+            (1, p)
+        }
+        SteepFallback::ParametricInv(pc) => match pc {
+            ParametricCurve::Type0 { g } => {
+                p[0] = (1.0 / g) as f32;
+                (2, p)
+            }
+            ParametricCurve::Type1 { g, a, b } => {
+                p[0] = (1.0 / g) as f32;
+                p[1] = a as f32;
+                p[2] = b as f32;
+                (3, p)
+            }
+            ParametricCurve::Type2 { g, a, b, c } => {
+                p[0] = (1.0 / g) as f32;
+                p[1] = a as f32;
+                p[2] = b as f32;
+                p[3] = c as f32;
+                (4, p)
+            }
+            ParametricCurve::Type3 { g, a, b, c, d } => {
+                p[0] = (1.0 / g) as f32;
+                p[1] = a as f32;
+                p[2] = b as f32;
+                p[3] = c as f32;
+                p[4] = d as f32;
+                (5, p)
+            }
+            ParametricCurve::Type4 {
+                g,
+                a,
+                b,
+                c,
+                d,
+                e,
+                f,
+            } => (
+                6,
+                [
+                    (1.0 / g) as f32,
+                    a as f32,
+                    b as f32,
+                    c as f32,
+                    d as f32,
+                    e as f32,
+                    f as f32,
+                ],
+            ),
+        },
+        SteepFallback::CicpFromLinear(tc) => match tc {
+            CicpTransfer::Bt470M => {
+                p[0] = (1.0 / 2.2f64) as f32;
+                (1, p)
+            }
+            CicpTransfer::Bt470Bg => {
+                p[0] = (1.0 / 2.8f64) as f32;
+                (1, p)
+            }
+            CicpTransfer::Smpte2084Pq => (7, p),
+            CicpTransfer::Hlg => (8, p),
+            CicpTransfer::Smpte428 => (9, p),
+            CicpTransfer::Log100 => (10, p),
+            CicpTransfer::Log100Sqrt10 => (11, p),
+            CicpTransfer::Linear => {
+                p[0] = 1.0;
+                (1, p)
+            }
+            CicpTransfer::Srgb => {
+                p[0] = (1.0 / 2.4f64) as f32;
+                p[1] = (1.0 / 1.055f64) as f32;
+                p[2] = (0.055 / 1.055f64) as f32;
+                p[3] = (1.0 / 12.92f64) as f32;
+                p[4] = 0.04045;
+                (5, p)
+            }
+            CicpTransfer::Smpte240 => {
+                // For `u < STEEP_EXACT_CUTOFF (1/256) < 0.0228`, `encode_linear(u) = 4.0 * u`.
+                p[3] = 0.25;
+                p[4] = 1.0;
+                (5, p)
+            }
+            CicpTransfer::Bt709
+            | CicpTransfer::Bt601
+            | CicpTransfer::Iec61966_2_4
+            | CicpTransfer::Bt1361
+            | CicpTransfer::Bt2020_10
+            | CicpTransfer::Bt2020_12 => {
+                // For `u < STEEP_EXACT_CUTOFF (1/256) < 0.01805`, `encode_linear(u) = 4.5 * u`.
+                p[3] = (1.0 / 4.5f64) as f32;
+                p[4] = 1.0;
+                (5, p)
+            }
+        },
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_curve_desc(
+    w: &mut super::softproof::ProgramWriter<'_>,
+    kind: u32,
+    fb_kind: u32,
+    data_off: u32,
+    len: u32,
+    params: [f32; 7],
+) -> ImgResult<u32> {
+    let off = w.reserve(CURVE_DESC_WORDS)?;
+    w.push(kind);
+    w.push(fb_kind);
+    w.push(data_off);
+    w.push(len);
+    for v in params {
+        w.push(v.to_bits());
+    }
+    w.push(0);
+    Ok(off)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompiledCurve {
+    /// Append this curve to a [`super::softproof::ProgramWriter`], returning its
+    /// 12-word descriptor offset (`0` for identity).
+    pub(super) fn append_program_curve(
+        &self,
+        w: &mut super::softproof::ProgramWriter<'_>,
+    ) -> ImgResult<u32> {
+        match self {
+            Self::Identity => Ok(0),
+            Self::UniformLut(tbl) | Self::FineLut(tbl) => {
+                if tbl.is_empty() {
+                    return Ok(0);
+                }
+                let key = (1u8, Arc::as_ptr(tbl) as usize, 0, tbl.len());
+                if let Some(off) = w.lookup(key) {
+                    return Ok(off);
+                }
+                let data_off = w.reserve(tbl.len())?;
+                for &v in tbl.iter() {
+                    w.push(v.to_bits());
+                }
+                let off = write_curve_desc(w, 1, 0, data_off, tbl.len() as u32, [0.0; 7])?;
+                w.record(key, off);
+                Ok(off)
+            }
+            Self::SqrtLut { table, fallback } => {
+                if table.is_empty() {
+                    return Ok(0);
+                }
+                let tbl_key = (2u8, Arc::as_ptr(table) as usize, 0, table.len());
+                let data_off = if let Some(d) = w.lookup(tbl_key) {
+                    d
+                } else {
+                    let d = w.reserve(table.len())?;
+                    for &v in table.iter() {
+                        w.push(v.to_bits());
+                    }
+                    w.record(tbl_key, d);
+                    d
+                };
+                let (fb_kind, params) = encode_steep_fallback(*fallback);
+                write_curve_desc(w, 2, fb_kind, data_off, table.len() as u32, params)
+            }
+            Self::TableU8 { data, offset, len } => {
+                if *len == 0 {
+                    return Ok(0);
+                }
+                let key = (3u8, Arc::as_ptr(data) as usize, *offset, *len);
+                if let Some(off) = w.lookup(key) {
+                    return Ok(off);
+                }
+                let slice = &data[*offset..*offset + *len];
+                let data_off = w.reserve(slice.len())?;
+                for &b in slice {
+                    w.push((f32::from(b) * (1.0 / 255.0)).to_bits());
+                }
+                let off = write_curve_desc(w, 1, 0, data_off, slice.len() as u32, [0.0; 7])?;
+                w.record(key, off);
+                Ok(off)
+            }
+            Self::TableU16 { data, offset, len } => {
+                if *len == 0 {
+                    return Ok(0);
+                }
+                let key = (4u8, Arc::as_ptr(data) as usize, *offset, *len);
+                if let Some(off) = w.lookup(key) {
+                    return Ok(off);
+                }
+                let slice = &data[*offset..*offset + *len];
+                let data_off = w.reserve(slice.len())?;
+                for &v in slice {
+                    w.push((f32::from(v) * (1.0 / 65535.0)).to_bits());
+                }
+                let off = write_curve_desc(w, 1, 0, data_off, slice.len() as u32, [0.0; 7])?;
+                w.record(key, off);
+                Ok(off)
+            }
+        }
+    }
+}

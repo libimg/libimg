@@ -129,7 +129,7 @@ Each format family is isolated in its own feature-gated integration test binary:
   regression tests
 - `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
   tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
-  sub-pixel Burst HDR (29 built-in + 2 direct WGSL shaders), plus
+  sub-pixel Burst HDR (now 32 built-in + 2 direct WGSL shaders with M23 W2), plus
   `extract_raw_preview` (optional `LIBIMG_RAW37_DIR`), `HeaderRing`/`MultiSink`,
   and `XmpDocument` ↔ `crs:` round-trips
 - `m21_w4_ultrahdr_dwa_and_mudroom.rs` — OpenEXR `DWAA`/`DWAB` encode/decode
@@ -165,6 +165,17 @@ Each format family is isolated in its own feature-gated integration test binary:
   `--multichannel-gain-map` and canonical `content_hash` compatibility),
   `MetadataPolicy` redaction, deterministic JSON/NDJSON manifests, and
   optional `LIBIMG_TEST_W2_DUMP_DIR` black-box dump)
+- `m23_w2_jxl_and_wgpu.rs` — `SoftProofTransform::export_program` budget &
+  deduplication checks, plus (under `--features wgpu`) CPU↔GPU parity,
+  `NaN`/`Inf` sanitization, bounded VRAM, and zero-seam 2D-tiled execution for
+  1D/3D `.cube` LUT (`cube_lut`, tetrahedral & trilinear, `LinearSrgb`/`Srgb`,
+  extreme domains), exact ICC v2/v4 soft-proofing (`icc_softproof`, RGB/Gray/
+  CMYK `mft1`/`mft2` `v2_lab` + `B2A1` `proof_inv_rel`, `mAB`/`mBA` v4, BPC,
+  paper-white, PQ/HLG/gamma/`para` type-2 steep knees, premultiplied alpha,
+  OOG overlay, mask & per-pixel `ΔE*ab`), and `var<workgroup>`-tiled separable
+  `sharpen` (`OutputLuma`, `UnsharpMask`, `Clarity`, `r <= 20` shared-memory
+  and `r > 20` direct fallback, `tile_edge < halo`, chained `RgbaF32` and
+  `BayerF32` tiled graphs)
 
 ### `crates/libimg-bench/tests/`
 

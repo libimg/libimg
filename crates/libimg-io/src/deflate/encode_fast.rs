@@ -868,6 +868,8 @@ impl Encoder {
     }
 
     /// Enable or disable bit-exact SIMD Adler-32 acceleration (when `feature = "simd"` is enabled).
+    ///
+    /// Available on non-`wasm32` targets only (`#[cfg(not(target_arch = "wasm32"))]`).
     pub fn set_simd(&mut self, enabled: bool) {
         self.simd = enabled;
     }
@@ -906,6 +908,8 @@ impl Encoder {
     }
 
     /// Clear all compressed bytes emitted so far while retaining the output buffer capacity.
+    ///
+    /// Available on non-`wasm32` targets only (`#[cfg(not(target_arch = "wasm32"))]`).
     pub fn clear_output(&mut self) {
         self.bw.out.clear();
     }

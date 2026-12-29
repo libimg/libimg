@@ -2170,3 +2170,76 @@ pub(super) fn decode_modular_frame(
     // 4. Inverse global transforms in reverse order.
     Ok((state.finish()?, lf_dequant))
 }
+
+// Appended at EOF so `wasm32` line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+impl ModularFrameState<'_> {
+    /// Decode an auxiliary Modular substream against an immutable `&self` and a
+    /// caller-capped `worker_budget`, returning `(channels, delta_total, delta_palette)`
+    /// for deterministic merging via [`Self::merge_aux_budget`].
+    pub(super) fn decode_aux_substream_shared(
+        &self,
+        br: &mut BitReader<'_>,
+        stream_id: i32,
+        subs: Vec<Channel>,
+        worker_budget: &ResourceBudget,
+    ) -> ImgResult<(Vec<Channel>, u64, u64)> {
+        let mut expected = Vec::with_capacity(subs.len());
+        for ch in &subs {
+            expected.push(
+                ch.w.checked_mul(ch.h)
+                    .ok_or_else(|| ImgError::overflow("jxl_aux_substream", None, None))?,
+            );
+        }
+        let init_total = self.acct.total_alloc_bytes;
+        let init_pal = self.acct.palette_bytes;
+        let mut local_acct = ModularBudget {
+            budget: worker_budget,
+            compressed_bytes: self.acct.compressed_bytes,
+            base_live_bytes: 0,
+            total_alloc_bytes: init_total,
+            palette_bytes: init_pal,
+        };
+        let out = decode_substream(
+            br,
+            stream_id,
+            subs,
+            self.global_tree.as_ref(),
+            self.bit_depth,
+            &mut local_acct,
+        )?;
+        if out.len() != expected.len()
+            || out
+                .iter()
+                .zip(&expected)
+                .any(|(ch, &exp)| ch.data.len() != exp)
+        {
+            return Err(ImgError::malformed(
+                "JXL auxiliary Modular substream channel shape mismatch",
+                Some(br.byte_offset() as u64),
+            ));
+        }
+        Ok((
+            out,
+            local_acct.total_alloc_bytes - init_total,
+            local_acct.palette_bytes - init_pal,
+        ))
+    }
+
+    /// Merge cumulative `(delta_total, delta_palette)` from a parallel
+    /// [`Self::decode_aux_substream_shared`] call back into the frame budget tracker.
+    pub(super) fn merge_aux_budget(
+        &mut self,
+        delta_total: u64,
+        delta_palette: u64,
+    ) -> ImgResult<()> {
+        self.acct.charge_total(delta_total)?;
+        self.acct.charge_palette(delta_palette)
+    }
+
+    /// Current base live bytes tracked by the frame's Modular budget.
+    #[inline]
+    pub(super) fn base_live_bytes(&self) -> u64 {
+        self.acct.base_live_bytes
+    }
+}

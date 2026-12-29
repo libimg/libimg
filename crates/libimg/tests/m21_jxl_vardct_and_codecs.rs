@@ -805,9 +805,9 @@ mod jxl_vardct_tests {
                 if mw <= 1 {
                     assert_eq!(c, 0, "{label} mw={mw} must not invoke executor");
                 } else if label == "273x259_mg_epf3" {
-                    // 4 PassGroups (in ceil(4/mw) batches) + 3 Gaborish + 3 EPF passes.
-                    let exp_pg = 4usize.div_ceil(mw.min(4));
-                    assert_eq!(c, exp_pg + 6, "{label} mw={mw} calls={c}");
+                    // Streaming single-chunk dispatch: 1 dynamic PassGroup pass (reusing
+                    // per-worker GroupScratch) + 1 fused Gaborish/EPF0-2/pack pass.
+                    assert_eq!(c, 2, "{label} mw={mw} calls={c}");
                     assert!(mb >= 2 && mb <= mw, "{label} mw={mw} mb={mb}");
                 } else if label == "273x65_mg_prog" || label == "273x17_mg_epf0" {
                     // 2 PassGroups, npx < 65536 (so restoration stays sequential).
@@ -867,6 +867,45 @@ mod jxl_vardct_tests {
             decode_jxl_with_bands(&epf0, &budget, true, 4, Some(&fail_exec)),
             Err(ImgError::MalformedContainer { .. })
         ));
+
+        // Buggy executors (skipping all slots, OOB worker index, or undersized band)
+        // fail closed instead of panicking or returning uninitialized pixels.
+        let epf3 = from_hex(VD_273X259_MG_EPF3);
+        let skip_exec = |_bands: &mut [&mut [f32]], _task: &JxlBandTask<'_>| Ok(());
+        let oob_exec = |bands: &mut [&mut [f32]], task: &JxlBandTask<'_>| {
+            let n = bands.len();
+            task(n, bands[0])
+        };
+        let empty_exec = |_bands: &mut [&mut [f32]], task: &JxlBandTask<'_>| task(0, &mut []);
+        for sample in [&epf0, &epf3] {
+            assert!(decode_jxl_with_bands(sample, &budget, true, 4, Some(&skip_exec)).is_err());
+            assert!(decode_jxl_with_bands(sample, &budget, true, 4, Some(&oob_exec)).is_err());
+            assert!(decode_jxl_with_bands(sample, &budget, true, 4, Some(&empty_exec)).is_err());
+        }
+        // Skip only the second (fused restoration) dispatch on streaming `273x259_mg_epf3`.
+        let step = AtomicUsize::new(0);
+        let skip_rest = |bands: &mut [&mut [f32]], task: &JxlBandTask<'_>| {
+            if step.fetch_add(1, Ordering::Relaxed) == 0 {
+                for (idx, band) in bands.iter_mut().enumerate() {
+                    task(idx, band)?;
+                }
+            }
+            Ok(())
+        };
+        assert!(decode_jxl_with_bands(&epf3, &budget, true, 4, Some(&skip_rest)).is_err());
+        // Undersized scratch on the fused restoration dispatch also fails closed.
+        let step2 = AtomicUsize::new(0);
+        let short_rest = |bands: &mut [&mut [f32]], task: &JxlBandTask<'_>| {
+            if step2.fetch_add(1, Ordering::Relaxed) == 0 {
+                for (idx, band) in bands.iter_mut().enumerate() {
+                    task(idx, band)?;
+                }
+                Ok(())
+            } else {
+                task(0, &mut [])
+            }
+        };
+        assert!(decode_jxl_with_bands(&epf3, &budget, true, 4, Some(&short_rest)).is_err());
     }
 }
 

@@ -809,6 +809,202 @@ pub fn sharpen_for_output_rgba_f32(
     Ok(())
 }
 
+// ============================================================================
+// Flattened, budget-bounded program export for GPU evaluation (non-wasm32)
+// ============================================================================
+
+/// Wire-format version stored at word `0` of [`SoftProofProgram::words`].
+pub const SOFTPROOF_PROGRAM_VERSION: u32 = 1;
+/// Maximum byte length of an exported [`SoftProofProgram`] (`64 MiB`).
+pub const MAX_SOFTPROOF_PROGRAM_BYTES: u64 = 64 * 1024 * 1024;
+/// Sentinel offset stored in `stage_offsets[3]` when no separate relative-colorimetric
+/// proof inverse stage is present.
+pub const SOFTPROOF_STAGE_NONE: u32 = u32::MAX;
+
+/// Budget-checked builder for the flat `u32` word stream in [`SoftProofProgram`].
+///
+/// Word `0` holds [`SOFTPROOF_PROGRAM_VERSION`], so curve offset `0` always
+/// denotes the identity curve.
+pub(super) struct ProgramWriter<'a> {
+    words: Vec<u32>,
+    /// Deduplication cache keyed by `(tag, ptr_addr, offset, len) -> word_off`.
+    cache: Vec<((u8, usize, usize, usize), u32)>,
+    budget: &'a ResourceBudget,
+    cap_bytes: u64,
+}
+
+impl<'a> ProgramWriter<'a> {
+    fn new(budget: &'a ResourceBudget) -> ImgResult<Self> {
+        let cap_bytes = budget.max_live_bytes.min(MAX_SOFTPROOF_PROGRAM_BYTES);
+        let mut w = Self {
+            words: Vec::new(),
+            cache: Vec::new(),
+            budget,
+            cap_bytes,
+        };
+        w.reserve(1)?;
+        w.words.push(SOFTPROOF_PROGRAM_VERSION);
+        Ok(w)
+    }
+
+    pub(super) fn lookup(&self, key: (u8, usize, usize, usize)) -> Option<u32> {
+        self.cache.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    pub(super) fn record(&mut self, key: (u8, usize, usize, usize), off: u32) {
+        self.cache.push((key, off));
+    }
+
+    pub(super) fn reserve(&mut self, extra_words: usize) -> ImgResult<u32> {
+        let cur = self.words.len();
+        let next = cur
+            .checked_add(extra_words)
+            .ok_or_else(|| ImgError::overflow("softproof_program_words", None, None))?;
+        let next_bytes = (next as u64)
+            .checked_mul(4)
+            .ok_or_else(|| ImgError::overflow("softproof_program_bytes", None, None))?;
+        if next_bytes > self.cap_bytes {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                self.cap_bytes,
+                next_bytes,
+            ));
+        }
+        self.budget.check_alloc_bytes(next_bytes)?;
+        self.words.try_reserve(extra_words).map_err(|_| {
+            ImgError::budget_exceeded(BudgetKind::LiveBytes, self.cap_bytes, next_bytes)
+        })?;
+        u32::try_from(cur)
+            .map_err(|_| ImgError::overflow("softproof_program_offset", Some(cur as u64), None))
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, word: u32) {
+        self.words.push(word);
+    }
+
+    #[inline]
+    pub(super) fn extend_slice(&mut self, slice: &[u32]) {
+        self.words.extend_from_slice(slice);
+    }
+
+    fn finish(self) -> Vec<u32> {
+        self.words
+    }
+}
+
+/// Validated, immutable, flat `u32` representation of a compiled
+/// [`SoftProofTransform`] for exact GPU compute evaluation (non-`wasm32` only).
+///
+/// Preserves every ICC v2/v4 stage (`RgbMatrix`, `GrayShaper`, legacy
+/// `lut8`/`lut16`, `mAB`/`mBA` multi-LUT, 1D/3D/4D CMYK CLUTs packed as
+/// `u8x4`/`u16x2`, uniform/fine/`sqrt`-indexed 1D curves with exact steep-knee
+/// analytic fallbacks), ISO 18619 BPC, and ICC-absolute white-point scaling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoftProofProgram {
+    words: Vec<u32>,
+    stage_offsets: [u32; 5],
+    src_to_proof_abs: Option<[f32; 3]>,
+    bpc: Option<(f32, [f32; 3])>,
+    proof_to_disp_scale: Option<[f32; 3]>,
+    disp_is_gray: bool,
+    src_black_y: f32,
+    proof_black_y: f32,
+    options: SoftProofOptions,
+}
+
+impl SoftProofProgram {
+    /// Borrow the packed `u32` stage/curve/CLUT word buffer.
+    #[inline]
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    /// Byte size of [`Self::words`].
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.words.len() * core::mem::size_of::<u32>()
+    }
+
+    /// Word offsets for `[src_fwd, proof_inv, proof_fwd_rel, proof_inv_rel, disp_inv]`.
+    /// Entry `3` is [`SOFTPROOF_STAGE_NONE`] when `proof_inv` is reused for gamut checks.
+    #[inline]
+    pub const fn stage_offsets(&self) -> [u32; 5] {
+        self.stage_offsets
+    }
+
+    /// Optional diagonal ICC-absolute XYZ scale on `source -> proof`.
+    #[inline]
+    pub const fn src_to_proof_abs(&self) -> Option<[f32; 3]> {
+        self.src_to_proof_abs
+    }
+
+    /// Optional ISO 18619 `(scale, offset_xyz)` black-point compensation map.
+    #[inline]
+    pub const fn bpc(&self) -> Option<(f32, [f32; 3])> {
+        self.bpc
+    }
+
+    /// Optional diagonal paper-white XYZ scale on `proof -> display`.
+    #[inline]
+    pub const fn proof_to_disp_scale(&self) -> Option<[f32; 3]> {
+        self.proof_to_disp_scale
+    }
+
+    /// Whether the display profile is grayscale (replicates channel 0 to RGB).
+    #[inline]
+    pub const fn disp_is_gray(&self) -> bool {
+        self.disp_is_gray
+    }
+
+    /// Detected source profile media-relative black-point luminance `Y` (D50).
+    #[inline]
+    pub const fn src_black_point_y(&self) -> f32 {
+        self.src_black_y
+    }
+
+    /// Detected proofing profile media-relative black-point luminance `Y` (D50).
+    #[inline]
+    pub const fn proof_black_point_y(&self) -> f32 {
+        self.proof_black_y
+    }
+
+    /// Validated [`SoftProofOptions`] captured from the source transform.
+    #[inline]
+    pub const fn options(&self) -> SoftProofOptions {
+        self.options
+    }
+}
+
+impl SoftProofTransform {
+    /// Export this compiled transform into a flat, deduplicated
+    /// [`SoftProofProgram`] under `budget` (capped at
+    /// [`MAX_SOFTPROOF_PROGRAM_BYTES`]).
+    pub fn export_program(&self, budget: &ResourceBudget) -> ImgResult<SoftProofProgram> {
+        budget.validate()?;
+        let mut w = ProgramWriter::new(budget)?;
+        let s0 = self.src_fwd.append_program_stage(&mut w)?;
+        let s1 = self.proof_inv.append_program_stage(&mut w)?;
+        let s2 = self.proof_fwd_rel.append_program_stage(&mut w)?;
+        let s3 = match &self.proof_inv_rel {
+            Some(inv) => inv.append_program_stage(&mut w)?,
+            None => SOFTPROOF_STAGE_NONE,
+        };
+        let s4 = self.disp_inv.append_program_stage(&mut w)?;
+        Ok(SoftProofProgram {
+            words: w.finish(),
+            stage_offsets: [s0, s1, s2, s3, s4],
+            src_to_proof_abs: self.src_to_proof_abs,
+            bpc: self.bpc.map(|b| (b.scale, b.offset)),
+            proof_to_disp_scale: self.proof_to_disp_scale,
+            disp_is_gray: self.disp_is_gray,
+            src_black_y: self.src_black_y,
+            proof_black_y: self.proof_black_y,
+            options: self.options,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BpcMap, sanitize_black_y};

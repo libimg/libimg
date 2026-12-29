@@ -17,6 +17,11 @@ use libimg_ops::{
     PreparedToneMapRolloff, ResampleFilter, ResampleTable, ToneMapCurve, ToneMapParams,
     ToneMapRolloffCurve, ToneMapRolloffParams,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use libimg_ops::{
+    ClutInterpolation, CubeLut, CubeLutKind, LutApplyOptions, LutColorSpace, OutputSharpenOptions,
+    SOFTPROOF_PROGRAM_VERSION, SoftProofProgram, SoftProofReport, SoftProofTransform,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::shaders::{
@@ -26,10 +31,12 @@ use crate::shaders::{
     HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL,
     LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL, MAX_WORKGROUP_STORAGE_BYTES, MIPMAP_2X2_WGSL,
     OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL, RGBA_F32_TO_U8_WGSL,
-    RGBA_U8_TO_F32_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL,
+    RGBA_U8_TO_F32_WGSL, SHARPEN_WGSL, TONEMAP_WGSL, WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL,
     XTRANS_DIRECTIONAL_WGSL, XTRANS_MARKESTEIJN_WGSL, specialize_pointwise_workgroup,
     validate_all_shaders, validate_software_shaders,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::shaders::{CUBE_LUT_WGSL, ICC_SOFTPROOF_WGSL};
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -2145,6 +2152,11 @@ pub struct WgpuBackend {
     dcp_transform: OnceLock<CompiledPipeline>,
     burst_align: OnceLock<CompiledPipeline>,
     burst_merge: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cube_lut: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    icc_softproof: OnceLock<CompiledPipeline>,
+    sharpen: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
@@ -2390,6 +2402,11 @@ impl WgpuBackend {
             dcp_transform: OnceLock::new(),
             burst_align: OnceLock::new(),
             burst_merge: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cube_lut: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            icc_softproof: OnceLock::new(),
+            sharpen: OnceLock::new(),
             queue,
             device,
             device_lease,
@@ -2988,6 +3005,61 @@ impl WgpuBackend {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cube_lut_pipeline(&self) -> &CompiledPipeline {
+        self.cube_lut.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-cube-lut",
+                CUBE_LUT_WGSL,
+                "cube_lut",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn icc_softproof_pipeline(&self) -> &CompiledPipeline {
+        self.icc_softproof.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-icc-softproof",
+                ICC_SOFTPROOF_WGSL,
+                "icc_softproof",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, false),
+                ],
+            )
+        })
+    }
+
+    fn sharpen_pipeline(&self) -> &CompiledPipeline {
+        self.sharpen.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-sharpen",
+                SHARPEN_WGSL,
+                "sharpen",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
     fn warm_ltm_pipelines(&self) {
         let _ = (
             self.ltm_prep_pipeline(),
@@ -3037,6 +3109,17 @@ impl WgpuBackend {
                 }
                 GpuGraphOp::DcpTransform(_) => {
                     let _ = self.dcp_transform_pipeline();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::CubeLut(_) => {
+                    let _ = self.cube_lut_pipeline();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::SoftProof(_) => {
+                    let _ = self.icc_softproof_pipeline();
+                }
+                GpuGraphOp::Sharpen(_) => {
+                    let _ = self.sharpen_pipeline();
                 }
                 GpuGraphOp::XTransDemosaic(p) => match p.algorithm {
                     GpuXTransAlgorithm::Bilinear => {
@@ -6033,6 +6116,17 @@ pub enum GpuGraphOp {
     Defringe(GpuDefringeParams),
     /// SmartRAW post-demosaic 5x5 edge-preserving luma/chroma denoise (`RgbaF32 -> RgbaF32`).
     RawDenoise(GpuRawDenoiseParams),
+    /// Adobe Cube LUT v1.0 (`.cube`) 1D/3D application (`RgbaF32 -> RgbaF32`,
+    /// tetrahedral or trilinear interpolation; non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    CubeLut(Box<GpuCubeLutParams>),
+    /// Exact ICC v2/v4 `source -> proof -> display` soft-proofing with optional
+    /// out-of-gamut overlay (`RgbaF32 -> RgbaF32`; non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    SoftProof(Box<GpuSoftProofParams>),
+    /// Two-pass `var<workgroup>`-tiled separable Gaussian output sharpening,
+    /// RGB unsharp mask, or midtone clarity (`RgbaF32 -> RgbaF32`).
+    Sharpen(GpuSharpenParams),
 }
 
 impl From<GpuStage> for GpuGraphOp {
@@ -6209,6 +6303,26 @@ impl GpuGraph {
 
     pub fn raw_denoise(&mut self, params: GpuRawDenoiseParams) -> &mut Self {
         self.push(GpuGraphOp::RawDenoise(params))
+    }
+
+    /// Append a 1D or 3D `.cube` LUT application stage (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cube_lut(&mut self, params: GpuCubeLutParams) -> &mut Self {
+        self.push(GpuGraphOp::CubeLut(Box::new(params)))
+    }
+
+    /// Append an ICC v2/v4 soft-proofing stage with optional out-of-gamut
+    /// overlay (non-`wasm32` only). Use [`WgpuBackend::soft_proof_rgba_f32`] or
+    /// [`WgpuBackend::soft_proof_rgba_f32_tiled`] when the per-pixel
+    /// [`SoftProofReport`] mask or `ΔE*ab` buffer is also needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn soft_proof(&mut self, params: GpuSoftProofParams) -> &mut Self {
+        self.push(GpuGraphOp::SoftProof(Box::new(params)))
+    }
+
+    /// Append a tiled separable Gaussian sharpen / unsharp-mask / clarity stage.
+    pub fn sharpen(&mut self, params: GpuSharpenParams) -> &mut Self {
+        self.push(GpuGraphOp::Sharpen(params))
     }
 
     #[inline]
@@ -6583,6 +6697,68 @@ impl GpuGraph {
                     )?;
                     kernel_steps += 1;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::CubeLut(p) => {
+                    require_graph_format(idx, "CubeLut", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    let lut_bytes = align_up_copy((p.lut.table_bytes() as u64).max(COPY_ALIGN))?;
+                    budget.check_alloc_bytes(lut_bytes)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(lut_bytes);
+                    add_aux(&mut aux_bytes, lut_bytes)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            CUBE_LUT_UNIFORM_BYTES,
+                        )?,
+                    )?;
+                    kernel_steps += 1;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::SoftProof(p) => {
+                    require_graph_format(idx, "SoftProof", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    let prog_bytes = align_up_copy((p.program.byte_len() as u64).max(COPY_ALIGN))?;
+                    budget.check_alloc_bytes(prog_bytes)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(prog_bytes);
+                    add_aux(&mut aux_bytes, prog_bytes)?;
+                    add_aux(&mut aux_bytes, COPY_ALIGN)?;
+                    add_aux(
+                        &mut aux_bytes,
+                        chunk_uniform_bytes_2d(
+                            cur_w,
+                            cur_h,
+                            max_wg_per_dim,
+                            SOFTPROOF_UNIFORM_BYTES,
+                        )?,
+                    )?;
+                    kernel_steps += 1;
+                }
+                GpuGraphOp::Sharpen(p) => {
+                    require_graph_format(idx, "Sharpen", cur_fmt, GpuImageFormat::RgbaF32)?;
+                    p.validate()?;
+                    let dst_bytes = checked_rgba_f32_bytes(u64::from(cur_w) * u64::from(cur_h))?;
+                    scratch.a = scratch.a.max(dst_bytes);
+                    let taps = u64::from(p.halo_radius()) * 2 + 1;
+                    let wb = align_up_copy(taps * 4)?;
+                    scratch.max_aux_storage = scratch.max_aux_storage.max(wb);
+                    add_aux(&mut aux_bytes, wb)?;
+                    let per_pass = chunk_uniform_bytes_2d(
+                        cur_w,
+                        cur_h,
+                        max_wg_per_dim,
+                        SHARPEN_UNIFORM_BYTES,
+                    )?;
+                    add_aux(
+                        &mut aux_bytes,
+                        per_pass
+                            .checked_mul(2)
+                            .ok_or_else(|| ImgError::overflow("gpu_graph_sharpen_u", None, None))?,
+                    )?;
+                    kernel_steps += 2;
+                }
                 GpuGraphOp::XTransDemosaic(p) => {
                     require_graph_format(idx, "XTransDemosaic", cur_fmt, GpuImageFormat::BayerF32)?;
                     p.validate()?;
@@ -6722,6 +6898,22 @@ enum PreparedGraphOp {
         lut: TrackedGpuBuffer,
         chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    CubeLut {
+        lut: TrackedGpuBuffer,
+        chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SoftProof {
+        program: TrackedGpuBuffer,
+        diag_dummy: TrackedGpuBuffer,
+        chunk_uniforms: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
+    Sharpen {
+        weights: TrackedGpuBuffer,
+        h_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+        v_chunks: Vec<(TrackedGpuBuffer, u32, u32)>,
+    },
     GuidedHighlight(Box<PreparedGuided>),
     Defringe(Box<PreparedDefringe>),
     SeparableConvolve {
@@ -6751,6 +6943,13 @@ impl PreparedGraphOp {
             Self::BayerMultiPass(b) => b.pass_count(),
             Self::XTransMultiPass(x) => x.pass_count(),
             Self::DcpTransform { chunk_uniforms, .. } => chunk_uniforms.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::CubeLut { chunk_uniforms, .. } => chunk_uniforms.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::SoftProof { chunk_uniforms, .. } => chunk_uniforms.len(),
+            Self::Sharpen {
+                h_chunks, v_chunks, ..
+            } => h_chunks.len() + v_chunks.len(),
             Self::GuidedHighlight(g) => g.pass_count(),
             Self::Defringe(d) => d.pass_count(),
             Self::SeparableConvolve { chunk_uniforms, .. } => chunk_uniforms.len() * 2,
@@ -8646,6 +8845,34 @@ impl WgpuBackend {
                         chunk_uniforms,
                     });
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::CubeLut(params) => {
+                    let (lut, chunk_uniforms) =
+                        self.prepare_cube_lut(ledger, (cur_w, cur_h), params, budget)?;
+                    out.push(PreparedGraphOp::CubeLut {
+                        lut,
+                        chunk_uniforms,
+                    });
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                GpuGraphOp::SoftProof(params) => {
+                    let (program, diag_dummy, chunk_uniforms) =
+                        self.prepare_soft_proof(ledger, (cur_w, cur_h), params, budget)?;
+                    out.push(PreparedGraphOp::SoftProof {
+                        program,
+                        diag_dummy,
+                        chunk_uniforms,
+                    });
+                }
+                GpuGraphOp::Sharpen(params) => {
+                    let (weights, h_chunks, v_chunks) =
+                        self.prepare_sharpen(ledger, (cur_w, cur_h), params, budget)?;
+                    out.push(PreparedGraphOp::Sharpen {
+                        weights,
+                        h_chunks,
+                        v_chunks,
+                    });
+                }
                 GpuGraphOp::XTransDemosaic(params) => {
                     let shifted = GpuXTransDemosaicParams {
                         pattern: params.pattern.shifted(tctx.origin_x, tctx.origin_y),
@@ -8924,6 +9151,77 @@ impl WgpuBackend {
                         (self.dcp_transform_pipeline(), "libimg-graph-dcp"),
                         (resolve(cur)?, resolve(dst_slot)?, &lut.buffer),
                         chunk_uniforms,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                PreparedGraphOp::CubeLut {
+                    lut,
+                    chunk_uniforms,
+                } => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_convolve_chunks(
+                        encoder,
+                        ledger,
+                        (self.cube_lut_pipeline(), "libimg-graph-cube-lut"),
+                        (resolve(cur)?, resolve(dst_slot)?, &lut.buffer),
+                        chunk_uniforms,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                PreparedGraphOp::SoftProof {
+                    program,
+                    diag_dummy,
+                    chunk_uniforms,
+                } => {
+                    let dst_slot = next_slot(cur);
+                    self.dispatch_resample_chunks(
+                        encoder,
+                        ledger,
+                        (self.icc_softproof_pipeline(), "libimg-graph-softproof"),
+                        (
+                            resolve(cur)?,
+                            resolve(dst_slot)?,
+                            &program.buffer,
+                            &diag_dummy.buffer,
+                        ),
+                        chunk_uniforms,
+                        ts_cursor,
+                    );
+                    cur = dst_slot;
+                }
+                PreparedGraphOp::Sharpen {
+                    weights,
+                    h_chunks,
+                    v_chunks,
+                } => {
+                    let Some(sa) = bufs.scratch.a else {
+                        return Err(ImgError::malformed(
+                            "internal GpuGraph missing sharpen scratch buffer",
+                            None,
+                        ));
+                    };
+                    let src_b = resolve(cur)?;
+                    let dst_slot = next_slot(cur);
+                    let dst_b = resolve(dst_slot)?;
+                    let pipe = self.sharpen_pipeline();
+                    self.dispatch_resample_chunks(
+                        encoder,
+                        ledger,
+                        (pipe, "libimg-graph-sharpen-h"),
+                        (src_b, sa, src_b, &weights.buffer),
+                        h_chunks,
+                        ts_cursor,
+                    );
+                    self.dispatch_resample_chunks(
+                        encoder,
+                        ledger,
+                        (pipe, "libimg-graph-sharpen-v"),
+                        (src_b, dst_b, sa, &weights.buffer),
+                        v_chunks,
                         ts_cursor,
                     );
                     cur = dst_slot;
@@ -10533,6 +10831,12 @@ fn op_halo_radius(op: &GpuGraphOp, width: u32, height: u32) -> ImgResult<u32> {
         | GpuGraphOp::DcpTransform(_)
         | GpuGraphOp::ToneMap(_)
         | GpuGraphOp::ToneMapRolloff(_) => Ok(0),
+        #[cfg(not(target_arch = "wasm32"))]
+        GpuGraphOp::CubeLut(_) | GpuGraphOp::SoftProof(_) => Ok(0),
+        GpuGraphOp::Sharpen(p) => {
+            p.validate()?;
+            Ok(p.halo_radius())
+        }
         GpuGraphOp::LocalToneMap(p) => {
             if p.is_local_noop() {
                 Ok(0)
@@ -10650,12 +10954,18 @@ impl GpuGraph {
 
 #[derive(Clone, Copy)]
 struct TileGraphMeta {
+    in_fmt: GpuImageFormat,
     halo: u32,
     guided_idx: Option<usize>,
     auto_ca_idx: Option<usize>,
 }
 
-fn inspect_tileable_graph(graph: &GpuGraph, width: u32, height: u32) -> ImgResult<TileGraphMeta> {
+fn inspect_tileable_graph(
+    graph: &GpuGraph,
+    width: u32,
+    height: u32,
+    in_fmt: GpuImageFormat,
+) -> ImgResult<TileGraphMeta> {
     if graph.ops.len() > MAX_GPU_GRAPH_OPS {
         return Err(ImgError::malformed_bounds(
             "GpuGraph exceeds maximum operation count",
@@ -10667,7 +10977,7 @@ fn inspect_tileable_graph(graph: &GpuGraph, width: u32, height: u32) -> ImgResul
     let halo = graph.required_halo(width, height)?;
     let mut guided_idx = None;
     let mut auto_ca_idx = None;
-    let mut cur_fmt = GpuImageFormat::BayerF32;
+    let mut cur_fmt = in_fmt;
     for (idx, op) in graph.ops.iter().enumerate() {
         match op {
             GpuGraphOp::HotPixel(p) => {
@@ -10728,6 +11038,20 @@ fn inspect_tileable_graph(graph: &GpuGraph, width: u32, height: u32) -> ImgResul
                 require_graph_format(idx, "DcpTransform", cur_fmt, GpuImageFormat::RgbaF32)?;
                 p.validate()?;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            GpuGraphOp::CubeLut(p) => {
+                require_graph_format(idx, "CubeLut", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            GpuGraphOp::SoftProof(p) => {
+                require_graph_format(idx, "SoftProof", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
+            GpuGraphOp::Sharpen(p) => {
+                require_graph_format(idx, "Sharpen", cur_fmt, GpuImageFormat::RgbaF32)?;
+                p.validate()?;
+            }
             GpuGraphOp::ToneMap(p) => {
                 require_graph_format(idx, "ToneMap", cur_fmt, GpuImageFormat::RgbaF32)?;
                 validate_prepared_tonemap(p)?;
@@ -10763,6 +11087,7 @@ fn inspect_tileable_graph(graph: &GpuGraph, width: u32, height: u32) -> ImgResul
         ));
     }
     Ok(TileGraphMeta {
+        in_fmt,
         halo,
         guided_idx,
         auto_ca_idx,
@@ -11463,7 +11788,7 @@ impl WgpuBackend {
         let mut probe_budget = lim.eff_budget.clone();
         probe_budget.max_live_bytes = lim.vram_cap.min(probe_budget.max_total_bytes);
         let (tp, scratch) = graph.plan_with_limits_ext(
-            (pw, ph, GpuImageFormat::BayerF32),
+            (pw, ph, meta.in_fmt),
             max_wg,
             self.pointwise_wg,
             use_guided_pre,
@@ -11471,7 +11796,11 @@ impl WgpuBackend {
         )?;
         self.check_plan_storage_limits(&tp, scratch)?;
 
-        let in_bytes = align_up_copy((u64::from(pw) * u64::from(ph) * 4).max(COPY_ALIGN))?;
+        let in_bytes = align_up_copy(
+            meta.in_fmt
+                .checked_bytes(u64::from(pw) * u64::from(ph))?
+                .max(COPY_ALIGN),
+        )?;
         let has_pong = tp.kernel_steps > 1;
         let slot_bytes = if has_pong {
             tp.max_stage_bytes
@@ -11612,16 +11941,17 @@ impl WgpuBackend {
 
     fn plan_tiled_internal(
         &self,
-        dims: (u32, u32),
+        spec: (u32, u32, GpuImageFormat),
         graph: &GpuGraph,
         config: GpuTileConfig,
         budget: &ResourceBudget,
     ) -> ImgResult<(TilePlanInternal, TileGraphMeta, Option<GuidedPyrLayout>)> {
         budget.validate()?;
         config.validate()?;
-        let (w, h) = dims;
+        let (w, h, in_fmt) = spec;
+        let dims = (w, h);
         let _ = check_gpu_frame_dims(w, h, budget)?;
-        let meta = inspect_tileable_graph(graph, w, h)?;
+        let meta = inspect_tileable_graph(graph, w, h, in_fmt)?;
         let eff = self.effective_budget(budget);
         let padded_cap = self
             .limits
@@ -11799,7 +12129,33 @@ impl WgpuBackend {
         config: GpuTileConfig,
         budget: &ResourceBudget,
     ) -> ImgResult<GpuTilePlan> {
-        let (internal, _, _) = self.plan_tiled_internal((width, height), graph, config, budget)?;
+        let (internal, _, _) = self.plan_tiled_internal(
+            (width, height, GpuImageFormat::BayerF32),
+            graph,
+            config,
+            budget,
+        )?;
+        Ok(internal.plan)
+    }
+
+    /// Validate and plan halo-overlapped 2D-tiled execution of an
+    /// `RgbaF32 -> RgbaF32` [`GpuGraph`] (e.g. `CubeLut`, `SoftProof`,
+    /// `Sharpen`, `SeparableConvolve`, `LocalToneMap`, `OpChain`) within the
+    /// adapter's limits, `config`, and `budget`.
+    pub fn plan_tiled_graph_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTilePlan> {
+        let (internal, _, _) = self.plan_tiled_internal(
+            (width, height, GpuImageFormat::RgbaF32),
+            graph,
+            config,
+            budget,
+        )?;
         Ok(internal.plan)
     }
 
@@ -11819,20 +12175,63 @@ impl WgpuBackend {
         graph: &GpuGraph,
         config: GpuTileConfig,
         budget: &ResourceBudget,
-        mut fill_tile: impl FnMut(GpuTileRect, &mut [f32]) -> ImgResult<()>,
+        fill_tile: impl FnMut(GpuTileRect, &mut [f32]) -> ImgResult<()>,
+        emit_tile: impl FnMut(GpuTileRect, &[[f32; 4]]) -> ImgResult<()>,
+    ) -> ImgResult<(GpuTilePlan, GpuStageTelemetry)> {
+        self.run_graph_tiled_stream_inner(
+            (dims.0, dims.1, GpuImageFormat::BayerF32),
+            graph,
+            config,
+            budget,
+            fill_tile,
+            emit_tile,
+        )
+    }
+
+    /// Execute an `RgbaF32 -> RgbaF32` [`GpuGraph`] across halo-overlapped 2D
+    /// tiles, reusing one set of GPU tile buffers and streaming padded input
+    /// RGBA `f32` tiles from `fill_tile` and inner RGBA `f32` tiles to
+    /// `emit_tile` with strictly bounded VRAM.
+    pub fn run_graph_rgba_f32_tiled_stream(
+        &self,
+        dims: (u32, u32),
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+        fill_tile: impl FnMut(GpuTileRect, &mut [[f32; 4]]) -> ImgResult<()>,
+        emit_tile: impl FnMut(GpuTileRect, &[[f32; 4]]) -> ImgResult<()>,
+    ) -> ImgResult<(GpuTilePlan, GpuStageTelemetry)> {
+        self.run_graph_tiled_stream_inner(
+            (dims.0, dims.1, GpuImageFormat::RgbaF32),
+            graph,
+            config,
+            budget,
+            fill_tile,
+            emit_tile,
+        )
+    }
+
+    fn run_graph_tiled_stream_inner<T: bytemuck::Pod>(
+        &self,
+        spec: (u32, u32, GpuImageFormat),
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+        mut fill_tile: impl FnMut(GpuTileRect, &mut [T]) -> ImgResult<()>,
         mut emit_tile: impl FnMut(GpuTileRect, &[[f32; 4]]) -> ImgResult<()>,
     ) -> ImgResult<(GpuTilePlan, GpuStageTelemetry)> {
         let (internal, meta, global_pyr_layout) =
-            self.plan_tiled_internal(dims, graph, config, budget)?;
+            self.plan_tiled_internal(spec, graph, config, budget)?;
         let plan = internal.plan;
-        let (w, h) = dims;
+        let (w, h, in_fmt) = spec;
+        let input_is_rgba = in_fmt == GpuImageFormat::RgbaF32;
         let mut gpu_budget = self.effective_budget(budget);
         if let Some(cap) = config.max_tile_vram_bytes {
             gpu_budget.max_live_bytes = gpu_budget.max_live_bytes.min(cap);
         }
 
         self.warm_graph_pipelines(graph);
-        if w < 2 || h < 2 {
+        if !input_is_rgba && (w < 2 || h < 2) {
             let _ = self.bayer_demosaic_pipeline();
         }
 
@@ -11842,7 +12241,7 @@ impl WgpuBackend {
         let max_in_px =
             usize::try_from(u64::from(plan.inner_tile_w) * u64::from(plan.inner_tile_h))
                 .map_err(|_| ImgError::overflow("gpu_tile_in_px_usize", None, None))?;
-        let mut tile_in = try_alloc_host_filled(max_pad_px, 0.0f32, budget)?;
+        let mut tile_in = try_alloc_host_filled(max_pad_px, T::zeroed(), budget)?;
         let mut tile_out = try_alloc_host_filled(max_in_px, [0.0f32; 4], budget)?;
 
         let ledger = GpuVramLedger::new();
@@ -11988,7 +12387,7 @@ impl WgpuBackend {
                         &ledger,
                         GraphBuffers {
                             input: &in_buf.buffer,
-                            input_is_rgba: false,
+                            input_is_rgba,
                             input_bytes: bytes.len() as u64,
                             ping: &ping.buffer,
                             pong: pong.as_ref().map(|b| &b.buffer),
@@ -12136,7 +12535,7 @@ impl WgpuBackend {
                         &ledger,
                         GraphBuffers {
                             input: &in_buf.buffer,
-                            input_is_rgba: false,
+                            input_is_rgba,
                             input_bytes: bytes.len() as u64,
                             ping: &ping.buffer,
                             pong: pong.as_ref().map(|b| &b.buffer),
@@ -12252,7 +12651,7 @@ impl WgpuBackend {
                     &ledger,
                     GraphBuffers {
                         input: &in_buf.buffer,
-                        input_is_rgba: false,
+                        input_is_rgba,
                         input_bytes: bytes.len() as u64,
                         ping: &ping.buffer,
                         pong: pong.as_ref().map(|b| &b.buffer),
@@ -12381,7 +12780,12 @@ impl WgpuBackend {
         tile_budget.max_live_bytes = rem_live;
         tile_budget.max_total_bytes = rem_total;
         // Validate the tile plan before allocating the full-frame host output buffer.
-        let _ = self.plan_tiled_internal(dims, graph, config, &tile_budget)?;
+        let _ = self.plan_tiled_internal(
+            (w, h, GpuImageFormat::BayerF32),
+            graph,
+            config,
+            &tile_budget,
+        )?;
         let px_usize = usize::try_from(px)
             .map_err(|_| ImgError::overflow("gpu_tiled_out_px_usize", Some(px), None))?;
         let mut pixels = try_alloc_host_filled(px_usize, [0.0f32; 4], budget)?;
@@ -12418,6 +12822,1130 @@ impl WgpuBackend {
             pixels,
             plan,
             telemetry,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const CUBE_LUT_UNIFORM_BYTES: u64 = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const SOFTPROOF_UNIFORM_BYTES: u64 = 112;
+const SHARPEN_UNIFORM_BYTES: u64 = 48;
+
+/// Maximum Gaussian `sigma` accepted by [`GpuSharpenParams`] (note
+/// [`libimg_ops::spatial::gaussian_kernel_1d`] clamps kernel radius to `1..=64`).
+pub const MAX_GPU_SHARPEN_SIGMA: f32 = 64.0;
+/// Maximum absolute `amount` accepted by [`GpuSharpenParams`].
+pub const MAX_GPU_SHARPEN_AMOUNT: f32 = 16.0;
+
+/// Parameters for GPU 1D/3D Adobe `.cube` LUT evaluation
+/// ([`GpuGraphOp::CubeLut`], non-`wasm32` only).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuCubeLutParams {
+    /// Validated 1D or 3D `.cube` LUT (shared via `Arc` for cheap graph cloning).
+    pub lut: Arc<CubeLut>,
+    /// Interpolation mode, working color encoding, and blend strength.
+    pub options: LutApplyOptions,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuCubeLutParams {
+    /// Wrap an owned [`CubeLut`] and [`LutApplyOptions`].
+    pub fn new(lut: CubeLut, options: LutApplyOptions) -> Self {
+        Self {
+            lut: Arc::new(lut),
+            options,
+        }
+    }
+
+    /// Wrap a shared [`Arc<CubeLut>`] and [`LutApplyOptions`].
+    pub fn from_arc(lut: Arc<CubeLut>, options: LutApplyOptions) -> Self {
+        Self { lut, options }
+    }
+
+    /// Validate LUT options and dimensions.
+    pub fn validate(&self) -> ImgResult<()> {
+        self.options.validate()?;
+        if self.lut.size() < 2 || self.lut.entries().is_empty() {
+            return Err(ImgError::malformed(
+                "GpuCubeLutParams requires a non-empty CubeLut with size >= 2",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parameters for exact GPU ICC v2/v4 soft-proofing
+/// ([`GpuGraphOp::SoftProof`], [`WgpuBackend::soft_proof_rgba_f32`],
+/// [`WgpuBackend::soft_proof_rgba_f32_tiled`]; non-`wasm32` only).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuSoftProofParams {
+    /// Flattened, validated ICC soft-proofing program exported from
+    /// [`SoftProofTransform::export_program`].
+    pub program: Arc<SoftProofProgram>,
+    /// Treat input/output `RGBA_F32` as premultiplied alpha.
+    pub premultiplied: bool,
+    /// Optional straight-alpha `[r, g, b, opacity]` warning overlay blended
+    /// onto out-of-gamut pixels before re-premultiplication (each component in
+    /// `0.0..=1.0`).
+    pub overlay: Option<[f32; 4]>,
+    /// When `true`, [`WgpuBackend::soft_proof_rgba_f32`] and
+    /// [`WgpuBackend::soft_proof_rgba_f32_tiled`] also populate
+    /// [`GpuSoftProofOutput::delta_e`] with per-pixel CIE76 `ΔE*ab`.
+    pub emit_delta_e: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuSoftProofParams {
+    /// Export `transform` into a [`SoftProofProgram`] under `budget` with
+    /// straight alpha, no overlay, and `emit_delta_e = false`.
+    pub fn from_transform(
+        transform: &SoftProofTransform,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Self> {
+        let program = transform.export_program(budget)?;
+        Ok(Self {
+            program: Arc::new(program),
+            premultiplied: false,
+            overlay: None,
+            emit_delta_e: false,
+        })
+    }
+
+    /// Validate program version, captured [`libimg_ops::SoftProofOptions`], and
+    /// optional out-of-gamut overlay color.
+    pub fn validate(&self) -> ImgResult<()> {
+        if self.program.words().first().copied() != Some(SOFTPROOF_PROGRAM_VERSION) {
+            return Err(ImgError::malformed(
+                "GpuSoftProofParams has unsupported SoftProofProgram version",
+                None,
+            ));
+        }
+        self.program.options().validate()?;
+        if let Some(ov) = self.overlay
+            && ov
+                .iter()
+                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+        {
+            return Err(ImgError::malformed(
+                "GpuSoftProofParams.overlay components must be finite in 0..=1",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Output of [`WgpuBackend::soft_proof_rgba_f32`] and
+/// [`WgpuBackend::soft_proof_rgba_f32_tiled`] (non-`wasm32` only).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct GpuSoftProofOutput {
+    pub width: u32,
+    pub height: u32,
+    /// Soft-proofed `RGBA_F32` pixels (with optional out-of-gamut overlay applied).
+    pub pixels: Vec<[f32; 4]>,
+    /// Out-of-gamut mask (`0`/`255` when `emit_mask` is `true`) and CIE76
+    /// `ΔE*ab` summary telemetry matching [`SoftProofTransform::apply_rgba_f32`].
+    pub report: SoftProofReport,
+    /// Per-pixel CIE76 `ΔE*ab` gamut round-trip error, or empty when
+    /// [`GpuSoftProofParams::emit_delta_e`] is `false`.
+    pub delta_e: Vec<f32>,
+    /// Executed 2D tile plan (`halo == 0`).
+    pub plan: GpuTilePlan,
+    /// Upload/shader/readback timing and VRAM transfer telemetry.
+    pub telemetry: GpuStageTelemetry,
+}
+
+/// Sharpening / local-contrast mode for [`GpuSharpenParams`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuSharpenMode {
+    /// Luminance-only, soft-thresholded, halo-limited output sharpening on
+    /// `[0, 1]`-sanitized RGB, matching `libimg_ops::sharpen_for_output_rgba_f32`.
+    OutputLuma,
+    /// Per-channel RGB unsharp mask (`orig + amount * (orig - blur)` when
+    /// `|orig - blur| >= threshold`), matching `libimg_ir::unsharp` when
+    /// `halo_limit` is `None`, `clamp_output` is `false`, and `border` is
+    /// [`BorderMode::Clamp`].
+    UnsharpMask,
+    /// Midtone-weighted, soft-thresholded, halo-limited luminance local contrast
+    /// on `[0, 1]`-sanitized RGB: multiplies `amount` by `4 * Y * (1 - Y)`
+    /// (peaking at `1.0` for `Y = 0.5`, vanishing at `0` and `1`), supporting
+    /// negative `amount` for softening and positive `amount` for punch.
+    Clarity,
+}
+
+/// Parameters for two-pass `var<workgroup>`-tiled separable Gaussian sharpening
+/// and clarity ([`GpuGraphOp::Sharpen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuSharpenParams {
+    pub mode: GpuSharpenMode,
+    /// Gaussian standard deviation in pixels (`0.0..=MAX_GPU_SHARPEN_SIGMA`).
+    pub sigma: f32,
+    /// Sharpening strength (`0.0..=MAX_GPU_SHARPEN_AMOUNT` for `OutputLuma`;
+    /// `-MAX_GPU_SHARPEN_AMOUNT..=MAX_GPU_SHARPEN_AMOUNT` for `UnsharpMask`
+    /// and `Clarity`).
+    pub amount: f32,
+    /// Difference threshold suppressing flat-area noise (`>= 0.0`; `<= 1.0` for
+    /// `OutputLuma` and `Clarity`).
+    pub threshold: f32,
+    /// Optional cap on `|delta|` (`>= 0.0`; `<= 1.0` for `OutputLuma` and `Clarity`).
+    pub halo_limit: Option<f32>,
+    /// Border handling mode for the separable Gaussian blur.
+    pub border: BorderMode,
+    /// Clamp RGB output to `[0, 1]` (always active for `OutputLuma`/`Clarity`).
+    pub clamp_output: bool,
+}
+
+impl GpuSharpenParams {
+    /// Construct [`GpuSharpenMode::OutputLuma`] parameters matching
+    /// `libimg_ops::sharpen_for_output_rgba_f32` (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_output_sharpen(options: &OutputSharpenOptions) -> ImgResult<Self> {
+        options.validate()?;
+        let (sigma, amount) = options.resolved_kernel_params();
+        let p = Self {
+            mode: GpuSharpenMode::OutputLuma,
+            sigma,
+            amount,
+            threshold: options.threshold,
+            halo_limit: Some(options.halo_limit),
+            border: BorderMode::Clamp,
+            clamp_output: true,
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Construct [`GpuSharpenMode::UnsharpMask`] parameters matching
+    /// `libimg_ir::unsharp` (`BorderMode::Clamp`, no halo cap, unclamped).
+    pub fn unsharp_mask(sigma: f32, amount: f32, threshold: f32) -> ImgResult<Self> {
+        let p = Self {
+            mode: GpuSharpenMode::UnsharpMask,
+            sigma,
+            amount,
+            threshold,
+            halo_limit: None,
+            border: BorderMode::Clamp,
+            clamp_output: false,
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Construct [`GpuSharpenMode::Clarity`] parameters with zero threshold,
+    /// [`BorderMode::Clamp`], and `[0, 1]` clamping.
+    pub fn clarity(sigma: f32, amount: f32, halo_limit: f32) -> ImgResult<Self> {
+        let p = Self {
+            mode: GpuSharpenMode::Clarity,
+            sigma,
+            amount,
+            threshold: 0.0,
+            halo_limit: Some(halo_limit),
+            border: BorderMode::Clamp,
+            clamp_output: true,
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Validate all parameter ranges and finiteness.
+    pub fn validate(&self) -> ImgResult<()> {
+        if !self.sigma.is_finite() || !(0.0..=MAX_GPU_SHARPEN_SIGMA).contains(&self.sigma) {
+            return Err(ImgError::malformed(
+                format!(
+                    "GpuSharpenParams.sigma must be finite in 0..={MAX_GPU_SHARPEN_SIGMA}, got {}",
+                    self.sigma
+                ),
+                None,
+            ));
+        }
+        let min_amt = if self.mode == GpuSharpenMode::OutputLuma {
+            0.0
+        } else {
+            -MAX_GPU_SHARPEN_AMOUNT
+        };
+        if !self.amount.is_finite() || !(min_amt..=MAX_GPU_SHARPEN_AMOUNT).contains(&self.amount) {
+            return Err(ImgError::malformed(
+                format!(
+                    "GpuSharpenParams.amount must be finite in {min_amt}..={MAX_GPU_SHARPEN_AMOUNT}, got {}",
+                    self.amount
+                ),
+                None,
+            ));
+        }
+        let unit_mode = self.mode != GpuSharpenMode::UnsharpMask;
+        if !self.threshold.is_finite()
+            || self.threshold < 0.0
+            || (unit_mode && self.threshold > 1.0)
+        {
+            return Err(ImgError::malformed(
+                "GpuSharpenParams.threshold is out of range",
+                None,
+            ));
+        }
+        if let Some(h) = self.halo_limit
+            && (!h.is_finite() || h < 0.0 || (unit_mode && h > 1.0))
+        {
+            return Err(ImgError::malformed(
+                "GpuSharpenParams.halo_limit is out of range",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Required 1D Gaussian halo radius in pixels (`0` when `sigma == 0` or
+    /// `amount == 0`).
+    #[inline]
+    pub fn halo_radius(&self) -> u32 {
+        if !self.sigma.is_finite() || self.sigma <= 0.0 || self.amount == 0.0 {
+            return 0;
+        }
+        let denom = 2.0 * self.sigma * self.sigma;
+        if !denom.is_finite() || denom <= 0.0 {
+            return 0;
+        }
+        (self.sigma * 3.0).ceil().clamp(1.0, 64.0) as u32
+    }
+
+    fn kernel_weights(&self) -> Vec<f32> {
+        if self.halo_radius() == 0 {
+            vec![1.0]
+        } else {
+            libimg_ops::spatial::gaussian_kernel_1d(self.sigma)
+        }
+    }
+}
+
+fn subtract_host_budget(budget: &ResourceBudget, host_bytes: u64) -> ImgResult<ResourceBudget> {
+    budget.check_alloc_bytes(host_bytes)?;
+    let rem_live = budget.max_live_bytes.saturating_sub(host_bytes);
+    let rem_total = budget.max_total_bytes.saturating_sub(host_bytes);
+    if rem_live == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            host_bytes.saturating_add(1),
+        ));
+    }
+    if rem_total == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            budget.max_total_bytes,
+            host_bytes.saturating_add(1),
+        ));
+    }
+    let mut sub = budget.clone();
+    sub.max_live_bytes = rem_live;
+    sub.max_total_bytes = rem_total;
+    Ok(sub)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_cube_lut_uniform(
+    params: &GpuCubeLutParams,
+    dims: (u32, u32),
+    ox: u32,
+    oy: u32,
+) -> [u8; 64] {
+    let dmin = params.lut.domain_min();
+    let dmax = params.lut.domain_max();
+    let unit = dmin == [0.0; 3] && dmax == [1.0; 3];
+    let flags = u32::from(params.lut.kind() == CubeLutKind::ThreeD)
+        | (u32::from(params.options.interpolation == ClutInterpolation::Trilinear) << 1)
+        | (u32::from(params.options.color_space == LutColorSpace::Srgb) << 2)
+        | (u32::from(unit) << 3);
+    let mut buf = [0u8; 64];
+    write_vec4_u32(
+        &mut buf,
+        0,
+        [dims.0, dims.1, params.lut.size() as u32, flags],
+    );
+    write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
+    write_vec4_f32(
+        &mut buf,
+        32,
+        [dmin[0], dmin[1], dmin[2], params.options.strength],
+    );
+    write_vec4_f32(&mut buf, 48, [dmax[0], dmax[1], dmax[2], 0.0]);
+    buf
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_softproof_uniform(
+    params: &GpuSoftProofParams,
+    dims: (u32, u32),
+    write_diag: bool,
+    ox: u32,
+    oy: u32,
+) -> [u8; 112] {
+    let prog = &*params.program;
+    let st = prog.stage_offsets();
+    let src_abs = prog.src_to_proof_abs();
+    let bpc = prog.bpc();
+    let disp_scale = prog.proof_to_disp_scale();
+    let flags = u32::from(params.premultiplied)
+        | (u32::from(src_abs.is_some()) << 1)
+        | (u32::from(bpc.is_some()) << 2)
+        | (u32::from(disp_scale.is_some()) << 3)
+        | (u32::from(prog.disp_is_gray()) << 4)
+        | (u32::from(params.overlay.is_some()) << 5)
+        | (u32::from(write_diag) << 6);
+    let sa = src_abs.unwrap_or([1.0, 1.0, 1.0]);
+    let (bpc_s, bpc_o) = bpc.unwrap_or((1.0, [0.0, 0.0, 0.0]));
+    let ds = disp_scale.unwrap_or([1.0, 1.0, 1.0]);
+    let ov = params.overlay.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+    let mut buf = [0u8; 112];
+    write_vec4_u32(&mut buf, 0, [dims.0, dims.1, flags, st[4]]);
+    write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
+    write_vec4_u32(&mut buf, 32, [st[0], st[1], st[2], st[3]]);
+    write_vec4_f32(
+        &mut buf,
+        48,
+        [sa[0], sa[1], sa[2], prog.options().gamut_delta_e_threshold],
+    );
+    write_vec4_f32(&mut buf, 64, [bpc_o[0], bpc_o[1], bpc_o[2], bpc_s]);
+    write_vec4_f32(
+        &mut buf,
+        80,
+        [ds[0], ds[1], ds[2], prog.proof_black_point_y()],
+    );
+    write_vec4_f32(&mut buf, 96, ov);
+    buf
+}
+
+fn encode_sharpen_uniform(
+    params: &GpuSharpenParams,
+    dims: (u32, u32),
+    radius: u32,
+    is_vert: bool,
+    ox: u32,
+    oy: u32,
+) -> [u8; 48] {
+    let mode = match params.mode {
+        GpuSharpenMode::OutputLuma => 0u32,
+        GpuSharpenMode::UnsharpMask => 1u32,
+        GpuSharpenMode::Clarity => 2u32,
+    };
+    let flags = mode
+        | (u32::from(is_vert) << 2)
+        | (border_mode_code(params.border) << 3)
+        | (u32::from(params.halo_limit.is_some()) << 5)
+        | (u32::from(params.clamp_output) << 6);
+    let mut buf = [0u8; 48];
+    write_vec4_u32(&mut buf, 0, [dims.0, dims.1, radius, flags]);
+    write_vec4_u32(&mut buf, 16, [ox, oy, 0, 0]);
+    write_vec4_f32(
+        &mut buf,
+        32,
+        [
+            params.amount,
+            params.threshold,
+            params.halo_limit.unwrap_or(0.0),
+            0.0,
+        ],
+    );
+    buf
+}
+
+impl WgpuBackend {
+    /// Execute an `RgbaF32 -> RgbaF32` [`GpuGraph`] over a full-frame RGBA
+    /// `f32` slice using halo-overlapped 2D tiling, assembling and returning
+    /// the full RGBA `f32` output under `budget` (accounting for the host
+    /// output buffer alongside tile GPU VRAM and host tile scratch).
+    pub fn run_graph_rgba_f32_tiled(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        graph: &GpuGraph,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTiledOutput> {
+        budget.validate()?;
+        let (w, h) = dims;
+        let px = check_gpu_frame_dims(w, h, budget)?;
+        if src.len() as u64 != px {
+            return Err(ImgError::malformed_bounds(
+                "run_graph_rgba_f32_tiled pixel count mismatch",
+                None,
+                px,
+                src.len() as u64,
+            ));
+        }
+        let out_bytes = checked_rgba_f32_bytes(px)?;
+        let tile_budget = subtract_host_budget(budget, out_bytes)?;
+        let _ =
+            self.plan_tiled_internal((w, h, GpuImageFormat::RgbaF32), graph, config, &tile_budget)?;
+        let px_usize = usize::try_from(px)
+            .map_err(|_| ImgError::overflow("gpu_tiled_out_px_usize", Some(px), None))?;
+        let mut pixels = try_alloc_host_filled(px_usize, [0.0f32; 4], budget)?;
+        let w0 = w as usize;
+        let (plan, telemetry) = self.run_graph_rgba_f32_tiled_stream(
+            dims,
+            graph,
+            config,
+            &tile_budget,
+            |pad, dst| {
+                let pw = pad.width as usize;
+                let px0 = pad.x as usize;
+                for ry in 0..pad.height as usize {
+                    let sy = pad.y as usize + ry;
+                    dst[ry * pw..(ry + 1) * pw]
+                        .copy_from_slice(&src[sy * w0 + px0..sy * w0 + px0 + pw]);
+                }
+                Ok(())
+            },
+            |inner, tile| {
+                let iw = inner.width as usize;
+                let ix0 = inner.x as usize;
+                for ry in 0..inner.height as usize {
+                    let dy = inner.y as usize + ry;
+                    pixels[dy * w0 + ix0..dy * w0 + ix0 + iw]
+                        .copy_from_slice(&tile[ry * iw..(ry + 1) * iw]);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(GpuTiledOutput {
+            width: w,
+            height: h,
+            pixels,
+            plan,
+            telemetry,
+        })
+    }
+
+    /// Apply a 1D or 3D `.cube` LUT to an `RGBA_F32` image on the GPU in a
+    /// single `GpuGraph` submission (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_cube_lut_rgba_f32(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        params: GpuCubeLutParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuGraphOutput> {
+        let mut graph = GpuGraph::new();
+        graph.cube_lut(params);
+        self.run_graph_rgba_f32(dims.0, dims.1, src, &graph, budget)
+    }
+
+    /// Run halo-overlapped 2D-tiled GPU sharpening / unsharp mask / clarity
+    /// over an `RGBA_F32` image with bounded VRAM and zero tile seams.
+    pub fn sharpen_rgba_f32_tiled(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        params: GpuSharpenParams,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTiledOutput> {
+        let mut graph = GpuGraph::new();
+        graph.sharpen(params);
+        self.run_graph_rgba_f32_tiled(dims, src, &graph, config, budget)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_cube_lut(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuCubeLutParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(TrackedGpuBuffer, ChunkUniforms)> {
+        params.validate()?;
+        let lut_buf = self.upload_storage_bytes(
+            ledger,
+            "libimg-graph-cube-lut",
+            bytemuck::cast_slice(params.lut.entries()),
+            wgpu::BufferUsages::empty(),
+            budget,
+        )?;
+        let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
+        let chunk_uniforms = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-cube-lut-u",
+            &chunks,
+            budget,
+            |ox, oy| encode_cube_lut_uniform(params, dims, ox, oy),
+        )?;
+        Ok((lut_buf, chunk_uniforms))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_soft_proof(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuSoftProofParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(TrackedGpuBuffer, TrackedGpuBuffer, ChunkUniforms)> {
+        params.validate()?;
+        let prog_buf = self.upload_storage_bytes(
+            ledger,
+            "libimg-graph-softproof-prog",
+            bytemuck::cast_slice(params.program.words()),
+            wgpu::BufferUsages::empty(),
+            budget,
+        )?;
+        let diag_dummy = self.alloc_buffer(
+            ledger,
+            "libimg-graph-softproof-diag-dummy",
+            COPY_ALIGN,
+            wgpu::BufferUsages::STORAGE,
+            BufAllocOpts::STORAGE,
+            budget,
+        )?;
+        let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
+        let chunk_uniforms = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-softproof-u",
+            &chunks,
+            budget,
+            |ox, oy| encode_softproof_uniform(params, dims, false, ox, oy),
+        )?;
+        Ok((prog_buf, diag_dummy, chunk_uniforms))
+    }
+
+    fn prepare_sharpen(
+        &self,
+        ledger: &Arc<GpuVramLedger>,
+        dims: (u32, u32),
+        params: &GpuSharpenParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<(TrackedGpuBuffer, ChunkUniforms, ChunkUniforms)> {
+        params.validate()?;
+        let weights = params.kernel_weights();
+        let radius = validate_convolve_weights(&weights)?;
+        let wbuf = self.upload_storage_bytes(
+            ledger,
+            "libimg-graph-sharpen-w",
+            bytemuck::cast_slice(&weights),
+            wgpu::BufferUsages::empty(),
+            budget,
+        )?;
+        let chunks = self.dispatch_2d_chunks(dims.0, dims.1);
+        let h_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-sharpen-hu",
+            &chunks,
+            budget,
+            |ox, oy| encode_sharpen_uniform(params, dims, radius, false, ox, oy),
+        )?;
+        let v_chunks = self.upload_chunk_uniforms(
+            ledger,
+            "libimg-graph-sharpen-vu",
+            &chunks,
+            budget,
+            |ox, oy| encode_sharpen_uniform(params, dims, radius, true, ox, oy),
+        )?;
+        Ok((wbuf, h_chunks, v_chunks))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plan_soft_proof_tiles(
+        &self,
+        dims: (u32, u32),
+        prog_bytes: u64,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuTilePlan> {
+        let (w, h) = dims;
+        let eff = self.effective_budget(budget);
+        self.check_storage_limit(prog_bytes)?;
+        let edge_cap = self
+            .limits
+            .max_texture_dimension_2d
+            .min(config.max_padded_edge.unwrap_or(u32::MAX));
+        let vram_cap = eff
+            .max_live_bytes
+            .min(config.max_tile_vram_bytes.unwrap_or(u64::MAX));
+        let max_wg = self.limits.max_compute_workgroups_per_dimension;
+
+        let eval = |iw_in: u32, ih_in: u32| -> ImgResult<(GpuTilePlan, u64)> {
+            let iw = iw_in.min(w).max(1);
+            let ih = ih_in.min(h).max(1);
+            if iw > edge_cap {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::Width,
+                    u64::from(edge_cap),
+                    u64::from(iw),
+                ));
+            }
+            if ih > edge_cap {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::Height,
+                    u64::from(edge_cap),
+                    u64::from(ih),
+                ));
+            }
+            let tpx = u64::from(iw) * u64::from(ih);
+            let rgba_b = align_up_copy(checked_rgba_f32_bytes(tpx)?.max(COPY_ALIGN))?;
+            let diag_b = align_up_copy(
+                tpx.checked_mul(4)
+                    .ok_or_else(|| ImgError::overflow("gpu_sp_diag_bytes", None, None))?
+                    .max(COPY_ALIGN),
+            )?;
+            let rb_b = align_up_copy(
+                rgba_b
+                    .checked_add(diag_b)
+                    .ok_or_else(|| ImgError::overflow("gpu_sp_rb_bytes", None, None))?,
+            )?;
+            self.check_storage_limit(rgba_b)?;
+            self.check_storage_limit(diag_b)?;
+            if rb_b > self.limits.max_buffer_size {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    self.limits.max_buffer_size,
+                    rb_b,
+                ));
+            }
+            let tx = w.div_ceil(iw);
+            let ty = h.div_ceil(ih);
+            let tile_count = u64::from(tx) * u64::from(ty);
+            let u_b = chunk_uniform_bytes_2d(iw, ih, max_wg, SOFTPROOF_UNIFORM_BYTES)?;
+            let persistent = prog_bytes
+                .checked_add(rgba_b)
+                .and_then(|v| v.checked_add(rgba_b))
+                .and_then(|v| v.checked_add(diag_b))
+                .and_then(|v| v.checked_add(rb_b))
+                .ok_or_else(|| ImgError::overflow("gpu_sp_persistent", None, None))?;
+            let peak = persistent
+                .checked_add(u_b)
+                .ok_or_else(|| ImgError::overflow("gpu_sp_peak", None, None))?;
+            if peak > vram_cap {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    vram_cap,
+                    peak,
+                ));
+            }
+            let host_scratch = if tile_count > 1 { rgba_b } else { 0 };
+            let combined_live = peak
+                .checked_add(host_scratch)
+                .ok_or_else(|| ImgError::overflow("gpu_sp_combined_live", None, None))?;
+            if combined_live > budget.max_live_bytes {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    budget.max_live_bytes,
+                    combined_live,
+                ));
+            }
+            let total = persistent
+                .checked_add(
+                    u_b.checked_mul(tile_count)
+                        .ok_or_else(|| ImgError::overflow("gpu_sp_u_total", None, None))?,
+                )
+                .ok_or_else(|| ImgError::overflow("gpu_sp_total", None, None))?;
+            Ok((
+                GpuTilePlan {
+                    width: w,
+                    height: h,
+                    inner_tile_w: iw,
+                    inner_tile_h: ih,
+                    halo: 0,
+                    max_padded_w: iw,
+                    max_padded_h: ih,
+                    tiles_x: tx,
+                    tiles_y: ty,
+                    tile_count,
+                    has_guided_prepass: false,
+                    has_auto_ca_prepass: false,
+                    max_single_buffer_bytes: rb_b.max(prog_bytes),
+                    estimated_peak_vram_bytes: peak,
+                    estimated_total_vram_bytes: total,
+                },
+                host_scratch,
+            ))
+        };
+
+        let check_totals = |plan: &GpuTilePlan, host_scratch: u64| -> ImgResult<()> {
+            eff.check_tile_count(plan.tile_count)?;
+            if plan.estimated_total_vram_bytes > eff.max_total_bytes {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::TotalBytes,
+                    eff.max_total_bytes,
+                    plan.estimated_total_vram_bytes,
+                ));
+            }
+            let comb = plan
+                .estimated_total_vram_bytes
+                .checked_add(host_scratch)
+                .ok_or_else(|| ImgError::overflow("gpu_sp_combined_total", None, None))?;
+            if comb > budget.max_total_bytes {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::TotalBytes,
+                    budget.max_total_bytes,
+                    comb,
+                ));
+            }
+            Ok(())
+        };
+
+        let max_dim = w.max(h);
+        if config.max_tile_edge.is_none_or(|e| e >= max_dim)
+            && let Ok((single, hs)) = eval(w, h)
+            && check_totals(&single, hs).is_ok()
+        {
+            return Ok(single);
+        }
+
+        let raw_cap = config
+            .max_tile_edge
+            .unwrap_or_else(|| self.default_macro_tile_edge())
+            .min(max_dim)
+            .min(edge_cap)
+            .max(1);
+        let (mut lo, mut hi, mut best_e) = (1u32, raw_cap, 0u32);
+        let mut best: Option<(GpuTilePlan, u64)> = None;
+        let mut last_err: Option<ImgError> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            match eval(mid, mid) {
+                Ok(cand) => {
+                    best_e = mid;
+                    best = Some(cand);
+                    if mid == raw_cap {
+                        break;
+                    }
+                    lo = mid + 1;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if mid == 1 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+        }
+        let Some((mut chosen, hs)) = best else {
+            return Err(last_err.unwrap_or_else(|| {
+                ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    vram_cap,
+                    vram_cap.saturating_add(1),
+                )
+            }));
+        };
+        if let Err(mut tot_err) = check_totals(&chosen, hs) {
+            let mut found = false;
+            let mut e = best_e;
+            for _ in 0..16 {
+                if e <= 1 {
+                    break;
+                }
+                e = step_down_tile_units(e);
+                if let Ok((cand, chs)) = eval(e, e) {
+                    match check_totals(&cand, chs) {
+                        Ok(()) => {
+                            chosen = cand;
+                            found = true;
+                            break;
+                        }
+                        Err(err) => tot_err = err,
+                    }
+                }
+            }
+            if !found {
+                return Err(tot_err);
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// Execute exact GPU ICC v2/v4 soft-proofing with [`GpuTileConfig::default()`],
+    /// returning soft-proofed pixels (with optional out-of-gamut overlay),
+    /// [`SoftProofReport`] mask/telemetry, and optional per-pixel `ΔE*ab`
+    /// (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn soft_proof_rgba_f32(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        params: &GpuSoftProofParams,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuSoftProofOutput> {
+        self.soft_proof_rgba_f32_tiled(dims, src, params, GpuTileConfig::default(), budget)
+    }
+
+    /// Execute exact GPU ICC v2/v4 soft-proofing across 2D tiles, uploading the
+    /// [`SoftProofProgram`] once and reusing one bounded set of GPU tile buffers
+    /// while collecting [`SoftProofReport`] and optional per-pixel `ΔE*ab`
+    /// (non-`wasm32` only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn soft_proof_rgba_f32_tiled(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        params: &GpuSoftProofParams,
+        config: GpuTileConfig,
+        budget: &ResourceBudget,
+    ) -> ImgResult<GpuSoftProofOutput> {
+        budget.validate()?;
+        config.validate()?;
+        params.validate()?;
+        let (w, h) = dims;
+        let px = check_gpu_frame_dims(w, h, budget)?;
+        if src.len() as u64 != px {
+            return Err(ImgError::malformed_bounds(
+                "soft_proof_rgba_f32_tiled pixel count mismatch",
+                None,
+                px,
+                src.len() as u64,
+            ));
+        }
+        let opts = params.program.options();
+        let out_bytes = checked_rgba_f32_bytes(px)?;
+        let mask_bytes = if opts.emit_mask { px } else { 0 };
+        let de_bytes = if params.emit_delta_e {
+            px.checked_mul(4)
+                .ok_or_else(|| ImgError::overflow("gpu_sp_host_de_bytes", None, None))?
+        } else {
+            0
+        };
+        let host_out = out_bytes
+            .checked_add(mask_bytes)
+            .and_then(|v| v.checked_add(de_bytes))
+            .ok_or_else(|| ImgError::overflow("gpu_sp_host_out_bytes", None, None))?;
+        let tile_budget = subtract_host_budget(budget, host_out)?;
+        let prog_bytes = align_up_copy((params.program.byte_len() as u64).max(COPY_ALIGN))?;
+        let plan = self.plan_soft_proof_tiles(dims, prog_bytes, config, &tile_budget)?;
+
+        let px_usize = usize::try_from(px)
+            .map_err(|_| ImgError::overflow("gpu_sp_px_usize", Some(px), None))?;
+        let mut pixels = try_alloc_host_filled(px_usize, [0.0f32; 4], budget)?;
+        let mut mask = if opts.emit_mask {
+            try_alloc_host_filled(px_usize, 0u8, budget)?
+        } else {
+            Vec::new()
+        };
+        let mut delta_e = if params.emit_delta_e {
+            try_alloc_host_filled(px_usize, 0.0f32, budget)?
+        } else {
+            Vec::new()
+        };
+
+        let mut gpu_budget = self.effective_budget(&tile_budget);
+        if let Some(cap) = config.max_tile_vram_bytes {
+            gpu_budget.max_live_bytes = gpu_budget.max_live_bytes.min(cap);
+        }
+        let pipe = self.icc_softproof_pipeline();
+        let max_tpx = u64::from(plan.inner_tile_w) * u64::from(plan.inner_tile_h);
+        let max_rgba_b = align_up_copy(checked_rgba_f32_bytes(max_tpx)?.max(COPY_ALIGN))?;
+        let max_diag_b = align_up_copy((max_tpx * 4).max(COPY_ALIGN))?;
+        let max_rb_b = align_up_copy(max_rgba_b + max_diag_b)?;
+        let is_multi = !plan.is_single_tile();
+        let mut tile_in = if is_multi {
+            let n = usize::try_from(max_tpx)
+                .map_err(|_| ImgError::overflow("gpu_sp_tile_px", Some(max_tpx), None))?;
+            try_alloc_host_filled(n, [0.0f32; 4], &tile_budget)?
+        } else {
+            Vec::new()
+        };
+
+        let ledger = GpuVramLedger::new();
+        let t_alloc = Instant::now();
+        let prog_buf = self.upload_storage_bytes(
+            &ledger,
+            "libimg-sp-prog",
+            bytemuck::cast_slice(params.program.words()),
+            wgpu::BufferUsages::empty(),
+            &gpu_budget,
+        )?;
+        let in_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-sp-in",
+            max_rgba_b,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            BufAllocOpts::STORAGE,
+            &gpu_budget,
+        )?;
+        let out_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-sp-out",
+            max_rgba_b,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            BufAllocOpts::STORAGE,
+            &gpu_budget,
+        )?;
+        let diag_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-sp-diag",
+            max_diag_b,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            BufAllocOpts::STORAGE,
+            &gpu_budget,
+        )?;
+        let rb_buf = self.alloc_buffer(
+            &ledger,
+            "libimg-sp-rb",
+            max_rb_b,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            BufAllocOpts::HOST_OR_UNIFORM,
+            &gpu_budget,
+        )?;
+        let mut t_upload = t_alloc.elapsed();
+        let mut t_shader = Duration::ZERO;
+        let mut t_readback = Duration::ZERO;
+
+        let w0 = w as usize;
+        let mut oog_count = 0u64;
+        let mut max_de = 0.0f32;
+        let mut sum_de = 0.0f64;
+
+        for ty in 0..plan.tiles_y {
+            for tx in 0..plan.tiles_x {
+                let (inner, _) = tile_rects(&plan, tx, ty);
+                let tw = inner.width as usize;
+                let th = inner.height as usize;
+                let tx0 = inner.x as usize;
+                let ty0 = inner.y as usize;
+                let tpx = tw * th;
+                let rgba_b = (tpx as u64) * 16;
+                let diag_b = (tpx as u64) * 4;
+                let total_rb = rgba_b + diag_b;
+
+                let t_up = Instant::now();
+                let in_bytes: &[u8] = if is_multi {
+                    for ry in 0..th {
+                        let sy = ty0 + ry;
+                        tile_in[ry * tw..(ry + 1) * tw]
+                            .copy_from_slice(&src[sy * w0 + tx0..sy * w0 + tx0 + tw]);
+                    }
+                    bytemuck::cast_slice(&tile_in[..tpx])
+                } else {
+                    bytemuck::cast_slice(src)
+                };
+                self.queue.write_buffer(&in_buf.buffer, 0, in_bytes);
+                ledger.record_h2d(in_bytes.len() as u64);
+                let chunks = self.dispatch_2d_chunks(inner.width, inner.height);
+                let chunk_uniforms = self.upload_chunk_uniforms(
+                    &ledger,
+                    "libimg-sp-u",
+                    &chunks,
+                    &gpu_budget,
+                    |ox, oy| {
+                        encode_softproof_uniform(params, (inner.width, inner.height), true, ox, oy)
+                    },
+                )?;
+                t_upload += t_up.elapsed();
+
+                let t_sh = Instant::now();
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("libimg-sp-enc"),
+                    });
+                let mut ts = TimestampCursor {
+                    query_set: None,
+                    pass_idx: 0,
+                    total_passes: 0,
+                };
+                self.dispatch_resample_chunks(
+                    &mut enc,
+                    &ledger,
+                    (pipe, "libimg-sp"),
+                    (
+                        &in_buf.buffer,
+                        &out_buf.buffer,
+                        &prog_buf.buffer,
+                        &diag_buf.buffer,
+                    ),
+                    &chunk_uniforms,
+                    &mut ts,
+                );
+                enc.copy_buffer_to_buffer(&out_buf.buffer, 0, &rb_buf.buffer, 0, rgba_b);
+                enc.copy_buffer_to_buffer(&diag_buf.buffer, 0, &rb_buf.buffer, rgba_b, diag_b);
+                self.queue.submit(Some(enc.finish()));
+                self.poll_wait()?;
+                t_shader += t_sh.elapsed();
+
+                let t_rb = Instant::now();
+                let rgba_len = tpx * 16;
+                self.map_read_with(
+                    &ledger,
+                    &rb_buf.buffer,
+                    total_rb,
+                    total_rb as usize,
+                    |raw| {
+                        let (px_raw, diag_raw) = raw.split_at(rgba_len);
+                        let row_b = tw * 16;
+                        for ry in 0..th {
+                            let dy = ty0 + ry;
+                            let dst_row = &mut pixels[dy * w0 + tx0..dy * w0 + tx0 + tw];
+                            bytemuck::cast_slice_mut(dst_row)
+                                .copy_from_slice(&px_raw[ry * row_b..(ry + 1) * row_b]);
+                        }
+                        let (words, _) = diag_raw.as_chunks::<4>();
+                        for ry in 0..th {
+                            let row_base = (ty0 + ry) * w0 + tx0;
+                            let src_w = &words[ry * tw..(ry + 1) * tw];
+                            for (rx, &wb) in src_w.iter().enumerate() {
+                                let word = u32::from_ne_bytes(wb);
+                                let oog = (word & 0x8000_0000) != 0;
+                                let raw_de = f32::from_bits(word & 0x7fff_ffff);
+                                let de = if raw_de.is_finite() { raw_de } else { 0.0 };
+                                max_de = max_de.max(de);
+                                sum_de += f64::from(de);
+                                let gi = row_base + rx;
+                                if oog {
+                                    oog_count += 1;
+                                    if let Some(slot) = mask.get_mut(gi) {
+                                        *slot = 255;
+                                    }
+                                }
+                                if let Some(slot) = delta_e.get_mut(gi) {
+                                    *slot = de;
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                t_readback += t_rb.elapsed();
+            }
+        }
+
+        drop(rb_buf);
+        drop(diag_buf);
+        drop(out_buf);
+        drop(in_buf);
+        drop(prog_buf);
+        let transfer = ledger.snapshot();
+        let denom = px as f64;
+        let report = SoftProofReport {
+            out_of_gamut_mask: mask,
+            total_pixels: px,
+            out_of_gamut_pixels: oog_count,
+            out_of_gamut_pct: (((oog_count as f64) * 100.0) / denom).clamp(0.0, 100.0) as f32,
+            max_gamut_delta_e: max_de,
+            mean_gamut_delta_e: (sum_de / denom) as f32,
+            src_black_point_y: params.program.src_black_point_y(),
+            proof_black_point_y: params.program.proof_black_point_y(),
+        };
+        Ok(GpuSoftProofOutput {
+            width: w,
+            height: h,
+            pixels,
+            report,
+            delta_e,
+            plan,
+            telemetry: GpuStageTelemetry {
+                t_upload_ns: elapsed_ns_nonzero(t_upload),
+                t_shader_ns: elapsed_ns_nonzero(t_shader),
+                t_gpu_ns: None,
+                t_readback_ns: elapsed_ns_nonzero(t_readback),
+                used_timestamp_query: false,
+                used_zero_copy: false,
+                memory_architecture: self.memory_architecture(),
+                transfer,
+            },
         })
     }
 }
@@ -14572,6 +16100,11 @@ mod tests {
         assert!(gpu.dcp_transform.get().is_none());
         assert!(gpu.burst_align.get().is_none());
         assert!(gpu.burst_merge.get().is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(gpu.cube_lut.get().is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(gpu.icc_softproof.get().is_none());
+        assert!(gpu.sharpen.get().is_none());
 
         assert_eq!(
             gpu.uses_shared_workgroup_convolve(),

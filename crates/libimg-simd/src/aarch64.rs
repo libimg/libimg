@@ -7594,6 +7594,93 @@ pub(crate) mod jxl_kernels {
         vbslq_f32(vcleq_f32(vabsq_f32(v), fmax), v, zero)
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn cross4_plus_sad_f32(cp: *const f32, w: usize) -> [float32x4_t; 4] {
+        // SAFETY: caller ensures `cp` has a valid 2-pixel halo around its 4 lanes in stride `w`.
+        unsafe {
+            let c0 = vld1q_f32(cp);
+            let cu = vld1q_f32(cp.sub(w));
+            let cd = vld1q_f32(cp.add(w));
+            let cl = vld1q_f32(cp.sub(1));
+            let cr = vld1q_f32(cp.add(1));
+            let d_cu = vabsq_f32(vsubq_f32(c0, cu));
+            let d_cd = vabsq_f32(vsubq_f32(cd, c0));
+            let d_cl = vabsq_f32(vsubq_f32(c0, cl));
+            let d_cr = vabsq_f32(vsubq_f32(cr, c0));
+            let cul = vld1q_f32(cp.sub(w + 1));
+            let cur = vld1q_f32(cp.sub(w - 1));
+            let su = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(d_cu, vabsq_f32(vsubq_f32(cu, vld1q_f32(cp.sub(2 * w))))),
+                    vaddq_f32(d_cd, vabsq_f32(vsubq_f32(cl, cul))),
+                ),
+                vabsq_f32(vsubq_f32(cr, cur)),
+            );
+            let cdl = vld1q_f32(cp.add(w - 1));
+            let cdr = vld1q_f32(cp.add(w + 1));
+            let sd = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(d_cd, d_cu),
+                    vaddq_f32(
+                        vabsq_f32(vsubq_f32(cd, vld1q_f32(cp.add(2 * w)))),
+                        vabsq_f32(vsubq_f32(cl, cdl)),
+                    ),
+                ),
+                vabsq_f32(vsubq_f32(cr, cdr)),
+            );
+            let sl = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(d_cl, vabsq_f32(vsubq_f32(cu, cul))),
+                    vaddq_f32(
+                        vabsq_f32(vsubq_f32(cd, cdl)),
+                        vabsq_f32(vsubq_f32(cl, vld1q_f32(cp.sub(2)))),
+                    ),
+                ),
+                d_cr,
+            );
+            let sr = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(d_cr, vabsq_f32(vsubq_f32(cu, cur))),
+                    vaddq_f32(vabsq_f32(vsubq_f32(cd, cdr)), d_cl),
+                ),
+                vabsq_f32(vsubq_f32(cr, vld1q_f32(cp.add(2)))),
+            );
+            [su, sd, sl, sr]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn cross4_blend_f32(
+        cp: *const f32,
+        w: usize,
+        wt: &[float32x4_t; 4],
+        pos: &[uint32x4_t; 4],
+        zero: float32x4_t,
+    ) -> float32x4_t {
+        // SAFETY: caller ensures `cp` has a valid 1-pixel halo around its 4 lanes in stride `w`.
+        unsafe {
+            let mut a = vld1q_f32(cp);
+            a = vaddq_f32(
+                a,
+                vbslq_f32(pos[0], vmulq_f32(wt[0], vld1q_f32(cp.sub(w))), zero),
+            );
+            a = vaddq_f32(
+                a,
+                vbslq_f32(pos[1], vmulq_f32(wt[1], vld1q_f32(cp.add(w))), zero),
+            );
+            a = vaddq_f32(
+                a,
+                vbslq_f32(pos[2], vmulq_f32(wt[2], vld1q_f32(cp.sub(1))), zero),
+            );
+            vaddq_f32(
+                a,
+                vbslq_f32(pos[3], vmulq_f32(wt[3], vld1q_f32(cp.add(1))), zero),
+            )
+        }
+    }
+
     #[target_feature(enable = "neon")]
     pub(crate) fn jxl_epf_row_f32(
         src: [&[f32]; 3],
@@ -7613,11 +7700,6 @@ pub(crate) mod jxl_kernels {
         let y = params.row_y;
         let row = y * w;
         let y_border = (y & 7) == 0 || (y & 7) == 7;
-        let (offsets, use_plus): (&[(isize, isize)], bool) = match params.pass_kind {
-            0 => (&JXL_EPF_DIAMOND12, true),
-            1 => (&JXL_EPF_CROSS4, true),
-            _ => (&JXL_EPF_CROSS4, false),
-        };
         let [s0, s1, s2] = [src[0].as_ptr(), src[1].as_ptr(), src[2].as_ptr()];
         let [d0, d1, d2] = [
             dst[0].as_mut_ptr(),
@@ -7633,6 +7715,83 @@ pub(crate) mod jxl_kernels {
         let scale_ok = params.sigma_scale > 0.0 && params.sigma_scale.is_finite();
         let num_base = JXL_EPF_INV_SIGMA_NUM * params.sigma_scale;
         let num_border = num_base * params.border_sad_mul;
+        let num_i = if y_border { num_border } else { num_base };
+        let num_lo_arr = [num_border, num_i, num_i, num_i];
+        let num_hi_arr = [num_i, num_i, num_i, num_border];
+        // SAFETY: both stack arrays hold 4 contiguous `f32`s.
+        let (num_lo, num_hi) = unsafe {
+            (
+                vld1q_f32(num_lo_arr.as_ptr()),
+                vld1q_f32(num_hi_arr.as_ptr()),
+            )
+        };
+
+        if params.pass_kind == 1 {
+            for (bx, &sig) in sigma_row.iter().enumerate().take(bx_end).skip(1) {
+                let x0 = bx * 8;
+                // SAFETY: `jxl_epf_validate` guarantees `y >= 2`, `src[c].len() >= (y + 3) * w`,
+                // `dst[c].len() >= w`, `x0 >= 8`, and `x0 + 10 <= w` (so `w >= 18` and both
+                // 4-lane halves plus their 2-pixel halos stay in bounds).
+                unsafe {
+                    if !(scale_ok && sig >= JXL_EPF_MIN_SIGMA && sig.is_finite()) {
+                        for off in [0usize, 4] {
+                            let ci = row + x0 + off;
+                            vst1q_f32(d0.add(x0 + off), vld1q_f32(s0.add(ci)));
+                            vst1q_f32(d1.add(x0 + off), vld1q_f32(s1.add(ci)));
+                            vst1q_f32(d2.add(x0 + off), vld1q_f32(s2.add(ci)));
+                        }
+                        continue;
+                    }
+                    let vsig = vdupq_n_f32(sig);
+                    let inv_lo = vdivq_f32(num_lo, vsig);
+                    let inv_hi = vdivq_f32(num_hi, vsig);
+                    for (off, inv_s) in [(0usize, inv_lo), (4usize, inv_hi)] {
+                        let xh = x0 + off;
+                        let ci = row + xh;
+                        let p0 = s0.add(ci);
+                        let p1 = s1.add(ci);
+                        let p2 = s2.add(ci);
+                        let q0 = cross4_plus_sad_f32(p0, w);
+                        let mut sad = [
+                            vmulq_f32(q0[0], cs0),
+                            vmulq_f32(q0[1], cs0),
+                            vmulq_f32(q0[2], cs0),
+                            vmulq_f32(q0[3], cs0),
+                        ];
+                        let q1 = cross4_plus_sad_f32(p1, w);
+                        for k in 0..4 {
+                            sad[k] = vaddq_f32(sad[k], vmulq_f32(q1[k], cs1));
+                        }
+                        let q2 = cross4_plus_sad_f32(p2, w);
+                        let mut wt = [zero; 4];
+                        let mut pos = [vdupq_n_u32(0); 4];
+                        let mut wsum = one;
+                        for k in 0..4 {
+                            let sk = vaddq_f32(sad[k], vmulq_f32(q2[k], cs2));
+                            let raw_w = vsubq_f32(one, vmulq_f32(sk, inv_s));
+                            let pk = vcgtq_f32(raw_w, zero);
+                            let wk = vbslq_f32(pk, raw_w, zero);
+                            pos[k] = pk;
+                            wt[k] = wk;
+                            wsum = vaddq_f32(wsum, wk);
+                        }
+                        let inv_w = vdivq_f32(one, wsum);
+                        let a0 = cross4_blend_f32(p0, w, &wt, &pos, zero);
+                        let a1 = cross4_blend_f32(p1, w, &wt, &pos, zero);
+                        let a2 = cross4_blend_f32(p2, w, &wt, &pos, zero);
+                        vst1q_f32(d0.add(xh), sanitize_f32(vmulq_f32(a0, inv_w), fmax, zero));
+                        vst1q_f32(d1.add(xh), sanitize_f32(vmulq_f32(a1, inv_w), fmax, zero));
+                        vst1q_f32(d2.add(xh), sanitize_f32(vmulq_f32(a2, inv_w), fmax, zero));
+                    }
+                }
+            }
+            return;
+        }
+
+        let (offsets, use_plus): (&[(isize, isize)], bool) = match params.pass_kind {
+            0 => (&JXL_EPF_DIAMOND12, true),
+            _ => (&JXL_EPF_CROSS4, false),
+        };
 
         for (bx, &sig) in sigma_row.iter().enumerate().take(bx_end).skip(1) {
             let x0 = bx * 8;
@@ -7711,6 +7870,234 @@ pub(crate) mod jxl_kernels {
                     vst1q_f32(d0.add(xh), sanitize_f32(vmulq_f32(sum0, inv_w), fmax, zero));
                     vst1q_f32(d1.add(xh), sanitize_f32(vmulq_f32(sum1, inv_w), fmax, zero));
                     vst1q_f32(d2.add(xh), sanitize_f32(vmulq_f32(sum2, inv_w), fmax, zero));
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn jxl_gaborish_row_f32(
+        rm: &[f32],
+        r0: &[f32],
+        rp: &[f32],
+        k0: f32,
+        k1: f32,
+        k2: f32,
+        dst: &mut [f32],
+    ) {
+        let n = rm.len().min(r0.len()).min(rp.len()).min(dst.len());
+        if n < 6 {
+            scalar::jxl_gaborish_row_f32(rm, r0, rp, k0, k1, k2, dst);
+            return;
+        }
+        let last = n - 1;
+        let adj0 = ((rm[0] + rp[0]) + r0[0]) + r0[1];
+        let diag0 = ((rm[0] + rm[1]) + rp[0]) + rp[1];
+        dst[0] = (r0[0] * k0 + adj0 * k1) + diag0 * k2;
+        let adj_l = ((rm[last] + rp[last]) + r0[last - 1]) + r0[last];
+        let diag_l = ((rm[last - 1] + rm[last]) + rp[last - 1]) + rp[last];
+        dst[last] = (r0[last] * k0 + adj_l * k1) + diag_l * k2;
+
+        let vk0 = vdupq_n_f32(k0);
+        let vk1 = vdupq_n_f32(k1);
+        let vk2 = vdupq_n_f32(k2);
+        let mp = rm.as_ptr();
+        let cp = r0.as_ptr();
+        let pp = rp.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut x = 1usize;
+        while x + 4 <= last {
+            // SAFETY: `x >= 1` and `x + 4 <= last == n - 1`, so `[x - 1..x + 5]` is inside `0..n`
+            // for `rm`, `r0`, `rp`, and `[x..x + 4]` is inside `1..last` for `dst`.
+            unsafe {
+                let adj = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vld1q_f32(mp.add(x)), vld1q_f32(pp.add(x))),
+                        vld1q_f32(cp.add(x - 1)),
+                    ),
+                    vld1q_f32(cp.add(x + 1)),
+                );
+                let diag = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vld1q_f32(mp.add(x - 1)), vld1q_f32(mp.add(x + 1))),
+                        vld1q_f32(pp.add(x - 1)),
+                    ),
+                    vld1q_f32(pp.add(x + 1)),
+                );
+                let out = vaddq_f32(
+                    vaddq_f32(vmulq_f32(vld1q_f32(cp.add(x)), vk0), vmulq_f32(adj, vk1)),
+                    vmulq_f32(diag, vk2),
+                );
+                vst1q_f32(dp.add(x), out);
+            }
+            x += 4;
+        }
+        while x < last {
+            let adj = ((rm[x] + rp[x]) + r0[x - 1]) + r0[x + 1];
+            let diag = ((rm[x - 1] + rm[x + 1]) + rp[x - 1]) + rp[x + 1];
+            dst[x] = (r0[x] * k0 + adj * k1) + diag * k2;
+            x += 1;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store_tile_4x4_sanitized(
+        p: *mut f32,
+        stride: usize,
+        v: [float32x4_t; 4],
+        fmax: float32x4_t,
+        zero: float32x4_t,
+    ) {
+        // SAFETY: caller ensures 4 rows of 4 `f32`s at `p + r * stride` are writable.
+        unsafe {
+            for (r, row) in v.into_iter().enumerate() {
+                vst1q_f32(p.add(r * stride), sanitize_f32(row, fmax, zero));
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn jxl_idct_8x8_store_f32(block: &[f32; 64], dst: &mut [f32], dst_stride: usize) {
+        if !scalar::jxl_rect_valid(dst.len(), dst_stride, 8, 8) {
+            return;
+        }
+        let sp = block.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let fmax = vdupq_n_f32(f32::MAX);
+        let zero = vdupq_n_f32(0.0);
+        // SAFETY: `block` is 64 contiguous `f32`s and `jxl_rect_valid` ensures
+        // `7 * dst_stride + 8 <= dst.len()`.
+        unsafe {
+            let tl = load_tile_4x4(sp, 8);
+            let bl = load_tile_4x4(sp.add(32), 8);
+            let cl = idct_1d_8([tl[0], tl[1], tl[2], tl[3], bl[0], bl[1], bl[2], bl[3]]);
+            let tr = load_tile_4x4(sp.add(4), 8);
+            let br = load_tile_4x4(sp.add(36), 8);
+            let cr = idct_1d_8([tr[0], tr[1], tr[2], tr[3], br[0], br[1], br[2], br[3]]);
+
+            let ttl = transpose_4x4_f32([cl[0], cl[1], cl[2], cl[3]]);
+            let ttr = transpose_4x4_f32([cr[0], cr[1], cr[2], cr[3]]);
+            let top = idct_1d_8([
+                ttl[0], ttl[1], ttl[2], ttl[3], ttr[0], ttr[1], ttr[2], ttr[3],
+            ]);
+            store_tile_4x4_sanitized(
+                dp,
+                dst_stride,
+                transpose_4x4_f32([top[0], top[1], top[2], top[3]]),
+                fmax,
+                zero,
+            );
+            store_tile_4x4_sanitized(
+                dp.add(4),
+                dst_stride,
+                transpose_4x4_f32([top[4], top[5], top[6], top[7]]),
+                fmax,
+                zero,
+            );
+
+            let tbl = transpose_4x4_f32([cl[4], cl[5], cl[6], cl[7]]);
+            let tbr = transpose_4x4_f32([cr[4], cr[5], cr[6], cr[7]]);
+            let bot = idct_1d_8([
+                tbl[0], tbl[1], tbl[2], tbl[3], tbr[0], tbr[1], tbr[2], tbr[3],
+            ]);
+            store_tile_4x4_sanitized(
+                dp.add(4 * dst_stride),
+                dst_stride,
+                transpose_4x4_f32([bot[0], bot[1], bot[2], bot[3]]),
+                fmax,
+                zero,
+            );
+            store_tile_4x4_sanitized(
+                dp.add(4 * dst_stride + 4),
+                dst_stride,
+                transpose_4x4_f32([bot[4], bot[5], bot[6], bot[7]]),
+                fmax,
+                zero,
+            );
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) fn jxl_sanitize_store_f32(
+        src: &[f32],
+        src_stride: usize,
+        dst: &mut [f32],
+        dst_stride: usize,
+        dims: (usize, usize),
+        transposed: bool,
+    ) {
+        let (pw, ph) = dims;
+        let (sw, sh) = if transposed { (ph, pw) } else { (pw, ph) };
+        if !scalar::jxl_rect_valid(src.len(), src_stride, sw, sh)
+            || !scalar::jxl_rect_valid(dst.len(), dst_stride, pw, ph)
+        {
+            return;
+        }
+        let fmax = vdupq_n_f32(f32::MAX);
+        let zero = vdupq_n_f32(0.0);
+        if transposed {
+            let pw4 = pw & !3;
+            let ph4 = ph & !3;
+            {
+                let sp = src.as_ptr();
+                let dp = dst.as_mut_ptr();
+                let mut y = 0usize;
+                while y < ph4 {
+                    let mut x = 0usize;
+                    while x < pw4 {
+                        // SAFETY: `x + 4 <= pw == sh` and `y + 4 <= ph == sw`, both validated by
+                        // `jxl_rect_valid` for `src` and `dst`.
+                        unsafe {
+                            let tile = load_tile_4x4(sp.add(x * src_stride + y), src_stride);
+                            let tr = transpose_4x4_f32(tile);
+                            store_tile_4x4_sanitized(
+                                dp.add(y * dst_stride + x),
+                                dst_stride,
+                                tr,
+                                fmax,
+                                zero,
+                            );
+                        }
+                        x += 4;
+                    }
+                    y += 4;
+                }
+            }
+            if pw4 < pw {
+                for y in 0..ph4 {
+                    let drow = &mut dst[y * dst_stride..y * dst_stride + pw];
+                    for (x, d) in drow.iter_mut().enumerate().skip(pw4) {
+                        let v = src[x * src_stride + y];
+                        *d = if v.is_finite() { v } else { 0.0 };
+                    }
+                }
+            }
+            for y in ph4..ph {
+                let drow = &mut dst[y * dst_stride..y * dst_stride + pw];
+                for (x, d) in drow.iter_mut().enumerate() {
+                    let v = src[x * src_stride + y];
+                    *d = if v.is_finite() { v } else { 0.0 };
+                }
+            }
+        } else {
+            let pw4 = pw & !3;
+            for y in 0..ph {
+                let srow = &src[y * src_stride..y * src_stride + pw];
+                let drow = &mut dst[y * dst_stride..y * dst_stride + pw];
+                let sp = srow.as_ptr();
+                let dp = drow.as_mut_ptr();
+                let mut x = 0usize;
+                while x < pw4 {
+                    // SAFETY: `x + 4 <= pw4 <= pw == srow.len() == drow.len()`.
+                    unsafe {
+                        let v = vld1q_f32(sp.add(x));
+                        vst1q_f32(dp.add(x), sanitize_f32(v, fmax, zero));
+                    }
+                    x += 4;
+                }
+                for (d, &v) in drow[pw4..].iter_mut().zip(&srow[pw4..]) {
+                    *d = if v.is_finite() { v } else { 0.0 };
                 }
             }
         }
@@ -8275,8 +8662,8 @@ pub(crate) mod enc_kernels {
         for (r, slot) in d.iter_mut().enumerate() {
             let so = r * src_stride;
             let po = r * pred_stride;
-            let sw = u32::from_le_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
-            let pw = u32::from_le_bytes([pred[po], pred[po + 1], pred[po + 2], pred[po + 3]]);
+            let sw = u32::from_ne_bytes([src[so], src[so + 1], src[so + 2], src[so + 3]]);
+            let pw = u32::from_ne_bytes([pred[po], pred[po + 1], pred[po + 2], pred[po + 3]]);
             let sv = vreinterpret_u8_u32(vdup_n_u32(sw));
             let pv = vreinterpret_u8_u32(vdup_n_u32(pw));
             let diff16 = vreinterpretq_s16_u16(vsubl_u8(sv, pv));
@@ -8579,11 +8966,11 @@ pub(crate) mod enc_kernels {
                 best_f = f as u8;
             }
         }
-        let op = out.as_mut_ptr();
         match best_f {
             0 => {}
             1 => apply_sub(row, bpp, out),
             2 => {
+                let op = out.as_mut_ptr();
                 let mut j = 0usize;
                 while j + 16 <= n {
                     // SAFETY: `j + 16 <= n <= pr.len()` and `n <= out.len()`.
@@ -8604,6 +8991,7 @@ pub(crate) mod enc_kernels {
                 for j in 0..head {
                     out[j] = row[j].wrapping_sub(pr[j] >> 1);
                 }
+                let op = out.as_mut_ptr();
                 let mut j = head;
                 while j + 16 <= n {
                     // SAFETY: `j >= head == bpp` and `j + 16 <= n <= pr.len()`, `n <= out.len()`.
@@ -8625,6 +9013,7 @@ pub(crate) mod enc_kernels {
                 for j in 0..head {
                     out[j] = row[j].wrapping_sub(pr[j]);
                 }
+                let op = out.as_mut_ptr();
                 let mut j = head;
                 while j + 16 <= n {
                     // SAFETY: `j >= head == bpp` and `j + 16 <= n <= pr.len()`, `n <= out.len()`.

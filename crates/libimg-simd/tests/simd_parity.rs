@@ -1595,3 +1595,166 @@ fn png_filter_row_adaptive_bit_exact_parity() {
     let fr = scalar::png_filter_row_adaptive(&row, Some(&[100u8; 63]), 3, &mut or);
     assert_eq!((fs, os), (fr, or));
 }
+
+#[test]
+fn jxl_gaborish_row_f32_bit_exact_and_edge_lengths() {
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_f = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state as i32) as f32) * (1.0 / 536_870_912.0)
+    };
+    let (w1, w2) = (0.115_169_525f32, 0.061_248_593f32);
+    let inv = 1.0 / (1.0 + 4.0 * (w1 + w2));
+    let (k0, k1, k2) = (inv, w1 * inv, w2 * inv);
+    for n in [
+        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 17, 18, 33, 65, 257,
+    ] {
+        let mut rm: Vec<f32> = (0..n).map(|_| next_f()).collect();
+        let mut r0: Vec<f32> = (0..n).map(|_| next_f()).collect();
+        let mut rp: Vec<f32> = (0..n).map(|_| next_f()).collect();
+        if n >= 12 {
+            rm[3] = -0.0;
+            r0[3] = -0.0;
+            rp[3] = -0.0;
+            r0[7] = f32::INFINITY;
+            rm[10] = f32::NAN;
+        }
+        let sentinel = f32::from_bits(0x7F12_3456);
+        let mut got = vec![sentinel; n + 3];
+        let mut exp = vec![sentinel; n + 3];
+        libimg_simd::jxl_gaborish_row_f32(&rm, &r0, &rp, k0, k1, k2, &mut got);
+        scalar::jxl_gaborish_row_f32(&rm, &r0, &rp, k0, k1, k2, &mut exp);
+        for i in 0..n + 3 {
+            if exp[i].is_nan() {
+                assert!(got[i].is_nan(), "n={n} i={i} expected NaN got {}", got[i]);
+            } else {
+                assert_eq!(
+                    got[i].to_bits(),
+                    exp[i].to_bits(),
+                    "n={n} i={i} got={:08x} exp={:08x}",
+                    got[i].to_bits(),
+                    exp[i].to_bits()
+                );
+            }
+        }
+    }
+    // Short destination truncates cleanly to min length.
+    let a = [1.0f32; 16];
+    let mut got = [0.0f32; 5];
+    let mut exp = [0.0f32; 5];
+    libimg_simd::jxl_gaborish_row_f32(&a, &a, &a, k0, k1, k2, &mut got);
+    scalar::jxl_gaborish_row_f32(&a, &a, &a, k0, k1, k2, &mut exp);
+    assert_eq!(got.map(f32::to_bits), exp.map(f32::to_bits));
+}
+
+#[test]
+fn jxl_idct_8x8_store_and_sanitize_store_bit_exact_and_bounds() {
+    let mut state = 0xA5A5_5A5A_1234_5678u64;
+    let mut next_f = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state as i32) as f32) * (1.0 / 268_435_456.0)
+    };
+    let sentinel = f32::from_bits(0x7EAB_CDEF);
+
+    for stride in [8usize, 9, 13, 32, 272] {
+        for case in 0..4 {
+            let mut blk = [0.0f32; 64];
+            for v in &mut blk {
+                *v = next_f();
+            }
+            if case == 1 {
+                blk[0] = f32::NAN;
+            } else if case == 2 {
+                blk[19] = f32::INFINITY;
+                blk[42] = f32::NEG_INFINITY;
+            } else if case == 3 {
+                blk = [-0.0f32; 64];
+            }
+            let len = 7 * stride + 8;
+            let mut got = vec![sentinel; len];
+            let mut exp = vec![sentinel; len];
+            libimg_simd::jxl_idct_8x8_store_f32(&blk, &mut got, stride);
+            scalar::jxl_idct_8x8_store_f32(&blk, &mut exp, stride);
+            for i in 0..len {
+                assert_eq!(
+                    got[i].to_bits(),
+                    exp[i].to_bits(),
+                    "stride={stride} case={case} i={i}"
+                );
+            }
+        }
+    }
+    // OOB / short stride / overflow stride are no-ops.
+    let blk = [1.0f32; 64];
+    for (len, stride) in [(63, 8), (64, 7), (7 * 16 + 7, 16), (128, usize::MAX)] {
+        let mut dst = vec![sentinel; len];
+        libimg_simd::jxl_idct_8x8_store_f32(&blk, &mut dst, stride);
+        assert!(dst.iter().all(|v| v.to_bits() == sentinel.to_bits()));
+    }
+
+    // jxl_sanitize_store_f32: normal and transposed, aligned and odd tails, NaN/Inf/-0.0.
+    for (pw, ph) in [
+        (0usize, 8usize),
+        (8, 0),
+        (1, 1),
+        (3, 5),
+        (4, 4),
+        (7, 9),
+        (8, 8),
+        (9, 17),
+        (16, 8),
+        (16, 32),
+        (32, 32),
+        (19, 13),
+    ] {
+        for transposed in [false, true] {
+            let (sw, sh) = if transposed { (ph, pw) } else { (pw, ph) };
+            let s_stride = sw + 3;
+            let d_stride = pw + 5;
+            let s_len = if sh == 0 { 4 } else { (sh - 1) * s_stride + sw };
+            let d_len = if ph == 0 { 4 } else { (ph - 1) * d_stride + pw };
+            let mut src: Vec<f32> = (0..s_len).map(|_| next_f()).collect();
+            for (i, v) in src.iter_mut().enumerate() {
+                match i % 29 {
+                    0 => *v = f32::NAN,
+                    7 => *v = f32::INFINITY,
+                    13 => *v = f32::NEG_INFINITY,
+                    19 => *v = -0.0,
+                    _ => {}
+                }
+            }
+            let mut got = vec![sentinel; d_len];
+            let mut exp = vec![sentinel; d_len];
+            libimg_simd::jxl_sanitize_store_f32(
+                &src,
+                s_stride,
+                &mut got,
+                d_stride,
+                (pw, ph),
+                transposed,
+            );
+            scalar::jxl_sanitize_store_f32(
+                &src,
+                s_stride,
+                &mut exp,
+                d_stride,
+                (pw, ph),
+                transposed,
+            );
+            for i in 0..d_len {
+                assert_eq!(
+                    got[i].to_bits(),
+                    exp[i].to_bits(),
+                    "({pw}x{ph}) tr={transposed} i={i}"
+                );
+            }
+        }
+    }
+    let mut oob = vec![sentinel; 16];
+    libimg_simd::jxl_sanitize_store_f32(&[1.0; 16], 4, &mut oob, usize::MAX, (4, 4), false);
+    assert!(oob.iter().all(|v| v.to_bits() == sentinel.to_bits()));
+}

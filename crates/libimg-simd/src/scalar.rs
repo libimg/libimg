@@ -5424,6 +5424,101 @@ pub fn jxl_epf_row_f32(
     }
 }
 
+#[inline]
+pub(crate) fn jxl_rect_valid(len: usize, stride: usize, w: usize, h: usize) -> bool {
+    w > 0
+        && h > 0
+        && stride >= w
+        && (h - 1)
+            .checked_mul(stride)
+            .and_then(|off| off.checked_add(w))
+            .is_some_and(|need| need <= len)
+}
+
+/// Scalar reference for [`crate::jxl_gaborish_row_f32`] (ISO/IEC 18181-1 §J.1).
+pub fn jxl_gaborish_row_f32(
+    rm: &[f32],
+    r0: &[f32],
+    rp: &[f32],
+    k0: f32,
+    k1: f32,
+    k2: f32,
+    dst: &mut [f32],
+) {
+    let n = rm.len().min(r0.len()).min(rp.len()).min(dst.len());
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        let adj = ((rm[0] + rp[0]) + r0[0]) + r0[0];
+        let diag = ((rm[0] + rm[0]) + rp[0]) + rp[0];
+        dst[0] = (r0[0] * k0 + adj * k1) + diag * k2;
+        return;
+    }
+    let last = n - 1;
+    let adj0 = ((rm[0] + rp[0]) + r0[0]) + r0[1];
+    let diag0 = ((rm[0] + rm[1]) + rp[0]) + rp[1];
+    dst[0] = (r0[0] * k0 + adj0 * k1) + diag0 * k2;
+    let adj_l = ((rm[last] + rp[last]) + r0[last - 1]) + r0[last];
+    let diag_l = ((rm[last - 1] + rm[last]) + rp[last - 1]) + rp[last];
+    dst[last] = (r0[last] * k0 + adj_l * k1) + diag_l * k2;
+    for x in 1..last {
+        let adj = ((rm[x] + rp[x]) + r0[x - 1]) + r0[x + 1];
+        let diag = ((rm[x - 1] + rm[x + 1]) + rp[x - 1]) + rp[x + 1];
+        dst[x] = (r0[x] * k0 + adj * k1) + diag * k2;
+    }
+}
+
+/// Scalar reference for [`crate::jxl_idct_8x8_store_f32`].
+pub fn jxl_idct_8x8_store_f32(block: &[f32; 64], dst: &mut [f32], dst_stride: usize) {
+    if !jxl_rect_valid(dst.len(), dst_stride, 8, 8) {
+        return;
+    }
+    let mut tmp = *block;
+    jxl_idct_8x8_f32(&mut tmp);
+    for y in 0..8 {
+        let drow = &mut dst[y * dst_stride..y * dst_stride + 8];
+        let srow = &tmp[y * 8..y * 8 + 8];
+        for (d, &s) in drow.iter_mut().zip(srow) {
+            *d = jxl_sanitize_f32(s);
+        }
+    }
+}
+
+/// Scalar reference for [`crate::jxl_sanitize_store_f32`].
+pub fn jxl_sanitize_store_f32(
+    src: &[f32],
+    src_stride: usize,
+    dst: &mut [f32],
+    dst_stride: usize,
+    dims: (usize, usize),
+    transposed: bool,
+) {
+    let (pw, ph) = dims;
+    let (sw, sh) = if transposed { (ph, pw) } else { (pw, ph) };
+    if !jxl_rect_valid(src.len(), src_stride, sw, sh)
+        || !jxl_rect_valid(dst.len(), dst_stride, pw, ph)
+    {
+        return;
+    }
+    if transposed {
+        for y in 0..ph {
+            let drow = &mut dst[y * dst_stride..y * dst_stride + pw];
+            for (x, d) in drow.iter_mut().enumerate() {
+                *d = jxl_sanitize_f32(src[x * src_stride + y]);
+            }
+        }
+    } else {
+        for y in 0..ph {
+            let srow = &src[y * src_stride..y * src_stride + pw];
+            let drow = &mut dst[y * dst_stride..y * dst_stride + pw];
+            for (d, &s) in drow.iter_mut().zip(srow) {
+                *d = jxl_sanitize_f32(s);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // JPEG, WebP VP8, and PNG encode scalar reference kernels
 // ============================================================================

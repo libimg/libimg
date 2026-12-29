@@ -1,6 +1,12 @@
 //! Strict clean-room ISO/IEC 18181-1 Annex G & Annex J VarDCT frame decoder,
 //! restoration filters (Gaborish & EPF), and XYB → target color conversion.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use libimg_core::{ImgError, ImgResult, Primaries, ResourceBudget, TransferFn};
 
 use super::bits::{BitReader, ceil_log2, try_alloc_cap, try_alloc_filled, unpack_signed};
@@ -234,37 +240,23 @@ struct LfGlobalParams {
     corr: LfChannelCorrelation,
 }
 
-fn decode_lf_group(
-    br: &mut BitReader<'_>,
-    fh: &FrameHeader,
-    lg: usize,
+fn apply_lf_coeffs(
+    lf_ch: &[Channel],
+    extra_prec: u32,
+    rect: (usize, usize, usize, usize),
+    byte_off: u64,
     params: &LfGlobalParams,
-    mod_state: &mut ModularFrameState<'_>,
     meta: &mut VarDctMeta,
 ) -> ImgResult<()> {
-    let lgx = lg % (fh.num_lf_groups_x as usize);
-    let lgy = lg / (fh.num_lf_groups_x as usize);
-    let bx0 = lgx * LF_GROUP_BLOCKS;
-    let by0 = lgy * LF_GROUP_BLOCKS;
-    let lg_bw = LF_GROUP_BLOCKS.min(meta.bw - bx0);
-    let lg_bh = LF_GROUP_BLOCKS.min(meta.bh - by0);
-
-    // 1. LfCoefficients (3 channels in [Y, X, B] order).
-    let extra_prec = br.read_bits(2)?;
+    let (bx0, by0, lg_bw, lg_bh) = rect;
     let prec_scale = 1.0 / ((1u32 << extra_prec) as f32);
     let fx = params.lf_factor[0] * prec_scale;
     let fy = params.lf_factor[1] * prec_scale;
     let fb = params.lf_factor[2] * prec_scale;
-    let lf_subs = vec![
-        Channel::meta(lg_bw, lg_bh, 0, 0),
-        Channel::meta(lg_bw, lg_bh, 0, 0),
-        Channel::meta(lg_bw, lg_bh, 0, 0),
-    ];
-    let lf_ch = mod_state.decode_aux_substream(br, (1 + lg) as i32, lf_subs)?;
     if lf_ch.len() != 3 || lf_ch.iter().any(|c| c.data.len() != lg_bw * lg_bh) {
         return Err(ImgError::malformed(
             "JXL LfCoefficients channel shape mismatch",
-            Some(br.byte_offset() as u64),
+            Some(byte_off),
         ));
     }
     let need_lf_idx = !meta.lf_idx.is_empty();
@@ -285,12 +277,10 @@ fn decode_lf_group(
             }
         }
     }
+    Ok(())
+}
 
-    // 2. ModularLfGroup (extra channels, if any).
-    mod_state.decode_lf_group(br, fh, lg)?;
-
-    // 3. HfMetadata: ytox, ytob, (acs, raw_quant - 1), epf_sharpness.
-    let max_blocks = lg_bw * lg_bh;
+fn read_hf_meta_nb_blocks(br: &mut BitReader<'_>, max_blocks: usize) -> ImgResult<usize> {
     let nb_bits = ceil_log2(max_blocks as u32);
     let nb_blocks = 1usize
         + if nb_bits > 0 {
@@ -304,16 +294,19 @@ fn decode_lf_group(
             Some(br.byte_offset() as u64),
         ));
     }
+    Ok(nb_blocks)
+}
+
+fn apply_hf_meta(
+    hf_ch: &[Channel],
+    nb_blocks: usize,
+    rect: (usize, usize, usize, usize),
+    byte_off: u64,
+    meta: &mut VarDctMeta,
+) -> ImgResult<()> {
+    let (bx0, by0, lg_bw, lg_bh) = rect;
     let ltw = lg_bw.div_ceil(8);
     let lth = lg_bh.div_ceil(8);
-    let hf_subs = vec![
-        Channel::meta(ltw, lth, 0, 0),
-        Channel::meta(ltw, lth, 0, 0),
-        Channel::meta(nb_blocks, 2, 0, 0),
-        Channel::meta(lg_bw, lg_bh, 0, 0),
-    ];
-    let stream_id = (1 + 2 * fh.num_lf_groups + lg) as i32;
-    let hf_ch = mod_state.decode_aux_substream(br, stream_id, hf_subs)?;
     if hf_ch.len() != 4
         || hf_ch[0].data.len() != ltw * lth
         || hf_ch[1].data.len() != ltw * lth
@@ -322,7 +315,7 @@ fn decode_lf_group(
     {
         return Err(ImgError::malformed(
             "JXL HfMetadata channel shape mismatch",
-            Some(br.byte_offset() as u64),
+            Some(byte_off),
         ));
     }
 
@@ -350,27 +343,34 @@ fn decode_lf_group(
             if bi >= nb_blocks {
                 return Err(ImgError::malformed(
                     "JXL HfMetadata has fewer blocks than required to cover LFGroup",
-                    Some(br.byte_offset() as u64),
+                    Some(byte_off),
                 ));
             }
             let raw_acs = acs_row[bi];
             if raw_acs < 0 || raw_acs as usize >= NUM_ACS {
                 return Err(ImgError::malformed(
                     format!("invalid JXL AcStrategy ID {raw_acs}"),
-                    Some(br.byte_offset() as u64),
+                    Some(byte_off),
                 ));
             }
             let raw_qm1 = qf_row[bi];
             if raw_qm1 < 0 {
                 return Err(ImgError::malformed(
                     "negative JXL raw_quant in HfMetadata",
-                    Some(br.byte_offset() as u64),
+                    Some(byte_off),
                 ));
             }
             let rq = (raw_qm1 as u32).saturating_add(1);
             let info = ACS_TABLE[raw_acs as usize];
             let cx = usize::from(info.cx);
             let cy = usize::from(info.cy);
+            if cx == 1 && cy == 1 {
+                let idx = gy * meta.bw + gx;
+                meta.acs[idx] = raw_acs as u8;
+                meta.raw_quant[idx] = rq;
+                bi += 1;
+                continue;
+            }
             // Must fit inside LFGroup and not cross a 32x32-block (256x256 px) group boundary.
             if x + cx > lg_bw
                 || y + cy > lg_bh
@@ -379,7 +379,7 @@ fn decode_lf_group(
             {
                 return Err(ImgError::malformed(
                     "JXL VarDCT block crosses group or frame boundary",
-                    Some(br.byte_offset() as u64),
+                    Some(byte_off),
                 ));
             }
             for dy in 0..cy {
@@ -388,7 +388,7 @@ fn decode_lf_group(
                     if meta.acs[row + dx] != BLOCK_EMPTY {
                         return Err(ImgError::malformed(
                             "overlapping JXL VarDCT blocks",
-                            Some(br.byte_offset() as u64),
+                            Some(byte_off),
                         ));
                     }
                     meta.acs[row + dx] = if dy == 0 && dx == 0 {
@@ -405,7 +405,7 @@ fn decode_lf_group(
     if bi != nb_blocks {
         return Err(ImgError::malformed(
             "unused JXL HfMetadata block entries",
-            Some(br.byte_offset() as u64),
+            Some(byte_off),
         ));
     }
 
@@ -417,13 +417,79 @@ fn decode_lf_group(
             if !(0..=7).contains(&s) {
                 return Err(ImgError::malformed(
                     "JXL EPF sharpness out of range 0..=7",
-                    Some(br.byte_offset() as u64),
+                    Some(byte_off),
                 ));
             }
             meta.sharpness[drow + x] = s as u8;
         }
     }
     Ok(())
+}
+
+#[inline]
+fn lf_group_rect(
+    fh: &FrameHeader,
+    lg: usize,
+    bw: usize,
+    bh: usize,
+) -> (usize, usize, usize, usize) {
+    let lgx = lg % (fh.num_lf_groups_x as usize);
+    let lgy = lg / (fh.num_lf_groups_x as usize);
+    let bx0 = lgx * LF_GROUP_BLOCKS;
+    let by0 = lgy * LF_GROUP_BLOCKS;
+    (
+        bx0,
+        by0,
+        LF_GROUP_BLOCKS.min(bw - bx0),
+        LF_GROUP_BLOCKS.min(bh - by0),
+    )
+}
+
+fn decode_lf_group(
+    br: &mut BitReader<'_>,
+    fh: &FrameHeader,
+    lg: usize,
+    params: &LfGlobalParams,
+    mod_state: &mut ModularFrameState<'_>,
+    meta: &mut VarDctMeta,
+) -> ImgResult<()> {
+    let rect = lf_group_rect(fh, lg, meta.bw, meta.bh);
+    let (_, _, lg_bw, lg_bh) = rect;
+
+    // 1. LfCoefficients (3 channels in [Y, X, B] order).
+    let extra_prec = br.read_bits(2)?;
+    let lf_subs = vec![
+        Channel::meta(lg_bw, lg_bh, 0, 0),
+        Channel::meta(lg_bw, lg_bh, 0, 0),
+        Channel::meta(lg_bw, lg_bh, 0, 0),
+    ];
+    let lf_ch = mod_state.decode_aux_substream(br, (1 + lg) as i32, lf_subs)?;
+    apply_lf_coeffs(
+        &lf_ch,
+        extra_prec,
+        rect,
+        br.byte_offset() as u64,
+        params,
+        meta,
+    )?;
+    drop(lf_ch);
+
+    // 2. ModularLfGroup (extra channels, if any).
+    mod_state.decode_lf_group(br, fh, lg)?;
+
+    // 3. HfMetadata: ytox, ytob, (acs, raw_quant - 1), epf_sharpness.
+    let nb_blocks = read_hf_meta_nb_blocks(br, lg_bw * lg_bh)?;
+    let ltw = lg_bw.div_ceil(8);
+    let lth = lg_bh.div_ceil(8);
+    let hf_subs = vec![
+        Channel::meta(ltw, lth, 0, 0),
+        Channel::meta(ltw, lth, 0, 0),
+        Channel::meta(nb_blocks, 2, 0, 0),
+        Channel::meta(lg_bw, lg_bh, 0, 0),
+    ];
+    let stream_id = (1 + 2 * fh.num_lf_groups + lg) as i32;
+    let hf_ch = mod_state.decode_aux_substream(br, stream_id, hf_subs)?;
+    apply_hf_meta(&hf_ch, nb_blocks, rect, br.byte_offset() as u64, meta)
 }
 
 /// ISO/IEC 18181-1 §G.1.5 adaptive LF smoothing (3×3 edge-preserving filter).
@@ -919,6 +985,15 @@ fn reconstruct_block(
             }
             if let Ok(arr) = <&mut [f32; 64]>::try_from(&mut deq[c][..64]) {
                 arr[0] = ctx.meta.lf[c][lf_i];
+                #[cfg(feature = "simd")]
+                if ctx.simd && pw == 8 && ph == 8 {
+                    libimg_simd::jxl_idct_8x8_store_f32(
+                        arr,
+                        &mut plane[dy0 * stride + dx0..],
+                        stride,
+                    );
+                    continue;
+                }
                 idct_8x8_f32(arr, ctx.simd);
                 for y in 0..ph {
                     let drow = (dy0 + y) * stride + dx0;
@@ -971,6 +1046,18 @@ fn reconstruct_block(
         );
         ctx.dct.idct2d(buf, rows, cols, ctx.simd);
         let plane = &mut *target.planes[c];
+        #[cfg(feature = "simd")]
+        if ctx.simd {
+            libimg_simd::jxl_sanitize_store_f32(
+                buf,
+                cols,
+                &mut plane[dy0 * stride + dx0..],
+                stride,
+                (pw, ph),
+                info.transposed,
+            );
+            continue;
+        }
         if info.transposed {
             for y in 0..ph {
                 let drow = (dy0 + y) * stride + dx0;
@@ -998,11 +1085,71 @@ fn ensure_len_f32(v: &mut Vec<f32>, n: usize, budget: &ResourceBudget) -> ImgRes
     Ok(())
 }
 
+#[inline]
+fn ensure_cap_f32(v: &mut Vec<f32>, n: usize, budget: &ResourceBudget) -> ImgResult<()> {
+    if v.len() < n {
+        *v = try_alloc_filled(n, 0.0f32, budget)?;
+    }
+    Ok(())
+}
+
+/// Reusable per-worker heap scratch retained across all JXL VarDCT `PassGroup`s
+/// (and across differing `AcStrategy` block shapes without reallocating).
 struct GroupScratch {
     blocks: Vec<GroupBlock>,
     deq: [Vec<f32>; 3],
     lf_tmp: [f32; 1024],
     q_group: [Vec<i32>; 3],
+    blk_nz: Vec<u8>,
+    #[cfg(not(target_arch = "wasm32"))]
+    lz77_win: Vec<u32>,
+}
+
+impl GroupScratch {
+    fn new(max_gb: usize, max_block_coeffs: usize, budget: &ResourceBudget) -> ImgResult<Self> {
+        Ok(Self {
+            blocks: try_alloc_cap(max_gb, budget)?,
+            deq: [
+                try_alloc_filled(max_block_coeffs, 0.0f32, budget)?,
+                try_alloc_filled(max_block_coeffs, 0.0f32, budget)?,
+                try_alloc_filled(max_block_coeffs, 0.0f32, budget)?,
+            ],
+            lf_tmp: [0.0f32; 1024],
+            q_group: [Vec::new(), Vec::new(), Vec::new()],
+            blk_nz: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            lz77_win: Vec::new(),
+        })
+    }
+
+    /// Reset group-scoped buffers in place for the next `PassGroup`, preserving capacity.
+    fn prepare_group(
+        &mut self,
+        meta: &VarDctMeta,
+        rect: (usize, usize, usize, usize),
+        multi_pass: bool,
+        budget: &ResourceBudget,
+    ) -> ImgResult<usize> {
+        let (gx0, gy0, gbw, gbh) = rect;
+        self.blocks.clear();
+        let total_coeffs = collect_group_blocks(meta, gx0, gy0, gbw, gbh, &mut self.blocks);
+        if multi_pass {
+            for qg in &mut self.q_group {
+                if qg.len() < total_coeffs {
+                    *qg = try_alloc_filled(total_coeffs, 0i32, budget)?;
+                } else {
+                    qg[..total_coeffs].fill(0);
+                }
+            }
+            let nb = self.blocks.len();
+            if self.blk_nz.len() < nb {
+                self.blk_nz = try_alloc_filled(nb, 0u8, budget)?;
+            } else {
+                self.blk_nz[..nb].fill(0);
+            }
+        }
+        Ok(total_coeffs)
+    }
 }
 
 fn decode_group_pass_single(
@@ -1030,6 +1177,14 @@ fn decode_group_pass_single(
     let nbctx = ctx.params.hbc.num_block_ctx;
     let preset_off = preset * CTXS_PER_BLOCK_CTX * nbctx;
     let zd_off = preset_off + NONZERO_BUCKETS * nbctx;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut reader = hfg.passes[0].histograms.reader_with_window(
+        br,
+        0,
+        ctx.budget,
+        core::mem::take(&mut sc.lz77_win),
+    )?;
+    #[cfg(target_arch = "wasm32")]
     let mut reader = hfg.passes[0].histograms.reader(br, 0, ctx.budget)?;
     let no_lz77 = reader.has_no_lz77();
     let mut nz_grid = [[[0u8; GROUP_BLOCKS]; GROUP_BLOCKS]; 3];
@@ -1147,11 +1302,25 @@ fn decode_group_pass_single(
             }
         }
         // Only zero untouched channel buffers when `reconstruct_block` will actually read them
-        // (non-DCT8 blocks always read all 3; DCT8 reads X/B when Y has non-zero HF for CfL).
-        if blk.acs_id != 0 || has_nz[1] {
+        // (non-DCT8 blocks always read all 3; DCT8 reads X/B only when Y has non-zero HF and
+        // the corresponding CfL slope is non-zero).
+        if blk.acs_id != 0 {
             for (c, &z) in zeroed.iter().enumerate() {
                 if !z {
                     ensure_len_f32(&mut sc.deq[c], n, ctx.budget)?;
+                }
+            }
+        } else if has_nz[1] {
+            let ti = ((gy0 + by_l) >> 3) * ctx.meta.tw + ((gx0 + bx_l) >> 3);
+            let need_x = ctx.params.corr.ytox(ctx.meta.ytox[ti]) != 0.0;
+            let need_b = ctx.params.corr.ytob(ctx.meta.ytob[ti]) != 0.0;
+            for (c, need) in [(0usize, need_x), (2usize, need_b)] {
+                if !zeroed[c] {
+                    if need {
+                        ensure_len_f32(&mut sc.deq[c], n, ctx.budget)?;
+                    } else {
+                        ensure_cap_f32(&mut sc.deq[c], n, ctx.budget)?;
+                    }
                 }
             }
         }
@@ -1165,7 +1334,12 @@ fn decode_group_pass_single(
             target,
         );
     }
-    reader.check_final_state(br)
+    let res = reader.check_final_state(br);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        sc.lz77_win = reader.into_window();
+    }
+    res
 }
 
 fn decode_group_pass_accum(
@@ -1193,12 +1367,21 @@ fn decode_group_pass_accum(
     let nbctx = ctx.params.hbc.num_block_ctx;
     let preset_off = preset * CTXS_PER_BLOCK_CTX * nbctx;
     let zd_off = preset_off + NONZERO_BUCKETS * nbctx;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut reader = hfg.passes[pass].histograms.reader_with_window(
+        br,
+        0,
+        ctx.budget,
+        core::mem::take(&mut sc.lz77_win),
+    )?;
+    #[cfg(target_arch = "wasm32")]
     let mut reader = hfg.passes[pass].histograms.reader(br, 0, ctx.budget)?;
+    let no_lz77 = reader.has_no_lz77();
     let mut nz_grid = [[[0u8; GROUP_BLOCKS]; GROUP_BLOCKS]; 3];
     let has_lf_idx = !ctx.meta.lf_idx.is_empty();
     let sh = shift.min(30);
 
-    for &blk in &sc.blocks {
+    for (bi, &blk) in sc.blocks.iter().enumerate() {
         let info = ACS_TABLE[blk.acs_id as usize];
         let cx = usize::from(info.cx);
         let cy = usize::from(info.cy);
@@ -1223,52 +1406,90 @@ fn decode_group_pass_accum(
                     (usize::from(grid[by_l - 1][bx_l]) + usize::from(grid[by_l][bx_l - 1]) + 1) >> 1
                 }
             };
-            let nzeros =
-                reader.read_symbol(br, preset_off + nonzero_bucket(pred) * nbctx + bctx)? as usize;
+            let nz_ctx = preset_off + nonzero_bucket(pred) * nbctx + bctx;
+            let nzeros = if no_lz77 {
+                reader.read_symbol_no_lz77(br, nz_ctx)? as usize
+            } else {
+                reader.read_symbol(br, nz_ctx)? as usize
+            };
             if nzeros > 63 * num_blocks {
                 return Err(ImgError::malformed(
                     "JXL VarDCT block nzeros exceeds 63 * covered_blocks",
                     Some(br.byte_offset() as u64),
                 ));
             }
-            let fill = ((nzeros + num_blocks - 1) >> info.log2_blocks) as u8;
-            for row in &mut grid[by_l..by_l + cy] {
-                row[bx_l..bx_l + cx].fill(fill);
+            if num_blocks == 1 {
+                grid[by_l][bx_l] = nzeros as u8;
+            } else {
+                let fill = ((nzeros + num_blocks - 1) >> info.log2_blocks) as u8;
+                for row in &mut grid[by_l..by_l + cy] {
+                    row[bx_l..bx_l + cx].fill(fill);
+                }
             }
             if nzeros == 0 {
                 continue;
             }
+            sc.blk_nz[bi] |= 1u8 << c;
             let order = hfg.order(pass, o, c)?;
             let dst = &mut sc.q_group[c][blk.coeff_off..blk.coeff_off + n];
             let zd_base = zd_off + bctx * ZERO_DENSITY_CTXS;
+            let log2_nb = info.log2_blocks;
             let mut prev = usize::from(nzeros <= (num_blocks << 2));
             let mut rem = nzeros;
             let mut k = num_blocks;
-            while rem > 0 {
-                if k >= n {
-                    return Err(ImgError::malformed(
-                        "JXL VarDCT block ran out of coefficients before nzeros",
-                        Some(br.byte_offset() as u64),
-                    ));
+            if no_lz77 {
+                while rem > 0 {
+                    if k >= n {
+                        return Err(ImgError::malformed(
+                            "JXL VarDCT block ran out of coefficients before nzeros",
+                            Some(br.byte_offset() as u64),
+                        ));
+                    }
+                    let u = reader.read_symbol_no_lz77(
+                        br,
+                        zd_base + zero_density_ctx(rem, k, log2_nb, prev),
+                    )?;
+                    if u != 0 {
+                        let q = unpack_signed(u).saturating_mul(1i32 << sh);
+                        let pos = order[k] as usize;
+                        dst[pos] = dst[pos].saturating_add(q);
+                        rem -= 1;
+                        prev = 1;
+                    } else {
+                        prev = 0;
+                    }
+                    k += 1;
                 }
-                let u = reader.read_symbol(
-                    br,
-                    zd_base + zero_density_ctx(rem, k, info.log2_blocks, prev),
-                )?;
-                if u != 0 {
-                    let q = unpack_signed(u).saturating_mul(1i32 << sh);
-                    let pos = order[k] as usize;
-                    dst[pos] = dst[pos].saturating_add(q);
-                    rem -= 1;
-                    prev = 1;
-                } else {
-                    prev = 0;
+            } else {
+                while rem > 0 {
+                    if k >= n {
+                        return Err(ImgError::malformed(
+                            "JXL VarDCT block ran out of coefficients before nzeros",
+                            Some(br.byte_offset() as u64),
+                        ));
+                    }
+                    let u = reader
+                        .read_symbol(br, zd_base + zero_density_ctx(rem, k, log2_nb, prev))?;
+                    if u != 0 {
+                        let q = unpack_signed(u).saturating_mul(1i32 << sh);
+                        let pos = order[k] as usize;
+                        dst[pos] = dst[pos].saturating_add(q);
+                        rem -= 1;
+                        prev = 1;
+                    } else {
+                        prev = 0;
+                    }
+                    k += 1;
                 }
-                k += 1;
             }
         }
     }
-    reader.check_final_state(br)
+    let res = reader.check_final_state(br);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        sc.lz77_win = reader.into_window();
+    }
+    res
 }
 
 #[inline]
@@ -1289,70 +1510,85 @@ fn mirror(mut i: isize, n: usize) -> usize {
     i as usize
 }
 
-/// ISO/IEC 18181-1 §J.1 3×3 Gaborish deblocking filter (mirror-padded).
-fn apply_gaborish(
-    planes: &mut [Vec<f32>; 3],
-    w: usize,
-    h: usize,
-    rf: &RestorationFilter,
-    tmp: &mut Vec<f32>,
+#[inline]
+fn gab_channel_weights(rf: &RestorationFilter, c: usize) -> Option<(f32, f32, f32)> {
+    let (w1, w2) = rf.gab_weights[c];
+    let denom = 1.0 + 4.0 * (w1 + w2);
+    if !denom.is_finite() || denom.abs() < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    Some((inv, w1 * inv, w2 * inv))
+}
+
+#[inline]
+fn gaborish_row(
+    rm: &[f32],
+    r0: &[f32],
+    rp: &[f32],
+    dr: &mut [f32],
+    ks: (f32, f32, f32),
+    simd: bool,
 ) {
-    for (c, plane) in planes.iter_mut().enumerate() {
-        let (w1, w2) = rf.gab_weights[c];
-        let denom = 1.0 + 4.0 * (w1 + w2);
-        if !denom.is_finite() || denom.abs() < 1e-6 {
-            continue;
+    let (k0, k1, k2) = ks;
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::jxl_gaborish_row_f32(rm, r0, rp, k0, k1, k2, dr);
+        return;
+    }
+    let _ = simd;
+    let w = dr.len();
+    if w >= 3 {
+        for x in [0usize, w - 1] {
+            let xm = mirror(x as isize - 1, w);
+            let xp = mirror(x as isize + 1, w);
+            let adj = rm[x] + rp[x] + r0[xm] + r0[xp];
+            let diag = rm[xm] + rm[xp] + rp[xm] + rp[xp];
+            dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
         }
-        let inv = 1.0 / denom;
-        let k0 = inv;
-        let k1 = w1 * inv;
-        let k2 = w2 * inv;
-        gaborish_rows(plane, tmp, (w, h), 0, h, (k0, k1, k2));
-        core::mem::swap(plane, tmp);
+        for x in 1..w - 1 {
+            let adj = rm[x] + rp[x] + r0[x - 1] + r0[x + 1];
+            let diag = rm[x - 1] + rm[x + 1] + rp[x - 1] + rp[x + 1];
+            dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
+        }
+    } else {
+        for x in 0..w {
+            let xm = mirror(x as isize - 1, w);
+            let xp = mirror(x as isize + 1, w);
+            let adj = rm[x] + rp[x] + r0[xm] + r0[xp];
+            let diag = rm[xm] + rm[xp] + rp[xm] + rp[xp];
+            dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
+        }
     }
 }
 
-fn gaborish_rows(
-    plane: &[f32],
-    dst: &mut [f32],
+/// ISO/IEC 18181-1 §J.1 3×3 Gaborish deblocking filter (mirror-padded).
+fn apply_gaborish(
+    planes: &mut [Vec<f32>; 3],
     dims: (usize, usize),
-    y_start: usize,
-    y_count: usize,
-    ks: (f32, f32, f32),
+    rf: &RestorationFilter,
+    tmp: &mut Vec<f32>,
+    simd: bool,
 ) {
     let (w, h) = dims;
-    let (k0, k1, k2) = ks;
-    for ly in 0..y_count {
-        let y = y_start + ly;
-        let ym = mirror(y as isize - 1, h) * w;
-        let y0 = y * w;
-        let yp = mirror(y as isize + 1, h) * w;
-        let rm = &plane[ym..ym + w];
-        let r0 = &plane[y0..y0 + w];
-        let rp = &plane[yp..yp + w];
-        let dr = &mut dst[ly * w..(ly + 1) * w];
-        if w >= 3 {
-            for x in [0usize, w - 1] {
-                let xm = mirror(x as isize - 1, w);
-                let xp = mirror(x as isize + 1, w);
-                let adj = rm[x] + rp[x] + r0[xm] + r0[xp];
-                let diag = rm[xm] + rm[xp] + rp[xm] + rp[xp];
-                dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
-            }
-            for x in 1..w - 1 {
-                let adj = rm[x] + rp[x] + r0[x - 1] + r0[x + 1];
-                let diag = rm[x - 1] + rm[x + 1] + rp[x - 1] + rp[x + 1];
-                dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
-            }
-        } else {
-            for x in 0..w {
-                let xm = mirror(x as isize - 1, w);
-                let xp = mirror(x as isize + 1, w);
-                let adj = rm[x] + rp[x] + r0[xm] + r0[xp];
-                let diag = rm[xm] + rm[xp] + rp[xm] + rp[xp];
-                dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
-            }
+    for (c, plane) in planes.iter_mut().enumerate() {
+        let Some(ks) = gab_channel_weights(rf, c) else {
+            continue;
+        };
+        for y in 0..h {
+            let ym = mirror(y as isize - 1, h) * w;
+            let y0 = y * w;
+            let yp = mirror(y as isize + 1, h) * w;
+            gaborish_row(
+                &plane[ym..ym + w],
+                &plane[y0..y0 + w],
+                &plane[yp..yp + w],
+                &mut tmp[y0..y0 + w],
+                ks,
+                simd,
+            );
         }
+        core::mem::swap(plane, tmp);
     }
 }
 
@@ -1378,7 +1614,11 @@ const EPF_DIAMOND12: [(isize, isize); 12] = [
 #[derive(Clone, Copy)]
 struct EpfPassCfg {
     w: usize,
+    stride: usize,
     h: usize,
+    /// Global row index corresponding to row 0 of `src` (must be a multiple of 8
+    /// so `(y - buf_y0) & 7 == y & 7` for block-border SAD scaling).
+    buf_y0: usize,
     bw: usize,
     pass_kind: u8,
     margin: usize,
@@ -1397,7 +1637,9 @@ impl EpfPassCfg {
         };
         Self {
             w: dims.0,
+            stride: dims.0,
             h: dims.1,
+            buf_y0: 0,
             bw: dims.2,
             pass_kind,
             margin,
@@ -1450,7 +1692,7 @@ fn epf_row_interior_safe(
     bx_end: usize,
     cfg: EpfPassCfg,
 ) {
-    let w = cfg.w;
+    let w = cfg.stride;
     let row = y * w;
     let y_border = (y & 7) == 0 || (y & 7) == 7;
     let (offsets, use_plus) = cfg.offsets();
@@ -1540,8 +1782,8 @@ fn epf_row_border_range(
     x_range: core::ops::Range<usize>,
     cfg: EpfPassCfg,
 ) {
-    let (w, h) = (cfg.w, cfg.h);
-    let row = y * w;
+    let (w, stride, h, y_off) = (cfg.w, cfg.stride, cfg.h, cfg.buf_y0);
+    let row = (y - y_off) * stride;
     let y_border = (y & 7) == 0 || (y & 7) == 7;
     let (offsets, use_plus) = cfg.offsets();
     let cs = cfg.cs;
@@ -1571,17 +1813,17 @@ fn epf_row_border_range(
         let xi = x as isize;
         let ci = row + x;
         for &(dy, dx) in offsets {
-            let ny = mirror(yi + dy, h) * w;
+            let ny = (mirror(yi + dy, h) - y_off) * stride;
             let nx = mirror(xi + dx, w);
             let ni = ny + nx;
             let (n0, n1, n2) = (s0[ni], s1[ni], s2[ni]);
             let sad = if use_plus {
-                let cu = mirror(yi - 1, h) * w + x;
-                let cd = mirror(yi + 1, h) * w + x;
+                let cu = (mirror(yi - 1, h) - y_off) * stride + x;
+                let cd = (mirror(yi + 1, h) - y_off) * stride + x;
                 let cl = row + mirror(xi - 1, w);
                 let cr = row + mirror(xi + 1, w);
-                let nu = mirror(yi + dy - 1, h) * w + nx;
-                let nd = mirror(yi + dy + 1, h) * w + nx;
+                let nu = (mirror(yi + dy - 1, h) - y_off) * stride + nx;
+                let nd = (mirror(yi + dy + 1, h) - y_off) * stride + nx;
                 let nl = ny + mirror(xi + dx - 1, w);
                 let nr = ny + mirror(xi + dx + 1, w);
                 let ps = |s: &[f32], nv: f32| {
@@ -1616,30 +1858,32 @@ fn epf_row(
     y: usize,
     cfg: EpfPassCfg,
 ) {
+    debug_assert_eq!(cfg.buf_y0 & 7, 0);
     let bx_end = (cfg.w.saturating_sub(cfg.margin) / 8).min(sigma_row.len());
     if y >= cfg.margin && y + cfg.margin < cfg.h && bx_end > 1 {
+        let ly = y - cfg.buf_y0;
         epf_row_border_range(src, &mut dst, sigma_row, y, 0..8, cfg);
         #[cfg(feature = "simd")]
         if cfg.simd {
             let p = libimg_simd::JxlEpfRowParams {
-                width: cfg.w,
-                row_y: y,
+                width: cfg.stride,
+                row_y: ly,
                 pass_kind: cfg.pass_kind,
                 sigma_scale: cfg.sigma_scale,
                 border_sad_mul: cfg.border_mul,
                 channel_scale: cfg.cs,
             };
             let [ref mut d0, ref mut d1, ref mut d2] = dst;
-            libimg_simd::jxl_epf_row_f32(src, [d0, d1, d2], sigma_row, &p);
+            libimg_simd::jxl_epf_row_f32(src, [d0, d1, d2], &sigma_row[..bx_end], &p);
         } else {
             let [ref mut d0, ref mut d1, ref mut d2] = dst;
-            epf_row_interior_safe(src, [d0, d1, d2], sigma_row, y, bx_end, cfg);
+            epf_row_interior_safe(src, [d0, d1, d2], sigma_row, ly, bx_end, cfg);
         }
         #[cfg(not(feature = "simd"))]
         {
             let _ = cfg.simd;
             let [ref mut d0, ref mut d1, ref mut d2] = dst;
-            epf_row_interior_safe(src, [d0, d1, d2], sigma_row, y, bx_end, cfg);
+            epf_row_interior_safe(src, [d0, d1, d2], sigma_row, ly, bx_end, cfg);
         }
         epf_row_border_range(src, &mut dst, sigma_row, y, bx_end * 8..cfg.w, cfg);
     } else {
@@ -1963,6 +2207,140 @@ pub(super) fn quantize_sample(v: f32, max_val: f32) -> i32 {
     (x * max_val + 0.5) as i32
 }
 
+struct PackCtx<'a> {
+    hdr: &'a CodestreamHeader,
+    target: XybTarget,
+    fast_srgb_mat: Option<[[f32; 3]; 3]>,
+    is_u16: bool,
+    max_val: f32,
+    max_i: i32,
+    num_color: usize,
+    out_ch: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    bpp: usize,
+    simd: bool,
+}
+
+impl<'a> PackCtx<'a> {
+    fn new(hdr: &'a CodestreamHeader, has_alpha: bool, simd: bool) -> Self {
+        let is_u16 = hdr.bits_per_sample == 16;
+        let max_val = if is_u16 { 65_535.0 } else { 255.0 };
+        let max_i = if is_u16 { 65_535 } else { 255 };
+        let num_color = if hdr.is_gray { 1usize } else { 3usize };
+        let out_ch = num_color + usize::from(has_alpha);
+        let target = XybTarget::from_header(hdr);
+        let fast_srgb_mat = if hdr.xyb_encoded
+            && !is_u16
+            && !hdr.is_gray
+            && !has_alpha
+            && is_srgb_oetf(target.tf, target.gamma_exp)
+        {
+            Some(fused_xyb_matrix(&hdr.opsin, &target))
+        } else {
+            None
+        };
+        Self {
+            hdr,
+            target,
+            fast_srgb_mat,
+            is_u16,
+            max_val,
+            max_i,
+            num_color,
+            out_ch,
+            #[cfg(not(target_arch = "wasm32"))]
+            bpp: out_ch * if is_u16 { 2 } else { 1 },
+            simd,
+        }
+    }
+
+    #[inline]
+    fn pack_span(&self, planes: [&[f32]; 3], alpha: Option<&[i32]>, out: &mut [u8]) {
+        let npx = planes[0].len();
+        let hdr = self.hdr;
+        if let Some(mat) = self.fast_srgb_mat {
+            #[cfg(feature = "simd")]
+            if self.simd {
+                let p = libimg_simd::JxlXybParams {
+                    bias_cbrt: self.target.bias_cbrt,
+                    opsin_biases: hdr.opsin.opsin_biases,
+                    mat,
+                };
+                libimg_simd::jxl_xyb_to_srgb_u8(
+                    &planes[0][..npx],
+                    &planes[1][..npx],
+                    &planes[2][..npx],
+                    &p,
+                    &mut out[..npx * 3],
+                );
+                return;
+            }
+            let _ = self.simd;
+            let bc = self.target.bias_cbrt;
+            let ob = hdr.opsin.opsin_biases;
+            let px = &planes[0][..npx];
+            let py = &planes[1][..npx];
+            let pb = &planes[2][..npx];
+            for (i, dst) in out[..npx * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let xv = px[i];
+                let yv = py[i];
+                let bv = pb[i];
+                let gl = (yv + xv) - bc[0];
+                let gm = (yv - xv) - bc[1];
+                let gs = bv - bc[2];
+                let ml = (gl * gl) * gl + ob[0];
+                let mm = (gm * gm) * gm + ob[1];
+                let ms = (gs * gs) * gs + ob[2];
+                let r = (mat[0][0] * ml + mat[0][1] * mm) + mat[0][2] * ms;
+                let g = (mat[1][0] * ml + mat[1][1] * mm) + mat[1][2] * ms;
+                let bl = (mat[2][0] * ml + mat[2][1] * mm) + mat[2][2] * ms;
+                dst[0] = (fast_linear_to_srgb(r) * 255.0 + 0.5) as u8;
+                dst[1] = (fast_linear_to_srgb(g) * 255.0 + 0.5) as u8;
+                dst[2] = (fast_linear_to_srgb(bl) * 255.0 + 0.5) as u8;
+            }
+            return;
+        }
+
+        for i in 0..npx {
+            let raw = [planes[0][i], planes[1][i], planes[2][i]];
+            let rgb = if hdr.xyb_encoded {
+                xyb_to_encoded_rgb(raw, &hdr.opsin, &self.target)
+            } else {
+                raw
+            };
+            if self.is_u16 {
+                let base = i * self.out_ch * 2;
+                if hdr.is_gray {
+                    let v = quantize_sample(rgb[0], self.max_val) as u16;
+                    out[base..base + 2].copy_from_slice(&v.to_ne_bytes());
+                } else {
+                    for (c, &rv) in rgb.iter().enumerate() {
+                        let v = quantize_sample(rv, self.max_val) as u16;
+                        out[base + c * 2..base + c * 2 + 2].copy_from_slice(&v.to_ne_bytes());
+                    }
+                }
+                if let Some(ap) = alpha {
+                    let a = ap[i].clamp(0, self.max_i) as u16;
+                    out[base + self.num_color * 2..base + self.num_color * 2 + 2]
+                        .copy_from_slice(&a.to_ne_bytes());
+                }
+            } else {
+                let base = i * self.out_ch;
+                if hdr.is_gray {
+                    out[base] = quantize_sample(rgb[0], self.max_val) as u8;
+                } else {
+                    out[base] = quantize_sample(rgb[0], self.max_val) as u8;
+                    out[base + 1] = quantize_sample(rgb[1], self.max_val) as u8;
+                    out[base + 2] = quantize_sample(rgb[2], self.max_val) as u8;
+                }
+                if let Some(ap) = alpha {
+                    out[base + self.num_color] = ap[i].clamp(0, self.max_i) as u8;
+                }
+            }
+        }
+    }
+}
+
 /// Convert three `f32` planes (XYB or encoded RGB) + optional alpha `i32` plane
 /// directly into interleaved `u8` or native-endian `u16` output bytes.
 fn pack_output(
@@ -1973,99 +2351,12 @@ fn pack_output(
     simd: bool,
 ) {
     let npx = (hdr.width as usize) * (hdr.height as usize);
-    let is_u16 = hdr.bits_per_sample == 16;
-    let max_val = if is_u16 { 65_535.0 } else { 255.0 };
-    let max_i = if is_u16 { 65_535 } else { 255 };
-    let num_color = if hdr.is_gray { 1usize } else { 3usize };
-    let out_ch = num_color + usize::from(alpha.is_some());
-    let target = XybTarget::from_header(hdr);
-
-    if hdr.xyb_encoded
-        && !is_u16
-        && !hdr.is_gray
-        && alpha.is_none()
-        && is_srgb_oetf(target.tf, target.gamma_exp)
-    {
-        let mat = fused_xyb_matrix(&hdr.opsin, &target);
-        #[cfg(feature = "simd")]
-        if simd {
-            let p = libimg_simd::JxlXybParams {
-                bias_cbrt: target.bias_cbrt,
-                opsin_biases: hdr.opsin.opsin_biases,
-                mat,
-            };
-            libimg_simd::jxl_xyb_to_srgb_u8(
-                &planes[0][..npx],
-                &planes[1][..npx],
-                &planes[2][..npx],
-                &p,
-                &mut out[..npx * 3],
-            );
-            return;
-        }
-        let _ = simd;
-        let bc = target.bias_cbrt;
-        let ob = hdr.opsin.opsin_biases;
-        let px = &planes[0][..npx];
-        let py = &planes[1][..npx];
-        let pb = &planes[2][..npx];
-        for (i, dst) in out[..npx * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let xv = px[i];
-            let yv = py[i];
-            let bv = pb[i];
-            let gl = (yv + xv) - bc[0];
-            let gm = (yv - xv) - bc[1];
-            let gs = bv - bc[2];
-            let ml = (gl * gl) * gl + ob[0];
-            let mm = (gm * gm) * gm + ob[1];
-            let ms = (gs * gs) * gs + ob[2];
-            let r = (mat[0][0] * ml + mat[0][1] * mm) + mat[0][2] * ms;
-            let g = (mat[1][0] * ml + mat[1][1] * mm) + mat[1][2] * ms;
-            let bl = (mat[2][0] * ml + mat[2][1] * mm) + mat[2][2] * ms;
-            dst[0] = (fast_linear_to_srgb(r) * 255.0 + 0.5) as u8;
-            dst[1] = (fast_linear_to_srgb(g) * 255.0 + 0.5) as u8;
-            dst[2] = (fast_linear_to_srgb(bl) * 255.0 + 0.5) as u8;
-        }
-        return;
-    }
-
-    for i in 0..npx {
-        let raw = [planes[0][i], planes[1][i], planes[2][i]];
-        let rgb = if hdr.xyb_encoded {
-            xyb_to_encoded_rgb(raw, &hdr.opsin, &target)
-        } else {
-            raw
-        };
-        if is_u16 {
-            let base = i * out_ch * 2;
-            if hdr.is_gray {
-                let v = quantize_sample(rgb[0], max_val) as u16;
-                out[base..base + 2].copy_from_slice(&v.to_ne_bytes());
-            } else {
-                for (c, &rv) in rgb.iter().enumerate() {
-                    let v = quantize_sample(rv, max_val) as u16;
-                    out[base + c * 2..base + c * 2 + 2].copy_from_slice(&v.to_ne_bytes());
-                }
-            }
-            if let Some(ap) = alpha {
-                let a = ap[i].clamp(0, max_i) as u16;
-                out[base + num_color * 2..base + num_color * 2 + 2]
-                    .copy_from_slice(&a.to_ne_bytes());
-            }
-        } else {
-            let base = i * out_ch;
-            if hdr.is_gray {
-                out[base] = quantize_sample(rgb[0], max_val) as u8;
-            } else {
-                out[base] = quantize_sample(rgb[0], max_val) as u8;
-                out[base + 1] = quantize_sample(rgb[1], max_val) as u8;
-                out[base + 2] = quantize_sample(rgb[2], max_val) as u8;
-            }
-            if let Some(ap) = alpha {
-                out[base + num_color] = ap[i].clamp(0, max_i) as u8;
-            }
-        }
-    }
+    let pctx = PackCtx::new(hdr, alpha.is_some(), simd);
+    pctx.pack_span(
+        [&planes[0][..npx], &planes[1][..npx], &planes[2][..npx]],
+        alpha,
+        out,
+    );
 }
 
 fn dequant_and_reconstruct_group(
@@ -2075,18 +2366,25 @@ fn dequant_and_reconstruct_group(
     sc: &mut GroupScratch,
     target: &mut PlaneTarget<'_>,
 ) -> ImgResult<()> {
-    for &blk in &sc.blocks {
+    for (bi, &blk) in sc.blocks.iter().enumerate() {
         let info = ACS_TABLE[blk.acs_id as usize];
         let n = 64 * usize::from(info.cx) * usize::from(info.cy);
+        let mask = sc.blk_nz[bi];
+        let has_nz = [(mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0];
         let inv_q = ctx.params.inv_global_scale / (blk.raw_quant as f32);
         let dq = dq_cache.get_cached(usize::from(info.quant_kind))?;
+        let need_zero_all = blk.acs_id != 0 || has_nz[1];
         for (c, dqc) in dq.iter().enumerate() {
+            if !has_nz[c] {
+                if need_zero_all {
+                    ensure_len_f32(&mut sc.deq[c], n, ctx.budget)?;
+                }
+                continue;
+            }
             let qs = &sc.q_group[c][blk.coeff_off..blk.coeff_off + n];
             #[cfg(feature = "simd")]
             if ctx.simd {
-                if sc.deq[c].len() < n {
-                    sc.deq[c] = try_alloc_filled(n, 0.0f32, ctx.budget)?;
-                }
+                ensure_cap_f32(&mut sc.deq[c], n, ctx.budget)?;
                 libimg_simd::jxl_dequant_block_f32(
                     qs,
                     &dqc[..n],
@@ -2110,7 +2408,7 @@ fn dequant_and_reconstruct_group(
             ctx,
             blk,
             origin,
-            [true; 3],
+            has_nz,
             &mut sc.deq,
             &mut sc.lf_tmp,
             target,
@@ -2120,95 +2418,1093 @@ fn dequant_and_reconstruct_group(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn epf_pass_parallel(
-    planes: &mut [Vec<f32>; 3],
-    tmp_flat: &mut [f32],
-    sigma_grid: &[f32],
-    cfg: EpfPassCfg,
-    workers: usize,
-    exec: &super::JxlBandExecutor<'_>,
-) -> ImgResult<()> {
-    let (w, h) = (cfg.w, cfg.h);
-    let band_h = h.div_ceil(workers).max(16);
-    let band_elems = 3 * band_h * w;
-    {
-        let s = [
-            planes[0].as_slice(),
-            planes[1].as_slice(),
-            planes[2].as_slice(),
-        ];
-        let mut bands: Vec<&mut [f32]> = tmp_flat.chunks_mut(band_elems).collect();
-        exec(&mut bands, &|bi, band| {
-            let y0 = bi * band_h;
-            let bh = band_h.min(h - y0);
-            let plane_len = bh * w;
-            let (b0, rest) = band.split_at_mut(plane_len);
-            let (b1, b2) = rest.split_at_mut(plane_len);
-            for ly in 0..bh {
-                let y = y0 + ly;
-                let ro = ly * w;
-                let by = y >> 3;
-                let srow = &sigma_grid[by * cfg.bw..(by + 1) * cfg.bw];
-                epf_row(
-                    s,
-                    [
-                        &mut b0[ro..ro + w],
-                        &mut b1[ro..ro + w],
-                        &mut b2[ro..ro + w],
-                    ],
-                    srow,
-                    y,
-                    cfg,
+const REST_SUB_H: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_TOP_PAD: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_BUF_ROWS: usize = 32; // covers [anchor - 8, anchor + 24) for halo <= 7
+#[cfg(not(target_arch = "wasm32"))]
+const PLANE_STAGGER: usize = 64; // 256 B offset between XYB planes to avoid L1D set aliasing
+#[cfg(not(target_arch = "wasm32"))]
+const STRIP_LOCK_ROWS: usize = 32;
+
+/// Pad widths near multiples of 256 `f32`s (1 KiB / 4 KiB / 16 KiB) by 2 cache lines so
+/// multi-row EPF/Gaborish stencils and 8×8 IDCT stores do not thrash L1D cache sets.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn padded_stride(w: usize) -> usize {
+    if w >= 256 {
+        let rem = w & 255;
+        if !(32..=224).contains(&rem) {
+            return ((w + 15) & !15) + 32;
+        }
+    }
+    w
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn split_staggered_3(buf: &[f32], plane_len: usize) -> [&[f32]; 3] {
+    let span = plane_len + PLANE_STAGGER;
+    [
+        &buf[..plane_len],
+        &buf[span..span + plane_len],
+        &buf[2 * span..2 * span + plane_len],
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn split_staggered_3_mut(buf: &mut [f32], plane_len: usize) -> [&mut [f32]; 3] {
+    let span = plane_len + PLANE_STAGGER;
+    let (a, rest) = buf.split_at_mut(span);
+    let (b, c) = rest.split_at_mut(span);
+    [
+        &mut a[..plane_len],
+        &mut b[..plane_len],
+        &mut c[..plane_len],
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn lock_err<T>(_: std::sync::PoisonError<T>) -> ImgError {
+    ImgError::malformed("JXL parallel worker state poisoned", None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum RestStage {
+    Gab,
+    Epf(u8),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RestStage {
+    #[inline]
+    const fn radius(self) -> usize {
+        match self {
+            Self::Gab => 1,
+            Self::Epf(0) => 3,
+            Self::Epf(1) => 2,
+            Self::Epf(_) => 1,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RestPlan {
+    stages: [RestStage; 4],
+    count: usize,
+    halo: usize,
+    gab_ks: [Option<(f32, f32, f32)>; 3],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RestPlan {
+    fn new(rf: &RestorationFilter) -> Self {
+        let mut stages = [RestStage::Gab; 4];
+        let mut count = 0usize;
+        let mut halo = 0usize;
+        let mut push = |st: RestStage| {
+            stages[count] = st;
+            count += 1;
+            halo += st.radius();
+        };
+        if rf.gab {
+            push(RestStage::Gab);
+        }
+        if rf.epf_iters == 3 {
+            push(RestStage::Epf(0));
+        }
+        if rf.epf_iters >= 1 {
+            push(RestStage::Epf(1));
+        }
+        if rf.epf_iters >= 2 {
+            push(RestStage::Epf(2));
+        }
+        Self {
+            stages,
+            count,
+            halo,
+            gab_ks: [
+                gab_channel_weights(rf, 0),
+                gab_channel_weights(rf, 1),
+                gab_channel_weights(rf, 2),
+            ],
+        }
+    }
+
+    /// Number of `f32` scratch elements required by one worker in [`restore_and_pack_band`].
+    fn scratch_elems(&self, stride: usize) -> usize {
+        if self.count == 0 {
+            return 1; // non-empty chunk token for `chunks_exact_mut`
+        }
+        let row_elems = 3 * stride;
+        let buf_elems = 3 * (REST_BUF_ROWS * stride + PLANE_STAGGER);
+        row_elems + (self.count - 1) * buf_elems
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RestoreCtx<'a> {
+    src: [&'a [f32]; 3],
+    src_stride: usize,
+    buf_y0: usize,
+    w: usize,
+    h: usize,
+    bw: usize,
+    rf: &'a RestorationFilter,
+    plan: &'a RestPlan,
+    sigma: &'a [f32],
+    alpha: Option<&'a [i32]>,
+    pack: &'a PackCtx<'a>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mirror_fill_buf(
+    buf: &mut [f32],
+    stride: usize,
+    w: usize,
+    h: usize,
+    base_gy: isize,
+    range: (isize, usize, usize, isize),
+) {
+    let (want_lo, gy_lo, gy_hi, want_hi) = range;
+    if want_lo >= gy_lo as isize && want_hi <= gy_hi as isize {
+        return;
+    }
+    let plane_len = REST_BUF_ROWS * stride;
+    let planes = split_staggered_3_mut(buf, plane_len);
+    for p in planes {
+        for gy_i in (want_lo..gy_lo as isize).chain(gy_hi as isize..want_hi) {
+            let src_ly = (mirror(gy_i, h) as isize - base_gy) as usize;
+            let dst_ly = (gy_i - base_gy) as usize;
+            let so = src_ly * stride;
+            let doff = dst_ly * stride;
+            p.copy_within(so..so + w, doff);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn run_gab_row_from_src(rctx: &RestoreCtx<'_>, gy: usize, dst: [&mut [f32]; 3]) {
+    let (w, h, stride, y_off) = (rctx.w, rctx.h, rctx.src_stride, rctx.buf_y0);
+    let ym = (mirror(gy as isize - 1, h) - y_off) * stride;
+    let y0 = (gy - y_off) * stride;
+    let yp = (mirror(gy as isize + 1, h) - y_off) * stride;
+    for (c, d) in dst.into_iter().enumerate() {
+        let s = rctx.src[c];
+        if let Some(ks) = rctx.plan.gab_ks[c] {
+            gaborish_row(
+                &s[ym..ym + w],
+                &s[y0..y0 + w],
+                &s[yp..yp + w],
+                &mut d[..w],
+                ks,
+                rctx.pack.simd,
+            );
+        } else {
+            d[..w].copy_from_slice(&s[y0..y0 + w]);
+        }
+    }
+}
+
+/// Fused L2-resident Gaborish → EPF0/1/2 → XYB-to-output packing for global rows `[y0, y1)`.
+/// Requires `rctx.h >= 64` and `rctx.buf_y0 % 8 == 0`, with `rctx.src` covering
+/// `[y0.saturating_sub(halo), (y1 + halo).min(h))`.
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_and_pack_band(
+    rctx: &RestoreCtx<'_>,
+    y0: usize,
+    y1: usize,
+    scratch: &mut [f32],
+    out: &mut [u8],
+) {
+    let (w, h, bw, stride) = (rctx.w, rctx.h, rctx.bw, rctx.src_stride);
+    let row_bytes = w * rctx.pack.bpp;
+    let simd = rctx.pack.simd;
+    let nst = rctx.plan.count;
+
+    if nst == 0 {
+        for gy in y0..y1 {
+            let so = (gy - rctx.buf_y0) * stride;
+            let oo = (gy - y0) * row_bytes;
+            let arow = rctx.alpha.map(|a| &a[gy * w..(gy + 1) * w]);
+            rctx.pack.pack_span(
+                [
+                    &rctx.src[0][so..so + w],
+                    &rctx.src[1][so..so + w],
+                    &rctx.src[2][so..so + w],
+                ],
+                arow,
+                &mut out[oo..oo + row_bytes],
+            );
+        }
+        return;
+    }
+
+    let (row_buf, rest_buf) = scratch.split_at_mut(3 * stride);
+    let (rb0, rb_rest) = row_buf.split_at_mut(stride);
+    let (rb1, rb2) = rb_rest.split_at_mut(stride);
+
+    if nst == 1 {
+        match rctx.plan.stages[0] {
+            RestStage::Gab => {
+                for gy in y0..y1 {
+                    run_gab_row_from_src(rctx, gy, [rb0, rb1, rb2]);
+                    let oo = (gy - y0) * row_bytes;
+                    let arow = rctx.alpha.map(|a| &a[gy * w..(gy + 1) * w]);
+                    rctx.pack.pack_span(
+                        [&rb0[..w], &rb1[..w], &rb2[..w]],
+                        arow,
+                        &mut out[oo..oo + row_bytes],
+                    );
+                }
+            }
+            RestStage::Epf(kind) => {
+                let mut cfg = EpfPassCfg::new((w, h, bw), rctx.rf, kind, simd);
+                cfg.stride = stride;
+                cfg.buf_y0 = rctx.buf_y0;
+                for gy in y0..y1 {
+                    let by = gy >> 3;
+                    let srow = &rctx.sigma[by * bw..(by + 1) * bw];
+                    epf_row(rctx.src, [rb0, rb1, rb2], srow, gy, cfg);
+                    let oo = (gy - y0) * row_bytes;
+                    let arow = rctx.alpha.map(|a| &a[gy * w..(gy + 1) * w]);
+                    rctx.pack.pack_span(
+                        [&rb0[..w], &rb1[..w], &rb2[..w]],
+                        arow,
+                        &mut out[oo..oo + row_bytes],
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let plane_len = REST_BUF_ROWS * stride;
+    let buf_elems = 3 * (plane_len + PLANE_STAGGER);
+    let mut rem_r = [0usize; 4];
+    for s in 0..nst {
+        rem_r[s] = rctx.plan.stages[s + 1..nst]
+            .iter()
+            .map(|st| st.radius())
+            .sum();
+    }
+    let shift_overlap = |buf: &mut [f32],
+                         prev: (usize, usize),
+                         prev_base: isize,
+                         base_gy: isize,
+                         gy_lo: usize,
+                         gy_hi: usize|
+     -> usize {
+        let (p_lo, p_hi) = prev;
+        if p_hi > gy_lo && p_lo <= gy_lo {
+            let keep_hi = p_hi.min(gy_hi);
+            let src_ly = (gy_lo as isize - prev_base) as usize;
+            let dst_ly = (gy_lo as isize - base_gy) as usize;
+            if src_ly != dst_ly {
+                let len = (keep_hi - gy_lo) * stride;
+                let so = src_ly * stride;
+                let doff = dst_ly * stride;
+                for p in split_staggered_3_mut(buf, plane_len) {
+                    p.copy_within(so..so + len, doff);
+                }
+            }
+            keep_hi
+        } else {
+            gy_lo
+        }
+    };
+
+    let mut prev_valid = [(0usize, 0usize); 3];
+    let mut prev_base_gy = 0isize;
+    let mut y_cur = y0;
+    while y_cur < y1 {
+        let anchor = y_cur & !7;
+        let off = y_cur - anchor;
+        let bh = (REST_SUB_H - off).min(y1 - y_cur);
+        let base_gy = anchor as isize - REST_TOP_PAD as isize;
+
+        // Stage 0: carry overlapping halo rows forward, then read new rows from `rctx.src`.
+        let r0 = rem_r[0];
+        let want_lo0 = y_cur as isize - r0 as isize;
+        let want_hi0 = (y_cur + bh + r0) as isize;
+        let gy_lo0 = y_cur.saturating_sub(r0);
+        let gy_hi0 = (y_cur + bh + r0).min(h);
+        {
+            let buf0 = &mut rest_buf[..buf_elems];
+            let comp_lo0 =
+                shift_overlap(buf0, prev_valid[0], prev_base_gy, base_gy, gy_lo0, gy_hi0);
+            let [d0, d1, d2] = split_staggered_3_mut(buf0, plane_len);
+            match rctx.plan.stages[0] {
+                RestStage::Gab => {
+                    for gy in comp_lo0..gy_hi0 {
+                        let lo = (gy as isize - base_gy) as usize * stride;
+                        run_gab_row_from_src(
+                            rctx,
+                            gy,
+                            [
+                                &mut d0[lo..lo + stride],
+                                &mut d1[lo..lo + stride],
+                                &mut d2[lo..lo + stride],
+                            ],
+                        );
+                    }
+                }
+                RestStage::Epf(kind) => {
+                    let mut cfg = EpfPassCfg::new((w, h, bw), rctx.rf, kind, simd);
+                    cfg.stride = stride;
+                    cfg.buf_y0 = rctx.buf_y0;
+                    for gy in comp_lo0..gy_hi0 {
+                        let lo = (gy as isize - base_gy) as usize * stride;
+                        let by = gy >> 3;
+                        let srow = &rctx.sigma[by * bw..(by + 1) * bw];
+                        epf_row(
+                            rctx.src,
+                            [
+                                &mut d0[lo..lo + stride],
+                                &mut d1[lo..lo + stride],
+                                &mut d2[lo..lo + stride],
+                            ],
+                            srow,
+                            gy,
+                            cfg,
+                        );
+                    }
+                }
+            }
+            mirror_fill_buf(
+                buf0,
+                stride,
+                w,
+                h,
+                base_gy,
+                (want_lo0, gy_lo0, gy_hi0, want_hi0),
+            );
+            prev_valid[0] = (gy_lo0, gy_hi0);
+        }
+
+        // Intermediate EPF stages: dedicated per-stage ring slice avoids halo recomputation.
+        for (s, &st) in rctx.plan.stages.iter().enumerate().take(nst - 1).skip(1) {
+            let RestStage::Epf(kind) = st else { continue };
+            let r = rem_r[s];
+            let want_lo = y_cur as isize - r as isize;
+            let want_hi = (y_cur + bh + r) as isize;
+            let gy_lo = y_cur.saturating_sub(r);
+            let gy_hi = (y_cur + bh + r).min(h);
+            let (before, after) = rest_buf.split_at_mut(s * buf_elems);
+            let src_buf = &before[(s - 1) * buf_elems..s * buf_elems];
+            let dst_buf = &mut after[..buf_elems];
+            let comp_lo =
+                shift_overlap(dst_buf, prev_valid[s], prev_base_gy, base_gy, gy_lo, gy_hi);
+            let mut cfg = EpfPassCfg::new((w, REST_BUF_ROWS, bw), rctx.rf, kind, simd);
+            cfg.stride = stride;
+            {
+                let sp = split_staggered_3(src_buf, plane_len);
+                let [d0, d1, d2] = split_staggered_3_mut(dst_buf, plane_len);
+                for gy in comp_lo..gy_hi {
+                    let ly = (gy as isize - base_gy) as usize;
+                    let lo = ly * stride;
+                    let by = gy >> 3;
+                    let srow = &rctx.sigma[by * bw..(by + 1) * bw];
+                    epf_row(
+                        sp,
+                        [
+                            &mut d0[lo..lo + stride],
+                            &mut d1[lo..lo + stride],
+                            &mut d2[lo..lo + stride],
+                        ],
+                        srow,
+                        ly,
+                        cfg,
+                    );
+                }
+            }
+            mirror_fill_buf(
+                dst_buf,
+                stride,
+                w,
+                h,
+                base_gy,
+                (want_lo, gy_lo, gy_hi, want_hi),
+            );
+            prev_valid[s] = (gy_lo, gy_hi);
+        }
+
+        // Final EPF stage: write one hot row into `row_buf` and pack immediately.
+        if let RestStage::Epf(kind) = rctx.plan.stages[nst - 1] {
+            let mut cfg = EpfPassCfg::new((w, REST_BUF_ROWS, bw), rctx.rf, kind, simd);
+            cfg.stride = stride;
+            let last_off = (nst - 2) * buf_elems;
+            let sp = split_staggered_3(&rest_buf[last_off..last_off + buf_elems], plane_len);
+            for gy in y_cur..y_cur + bh {
+                let ly = (gy as isize - base_gy) as usize;
+                let by = gy >> 3;
+                let srow = &rctx.sigma[by * bw..(by + 1) * bw];
+                epf_row(sp, [rb0, rb1, rb2], srow, ly, cfg);
+                let oo = (gy - y0) * row_bytes;
+                let arow = rctx.alpha.map(|a| &a[gy * w..(gy + 1) * w]);
+                rctx.pack.pack_span(
+                    [&rb0[..w], &rb1[..w], &rb2[..w]],
+                    arow,
+                    &mut out[oo..oo + row_bytes],
                 );
             }
-            Ok(())
-        })?;
+        }
+        prev_base_gy = base_gy;
+        y_cur += bh;
     }
-    for (bi, band) in tmp_flat.chunks(band_elems).enumerate() {
-        let y0 = bi * band_h;
-        let bh = band_h.min(h - y0);
-        let plane_len = bh * w;
-        let dst_off = y0 * w;
-        planes[0][dst_off..dst_off + plane_len].copy_from_slice(&band[..plane_len]);
-        planes[1][dst_off..dst_off + plane_len].copy_from_slice(&band[plane_len..2 * plane_len]);
-        planes[2][dst_off..dst_off + plane_len]
-            .copy_from_slice(&band[2 * plane_len..3 * plane_len]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_and_pack_range(
+    rctx: &RestoreCtx<'_>,
+    y0: usize,
+    y1: usize,
+    scratch: &mut [f32],
+    out: &mut [u8],
+    workers: usize,
+    exec: Option<&super::JxlBandExecutor<'_>>,
+) -> ImgResult<()> {
+    let out_h = y1 - y0;
+    if out_h == 0 {
+        return Ok(());
+    }
+    let slot_elems = rctx.plan.scratch_elems(rctx.src_stride);
+    let active_w = workers.min(out_h / 16);
+    let Some(exec) = exec.filter(|_| active_w >= 2) else {
+        restore_and_pack_band(rctx, y0, y1, &mut scratch[..slot_elems], out);
+        return Ok(());
+    };
+    let row_bytes = rctx.w * rctx.pack.bpp;
+    // Dynamic 16..=64-row bands balance EPF sigma-skip skew while amortizing halo overlap.
+    let band_h = out_h.div_ceil(active_w * 2).clamp(16, 64);
+    let out_slots: Vec<Mutex<&mut [u8]>> =
+        out.chunks_mut(band_h * row_bytes).map(Mutex::new).collect();
+    let n_bands = out_slots.len();
+    let next_band = AtomicUsize::new(0);
+    let done_bands = AtomicUsize::new(0);
+    let use_w = active_w.min(n_bands);
+    let mut worker_bufs: Vec<&mut [f32]> = scratch[..use_w * slot_elems]
+        .chunks_exact_mut(slot_elems)
+        .collect();
+    exec(&mut worker_bufs, &|_slot, wbuf| {
+        if wbuf.len() < slot_elems {
+            return Err(ImgError::malformed(
+                "JXL band executor passed undersized restoration scratch",
+                None,
+            ));
+        }
+        loop {
+            let bi = next_band.fetch_add(1, Ordering::Relaxed);
+            if bi >= n_bands {
+                break;
+            }
+            let by0 = y0 + bi * band_h;
+            let by1 = (by0 + band_h).min(y1);
+            let mut dst = out_slots[bi].lock().map_err(lock_err)?;
+            restore_and_pack_band(rctx, by0, by1, wbuf, &mut dst);
+            done_bands.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    })?;
+    if done_bands.load(Ordering::Relaxed) != n_bands {
+        return Err(ImgError::malformed(
+            "JXL band executor did not complete all restoration bands",
+            None,
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn apply_gaborish_parallel(
-    planes: &mut [Vec<f32>; 3],
-    dims: (usize, usize),
-    rf: &RestorationFilter,
-    tmp: &mut [f32],
+struct LfGroupRaw {
+    extra_prec: u32,
+    lf_ch: Vec<Channel>,
+    lf_off: u64,
+    nb_blocks: usize,
+    hf_ch: Vec<Channel>,
+    hf_off: u64,
+    delta_total: u64,
+    delta_pal: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LfParCtx<'a> {
+    fh: &'a FrameHeader,
+    sections: &'a [&'a [u8]],
+    params: &'a LfGlobalParams,
+    budget: &'a ResourceBudget,
     workers: usize,
-    exec: &super::JxlBandExecutor<'_>,
+    per_worker_live: u64,
+    exec: &'a super::JxlBandExecutor<'a>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_lf_groups_parallel(
+    lctx: &LfParCtx<'_>,
+    mod_state: &mut ModularFrameState<'_>,
+    meta: &mut VarDctMeta,
 ) -> ImgResult<()> {
-    let (w, h) = dims;
-    let band_h = h.div_ceil(workers).max(16);
-    for (c, plane) in planes.iter_mut().enumerate() {
-        let (w1, w2) = rf.gab_weights[c];
-        let denom = 1.0 + 4.0 * (w1 + w2);
-        if !denom.is_finite() || denom.abs() < 1e-6 {
+    let fh = lctx.fh;
+    let (bw, bh) = (meta.bw, meta.bh);
+    let mut wb = lctx.budget.clone();
+    wb.max_live_bytes = lctx.per_worker_live.min(lctx.budget.max_live_bytes);
+    let mut tokens = vec![0.0f32; lctx.workers];
+    let mut lg_base = 0usize;
+    while lg_base < fh.num_lf_groups {
+        let count = lctx.workers.min(fh.num_lf_groups - lg_base);
+        if count == 1 {
+            let mut br = BitReader::new(lctx.sections[1 + lg_base]);
+            decode_lf_group(&mut br, fh, lg_base, lctx.params, mod_state, meta)?;
+            lg_base += 1;
             continue;
         }
-        let inv = 1.0 / denom;
-        let ks = (inv, w1 * inv, w2 * inv);
-        {
-            let src = plane.as_slice();
-            let mut bands: Vec<&mut [f32]> = tmp.chunks_mut(band_h * w).collect();
-            exec(&mut bands, &|bi, band| {
-                let y0 = bi * band_h;
-                let bh = band_h.min(h - y0);
-                gaborish_rows(src, band, dims, y0, bh, ks);
-                Ok(())
-            })?;
+        let slots: Vec<Mutex<Option<LfGroupRaw>>> = (0..count).map(|_| Mutex::new(None)).collect();
+        let ms_ref = &*mod_state;
+        let mut bands: Vec<&mut [f32]> = tokens[..count]
+            .as_chunks_mut::<1>()
+            .0
+            .iter_mut()
+            .map(<[f32; 1]>::as_mut_slice)
+            .collect();
+        let res = (lctx.exec)(&mut bands, &|slot, _| {
+            if slot >= count {
+                return Err(ImgError::malformed_bounds(
+                    "JXL band executor passed out-of-range LFGroup index",
+                    None,
+                    count as u64,
+                    slot as u64,
+                ));
+            }
+            let lg = lg_base + slot;
+            let (_, _, lg_bw, lg_bh) = lf_group_rect(fh, lg, bw, bh);
+            let mut br = BitReader::new(lctx.sections[1 + lg]);
+            let extra_prec = br.read_bits(2)?;
+            let lf_subs = vec![
+                Channel::meta(lg_bw, lg_bh, 0, 0),
+                Channel::meta(lg_bw, lg_bh, 0, 0),
+                Channel::meta(lg_bw, lg_bh, 0, 0),
+            ];
+            let (lf_ch, dt0, dp0) =
+                ms_ref.decode_aux_substream_shared(&mut br, (1 + lg) as i32, lf_subs, &wb)?;
+            let lf_off = br.byte_offset() as u64;
+            let lf_bytes: u64 = lf_ch
+                .iter()
+                .map(|c| (c.data.capacity() as u64).saturating_mul(4))
+                .sum();
+            let mut wb_hf = wb.clone();
+            wb_hf.max_live_bytes = wb.max_live_bytes.saturating_sub(lf_bytes);
+            let nb_blocks = read_hf_meta_nb_blocks(&mut br, lg_bw * lg_bh)?;
+            let ltw = lg_bw.div_ceil(8);
+            let lth = lg_bh.div_ceil(8);
+            let hf_subs = vec![
+                Channel::meta(ltw, lth, 0, 0),
+                Channel::meta(ltw, lth, 0, 0),
+                Channel::meta(nb_blocks, 2, 0, 0),
+                Channel::meta(lg_bw, lg_bh, 0, 0),
+            ];
+            let stream_id = (1 + 2 * fh.num_lf_groups + lg) as i32;
+            let (hf_ch, dt1, dp1) =
+                ms_ref.decode_aux_substream_shared(&mut br, stream_id, hf_subs, &wb_hf)?;
+            let hf_off = br.byte_offset() as u64;
+            *slots[slot].lock().map_err(lock_err)? = Some(LfGroupRaw {
+                extra_prec,
+                lf_ch,
+                lf_off,
+                nb_blocks,
+                hf_ch,
+                hf_off,
+                delta_total: dt0
+                    .checked_add(dt1)
+                    .ok_or_else(|| ImgError::overflow("jxl_lf_total_bytes", None, None))?,
+                delta_pal: dp0
+                    .checked_add(dp1)
+                    .ok_or_else(|| ImgError::overflow("jxl_lf_palette_bytes", None, None))?,
+            });
+            Ok(())
+        });
+        match res {
+            Ok(()) => {
+                for (slot, cell) in slots.into_iter().enumerate() {
+                    let lg = lg_base + slot;
+                    let raw = cell.into_inner().map_err(lock_err)?.ok_or_else(|| {
+                        ImgError::malformed("JXL band executor skipped an LFGroup slot", None)
+                    })?;
+                    mod_state.merge_aux_budget(raw.delta_total, raw.delta_pal)?;
+                    let rect = lf_group_rect(fh, lg, bw, bh);
+                    apply_lf_coeffs(
+                        &raw.lf_ch,
+                        raw.extra_prec,
+                        rect,
+                        raw.lf_off,
+                        lctx.params,
+                        meta,
+                    )?;
+                    apply_hf_meta(&raw.hf_ch, raw.nb_blocks, rect, raw.hf_off, meta)?;
+                }
+            }
+            Err(ImgError::BudgetExceeded { .. }) => {
+                // Retry sequentially under the full unsplit frame budget before failing.
+                drop(slots);
+                for lg in lg_base..lg_base + count {
+                    let mut br = BitReader::new(lctx.sections[1 + lg]);
+                    decode_lf_group(&mut br, fh, lg, lctx.params, mod_state, meta)?;
+                }
+            }
+            Err(e) => return Err(e),
         }
-        plane.copy_from_slice(tmp);
+        lg_base += count;
     }
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PassGroupJob<'a> {
+    fh: &'a FrameHeader,
+    sections: &'a [&'a [u8]],
+    pass_base_sec: usize,
+    gctx: &'a GroupDecodeCtx<'a>,
+    hfg: &'a HfGlobal,
+    dq: &'a DequantCache,
+    tile_stride: usize,
+    tile_elems: usize,
+    dst_stride: usize,
+    dst_y0: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_one_group(
+    job: &PassGroupJob<'_>,
+    g: usize,
+    sc: &mut GroupScratch,
+    target: &mut PlaneTarget<'_>,
+) -> ImgResult<()> {
+    let fh = job.fh;
+    let ngx = fh.num_groups_x as usize;
+    let meta = job.gctx.meta;
+    let gx0 = (g % ngx) * GROUP_BLOCKS;
+    let gy0 = (g / ngx) * GROUP_BLOCKS;
+    let gbw = GROUP_BLOCKS.min(meta.bw - gx0);
+    let gbh = GROUP_BLOCKS.min(meta.bh - gy0);
+    let multi = fh.num_passes > 1;
+    let _ = sc.prepare_group(meta, (gx0, gy0, gbw, gbh), multi, job.gctx.budget)?;
+    if !multi {
+        let mut br = BitReader::new(job.sections[job.pass_base_sec + g]);
+        decode_group_pass_single(&mut br, job.gctx, job.hfg, job.dq, (gx0, gy0), sc, target)
+    } else {
+        for p in 0..fh.num_passes {
+            let mut br = BitReader::new(job.sections[job.pass_base_sec + p * fh.num_groups + g]);
+            decode_group_pass_accum(
+                &mut br,
+                job.gctx,
+                job.hfg,
+                p,
+                fh.min_shift[p],
+                (gx0, gy0),
+                sc,
+            )?;
+        }
+        dequant_and_reconstruct_group(job.gctx, job.dq, (gx0, gy0), sc, target)
+    }
+}
+
+/// Decode `g_range` across `workers` in a single dynamic work-stealing dispatch, reusing
+/// each worker's `GroupScratch` and tile buffer and scattering rows into `dst_planes` in
+/// parallel through fine-grained 32-row mutexes (zero `unsafe`, zero per-batch barriers).
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_groups_parallel(
+    job: &PassGroupJob<'_>,
+    g_range: core::ops::Range<usize>,
+    scratches: &[Mutex<GroupScratch>],
+    tile_buf: &mut [f32],
+    dst_planes: [&mut [f32]; 3],
+    exec: &super::JxlBandExecutor<'_>,
+) -> ImgResult<()> {
+    let total = g_range.len();
+    let workers = scratches.len().min(total);
+    let ngx = job.fh.num_groups_x as usize;
+    let (w, h) = (job.gctx.w, job.gctx.h);
+    let (bw, bh) = (job.gctx.meta.bw, job.gctx.meta.bh);
+    let dst_stride = job.dst_stride;
+    let lock_elems = STRIP_LOCK_ROWS * dst_stride;
+    let [p0, p1, p2] = dst_planes;
+    let row_locks: [Vec<Mutex<&mut [f32]>>; 3] = [
+        p0.chunks_mut(lock_elems).map(Mutex::new).collect(),
+        p1.chunks_mut(lock_elems).map(Mutex::new).collect(),
+        p2.chunks_mut(lock_elems).map(Mutex::new).collect(),
+    ];
+    let next_g = AtomicUsize::new(g_range.start);
+    let done_g = AtomicUsize::new(0);
+    let mut bands: Vec<&mut [f32]> = tile_buf[..workers * job.tile_elems]
+        .chunks_exact_mut(job.tile_elems)
+        .collect();
+    exec(&mut bands, &|slot, band| {
+        if slot >= workers {
+            return Err(ImgError::malformed_bounds(
+                "JXL band executor passed out-of-range group worker index",
+                None,
+                workers as u64,
+                slot as u64,
+            ));
+        }
+        if band.len() < job.tile_elems {
+            return Err(ImgError::malformed(
+                "JXL band executor passed undersized group tile buffer",
+                None,
+            ));
+        }
+        let mut sc = scratches[slot].lock().map_err(lock_err)?;
+        loop {
+            let g = next_g.fetch_add(1, Ordering::Relaxed);
+            if g >= g_range.end {
+                break;
+            }
+            let gx0 = (g % ngx) * GROUP_BLOCKS;
+            let gy0 = (g / ngx) * GROUP_BLOCKS;
+            let ox = gx0 * 8;
+            let oy = gy0 * 8;
+            let gpw = (GROUP_BLOCKS.min(bw - gx0) * 8).min(w - ox);
+            let gph = (GROUP_BLOCKS.min(bh - gy0) * 8).min(h - oy);
+            let ts = job.tile_stride;
+            let tplane = ts * gph;
+            {
+                let (t0, rest) = band[..3 * tplane].split_at_mut(tplane);
+                let (t1, t2) = rest.split_at_mut(tplane);
+                let mut target = PlaneTarget {
+                    planes: [t0, t1, t2],
+                    stride: ts,
+                    origin_x: ox,
+                    origin_y: oy,
+                };
+                decode_one_group(job, g, &mut sc, &mut target)?;
+            }
+            let local_oy = oy - job.dst_y0;
+            for (c, locks) in row_locks.iter().enumerate() {
+                let tp = &band[c * tplane..(c + 1) * tplane];
+                let mut y = 0usize;
+                while y < gph {
+                    let ly = local_oy + y;
+                    let li = ly / STRIP_LOCK_ROWS;
+                    let in_off = ly % STRIP_LOCK_ROWS;
+                    let take = (STRIP_LOCK_ROWS - in_off).min(gph - y);
+                    {
+                        let mut sub = locks[li].lock().map_err(lock_err)?;
+                        for r in 0..take {
+                            let drow = (in_off + r) * dst_stride + ox;
+                            let srow = (y + r) * ts;
+                            sub[drow..drow + gpw].copy_from_slice(&tp[srow..srow + gpw]);
+                        }
+                    }
+                    y += take;
+                }
+            }
+            done_g.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    })?;
+    if done_g.load(Ordering::Relaxed) != total {
+        return Err(ImgError::malformed(
+            "JXL band executor did not complete all PassGroups",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StreamPlan {
+    stride: usize,
+    keep: usize,
+    chunk_gy: usize,
+    strip_rows: usize,
+    tile_stride: usize,
+    tile_elems: usize,
+    pg_workers: usize,
+    rest_workers: usize,
+    shared_elems: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StreamPlanInput<'a> {
+    w: usize,
+    h: usize,
+    ngx: usize,
+    ngy: usize,
+    num_groups: usize,
+    fixed_live: u64,
+    worker_scratch: u64,
+    lz77_reserve: u64,
+    max_workers: usize,
+    has_exec: bool,
+    plan: &'a RestPlan,
+    budget: &'a ResourceBudget,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn choose_stream_plan(inp: &StreamPlanInput<'_>) -> Option<StreamPlan> {
+    let stride = padded_stride(inp.w);
+    let keep = if inp.plan.halo == 0 { 0 } else { 16 };
+    let rest_slot_elems = inp.plan.scratch_elems(stride);
+    let rest_slot_bytes = (rest_slot_elems as u64).checked_mul(4)?;
+    let max_gpw = inp.w.min(GROUP_BLOCKS * 8);
+    let max_gph = inp.h.min(GROUP_BLOCKS * 8);
+    let tile_stride = if max_gpw == 256 { 272 } else { max_gpw };
+    let tile_elems = 3usize.checked_mul(tile_stride)?.checked_mul(max_gph)?;
+    let tile_bytes = (tile_elems as u64).checked_mul(4)?;
+    let sc_bytes = inp.worker_scratch.saturating_add(inp.lz77_reserve);
+    let limit = inp.budget.max_live_bytes;
+    let want_w = if inp.has_exec && inp.max_workers > 1 {
+        inp.max_workers.min(64)
+    } else {
+        1
+    };
+    let pref_cgy = if want_w > 1 {
+        (3 * want_w).div_ceil(inp.ngx).clamp(1, 4).min(inp.ngy)
+    } else {
+        1
+    };
+    let candidates = if pref_cgy > 1 { [pref_cgy, 1] } else { [1, 1] };
+    for (ci, cgy) in candidates.into_iter().enumerate() {
+        if ci == 1 && pref_cgy == 1 {
+            break;
+        }
+        let chunk_px_h = (cgy * GROUP_BLOCKS * 8).min(inp.h);
+        let strip_rows = keep + chunk_px_h;
+        let plane_span = strip_rows.checked_mul(stride)?.checked_add(PLANE_STAGGER)?;
+        let strip_bytes = (plane_span as u64).checked_mul(12)?;
+        let base = inp.fixed_live.checked_add(strip_bytes)?;
+        if base > limit {
+            continue;
+        }
+        let avail = limit - base;
+        let chunk_groups = (cgy * inp.ngx).min(inp.num_groups);
+        let pg_workers = if want_w > 1 && chunk_groups > 1 {
+            let per_pg = tile_bytes.saturating_add(sc_bytes);
+            let cap = avail
+                .checked_div(per_pg)
+                .map_or(0, |q| usize::try_from(q).unwrap_or(usize::MAX));
+            let w = want_w.min(chunk_groups).min(cap);
+            if w >= 2 { w } else { 1 }
+        } else {
+            1
+        };
+        let retained_sc = (pg_workers as u64).saturating_mul(sc_bytes);
+        if retained_sc > avail {
+            continue;
+        }
+        let rest_avail = avail - retained_sc;
+        let rest_cap = rest_avail
+            .checked_div(rest_slot_bytes)
+            .map_or(0, |q| usize::try_from(q).unwrap_or(usize::MAX));
+        if rest_cap == 0 {
+            continue;
+        }
+        let rest_workers = if want_w > 1 {
+            want_w.min(inp.h / 16).min(rest_cap).max(1)
+        } else {
+            1
+        };
+        let pg_elems = if pg_workers >= 2 {
+            pg_workers.checked_mul(tile_elems)?
+        } else {
+            0
+        };
+        let rest_elems = rest_workers.checked_mul(rest_slot_elems)?;
+        let shared_elems = pg_elems.max(rest_elems);
+        let total = base
+            .checked_add(retained_sc)?
+            .checked_add((shared_elems as u64).checked_mul(4)?)?;
+        if inp.budget.check_alloc_bytes(total).is_ok() {
+            return Some(StreamPlan {
+                stride,
+                keep,
+                chunk_gy: cgy,
+                strip_rows,
+                tile_stride,
+                tile_elems,
+                pg_workers,
+                rest_workers,
+                shared_elems,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StreamRun<'a> {
+    fh: &'a FrameHeader,
+    sections: &'a [&'a [u8]],
+    pass_base_sec: usize,
+    gctx: &'a GroupDecodeCtx<'a>,
+    hfg: &'a HfGlobal,
+    dq: &'a DequantCache,
+    rest_plan: &'a RestPlan,
+    sp: StreamPlan,
+    sigma: &'a [f32],
+    alpha: Option<&'a [i32]>,
+    pack: &'a PackCtx<'a>,
+    max_gb: usize,
+    max_block_coeffs: usize,
+    out_bytes: usize,
+    exec: Option<&'a super::JxlBandExecutor<'a>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_vardct_streaming(sr: &StreamRun<'_>) -> ImgResult<Vec<u8>> {
+    let sp = &sr.sp;
+    let budget = sr.gctx.budget;
+    let (w, h) = (sr.gctx.w, sr.gctx.h);
+    let (bw, bh) = (sr.gctx.meta.bw, sr.gctx.meta.bh);
+    let ngx = sr.fh.num_groups_x as usize;
+    let ngy = bh.div_ceil(GROUP_BLOCKS);
+    let stride = sp.stride;
+    let plane_len = sp.strip_rows * stride;
+    let mut strip_buf = try_alloc_filled(3 * (plane_len + PLANE_STAGGER), 0.0f32, budget)?;
+    let mut shared_buf = try_alloc_filled(sp.shared_elems, 0.0f32, budget)?;
+    let mut out = try_alloc_filled(sr.out_bytes, 0u8, budget)?;
+    let mut scratches: Vec<Mutex<GroupScratch>> = Vec::with_capacity(sp.pg_workers);
+    for _ in 0..sp.pg_workers {
+        scratches.push(Mutex::new(GroupScratch::new(
+            sr.max_gb,
+            sr.max_block_coeffs,
+            budget,
+        )?));
+    }
+    let row_bytes = w * sr.pack.bpp;
+    let halo = sr.rest_plan.halo;
+    let mut gy0 = 0usize;
+    while gy0 < ngy {
+        let gy1 = (gy0 + sp.chunk_gy).min(ngy);
+        let y_dec_start = gy0 * GROUP_BLOCKS * 8;
+        let y_dec_end = (gy1 * GROUP_BLOCKS * 8).min(h);
+        let buf_y0 = if gy0 == 0 { 0 } else { y_dec_start - sp.keep };
+        let g_start = gy0 * ngx;
+        let g_end = (gy1 * ngx).min(sr.fh.num_groups);
+        let job = PassGroupJob {
+            fh: sr.fh,
+            sections: sr.sections,
+            pass_base_sec: sr.pass_base_sec,
+            gctx: sr.gctx,
+            hfg: sr.hfg,
+            dq: sr.dq,
+            tile_stride: sp.tile_stride,
+            tile_elems: sp.tile_elems,
+            dst_stride: stride,
+            dst_y0: y_dec_start,
+        };
+        {
+            let [p0, p1, p2] = split_staggered_3_mut(&mut strip_buf, plane_len);
+            let new_off = (y_dec_start - buf_y0) * stride;
+            let new_end = (y_dec_end - buf_y0) * stride;
+            if let Some(exec) = sr.exec
+                && sp.pg_workers >= 2
+                && g_end - g_start > 1
+            {
+                decode_groups_parallel(
+                    &job,
+                    g_start..g_end,
+                    &scratches,
+                    &mut shared_buf,
+                    [
+                        &mut p0[new_off..new_end],
+                        &mut p1[new_off..new_end],
+                        &mut p2[new_off..new_end],
+                    ],
+                    exec,
+                )?;
+            } else {
+                let mut sc = scratches[0].lock().map_err(lock_err)?;
+                let mut target = PlaneTarget {
+                    planes: [p0, p1, p2],
+                    stride,
+                    origin_x: 0,
+                    origin_y: buf_y0,
+                };
+                for g in g_start..g_end {
+                    decode_one_group(&job, g, &mut sc, &mut target)?;
+                }
+            }
+        }
+
+        let y_out_start = if gy0 == 0 { 0 } else { y_dec_start - halo };
+        let y_out_end = if y_dec_end == h { h } else { y_dec_end - halo };
+        {
+            let src = split_staggered_3(&strip_buf, plane_len);
+            let rctx = RestoreCtx {
+                src,
+                src_stride: stride,
+                buf_y0,
+                w,
+                h,
+                bw,
+                rf: &sr.fh.restoration,
+                plan: sr.rest_plan,
+                sigma: sr.sigma,
+                alpha: sr.alpha,
+                pack: sr.pack,
+            };
+            restore_and_pack_range(
+                &rctx,
+                y_out_start,
+                y_out_end,
+                &mut shared_buf,
+                &mut out[y_out_start * row_bytes..y_out_end * row_bytes],
+                sp.rest_workers,
+                sr.exec,
+            )?;
+        }
+
+        if y_dec_end < h && sp.keep > 0 {
+            let copy_src = (y_dec_end - sp.keep - buf_y0) * stride;
+            let copy_end = (y_dec_end - buf_y0) * stride;
+            for p in split_staggered_3_mut(&mut strip_buf, plane_len) {
+                p.copy_within(copy_src..copy_end, 0);
+            }
+        }
+        gy0 = gy1;
+    }
+    Ok(out)
+}
+
+fn build_epf_sigma(
+    meta: &VarDctMeta,
+    rf: &RestorationFilter,
+    inv_global_scale: f32,
+    nb: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<f32>> {
+    let mut sigma = try_alloc_filled(nb, 0.0f32, budget)?;
+    let qmul = inv_global_scale * rf.epf_quant_mul;
+    for (i, slot) in sigma.iter_mut().enumerate() {
+        let s = rf.epf_sharp_lut[usize::from(meta.sharpness[i]) & 7];
+        *slot = (qmul / (meta.raw_quant[i] as f32)) * s;
+    }
+    Ok(sigma)
+}
+
+fn extract_alpha(
+    extra: &[Channel],
+    alpha_ec_idx: Option<usize>,
+    npx: usize,
+) -> ImgResult<Option<&[i32]>> {
+    let Some(ai) = alpha_ec_idx else {
+        return Ok(None);
+    };
+    let ach = extra
+        .get(ai)
+        .ok_or_else(|| ImgError::malformed("JXL decoded alpha channel missing", None))?;
+    if ach.data.len() != npx {
+        return Err(ImgError::malformed(
+            "JXL decoded alpha length mismatch",
+            None,
+        ));
+    }
+    Ok(Some(ach.data.as_slice()))
 }
 
 /// Execution options for [`decode_vardct_frame`].
@@ -2328,12 +3624,47 @@ pub(super) fn decode_vardct_frame(
 
     // 2. LfGroups
     let mut meta = VarDctMeta::alloc(bw, bh, params.hbc.num_lf_ctxs > 1, budget)?;
-    for lg in 0..fh.num_lf_groups {
-        if single_section {
-            decode_lf_group(&mut single_br, fh, lg, &params, &mut mod_state, &mut meta)?;
-        } else {
-            let mut br = BitReader::new(sections[1 + lg]);
-            decode_lf_group(&mut br, fh, lg, &params, &mut mod_state, &mut meta)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut lf_done = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(exec) = opts.executor
+        && !single_section
+        && fh.num_lf_groups > 1
+        && opts.max_workers > 1
+        && !mod_state.has_lf_channels()
+    {
+        const MIN_LG_WORKER_BYTES: u64 = 8 * 1024 * 1024;
+        let lg_avail = budget
+            .max_live_bytes
+            .saturating_sub(meta_bytes)
+            .saturating_sub(mod_state.base_live_bytes())
+            .saturating_sub(params.hbc.block_ctx_map.len() as u64);
+        let lg_cap = usize::try_from(lg_avail / MIN_LG_WORKER_BYTES).unwrap_or(usize::MAX);
+        let lg_workers = opts.max_workers.min(fh.num_lf_groups).min(lg_cap).min(64);
+        if lg_workers >= 2 {
+            let lctx = LfParCtx {
+                fh,
+                sections,
+                params: &params,
+                budget,
+                workers: lg_workers,
+                per_worker_live: lg_avail / lg_workers as u64,
+                exec,
+            };
+            decode_lf_groups_parallel(&lctx, &mut mod_state, &mut meta)?;
+            lf_done = true;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let lf_done = false;
+    if !lf_done {
+        for lg in 0..fh.num_lf_groups {
+            if single_section {
+                decode_lf_group(&mut single_br, fh, lg, &params, &mut mod_state, &mut meta)?;
+            } else {
+                let mut br = BitReader::new(sections[1 + lg]);
+                decode_lf_group(&mut br, fh, lg, &params, &mut mod_state, &mut meta)?;
+            }
         }
     }
     if (fh.flags & FLAG_SKIP_ADAPTIVE_LF_SMOOTHING) == 0 {
@@ -2387,25 +3718,22 @@ pub(super) fn decode_vardct_frame(
     let blocks_bytes = (max_gb as u64).saturating_mul(core::mem::size_of::<GroupBlock>() as u64);
     let deq_bytes = max_block_coeffs.saturating_mul(3 * 4);
     let q_group_bytes = if fh.num_passes > 1 {
-        (max_gb as u64).saturating_mul(64 * 3 * 4)
+        (max_gb as u64).saturating_mul(64 * 3 * 4 + 1)
     } else {
         0
     };
+    let worker_scratch = blocks_bytes
+        .saturating_add(deq_bytes)
+        .saturating_add(q_group_bytes);
     charge_live(
         &mut decode_live,
-        dq_bytes
-            .saturating_add(blocks_bytes)
-            .saturating_add(deq_bytes)
-            .saturating_add(q_group_bytes),
+        dq_bytes.saturating_add(worker_scratch),
         budget,
     )?;
+    let max_blk_usize = usize::try_from(max_block_coeffs)
+        .map_err(|_| ImgError::overflow("jxl_max_block_coeffs", Some(max_block_coeffs), None))?;
 
-    // 4. PassGroups -> XYB/RGB f32 planes
-    let mut planes = [
-        try_alloc_filled(npx, 0.0f32, budget)?,
-        try_alloc_filled(npx, 0.0f32, budget)?,
-        try_alloc_filled(npx, 0.0f32, budget)?,
-    ];
+    // 4. PassGroups -> XYB/RGB f32 planes (streaming padded strip for multi-group frames)
     let dct = DctTables::new();
     let bias = QuantBiasLut::new(&hdr.opsin);
     let mut dq_cache = DequantCache::new_default(fh.x_qm_scale, fh.b_qm_scale);
@@ -2414,6 +3742,87 @@ pub(super) fn decode_vardct_frame(
             let _ = dq_cache.get(qk, budget)?;
         }
     }
+    let pass_base_sec = 1 + fh.num_lf_groups + 1;
+    let ngx = fh.num_groups_x as usize;
+    let rf = &fh.restoration;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let lz77_reserve = if hfg.passes.iter().any(|p| p.histograms.uses_lz77()) {
+        (1u64 << 20) * 4
+    } else {
+        0
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if !single_section && !mod_state.has_pass_groups() && h >= 64 && npx >= 65_536 {
+        let rest_plan = RestPlan::new(rf);
+        let non_plane_live = decode_live
+            .saturating_sub(plane_bytes * 3)
+            .saturating_sub(worker_scratch);
+        let fixed_live = non_plane_live
+            .saturating_add(out_bytes as u64)
+            .saturating_add(epf_sigma_bytes);
+        let ngy = bh.div_ceil(GROUP_BLOCKS);
+        let sp_in = StreamPlanInput {
+            w,
+            h,
+            ngx,
+            ngy,
+            num_groups: fh.num_groups,
+            fixed_live,
+            worker_scratch,
+            lz77_reserve,
+            max_workers: opts.max_workers,
+            has_exec: opts.executor.is_some(),
+            plan: &rest_plan,
+            budget,
+        };
+        if let Some(sp) = choose_stream_plan(&sp_in) {
+            let extra = mod_state.finish()?;
+            let alpha = extract_alpha(&extra, alpha_ec_idx, npx)?;
+            let sigma = if rf.epf_iters > 0 {
+                build_epf_sigma(&meta, rf, inv_global_scale, nb, budget)?
+            } else {
+                Vec::new()
+            };
+            let pack = PackCtx::new(hdr, alpha.is_some(), simd);
+            let gctx = GroupDecodeCtx {
+                hdr,
+                params: &params,
+                meta: &meta,
+                dct: &dct,
+                bias: &bias,
+                budget,
+                w,
+                h,
+                simd,
+            };
+            let sr = StreamRun {
+                fh,
+                sections,
+                pass_base_sec,
+                gctx: &gctx,
+                hfg: &hfg,
+                dq: &dq_cache,
+                rest_plan: &rest_plan,
+                sp,
+                sigma: &sigma,
+                alpha,
+                pack: &pack,
+                max_gb,
+                max_block_coeffs: max_blk_usize,
+                out_bytes,
+                exec: opts.executor,
+            };
+            return run_vardct_streaming(&sr);
+        }
+    }
+
+    let mut planes = [
+        try_alloc_filled(npx, 0.0f32, budget)?,
+        try_alloc_filled(npx, 0.0f32, budget)?,
+        try_alloc_filled(npx, 0.0f32, budget)?,
+    ];
     let gctx = GroupDecodeCtx {
         hdr,
         params: &params,
@@ -2425,8 +3834,6 @@ pub(super) fn decode_vardct_frame(
         h,
         simd,
     };
-    let pass_base_sec = 1 + fh.num_lf_groups + 1;
-    let ngx = fh.num_groups_x as usize;
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut decoded_parallel = false;
@@ -2439,17 +3846,8 @@ pub(super) fn decode_vardct_frame(
     {
         let max_gpw = w.min(GROUP_BLOCKS * 8);
         let max_gph = h.min(GROUP_BLOCKS * 8);
-        let max_gpx = max_gpw * max_gph;
-        let tile_elems = 3 * max_gpx;
+        let tile_elems = 3 * max_gpw * max_gph;
         let tile_bytes = (tile_elems as u64).saturating_mul(4);
-        let worker_scratch = blocks_bytes
-            .saturating_add(deq_bytes)
-            .saturating_add(q_group_bytes);
-        let lz77_reserve = if hfg.passes.iter().any(|p| p.histograms.uses_lz77()) {
-            (1u64 << 20) * 4
-        } else {
-            0
-        };
         let per_slot = tile_bytes
             .saturating_add(worker_scratch)
             .saturating_add(lz77_reserve);
@@ -2459,103 +3857,36 @@ pub(super) fn decode_vardct_frame(
             .map_or(0, |q| usize::try_from(q).unwrap_or(usize::MAX));
         let workers = opts.max_workers.min(fh.num_groups).min(budget_cap).min(64);
         if workers >= 2 {
-            let mut batch_buf = try_alloc_filled(workers * tile_elems, 0.0f32, budget)?;
-            let dq_ref = &dq_cache;
-            let hfg_ref = &hfg;
-            let gctx_ref = &gctx;
-            let mut g_base = 0usize;
-            while g_base < fh.num_groups {
-                let count = workers.min(fh.num_groups - g_base);
-                let active = &mut batch_buf[..count * tile_elems];
-                {
-                    let mut bands: Vec<&mut [f32]> = active.chunks_exact_mut(tile_elems).collect();
-                    exec(&mut bands, &|slot, band| {
-                        let g = g_base + slot;
-                        let gx0 = (g % ngx) * GROUP_BLOCKS;
-                        let gy0 = (g / ngx) * GROUP_BLOCKS;
-                        let gbw = GROUP_BLOCKS.min(bw - gx0);
-                        let gbh = GROUP_BLOCKS.min(bh - gy0);
-                        let ox = gx0 * 8;
-                        let oy = gy0 * 8;
-                        let gpw = (gbw * 8).min(w - ox);
-                        let gph = (gbh * 8).min(h - oy);
-                        let gpx = gpw * gph;
-                        let (t0, rest) = band[..3 * gpx].split_at_mut(gpx);
-                        let (t1, t2) = rest.split_at_mut(gpx);
-                        let mut target = PlaneTarget {
-                            planes: [t0, t1, t2],
-                            stride: gpw,
-                            origin_x: ox,
-                            origin_y: oy,
-                        };
-                        let mut sc = GroupScratch {
-                            blocks: try_alloc_cap(gbw * gbh, budget)?,
-                            deq: [Vec::new(), Vec::new(), Vec::new()],
-                            lf_tmp: [0.0f32; 1024],
-                            q_group: [Vec::new(), Vec::new(), Vec::new()],
-                        };
-                        let total_coeffs =
-                            collect_group_blocks(&meta, gx0, gy0, gbw, gbh, &mut sc.blocks);
-                        if fh.num_passes == 1 {
-                            let mut br = BitReader::new(sections[pass_base_sec + g]);
-                            decode_group_pass_single(
-                                &mut br,
-                                gctx_ref,
-                                hfg_ref,
-                                dq_ref,
-                                (gx0, gy0),
-                                &mut sc,
-                                &mut target,
-                            )?;
-                        } else {
-                            for qg in &mut sc.q_group {
-                                *qg = try_alloc_filled(total_coeffs, 0i32, budget)?;
-                            }
-                            for p in 0..fh.num_passes {
-                                let mut br =
-                                    BitReader::new(sections[pass_base_sec + p * fh.num_groups + g]);
-                                decode_group_pass_accum(
-                                    &mut br,
-                                    gctx_ref,
-                                    hfg_ref,
-                                    p,
-                                    fh.min_shift[p],
-                                    (gx0, gy0),
-                                    &mut sc,
-                                )?;
-                            }
-                            dequant_and_reconstruct_group(
-                                gctx_ref,
-                                dq_ref,
-                                (gx0, gy0),
-                                &mut sc,
-                                &mut target,
-                            )?;
-                        }
-                        Ok(())
-                    })?;
-                }
-                for slot in 0..count {
-                    let g = g_base + slot;
-                    let gx0 = (g % ngx) * GROUP_BLOCKS;
-                    let gy0 = (g / ngx) * GROUP_BLOCKS;
-                    let ox = gx0 * 8;
-                    let oy = gy0 * 8;
-                    let gpw = (GROUP_BLOCKS.min(bw - gx0) * 8).min(w - ox);
-                    let gph = (GROUP_BLOCKS.min(bh - gy0) * 8).min(h - oy);
-                    let gpx = gpw * gph;
-                    let tile = &active[slot * tile_elems..slot * tile_elems + 3 * gpx];
-                    for (c, plane) in planes.iter_mut().enumerate() {
-                        let tp = &tile[c * gpx..(c + 1) * gpx];
-                        for y in 0..gph {
-                            let drow = (oy + y) * w + ox;
-                            let srow = y * gpw;
-                            plane[drow..drow + gpw].copy_from_slice(&tp[srow..srow + gpw]);
-                        }
-                    }
-                }
-                g_base += count;
+            let mut tile_buf = try_alloc_filled(workers * tile_elems, 0.0f32, budget)?;
+            let mut scratches: Vec<Mutex<GroupScratch>> = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                scratches.push(Mutex::new(GroupScratch::new(
+                    max_gb,
+                    max_blk_usize,
+                    budget,
+                )?));
             }
+            let job = PassGroupJob {
+                fh,
+                sections,
+                pass_base_sec,
+                gctx: &gctx,
+                hfg: &hfg,
+                dq: &dq_cache,
+                tile_stride: max_gpw,
+                tile_elems,
+                dst_stride: w,
+                dst_y0: 0,
+            };
+            let [ref mut p0, ref mut p1, ref mut p2] = planes;
+            decode_groups_parallel(
+                &job,
+                0..fh.num_groups,
+                &scratches,
+                &mut tile_buf,
+                [p0.as_mut_slice(), p1.as_mut_slice(), p2.as_mut_slice()],
+                exec,
+            )?;
             decoded_parallel = true;
         }
     }
@@ -2563,12 +3894,7 @@ pub(super) fn decode_vardct_frame(
     let decoded_parallel = false;
 
     if !decoded_parallel {
-        let mut sc = GroupScratch {
-            blocks: try_alloc_cap(max_gb, budget)?,
-            deq: [Vec::new(), Vec::new(), Vec::new()],
-            lf_tmp: [0.0f32; 1024],
-            q_group: [Vec::new(), Vec::new(), Vec::new()],
-        };
+        let mut sc = GroupScratch::new(max_gb, max_blk_usize, budget)?;
         let [ref mut p0, ref mut p1, ref mut p2] = planes;
         let mut target = PlaneTarget {
             planes: [p0.as_mut_slice(), p1.as_mut_slice(), p2.as_mut_slice()],
@@ -2576,13 +3902,14 @@ pub(super) fn decode_vardct_frame(
             origin_x: 0,
             origin_y: 0,
         };
+        let multi = fh.num_passes > 1;
         for g in 0..fh.num_groups {
             let gx0 = (g % ngx) * GROUP_BLOCKS;
             let gy0 = (g / ngx) * GROUP_BLOCKS;
             let gbw = GROUP_BLOCKS.min(bw - gx0);
             let gbh = GROUP_BLOCKS.min(bh - gy0);
-            let total_coeffs = collect_group_blocks(&meta, gx0, gy0, gbw, gbh, &mut sc.blocks);
-            if fh.num_passes == 1 {
+            let _ = sc.prepare_group(&meta, (gx0, gy0, gbw, gbh), multi, budget)?;
+            if !multi {
                 if single_section {
                     decode_group_pass_single(
                         &mut single_br,
@@ -2608,13 +3935,6 @@ pub(super) fn decode_vardct_frame(
                     mod_state.decode_pass_group(&mut br, fh, 0, g)?;
                 }
             } else {
-                for qg in &mut sc.q_group {
-                    if qg.len() < total_coeffs {
-                        *qg = try_alloc_filled(total_coeffs, 0i32, budget)?;
-                    } else {
-                        qg[..total_coeffs].fill(0);
-                    }
-                }
                 for p in 0..fh.num_passes {
                     let mut br = BitReader::new(sections[pass_base_sec + p * fh.num_groups + g]);
                     decode_group_pass_accum(
@@ -2638,70 +3958,69 @@ pub(super) fn decode_vardct_frame(
     drop(dq_cache);
     meta.lf = [Vec::new(), Vec::new(), Vec::new()];
 
-    // 5. Restoration filters: Gaborish then EPF (ISO/IEC 18181-1 Annex J).
-    let rf = &fh.restoration;
+    // 5. Restoration filters (Gaborish then EPF, ISO/IEC 18181-1 Annex J) and output pack.
+    #[cfg(not(target_arch = "wasm32"))]
+    if h >= 64 && npx >= 65_536 {
+        let rest_plan = RestPlan::new(rf);
+        let slot_elems = rest_plan.scratch_elems(w);
+        let slot_bytes = (slot_elems as u64).saturating_mul(4);
+        let live_now = base_bytes
+            .saturating_add(out_bytes as u64)
+            .saturating_add(epf_sigma_bytes);
+        let avail = budget.max_live_bytes.saturating_sub(live_now);
+        let cap = avail
+            .checked_div(slot_bytes)
+            .map_or(0, |q| usize::try_from(q).unwrap_or(usize::MAX));
+        if cap >= 1 {
+            let want = if opts.executor.is_some() && opts.max_workers > 1 {
+                opts.max_workers.min(h / 16).min(64)
+            } else {
+                1
+            };
+            let workers = want.min(cap).max(1);
+            let sigma = if rf.epf_iters > 0 {
+                build_epf_sigma(&meta, rf, inv_global_scale, nb, budget)?
+            } else {
+                Vec::new()
+            };
+            let extra = mod_state.finish()?;
+            let alpha = extract_alpha(&extra, alpha_ec_idx, npx)?;
+            let pack = PackCtx::new(hdr, alpha.is_some(), simd);
+            let mut scratch = try_alloc_filled(workers * slot_elems, 0.0f32, budget)?;
+            let mut out = try_alloc_filled(out_bytes, 0u8, budget)?;
+            let rctx = RestoreCtx {
+                src: [
+                    planes[0].as_slice(),
+                    planes[1].as_slice(),
+                    planes[2].as_slice(),
+                ],
+                src_stride: w,
+                buf_y0: 0,
+                w,
+                h,
+                bw,
+                rf,
+                plan: &rest_plan,
+                sigma: &sigma,
+                alpha,
+                pack: &pack,
+            };
+            restore_and_pack_range(&rctx, 0, h, &mut scratch, &mut out, workers, opts.executor)?;
+            return Ok(out);
+        }
+    }
+
     if rf.epf_iters > 0 {
-        let mut sigma = try_alloc_filled(nb, 0.0f32, budget)?;
-        let qmul = inv_global_scale * rf.epf_quant_mul;
-        for (i, slot) in sigma.iter_mut().enumerate() {
-            let s = rf.epf_sharp_lut[usize::from(meta.sharpness[i]) & 7];
-            *slot = (qmul / (meta.raw_quant[i] as f32)) * s;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let par_rest = opts
-            .executor
-            .filter(|_| opts.max_workers > 1 && h >= 64 && npx >= 65_536);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(exec) = par_rest {
-            let workers = opts.max_workers.min(h / 16).min(64);
-            let mut tmp_flat = try_alloc_filled(npx * 3, 0.0f32, budget)?;
-            if rf.gab {
-                apply_gaborish_parallel(
-                    &mut planes,
-                    (w, h),
-                    rf,
-                    &mut tmp_flat[..npx],
-                    workers,
-                    exec,
-                )?;
-            }
-            if rf.epf_iters == 3 {
-                let cfg = EpfPassCfg::new((w, h, bw), rf, 0, simd);
-                epf_pass_parallel(&mut planes, &mut tmp_flat, &sigma, cfg, workers, exec)?;
-            }
-            let cfg1 = EpfPassCfg::new((w, h, bw), rf, 1, simd);
-            epf_pass_parallel(&mut planes, &mut tmp_flat, &sigma, cfg1, workers, exec)?;
-            if rf.epf_iters >= 2 {
-                let cfg2 = EpfPassCfg::new((w, h, bw), rf, 2, simd);
-                epf_pass_parallel(&mut planes, &mut tmp_flat, &sigma, cfg2, workers, exec)?;
-            }
-        } else {
-            run_restoration_seq(&mut planes, (w, h, bw), &sigma, rf, simd, budget)?;
-        }
-        #[cfg(target_arch = "wasm32")]
+        let sigma = build_epf_sigma(&meta, rf, inv_global_scale, nb, budget)?;
         run_restoration_seq(&mut planes, (w, h, bw), &sigma, rf, simd, budget)?;
     } else if rf.gab {
         let mut tmp = try_alloc_filled(npx, 0.0f32, budget)?;
-        apply_gaborish(&mut planes, w, h, rf, &mut tmp);
+        apply_gaborish(&mut planes, (w, h), rf, &mut tmp, simd);
     }
 
     // 6. Finish extra channels (e.g. alpha) and pack interleaved output.
     let extra = mod_state.finish()?;
-    let alpha = if let Some(ai) = alpha_ec_idx {
-        let ach = extra
-            .get(ai)
-            .ok_or_else(|| ImgError::malformed("JXL decoded alpha channel missing", None))?;
-        let ap = &ach.data;
-        if ap.len() != npx {
-            return Err(ImgError::malformed(
-                "JXL decoded alpha length mismatch",
-                None,
-            ));
-        }
-        Some(ap.as_slice())
-    } else {
-        None
-    };
+    let alpha = extract_alpha(&extra, alpha_ec_idx, npx)?;
     let mut out = try_alloc_filled(out_bytes, 0u8, budget)?;
     pack_output(hdr, &planes, alpha, &mut out, simd);
     Ok(out)
@@ -2723,7 +4042,7 @@ fn run_restoration_seq(
         try_alloc_filled(npx, 0.0f32, budget)?,
     ];
     if rf.gab {
-        apply_gaborish(planes, w, h, rf, &mut tmp[0]);
+        apply_gaborish(planes, (w, h), rf, &mut tmp[0], simd);
     }
     if rf.epf_iters == 3 {
         epf_pass(planes, &mut tmp, sigma, EpfPassCfg::new(dims, rf, 0, simd));
@@ -2782,6 +4101,246 @@ mod tests {
             assert_eq!(is_srgb_oetf(tf, None), expect_srgb);
             if expect_srgb {
                 assert_eq!(apply_oetf(probe, tf, None).to_bits(), srgb_bits);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn group_scratch_resets_and_reuses_capacity_across_dct_shapes() {
+        let budget = ResourceBudget::default();
+        // 8x4 blocks: group 0 = 4x4 all DCT8 (16 blocks, 1024 coeffs),
+        // group 1 = 4x4 mixed DCT32x32 -> then overwritten with DCT16x16 + DCT16x32 + DCT8.
+        let mut meta = VarDctMeta::alloc(8, 4, false, &budget).unwrap();
+        meta.acs.fill(0xff);
+        meta.raw_quant.fill(10);
+        // Group 0: 16 DCT8 (id 0).
+        for y in 0..4 {
+            for x in 0..4 {
+                meta.acs[y * 8 + x] = 0;
+            }
+        }
+        // Group 1: single DCT32x32 (id 5, 4x4 blocks = 1024 coeffs).
+        meta.acs[4] = 5;
+
+        let mut sc = GroupScratch::new(16, 1024, &budget).unwrap();
+        let blk_ptr = sc.blocks.as_ptr();
+        let deq_ptrs = [sc.deq[0].as_ptr(), sc.deq[1].as_ptr(), sc.deq[2].as_ptr()];
+
+        let n0 = sc
+            .prepare_group(&meta, (0, 0, 4, 4), true, &budget)
+            .unwrap();
+        assert_eq!(n0, 1024);
+        assert_eq!(sc.blocks.len(), 16);
+        let q_ptrs = [
+            sc.q_group[0].as_ptr(),
+            sc.q_group[1].as_ptr(),
+            sc.q_group[2].as_ptr(),
+        ];
+        let nz_ptr = sc.blk_nz.as_ptr();
+        // Poison all group-scoped buffers with non-zero sentinels.
+        for qg in &mut sc.q_group {
+            qg.fill(0x5a5a);
+        }
+        sc.blk_nz.fill(0x7);
+
+        let n1 = sc
+            .prepare_group(&meta, (4, 0, 4, 4), true, &budget)
+            .unwrap();
+        assert_eq!(n1, 1024);
+        assert_eq!(sc.blocks.len(), 1);
+        assert_eq!(sc.blocks[0].acs_id, 5);
+        assert_eq!(sc.blk_nz[0], 0);
+        for qg in &sc.q_group {
+            assert!(qg[..n1].iter().all(|&v| v == 0));
+        }
+
+        // Now mix DCT16x32 (id 11, cx=4, cy=2) + DCT16x16 (id 4, cx=2, cy=2) + 4x DCT8.
+        meta.acs[4] = 11;
+        meta.acs[2 * 8 + 4] = 4;
+        for y in 2..4 {
+            for x in 6..8 {
+                meta.acs[y * 8 + x] = 0;
+            }
+        }
+        sc.q_group[1].fill(-99);
+        sc.blk_nz.fill(0x3);
+        let n2 = sc
+            .prepare_group(&meta, (4, 0, 4, 4), true, &budget)
+            .unwrap();
+        assert_eq!(n2, 1024);
+        assert_eq!(sc.blocks.len(), 6);
+        assert!(sc.blk_nz[..6].iter().all(|&v| v == 0));
+        assert!(sc.q_group[1][..n2].iter().all(|&v| v == 0));
+        // Smaller partial edge group (3x3 DCT8 = 576 coeffs).
+        let n3 = sc
+            .prepare_group(&meta, (0, 0, 3, 3), true, &budget)
+            .unwrap();
+        assert_eq!(n3, 576);
+        assert_eq!(sc.blocks.len(), 9);
+        // Zero reallocations across all shape transitions.
+        assert_eq!(sc.blocks.as_ptr(), blk_ptr);
+        assert_eq!(
+            [sc.deq[0].as_ptr(), sc.deq[1].as_ptr(), sc.deq[2].as_ptr()],
+            deq_ptrs
+        );
+        assert_eq!(
+            [
+                sc.q_group[0].as_ptr(),
+                sc.q_group[1].as_ptr(),
+                sc.q_group[2].as_ptr()
+            ],
+            q_ptrs
+        );
+        assert_eq!(sc.blk_nz.as_ptr(), nz_ptr);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_and_pack_band_matches_sequential_across_all_filter_modes() {
+        let budget = ResourceBudget::default();
+        for &(w, h) in &[(37usize, 64usize), (257, 73), (256, 97)] {
+            let bw = w.div_ceil(8);
+            let bh = h.div_ceil(8);
+            let npx = w * h;
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ ((w as u64) << 16) ^ (h as u64);
+            let mut next_f = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 40) as f32) / ((1u32 << 24) as f32)
+            };
+            let mut orig = [vec![0.0f32; npx], vec![0.0f32; npx], vec![0.0f32; npx]];
+            for i in 0..npx {
+                orig[0][i] = (next_f() - 0.5) * 0.08;
+                orig[1][i] = 0.05 + next_f() * 0.85;
+                orig[2][i] = 0.05 + next_f() * 0.85;
+            }
+            let mut sigma = vec![0.0f32; bw * bh];
+            for (i, s) in sigma.iter_mut().enumerate() {
+                *s = if i % 5 == 0 {
+                    0.0 // exercise sigma-skip blocks
+                } else {
+                    0.5 + (i % 7) as f32 * 1.2
+                };
+            }
+            let hdr = CodestreamHeader {
+                width: w as u32,
+                height: h as u32,
+                orientation: libimg_core::Orientation::Normal,
+                bits_per_sample: 8,
+                xyb_encoded: true,
+                want_icc: false,
+                is_gray: false,
+                have_preview: false,
+                have_animation: false,
+                color: libimg_core::ColorInfo::srgb(),
+                intensity_target: 255.0,
+                gamma_exp: None,
+                xyb_target_supported: true,
+                extra_channels: Vec::new(),
+                opsin: super::super::header::OpsinInverseMatrix::default(),
+            };
+            let stride = padded_stride(w);
+            let mut padded = [
+                vec![0.0f32; h * stride],
+                vec![0.0f32; h * stride],
+                vec![0.0f32; h * stride],
+            ];
+            for c in 0..3 {
+                for y in 0..h {
+                    padded[c][y * stride..y * stride + w]
+                        .copy_from_slice(&orig[c][y * w..(y + 1) * w]);
+                }
+            }
+            for gab in [false, true] {
+                for epf_iters in 0u32..=3 {
+                    let rf = RestorationFilter {
+                        gab,
+                        epf_iters,
+                        ..RestorationFilter::default()
+                    };
+                    let mut ref_planes = orig.clone();
+                    if epf_iters > 0 {
+                        run_restoration_seq(
+                            &mut ref_planes,
+                            (w, h, bw),
+                            &sigma,
+                            &rf,
+                            false,
+                            &budget,
+                        )
+                        .unwrap();
+                    } else if gab {
+                        let mut tmp = vec![0.0f32; npx];
+                        apply_gaborish(&mut ref_planes, (w, h), &rf, &mut tmp, false);
+                    }
+                    let mut ref_out = vec![0u8; npx * 3];
+                    pack_output(&hdr, &ref_planes, None, &mut ref_out, false);
+
+                    let plan = RestPlan::new(&rf);
+                    let mut scratch = vec![0.0f32; plan.scratch_elems(stride)];
+                    for simd in [false, true] {
+                        let pack = PackCtx::new(&hdr, false, simd);
+                        let mut got = vec![0u8; npx * 3];
+                        // Split across a non-8-aligned seam (row 40 - halo) with shifted buf_y0 = 24
+                        // to exercise both strip-carry offset and intra-band overlap carry-forward.
+                        let split = 40 - plan.halo;
+                        let rctx0 = RestoreCtx {
+                            src: [
+                                &padded[0][..40 * stride],
+                                &padded[1][..40 * stride],
+                                &padded[2][..40 * stride],
+                            ],
+                            src_stride: stride,
+                            buf_y0: 0,
+                            w,
+                            h,
+                            bw,
+                            rf: &rf,
+                            plan: &plan,
+                            sigma: &sigma,
+                            alpha: None,
+                            pack: &pack,
+                        };
+                        restore_and_pack_band(
+                            &rctx0,
+                            0,
+                            split,
+                            &mut scratch,
+                            &mut got[..split * w * 3],
+                        );
+                        let buf_y0 = 24usize;
+                        let rctx1 = RestoreCtx {
+                            src: [
+                                &padded[0][buf_y0 * stride..],
+                                &padded[1][buf_y0 * stride..],
+                                &padded[2][buf_y0 * stride..],
+                            ],
+                            src_stride: stride,
+                            buf_y0,
+                            w,
+                            h,
+                            bw,
+                            rf: &rf,
+                            plan: &plan,
+                            sigma: &sigma,
+                            alpha: None,
+                            pack: &pack,
+                        };
+                        restore_and_pack_band(
+                            &rctx1,
+                            split,
+                            h,
+                            &mut scratch,
+                            &mut got[split * w * 3..],
+                        );
+                        assert_eq!(
+                            got, ref_out,
+                            "mismatch {w}x{h} gab={gab} epf={epf_iters} simd={simd}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -1334,3 +1334,13 @@ pub use libimg_io::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_ops::{IccSummary, inspect_icc_profile};
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    MAX_SOFTPROOF_PROGRAM_BYTES, SOFTPROOF_PROGRAM_VERSION, SOFTPROOF_STAGE_NONE, SoftProofProgram,
+};
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
+pub use libimg_wgpu::{GpuCubeLutParams, GpuSoftProofOutput, GpuSoftProofParams};
+#[cfg(feature = "wgpu")]
+pub use libimg_wgpu::{
+    GpuSharpenMode, GpuSharpenParams, MAX_GPU_SHARPEN_AMOUNT, MAX_GPU_SHARPEN_SIGMA,
+};

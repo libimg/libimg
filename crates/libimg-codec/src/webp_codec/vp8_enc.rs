@@ -5,6 +5,8 @@
 //! lossless `ALPH` chunk (reusing `vp8l_enc`) for alpha inputs, and opt-in bit-exact
 //! `libimg-simd` dispatch.
 
+use core::cell::Cell;
+
 use libimg_core::{
     BitDepth, BudgetKind, ChannelLayout, ImageSpec, ImgError, ImgResult, ResourceBudget, SampleType,
 };
@@ -29,6 +31,10 @@ const VP8_MAX_DIM: u32 = 16_383;
 
 /// Maximum VP8 first data partition size (19-bit unsigned field, RFC 6386 §9.1).
 const VP8_MAX_PART0_BYTES: usize = (1 << 19) - 1;
+
+/// Headroom reserved for the current `B_PRED` macroblock (16 `intra_bmode` symbols + flush)
+/// before suppressing `I4` selection near `VP8_MAX_PART0_BYTES`.
+const VP8_PART0_I4_MARGIN: usize = 128;
 
 /// `round(sqrt(2) * cos(pi / 8) * 16384)` and `round(sqrt(2) * sin(pi / 8) * 16384)`.
 const FDCT_C: i32 = 21_407;
@@ -174,22 +180,25 @@ pub fn encode_webp_lossy_with_simd(
         None
     };
 
-    let (part0, part1) = encode_vp8_partitions(
+    let prior_live = alph
+        .as_ref()
+        .map_or(0, |a| a.capacity() as u64)
+        .saturating_add(exif.as_ref().map_or(0, |e| e.len() as u64));
+    let (mut part0, mut part1) = encode_vp8_partitions(
         data,
         spec.width as usize,
         spec.height as usize,
         spec.format.layout,
-        opts.quality,
-        budget,
-        use_simd,
+        Vp8PartitionCfg {
+            quality: opts.quality,
+            use_simd,
+            prior_live,
+            part0_limit: VP8_MAX_PART0_BYTES,
+            budget,
+        },
     )?;
     if part0.len() > VP8_MAX_PART0_BYTES {
-        return Err(ImgError::malformed_bounds(
-            "WebP VP8 first data partition exceeds 19-bit limit",
-            None,
-            VP8_MAX_PART0_BYTES as u64,
-            part0.len() as u64,
-        ));
+        return Err(part0_overflow_err(VP8_MAX_PART0_BYTES, part0.len() as u64));
     }
 
     let vp8_len = 10usize
@@ -215,9 +224,20 @@ pub fn encode_webp_lossy_with_simd(
             None,
         ));
     }
-    let live_parts = (part0.len() as u64)
-        .saturating_add(part1.len() as u64)
-        .saturating_add(alph.as_ref().map_or(0, |a| a.len() as u64));
+    let alph_cap = alph.as_ref().map_or(0, |a| a.capacity() as u64);
+    let mut live_parts = (part0.capacity() as u64)
+        .saturating_add(part1.capacity() as u64)
+        .saturating_add(alph_cap);
+    if budget
+        .check_alloc_bytes(total_len.saturating_add(live_parts))
+        .is_err()
+    {
+        part0.shrink_to_fit();
+        part1.shrink_to_fit();
+        live_parts = (part0.capacity() as u64)
+            .saturating_add(part1.capacity() as u64)
+            .saturating_add(alph_cap);
+    }
     budget.check_alloc_bytes(total_len.saturating_add(live_parts))?;
 
     let mut out = try_alloc_out(total_len as usize, Some(budget.max_live_bytes))?;
@@ -293,18 +313,28 @@ fn encode_alpha_chunk(
             alpha.push(px[1]);
         }
     }
-    let (vp8l, _) = encode_vp8l(&alpha, width, height, ChannelLayout::Gray, Some(budget))?;
+    let (mut vp8l, _) = encode_vp8l(&alpha, width, height, ChannelLayout::Gray, Some(budget))?;
     if vp8l.len() > 5 && vp8l.len() - 5 < alpha.len() {
-        let stream = &vp8l[5..];
-        let mut out = try_alloc_out(1 + stream.len(), Some(budget.max_live_bytes))?;
-        out.push(0x01); // no preprocessing, no filter, VP8L lossless compression
-        out.extend_from_slice(stream);
-        Ok(out)
+        drop(alpha);
+        let out_len = vp8l.len() - 4;
+        vp8l.copy_within(5.., 1);
+        vp8l[0] = 0x01; // no preprocessing, no filter, VP8L lossless compression
+        vp8l.truncate(out_len);
+        vp8l.shrink_to_fit();
+        Ok(vp8l)
     } else {
-        let mut out = try_alloc_out(1 + alpha.len(), Some(budget.max_live_bytes))?;
-        out.push(0x00); // no preprocessing, no filter, uncompressed
-        out.extend_from_slice(&alpha);
-        Ok(out)
+        drop(vp8l);
+        alpha.try_reserve_exact(1).map_err(|_| {
+            ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                budget.max_live_bytes,
+                pixels.saturating_add(1),
+            )
+        })?;
+        alpha.push(0);
+        alpha.copy_within(0..n, 1);
+        alpha[0] = 0x00; // no preprocessing, no filter, uncompressed
+        Ok(alpha)
     }
 }
 
@@ -322,35 +352,71 @@ const fn quality_to_qindex(quality: u8) -> u8 {
     }
 }
 
+#[cold]
+fn part0_overflow_err(limit: usize, actual: u64) -> ImgError {
+    ImgError::malformed_bounds(
+        "WebP VP8 first data partition exceeds 19-bit limit",
+        None,
+        limit as u64,
+        actual,
+    )
+}
+
 /// Fast 64-bit MSB-first RFC 6386 §7.3 boolean entropy encoder flushing 32 bits at a time with
-/// exact `0xFF` carry propagation and `ResourceBudget`-checked growth.
+/// exact `0xFF` carry propagation, shared `ResourceBudget` live-byte accounting, and an optional
+/// hard partition-length cap (used to fail fast at `VP8_MAX_PART0_BYTES`).
 struct BoolEncoder<'a> {
     out: Vec<u8>,
     budget: &'a ResourceBudget,
+    live: &'a Cell<u64>,
+    max_len: Option<usize>,
     value: u64,
     range_m1: u32,
     nb_bits: u32,
 }
 
 impl<'a> BoolEncoder<'a> {
-    fn new(init_cap: usize, budget: &'a ResourceBudget) -> ImgResult<Self> {
+    fn new(
+        init_cap: usize,
+        budget: &'a ResourceBudget,
+        live: &'a Cell<u64>,
+        max_len: Option<usize>,
+    ) -> ImgResult<Self> {
         let cap_limit = budget
             .max_live_bytes
             .min(budget.max_total_bytes)
             .min(isize::MAX as u64);
-        let cap = (init_cap as u64).min(cap_limit) as usize;
-        let out = if cap > 0 && budget.check_alloc_bytes(cap as u64).is_ok() {
+        let cur_live = live.get();
+        let mut avail = cap_limit.saturating_sub(cur_live);
+        if let Some(limit) = max_len {
+            avail = avail.min(limit as u64);
+        }
+        let cap = (init_cap as u64).min(avail) as usize;
+        let out = if cap > 0
+            && budget
+                .check_alloc_bytes(cur_live.saturating_add(cap as u64))
+                .is_ok()
+        {
             try_alloc_out(cap, Some(budget.max_live_bytes))?
         } else {
             Vec::new()
         };
+        live.set(cur_live.saturating_add(out.capacity() as u64));
         Ok(Self {
             out,
             budget,
+            live,
+            max_len,
             value: 0,
             range_m1: 254,
             nb_bits: 0,
         })
+    }
+
+    /// Exact byte length [`Self::finish`] would emit if called right now.
+    #[inline(always)]
+    fn estimated_len(&self) -> usize {
+        self.out.len() + (self.nb_bits as usize + 8).div_ceil(8) + 2
     }
 
     #[cold]
@@ -358,17 +424,48 @@ impl<'a> BoolEncoder<'a> {
         let required = (self.out.len() as u64)
             .checked_add(additional as u64)
             .ok_or_else(|| ImgError::overflow("vp8_enc_output_bytes", None, None))?;
-        self.budget.check_alloc_bytes(required)?;
+        if let Some(limit) = self.max_len
+            && required > limit as u64
+        {
+            return Err(part0_overflow_err(limit, required));
+        }
+        let other_live = self.live.get().saturating_sub(self.out.capacity() as u64);
+        let total_req = other_live
+            .checked_add(required)
+            .ok_or_else(|| ImgError::overflow("vp8_enc_live_bytes", None, None))?;
+        self.budget.check_alloc_bytes(total_req)?;
         let cap_limit = self
             .budget
             .max_live_bytes
             .min(self.budget.max_total_bytes)
             .min(isize::MAX as u64);
+        let budget_avail = cap_limit.saturating_sub(other_live);
+        if required > budget_avail {
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::LiveBytes,
+                self.budget.max_live_bytes,
+                total_req,
+            ));
+        }
+        // Leave half of remaining shared slack for the sibling partition when doubling,
+        // while still permitting exact growth up to `budget_avail` when required.
+        let slack_cap = required.max(
+            (self.out.len() as u64)
+                .saturating_add(budget_avail.saturating_sub(self.out.len() as u64) / 2),
+        );
+        let mut avail = budget_avail.min(slack_cap);
+        if let Some(limit) = self.max_len {
+            avail = avail.min(limit as u64);
+        }
         let doubled = (self.out.capacity().max(64) as u64)
             .saturating_mul(2)
             .max(required)
-            .min(cap_limit);
-        let target = if self.budget.check_alloc_bytes(doubled).is_ok() {
+            .min(avail);
+        let target = if self
+            .budget
+            .check_alloc_bytes(other_live.saturating_add(doubled))
+            .is_ok()
+        {
             doubled
         } else {
             required
@@ -378,8 +475,15 @@ impl<'a> BoolEncoder<'a> {
         self.out
             .try_reserve_exact(target_usize - self.out.len())
             .map_err(|_| {
-                ImgError::budget_exceeded(BudgetKind::LiveBytes, self.budget.max_live_bytes, target)
-            })
+                ImgError::budget_exceeded(
+                    BudgetKind::LiveBytes,
+                    self.budget.max_live_bytes,
+                    other_live.saturating_add(target),
+                )
+            })?;
+        self.live
+            .set(other_live.saturating_add(self.out.capacity() as u64));
+        Ok(())
     }
 
     #[cold]
@@ -1228,22 +1332,37 @@ fn try_encode_i4(
     true
 }
 
+struct Vp8PartitionCfg<'a> {
+    quality: u8,
+    use_simd: bool,
+    prior_live: u64,
+    part0_limit: usize,
+    budget: &'a ResourceBudget,
+}
+
 fn encode_vp8_partitions(
     data: &[u8],
     width: usize,
     height: usize,
     layout: ChannelLayout,
-    quality: u8,
-    budget: &ResourceBudget,
-    use_simd: bool,
+    cfg: Vp8PartitionCfg<'_>,
 ) -> ImgResult<(Vec<u8>, Vec<u8>)> {
+    let quality = cfg.quality;
+    let use_simd = cfg.use_simd;
+    let budget = cfg.budget;
+    let part0_limit = cfg.part0_limit;
     let mb_cols = width.div_ceil(16);
     let mb_rows = height.div_ceil(16);
     let y_stride = mb_cols * 16;
     let uv_stride = mb_cols * 8;
 
     let row_state_bytes = (y_stride + 4 + uv_stride * 2 + mb_cols * 4 + mb_cols * 9) as u64;
-    budget.check_alloc_bytes(row_state_bytes)?;
+    let base_live = cfg
+        .prior_live
+        .checked_add(row_state_bytes)
+        .ok_or_else(|| ImgError::overflow("vp8_enc_live_bytes", None, None))?;
+    budget.check_alloc_bytes(base_live)?;
+    let live = Cell::new(base_live);
     let mut top_y = vec![127u8; y_stride + 4];
     let mut top_u = vec![127u8; uv_stride];
     let mut top_v = vec![127u8; uv_stride];
@@ -1271,8 +1390,20 @@ fn encode_vp8_partitions(
     };
 
     let total_mbs = mb_cols.saturating_mul(mb_rows);
-    let mut p0 = BoolEncoder::new((total_mbs * 2 + 256).min(VP8_MAX_PART0_BYTES), budget)?;
-    let mut p1 = BoolEncoder::new((width.saturating_mul(height) / 4).max(256), budget)?;
+    let cap_limit = budget
+        .max_live_bytes
+        .min(budget.max_total_bytes)
+        .min(isize::MAX as u64);
+    let rem_live = cap_limit.saturating_sub(base_live);
+    let mut p0_init = (total_mbs * 2 + 256).min(part0_limit);
+    let mut p1_init = (width.saturating_mul(height) / 4).max(256);
+    if (p0_init as u64).saturating_add(p1_init as u64) > rem_live / 2 {
+        let quarter = usize::try_from(rem_live / 4).unwrap_or(usize::MAX);
+        p0_init = p0_init.min(quarter);
+        p1_init = p1_init.min(quarter);
+    }
+    let mut p0 = BoolEncoder::new(p0_init, budget, &live, Some(part0_limit))?;
+    let mut p1 = BoolEncoder::new(p1_init, budget, &live, None)?;
 
     // Compressed keyframe header (RFC 6386 §9.2–9.11).
     p0.put_bit(false)?; // color_space = 0 (BT.601 YUV)
@@ -1360,7 +1491,20 @@ fn encode_vp8_partitions(
             let (i16_mode, i16_sad) =
                 pick_intra16(&src_y, &top_y16, &left_y, tl_y, dc_y, use_simd, &mut pred_y);
 
-            let use_i4 = if i16_sad > i4_penalty {
+            let p0_est = p0.estimated_len();
+            if p0_est > part0_limit {
+                return Err(part0_overflow_err(part0_limit, p0_est as u64));
+            }
+            // Worst-case I16 MB in part0 is ~10.4 bits (skip 3.0 + ymode 3.57 + uv_mode 3.83);
+            // reserve 1.5 bytes per remaining MB plus current B_PRED headroom so large noisy
+            // frames drop back to I16 instead of overflowing the 19-bit partition-0 limit.
+            let rem_mbs = total_mbs - (mb_y * mb_cols + mb_x) - 1;
+            let i16_reserve = rem_mbs.saturating_mul(3).div_ceil(2);
+            let allow_i4 = p0_est
+                .saturating_add(VP8_PART0_I4_MARGIN)
+                .saturating_add(i16_reserve)
+                <= part0_limit;
+            let use_i4 = if allow_i4 && i16_sad > i4_penalty {
                 scratch[0] = tl_y;
                 scratch[1..21].copy_from_slice(&top_y[x0..x0 + 20]);
                 for (r, &lv) in left_y.iter().enumerate() {
@@ -1610,4 +1754,220 @@ fn encode_vp8_partitions(
     }
 
     Ok((p0.finish()?, p1.finish()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webp_codec::decode_webp;
+
+    fn make_noisy_rgb(w: usize, h: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * 3);
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for y in 0..h {
+            for x in 0..w {
+                // Strong 4x4-scale directional edges + noise to trigger B_PRED heavily.
+                let bx = (x >> 2) & 3;
+                let by = (y >> 2) & 3;
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let edge = if ((x + y * (bx + 1)) & 3) < 2 {
+                    220u8
+                } else {
+                    20u8
+                };
+                let v = if (bx ^ by) & 1 == 0 {
+                    edge
+                } else {
+                    (s & 0xFF) as u8
+                };
+                out.push(v);
+                out.push(v.wrapping_add(((s >> 8) & 0x1F) as u8));
+                out.push(v.wrapping_sub(((s >> 16) & 0x1F) as u8));
+            }
+        }
+        out
+    }
+
+    fn wrap_simple_vp8(w: u32, h: u32, p0: &[u8], p1: &[u8]) -> Vec<u8> {
+        let vp8_len = 10 + p0.len() + p1.len();
+        let total = 12 + padded_chunk_wire(vp8_len) as usize;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((total - 8) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8 ");
+        out.extend_from_slice(&(vp8_len as u32).to_le_bytes());
+        let tag = (1u32 << 4) | ((p0.len() as u32) << 5);
+        write_u24_le(&mut out, tag);
+        out.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+        out.extend_from_slice(&(w as u16).to_le_bytes());
+        out.extend_from_slice(&(h as u16).to_le_bytes());
+        out.extend_from_slice(p0);
+        out.extend_from_slice(p1);
+        if (vp8_len & 1) != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn vp8_part0_guard_suppresses_i4_and_fails_fast() {
+        let (w, h) = (256usize, 256usize);
+        let data = make_noisy_rgb(w, h);
+        let budget = ResourceBudget::default();
+
+        let (p0_full, _p1_full) = encode_vp8_partitions(
+            &data,
+            w,
+            h,
+            ChannelLayout::Rgb,
+            Vp8PartitionCfg {
+                quality: 90,
+                use_simd: false,
+                prior_live: 0,
+                part0_limit: VP8_MAX_PART0_BYTES,
+                budget: &budget,
+            },
+        )
+        .expect("unbounded part0 encode");
+        assert!(
+            p0_full.len() > 700,
+            "expected noisy 256x256 frame to emit substantial B_PRED part0, got {}",
+            p0_full.len()
+        );
+
+        // Pick a limit strictly below `p0_full` that still accommodates I16 fallback.
+        let cap = (p0_full.len() * 3 / 4).max(600);
+        assert!(cap < p0_full.len());
+        let (p0_cap, p1_cap) = encode_vp8_partitions(
+            &data,
+            w,
+            h,
+            ChannelLayout::Rgb,
+            Vp8PartitionCfg {
+                quality: 90,
+                use_simd: false,
+                prior_live: 0,
+                part0_limit: cap,
+                budget: &budget,
+            },
+        )
+        .expect("capped part0 encode should suppress I4 and succeed");
+        assert!(p0_cap.len() <= cap, "{} > {cap}", p0_cap.len());
+        assert!(p0_cap.len() < p0_full.len());
+
+        let (p0_simd, p1_simd) = encode_vp8_partitions(
+            &data,
+            w,
+            h,
+            ChannelLayout::Rgb,
+            Vp8PartitionCfg {
+                quality: 90,
+                use_simd: cfg!(feature = "simd"),
+                prior_live: 0,
+                part0_limit: cap,
+                budget: &budget,
+            },
+        )
+        .expect("capped part0 simd encode");
+        assert_eq!(p0_cap, p0_simd);
+        assert_eq!(p1_cap, p1_simd);
+
+        let webp = wrap_simple_vp8(w as u32, h as u32, &p0_cap, &p1_cap);
+        let dec = decode_webp(&webp, &budget).expect("capped VP8 must decode cleanly");
+        assert_eq!(dec.dimensions(), (w as u32, h as u32));
+
+        // A cap too small even for all-I16 fails fast right as part0 crosses `tiny_cap`.
+        let tiny_cap = 64usize;
+        let err = encode_vp8_partitions(
+            &data,
+            w,
+            h,
+            ChannelLayout::Rgb,
+            Vp8PartitionCfg {
+                quality: 90,
+                use_simd: false,
+                prior_live: 0,
+                part0_limit: tiny_cap,
+                budget: &budget,
+            },
+        )
+        .expect_err("tiny part0 cap must fail fast");
+        assert!(
+            matches!(
+                err,
+                ImgError::MalformedContainer {
+                    limit: Some(l),
+                    observed: Some(act),
+                    ..
+                } if l == tiny_cap as u64 && act > tiny_cap as u64 && act <= (tiny_cap + 16) as u64
+            ),
+            "expected early abort near {tiny_cap}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn vp8_joint_live_budget_accounts_for_prior_row_state_and_both_partitions() {
+        let (w, h) = (128usize, 128usize);
+        let data = make_noisy_rgb(w, h);
+        let def = ResourceBudget::default();
+        let (p0, p1) = encode_vp8_partitions(
+            &data,
+            w,
+            h,
+            ChannelLayout::Rgb,
+            Vp8PartitionCfg {
+                quality: 85,
+                use_simd: false,
+                prior_live: 0,
+                part0_limit: VP8_MAX_PART0_BYTES,
+                budget: &def,
+            },
+        )
+        .expect("reference encode");
+        let mb_cols = w.div_ceil(16);
+        let row_state = (mb_cols * 16 + 4 + mb_cols * 16 + mb_cols * 4 + mb_cols * 9) as u64;
+        let prior_live = 4_096u64;
+        let sum = prior_live + row_state + p0.len() as u64 + p1.len() as u64;
+        // Larger than each individual piece, but smaller than the combined live sum.
+        let tight_limit = sum - 16;
+        assert!(tight_limit > p1.len() as u64 && tight_limit > p0.len() as u64);
+        assert!(tight_limit > prior_live && tight_limit > row_state);
+        let tight = ResourceBudget {
+            max_live_bytes: tight_limit,
+            ..ResourceBudget::default()
+        };
+        let err = encode_vp8_partitions(
+            &data,
+            w,
+            h,
+            ChannelLayout::Rgb,
+            Vp8PartitionCfg {
+                quality: 85,
+                use_simd: false,
+                prior_live,
+                part0_limit: VP8_MAX_PART0_BYTES,
+                budget: &tight,
+            },
+        )
+        .expect_err("joint live budget must reject p0 + p1 + prior_live + row_state overflow");
+        assert!(matches!(err, ImgError::BudgetExceeded { .. }), "{err:?}");
+
+        // Also verify public RGBA path accounts for ALPH chunk and succeeds with ample budget.
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for (i, px) in data.as_chunks::<3>().0.iter().enumerate() {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], ((i * 73 + 19) & 0xFF) as u8]);
+        }
+        let spec = ImageSpec::new(w as u32, h as u32, libimg_core::PixelFormat::RGBA8)
+            .expect("valid rgba8 spec");
+        let ok = encode_webp_lossy_with_budget(&spec, &rgba, WebpLossyOptions::default(), &def)
+            .expect("rgba lossy encode");
+        let dec = decode_webp(&ok, &def).expect("rgba lossy decode");
+        assert_eq!(dec.dimensions(), (w as u32, h as u32));
+        for (i, px) in dec.data.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(px[3], rgba[i * 4 + 3]);
+        }
+    }
 }

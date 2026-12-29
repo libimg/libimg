@@ -1875,3 +1875,225 @@ pub(crate) fn tetra_weights_3d(
 ) -> (usize, usize, f32, f32, f32, f32) {
     tetra_weights(ox, oy, oz, dx, dy, dz)
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+const STAGE_DESC_WORDS: usize = 36;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_curve_vec(
+    curves: &[CompiledCurve],
+    limit: usize,
+    w: &mut super::softproof::ProgramWriter<'_>,
+) -> ImgResult<([u32; 4], u32)> {
+    let mut offs = [0u32; 4];
+    let n = curves.len().min(limit).min(MAX_LUT_CHANNELS);
+    for (slot, curve) in offs.iter_mut().zip(curves.iter()).take(n) {
+        *slot = curve.append_program_curve(w)?;
+    }
+    Ok((offs, n as u32))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_clut_store(
+    store: &LutStore,
+    w: &mut super::softproof::ProgramWriter<'_>,
+) -> ImgResult<(u32, u32)> {
+    match store {
+        LutStore::U16(v) => {
+            let key = (5u8, std::sync::Arc::as_ptr(v) as usize, 0, v.len());
+            if let Some(off) = w.lookup(key) {
+                return Ok((off, 1));
+            }
+            let n_words = v.len().div_ceil(2);
+            let off = w.reserve(n_words)?;
+            let (pairs, rem) = v.as_chunks::<2>();
+            for &[a, b] in pairs {
+                w.push(u32::from(a) | (u32::from(b) << 16));
+            }
+            if let Some(&a) = rem.first() {
+                w.push(u32::from(a));
+            }
+            w.record(key, off);
+            Ok((off, 1))
+        }
+        LutStore::U8(v) => {
+            let key = (6u8, std::sync::Arc::as_ptr(v) as usize, 0, v.len());
+            if let Some(off) = w.lookup(key) {
+                return Ok((off, 2));
+            }
+            let n_words = v.len().div_ceil(4);
+            let off = w.reserve(n_words)?;
+            let (quads, rem) = v.as_chunks::<4>();
+            for &q in quads {
+                w.push(u32::from_le_bytes(q));
+            }
+            if !rem.is_empty() {
+                let mut tail = [0u8; 4];
+                tail[..rem.len()].copy_from_slice(rem);
+                w.push(u32::from_le_bytes(tail));
+            }
+            w.record(key, off);
+            Ok((off, 2))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_mat_bias(desc: &mut [u32; STAGE_DESC_WORDS], mat: &[[f32; 3]; 3], bias: [f32; 3]) {
+    for r in 0..3 {
+        for c in 0..3 {
+            desc[2 + r * 3 + c] = mat[r][c].to_bits();
+        }
+    }
+    desc[11] = bias[0].to_bits();
+    desc[12] = bias[1].to_bits();
+    desc[13] = bias[2].to_bits();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_lut_stage(
+    kind: u32,
+    lut: &CompiledLut,
+    pcs: PcsSpace,
+    v2_lab: bool,
+    w: &mut super::softproof::ProgramWriter<'_>,
+) -> ImgResult<u32> {
+    let mut desc = [0u32; STAGE_DESC_WORDS];
+    desc[0] = kind;
+    let mut flags = u32::from(pcs == PcsSpace::Lab) | (u32::from(v2_lab) << 1);
+    let mut a_len = 0u32;
+    let mut m_len = 0u32;
+    let mut b_len = 0u32;
+    let mut clut_opt: Option<&CompiledClut> = None;
+    match lut {
+        CompiledLut::Legacy(leg) => {
+            if let Some(ref m) = leg.pre_matrix {
+                flags |= 1 << 4;
+                write_mat_bias(&mut desc, m, [0.0; 3]);
+            }
+            if !leg.in_identity {
+                let (offs, n) = append_curve_vec(&leg.in_curves, leg.in_channels, w)?;
+                desc[14..18].copy_from_slice(&offs);
+                a_len = n;
+                flags |= 1 << 6;
+            }
+            if !leg.out_identity {
+                let (offs, n) = append_curve_vec(&leg.out_curves, leg.out_channels, w)?;
+                desc[22..26].copy_from_slice(&offs);
+                b_len = n;
+                flags |= 1 << 8;
+            }
+            clut_opt = Some(&leg.clut);
+        }
+        CompiledLut::Multi(ml) => {
+            flags |= 1 << 2;
+            if ml.is_a_to_b {
+                flags |= 1 << 3;
+            }
+            if let (Some(ac), Some(clut)) = (&ml.a_curves, &ml.clut) {
+                let (offs, n) = append_curve_vec(ac, MAX_LUT_CHANNELS, w)?;
+                desc[14..18].copy_from_slice(&offs);
+                a_len = n;
+                flags |= 1 << 6;
+                clut_opt = Some(clut);
+            }
+            if let (Some(mc), Some((mat, bias))) = (&ml.m_curves, &ml.matrix) {
+                let (offs, n) = append_curve_vec(mc, MAX_LUT_CHANNELS, w)?;
+                desc[18..22].copy_from_slice(&offs);
+                m_len = n;
+                flags |= (1 << 4) | (1 << 7);
+                write_mat_bias(&mut desc, mat, *bias);
+            }
+            let (offs, n) = append_curve_vec(&ml.b_curves, MAX_LUT_CHANNELS, w)?;
+            desc[22..26].copy_from_slice(&offs);
+            b_len = n;
+            flags |= 1 << 8;
+        }
+    }
+    if let Some(clut) = clut_opt {
+        let (data_off, fmt) = append_clut_store(&clut.store, w)?;
+        flags |= 1 << 5;
+        if clut.interp == ClutInterpolation::Trilinear {
+            flags |= 1 << 9;
+        }
+        desc[27] = (clut.in_channels as u32) | ((clut.out_channels as u32) << 8) | (fmt << 16);
+        for (i, &g) in clut.grid.iter().enumerate() {
+            desc[28 + i] = u32::try_from(g)
+                .map_err(|_| ImgError::overflow("softproof_clut_grid", Some(g as u64), None))?;
+        }
+        desc[32] = data_off;
+    }
+    desc[1] = flags;
+    desc[26] = a_len | (m_len << 8) | (b_len << 16);
+    let off = w.reserve(STAGE_DESC_WORDS)?;
+    w.extend_slice(&desc);
+    Ok(off)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PcsForward {
+    pub(super) fn append_program_stage(
+        &self,
+        w: &mut super::softproof::ProgramWriter<'_>,
+    ) -> ImgResult<u32> {
+        match &self.0 {
+            SrcStage::RgbMatrix { curves, to_xyz } => {
+                let (offs, n) = append_curve_vec(curves, 3, w)?;
+                let mut desc = [0u32; STAGE_DESC_WORDS];
+                desc[0] = 0;
+                write_mat_bias(&mut desc, to_xyz, [0.0; 3]);
+                desc[14..18].copy_from_slice(&offs);
+                desc[26] = n;
+                let off = w.reserve(STAGE_DESC_WORDS)?;
+                w.extend_slice(&desc);
+                Ok(off)
+            }
+            SrcStage::GrayShaper { curve, is_lab } => {
+                let c0 = curve.append_program_curve(w)?;
+                let mut desc = [0u32; STAGE_DESC_WORDS];
+                desc[0] = 1;
+                desc[1] = u32::from(*is_lab);
+                desc[14] = c0;
+                desc[26] = 1;
+                let off = w.reserve(STAGE_DESC_WORDS)?;
+                w.extend_slice(&desc);
+                Ok(off)
+            }
+            SrcStage::Lut { lut, pcs, v2_lab } => append_lut_stage(2, lut, *pcs, *v2_lab, w),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PcsInverse {
+    pub(super) fn append_program_stage(
+        &self,
+        w: &mut super::softproof::ProgramWriter<'_>,
+    ) -> ImgResult<u32> {
+        match &self.0 {
+            DstStage::RgbMatrix { from_xyz, curves } => {
+                let (offs, n) = append_curve_vec(curves, 3, w)?;
+                let mut desc = [0u32; STAGE_DESC_WORDS];
+                desc[0] = 3;
+                write_mat_bias(&mut desc, from_xyz, [0.0; 3]);
+                desc[14..18].copy_from_slice(&offs);
+                desc[26] = n;
+                let off = w.reserve(STAGE_DESC_WORDS)?;
+                w.extend_slice(&desc);
+                Ok(off)
+            }
+            DstStage::GrayShaper { curve, is_lab } => {
+                let c0 = curve.append_program_curve(w)?;
+                let mut desc = [0u32; STAGE_DESC_WORDS];
+                desc[0] = 4;
+                desc[1] = u32::from(*is_lab);
+                desc[14] = c0;
+                desc[26] = 1;
+                let off = w.reserve(STAGE_DESC_WORDS)?;
+                w.extend_slice(&desc);
+                Ok(off)
+            }
+            DstStage::Lut { lut, pcs, v2_lab } => append_lut_stage(5, lut, *pcs, *v2_lab, w),
+        }
+    }
+}
