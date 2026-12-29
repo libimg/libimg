@@ -1307,6 +1307,8 @@ pub use libimg_codec::{
     ContainerMetadata, ExifGps, ExifSummary, MetadataProbeOptions, XmpSummary, parse_exif_summary,
     parse_xmp_summary, probe_container_metadata, probe_container_metadata_bytes,
 };
+#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+pub use libimg_codec::{JxlBandExecutor, JxlBandTask, decode_jxl_with_bands, decode_jxl_with_simd};
 #[cfg(not(target_arch = "wasm32"))]
 pub use libimg_core::{
     ColorLabelEntry, ColorLabelMap, KeywordBridgeReport, KeywordDelimiter, KeywordDiagnostic,

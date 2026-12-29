@@ -660,3 +660,461 @@ fn assert_srgb_parity(got: &[[f32; 4]], exp: &[[f32; 4]], ctx: &str) {
         );
     }
 }
+
+fn jxl_next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn jxl_next_f32(state: &mut u64, scale: f32) -> f32 {
+    let u = (jxl_next_u64(state) >> 40) as f32 / ((1u32 << 24) as f32);
+    (u * 2.0 - 1.0) * scale
+}
+
+fn assert_f32_bits_or_nan(got: &[f32], exp: &[f32], ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len mismatch");
+    for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+        if e.is_nan() {
+            assert!(g.is_nan(), "{ctx}[{i}]: expected NaN, got {g}");
+        } else {
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "{ctx}[{i}]: got {g} ({:#010x}) exp {e} ({:#010x})",
+                g.to_bits(),
+                e.to_bits()
+            );
+        }
+    }
+}
+
+fn ref_idct_1d_f64(inp: &[f64], out: &mut [f64]) {
+    let n = inp.len();
+    let s2 = std::f64::consts::SQRT_2;
+    let pi_n = std::f64::consts::PI / (n as f64);
+    for (k, slot) in out.iter_mut().enumerate() {
+        let mut acc = inp[0];
+        let kf = (k as f64) + 0.5;
+        for (u, &v) in inp.iter().enumerate().skip(1) {
+            acc += s2 * v * (kf * (u as f64) * pi_n).cos();
+        }
+        *slot = acc;
+    }
+}
+
+#[test]
+fn jxl_idct_8x8_and_2d_parity_and_math() {
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    // 1. jxl_idct_8x8_f32: random, DC-only, impulse, -0.0, NaN/Inf.
+    for case in 0..8 {
+        let mut base = [0.0f32; 64];
+        match case {
+            0 => base[0] = 3.25,
+            1 => base[63] = -1.5,
+            2 => base.fill(-0.0),
+            3 => {
+                base[0] = f32::NAN;
+                base[9] = f32::INFINITY;
+                base[18] = f32::NEG_INFINITY;
+            }
+            _ => {
+                for v in &mut base {
+                    *v = jxl_next_f32(&mut rng, 4.0);
+                }
+            }
+        }
+        let mut exp = base;
+        let mut got = base;
+        scalar::jxl_idct_8x8_f32(&mut exp);
+        libimg_simd::jxl_idct_8x8_f32(&mut got);
+        assert_f32_bits_or_nan(&got, &exp, &format!("idct_8x8 case={case}"));
+        if case == 0 {
+            assert!(got.iter().all(|&v| v == 3.25));
+        }
+    }
+
+    // 2. jxl_idct_2d_f32: all 9 (rows, cols) in {8, 16, 32}^2 + trailing sentinel + f64 oracle.
+    for &rows in &[8usize, 16, 32] {
+        for &cols in &[8usize, 16, 32] {
+            let n = rows * cols;
+            let mut base = vec![0.0f32; n + 5];
+            for v in &mut base[..n] {
+                *v = jxl_next_f32(&mut rng, 2.0);
+            }
+            for (k, v) in base[n..].iter_mut().enumerate() {
+                *v = 1234.5 + (k as f32);
+            }
+            let mut exp = base.clone();
+            let mut got = base.clone();
+            scalar::jxl_idct_2d_f32(&mut exp, rows, cols);
+            libimg_simd::jxl_idct_2d_f32(&mut got, rows, cols);
+            assert_f32_bits_or_nan(&got, &exp, &format!("idct_2d {rows}x{cols}"));
+            assert_eq!(&got[n..], &base[n..], "sentinel {rows}x{cols}");
+
+            // Direct f64 cosine-formula IDCT-II (column pass then row pass).
+            let mut mid = vec![0.0f64; n];
+            let mut col_in = vec![0.0f64; rows];
+            let mut col_out = vec![0.0f64; rows];
+            for c in 0..cols {
+                for r in 0..rows {
+                    col_in[r] = f64::from(base[r * cols + c]);
+                }
+                ref_idct_1d_f64(&col_in, &mut col_out);
+                for r in 0..rows {
+                    mid[r * cols + c] = col_out[r];
+                }
+            }
+            let mut row_out = vec![0.0f64; cols];
+            let mut max_err = 0.0f64;
+            for r in 0..rows {
+                ref_idct_1d_f64(&mid[r * cols..(r + 1) * cols], &mut row_out);
+                for c in 0..cols {
+                    max_err = max_err.max((f64::from(got[r * cols + c]) - row_out[c]).abs());
+                }
+            }
+            let tol = 1e-3 * ((rows * cols) as f64 / 64.0);
+            assert!(
+                max_err < tol,
+                "idct_2d {rows}x{cols} max_err={max_err} >= tol={tol}"
+            );
+
+            // Non-finite inputs: no panic, matches scalar NaN/bits.
+            let mut nf = vec![0.0f32; n];
+            nf[0] = f32::NAN;
+            nf[cols - 1] = f32::INFINITY;
+            nf[n - 1] = f32::NEG_INFINITY;
+            let mut nf_exp = nf.clone();
+            let mut nf_got = nf;
+            scalar::jxl_idct_2d_f32(&mut nf_exp, rows, cols);
+            libimg_simd::jxl_idct_2d_f32(&mut nf_got, rows, cols);
+            assert_f32_bits_or_nan(&nf_got, &nf_exp, &format!("idct_2d nf {rows}x{cols}"));
+        }
+    }
+
+    // 3. Invalid dimensions and short buffers are strict no-ops.
+    let orig: Vec<f32> = (0..100).map(|i| (i as f32) * 0.25 - 7.0).collect();
+    for &(r, c) in &[
+        (0, 8),
+        (8, 0),
+        (4, 8),
+        (8, 7),
+        (12, 16),
+        (64, 8),
+        (16, 8),
+        (16, 16),
+        (32, 32),
+    ] {
+        let mut buf = orig.clone();
+        libimg_simd::jxl_idct_2d_f32(&mut buf, r, c);
+        assert_f32_bits_or_nan(&buf, &orig, &format!("idct_2d noop {r}x{c}"));
+    }
+}
+
+#[test]
+fn jxl_dequant_and_cfl_parity_edges() {
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+    let lens = [
+        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 31, 32, 33, 64,
+        65, 137,
+    ];
+    let special_q = [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        0,
+        i32::MIN,
+        i32::MAX,
+        1000,
+        -1000,
+        0,
+        1,
+        -1,
+        3,
+        -3,
+        0,
+    ];
+    for &n in &lens {
+        for mode in 0..4 {
+            let mut q = vec![0i32; n + 2];
+            let mut dq = vec![0.0f32; n + 1];
+            for i in 0..n {
+                q[i] = match mode {
+                    0 => 0,
+                    1 => [0, 1, -1][(jxl_next_u64(&mut rng) % 3) as usize],
+                    2 => special_q[i % special_q.len()],
+                    _ => ((jxl_next_u64(&mut rng) % 201) as i32) - 100,
+                };
+                dq[i] = if mode == 2 && q[i] == 0 {
+                    if i % 2 == 0 { f32::NAN } else { f32::INFINITY }
+                } else {
+                    jxl_next_f32(&mut rng, 3.0)
+                };
+            }
+            let (b1, bnum, iq) = if mode == 3 && n == 17 {
+                (f32::NAN, f32::INFINITY, -0.5)
+            } else {
+                (0.703_125, 0.145, 0.031_25)
+            };
+            let mut exp = vec![-999.25f32; n + 4];
+            let mut got = exp.clone();
+            scalar::jxl_dequant_block_f32(&q[..n], &dq[..n + 1], &mut exp, b1, bnum, iq);
+            libimg_simd::jxl_dequant_block_f32(&q[..n], &dq[..n + 1], &mut got, b1, bnum, iq);
+            assert_f32_bits_or_nan(&got, &exp, &format!("dequant n={n} mode={mode}"));
+            assert!(got[n..].iter().all(|&v| v == -999.25));
+            if mode == 2 {
+                for i in 0..n {
+                    if q[i] == 0 {
+                        assert_eq!(got[i].to_bits(), 0.0f32.to_bits(), "q=0 must be +0.0");
+                    }
+                }
+            }
+        }
+
+        // CfL: all 4 zero/nonzero combinations + non-finite factors + mismatched lengths.
+        let dy: Vec<f32> = (0..n)
+            .map(|i| match i {
+                0 if n > 8 => f32::NAN,
+                1 if n > 8 => f32::INFINITY,
+                2 if n > 8 => -0.0,
+                _ => jxl_next_f32(&mut rng, 2.0),
+            })
+            .collect();
+        for &(yx, yb) in &[
+            (0.0f32, 0.0),
+            (0.25, 0.0),
+            (0.0, -0.75),
+            (0.125, 1.375),
+            (f32::NAN, 0.5),
+            (0.5, f32::NEG_INFINITY),
+        ] {
+            let mut dx_e = vec![42.0f32; n + 3];
+            let mut db_e = vec![-42.0f32; n + 2];
+            for i in 0..n {
+                dx_e[i] = jxl_next_f32(&mut rng, 1.0);
+                db_e[i] = jxl_next_f32(&mut rng, 1.0);
+            }
+            let mut dx_g = dx_e.clone();
+            let mut db_g = db_e.clone();
+            scalar::jxl_cfl_add_f32(&dy, &mut dx_e, &mut db_e, yx, yb);
+            libimg_simd::jxl_cfl_add_f32(&dy, &mut dx_g, &mut db_g, yx, yb);
+            assert_f32_bits_or_nan(&dx_g, &dx_e, &format!("cfl dx n={n} ({yx},{yb})"));
+            assert_f32_bits_or_nan(&db_g, &db_e, &format!("cfl db n={n} ({yx},{yb})"));
+        }
+    }
+}
+
+#[test]
+fn jxl_xyb_to_srgb_u8_parity_and_oetf_accuracy() {
+    let mut rng = 0xA24B_AED4_963E_E407u64;
+    let params = libimg_simd::JxlXybParams {
+        bias_cbrt: [0.155_954_2, 0.155_954_2, 0.155_954_2],
+        opsin_biases: [-0.003_793_073_3; 3],
+        mat: [
+            [11.031_567, -9.866_944, -0.164_622_99],
+            [-3.254_147_3, 4.418_770_3, -0.164_622_99],
+            [-3.658_851_3, 2.712_923, 1.945_928_2],
+        ],
+    };
+    let specials = [
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        -1e20,
+        1e20,
+        0.003_130_8,
+        0.003_130_7,
+        0.003_130_9,
+        1.0,
+        -1.0,
+    ];
+    for &n in &[
+        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 23, 24, 25, 64, 100, 1025,
+    ] {
+        let mut x = vec![0.0f32; n];
+        let mut y = vec![0.0f32; n];
+        let mut b = vec![0.0f32; n];
+        for i in 0..n {
+            if i < specials.len() {
+                x[i] = specials[i];
+                y[i] = specials[(i + 3) % specials.len()];
+                b[i] = specials[(i + 7) % specials.len()];
+            } else {
+                x[i] = jxl_next_f32(&mut rng, 0.08);
+                y[i] = 0.5 + jxl_next_f32(&mut rng, 0.6);
+                b[i] = 0.5 + jxl_next_f32(&mut rng, 0.6);
+            }
+        }
+        for pad in [0usize, 1, 2, 5] {
+            let mut exp = vec![0xA5u8; n * 3 + pad];
+            let mut got = exp.clone();
+            scalar::jxl_xyb_to_srgb_u8(&x, &y, &b, &params, &mut exp);
+            libimg_simd::jxl_xyb_to_srgb_u8(&x, &y, &b, &params, &mut got);
+            assert_eq!(got, exp, "xyb_to_srgb n={n} pad={pad}");
+            assert!(got[n * 3..].iter().all(|&v| v == 0xA5));
+        }
+    }
+    // Truncated out_rgb (shorter than input planes, non-multiple of 3).
+    let x = vec![0.0f32; 16];
+    let y = vec![0.6f32; 16];
+    let b = vec![0.6f32; 16];
+    let mut exp = vec![0x5Au8; 26];
+    let mut got = exp.clone();
+    scalar::jxl_xyb_to_srgb_u8(&x, &y, &b, &params, &mut exp);
+    libimg_simd::jxl_xyb_to_srgb_u8(&x, &y, &b, &params, &mut got);
+    assert_eq!(got, exp);
+    assert_eq!(&got[24..], &[0x5A, 0x5A]);
+
+    // Identity-matrix OETF sweep vs exact IEC 61966-2-1 f64 formula (<= 1 LSB).
+    let id_params = libimg_simd::JxlXybParams {
+        bias_cbrt: [0.0; 3],
+        opsin_biases: [0.0; 3],
+        mat: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+    let m = 4096usize;
+    let lin: Vec<f32> = (0..m).map(|i| (i as f32) / ((m - 1) as f32)).collect();
+    let cb: Vec<f32> = lin.iter().map(|&v| v.cbrt()).collect();
+    let zeros = vec![0.0f32; m];
+    let mut out = vec![0u8; m * 3];
+    libimg_simd::jxl_xyb_to_srgb_u8(&zeros, &cb, &cb, &id_params, &mut out);
+    for (i, &c) in cb.iter().enumerate() {
+        let v = (f64::from(c)).powi(3).clamp(0.0, 1.0);
+        let s = if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        let ref_u8 = (s * 255.0 + 0.5) as u8;
+        assert_eq!(out[i * 3], out[i * 3 + 1]);
+        assert_eq!(out[i * 3], out[i * 3 + 2]);
+        assert!(
+            out[i * 3].abs_diff(ref_u8) <= 1,
+            "i={i} got={} ref={ref_u8}",
+            out[i * 3]
+        );
+    }
+}
+
+#[test]
+fn jxl_epf_row_f32_parity_edges() {
+    let mut rng = 0x6A09_E667_F3BC_C909u64;
+    let widths = [
+        0usize, 1, 7, 8, 15, 16, 17, 18, 19, 20, 24, 25, 31, 32, 35, 48, 53,
+    ];
+    let h = 16usize;
+    let sig_vals = [0.8f32, 0.3, 0.299, 0.0, -1.0, 5.0, f32::NAN, f32::INFINITY];
+    for &pass_kind in &[0u8, 1, 2, 99] {
+        let margin = match pass_kind {
+            0 => 3usize,
+            1 => 2,
+            _ => 1,
+        };
+        for &w in &widths {
+            let mut planes = [
+                vec![0.0f32; w * h],
+                vec![0.0f32; w * h],
+                vec![0.0f32; w * h],
+            ];
+            for p in &mut planes {
+                for v in p.iter_mut() {
+                    *v = jxl_next_f32(&mut rng, 0.5);
+                }
+            }
+            if w >= 24 {
+                planes[0][8 * w + 10] = -0.0;
+                planes[1][8 * w + 11] = f32::NAN;
+                planes[2][8 * w + 12] = f32::INFINITY;
+                planes[0][8 * w + 13] = f32::NEG_INFINITY;
+            }
+            let bw = w.div_ceil(8);
+            let sigma: Vec<f32> = (0..bw).map(|i| sig_vals[i % sig_vals.len()]).collect();
+            let scales = if w == 35 {
+                &[0.0f32, -0.5, 0.9, 1.0, 6.5, f32::NAN, f32::INFINITY][..]
+            } else {
+                &[1.0f32][..]
+            };
+            for &sigma_scale in scales {
+                for &row_y in &[0usize, 1, 3, 7, 8, 15, usize::MAX] {
+                    let params = libimg_simd::JxlEpfRowParams {
+                        width: w,
+                        row_y,
+                        pass_kind,
+                        sigma_scale,
+                        border_sad_mul: 2.0 / 3.0,
+                        channel_scale: [40.0, 5.0, 3.5],
+                    };
+                    let mut de = [vec![777.0f32; w], vec![777.0f32; w], vec![777.0f32; w]];
+                    let mut dg = de.clone();
+                    let s = [
+                        planes[0].as_slice(),
+                        planes[1].as_slice(),
+                        planes[2].as_slice(),
+                    ];
+                    {
+                        let [ref mut e0, ref mut e1, ref mut e2] = de;
+                        scalar::jxl_epf_row_f32(s, [e0, e1, e2], &sigma, &params);
+                    }
+                    {
+                        let [ref mut g0, ref mut g1, ref mut g2] = dg;
+                        libimg_simd::jxl_epf_row_f32(s, [g0, g1, g2], &sigma, &params);
+                    }
+                    let bx_end = (w.saturating_sub(margin) / 8).min(sigma.len());
+                    for c in 0..3 {
+                        assert_f32_bits_or_nan(
+                            &dg[c],
+                            &de[c],
+                            &format!("epf p={pass_kind} w={w} y={row_y} sc={sigma_scale} c={c}"),
+                        );
+                        if row_y >= margin && row_y.saturating_add(margin) < h && bx_end > 1 {
+                            assert!(dg[c][..8].iter().all(|&v| v == 777.0));
+                            assert!(dg[c][bx_end * 8..].iter().all(|&v| v == 777.0));
+                            if sigma_scale > 0.0 && sigma_scale.is_finite() {
+                                // Block 1 has sigma = 0.3 (filtered): non-finite inputs sanitized.
+                                assert!(dg[c][8..16].iter().all(|v| v.is_finite()));
+                            }
+                        } else {
+                            assert!(dg[c].iter().all(|&v| v == 777.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Short dst and short sigma_row are strict no-ops.
+    let src = vec![1.0f32; 32 * 8];
+    let mut d0 = vec![99.0f32; 31];
+    let mut d1 = vec![99.0f32; 32];
+    let mut d2 = vec![99.0f32; 32];
+    let params = libimg_simd::JxlEpfRowParams {
+        width: 32,
+        row_y: 4,
+        pass_kind: 1,
+        sigma_scale: 1.0,
+        border_sad_mul: 0.5,
+        channel_scale: [40.0, 5.0, 3.5],
+    };
+    libimg_simd::jxl_epf_row_f32(
+        [&src, &src, &src],
+        [&mut d0, &mut d1, &mut d2],
+        &[1.0; 4],
+        &params,
+    );
+    assert!(d0.iter().all(|&v| v == 99.0) && d1.iter().all(|&v| v == 99.0));
+    let mut d0_full = vec![99.0f32; 32];
+    libimg_simd::jxl_epf_row_f32(
+        [&src, &src, &src],
+        [&mut d0_full, &mut d1, &mut d2],
+        &[1.0; 1],
+        &params,
+    );
+    assert!(d0_full.iter().all(|&v| v == 99.0));
+}

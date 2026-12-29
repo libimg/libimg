@@ -2552,7 +2552,11 @@ pub(crate) fn crx_dequant_qp_row_i32(row: &mut [i32], steps: &[i32], x_shift: u3
         return;
     }
     if x_shift > 2 {
-        scalar::crx_dequant_qp_row_i32(row, steps, x_shift);
+        let span = 1usize << x_shift.min(31);
+        let last = steps.len() - 1;
+        for (q, chunk) in row.chunks_mut(span).enumerate() {
+            crx_dequant_row_i32(chunk, steps[q.min(last)]);
+        }
         return;
     }
     let n = row.len();
@@ -2764,16 +2768,20 @@ pub(crate) mod demosaic_kernels {
         v128_bitselect(q, f32x4_splat(0.5), ok)
     }
 
-    #[inline]
-    fn green_ratio_f64(g_n: v128, c: v128, c_2: v128) -> v128 {
-        let eps = f64x2_splat(1e-5);
-        let two = f64x2_splat(2.0);
-        let two_eps = f64x2_splat(2.0 * 1e-5);
-        let eq = f64x2_eq(c, c_2);
-        let num = f64x2_mul(two, f64x2_add(c, eps));
+    #[inline(always)]
+    fn safe_disc_pos_f64(a: v128, b: v128, half: v128, dmax: v128) -> v128 {
+        // Callers guarantee `a, b` are each in `[1e-5, +Inf]` or `NaN`, so whenever
+        // `sum <= f64::MAX` we already have `sum >= 2e-5 > 1e-12` and `0.0 <= a / sum <= 1.0`.
+        let sum = f64x2_add(a, b);
+        let q = f64x2_div(a, sum);
+        v128_bitselect(q, half, f64x2_le(sum, dmax))
+    }
+
+    #[inline(always)]
+    fn green_ratio_f64(g_n: v128, c: v128, c_2: v128, num: v128, two_eps: v128) -> v128 {
         let den = f64x2_add(f64x2_add(c, c_2), two_eps);
         let est = f64x2_mul(g_n, f64x2_div(num, den));
-        v128_bitselect(g_n, est, eq)
+        v128_bitselect(g_n, est, f64x2_eq(c, c_2))
     }
 
     #[inline]
@@ -2781,9 +2789,15 @@ pub(crate) mod demosaic_kernels {
         f64x2_promote_low_f32x4(f32x4(s[idx], s[idx + 1], 0.0, 0.0))
     }
 
-    #[inline]
-    fn load_s2_f64(s: &[f32], idx: usize) -> v128 {
-        f64x2_promote_low_f32x4(f32x4(s[idx], s[idx + 2], 0.0, 0.0))
+    /// Loads `[p[0], p[2]]` as `f64x2` from a 4-`f32` window.
+    ///
+    /// # Safety
+    /// Caller must ensure `p..p.add(4)` is valid for reads.
+    #[inline(always)]
+    unsafe fn load_s2_f64_ptr(p: *const f32) -> v128 {
+        // SAFETY: caller guarantees at least 4 readable `f32`s (16 bytes) at `p`.
+        let v = unsafe { v128_load(p.cast::<v128>()) };
+        f64x2_promote_low_f32x4(i32x4_shuffle::<0, 2, 0, 2>(v, v))
     }
 
     pub(crate) fn bayer_rcd_vh_dir_row_f32(rows: [&[f32]; 5], out: &mut [f32]) {
@@ -2871,84 +2885,123 @@ pub(crate) mod demosaic_kernels {
         let [rm3, rm2, rm1, r0, rp1, rp2, rp3] = rows;
         let [vm1, v0, vp1] = vh_rows;
         let eps = f64x2_splat(1e-5);
+        let two = f64x2_splat(2.0);
+        let two_eps = f64x2_splat(2.0 * 1e-5);
         let half = f64x2_splat(0.5);
         let eighth = f64x2_splat(0.125);
         let zero = f64x2_splat(0.0);
         let fmax = f64x2_splat(f64::from(f32::MAX));
         let dmax = f64x2_splat(f64::MAX);
+        let (rm3_p, rm2_p, rm1_p, r0_p, rp1_p, rp2_p, rp3_p) = (
+            rm3.as_ptr(),
+            rm2.as_ptr(),
+            rm1.as_ptr(),
+            r0.as_ptr(),
+            rp1.as_ptr(),
+            rp2.as_ptr(),
+            rp3.as_ptr(),
+        );
+        let (vm1_p, v0_p, vp1_p) = (vm1.as_ptr(), v0.as_ptr(), vp1.as_ptr());
+        let out_p = out.as_mut_ptr();
         let mut i = 0usize;
         while i + 2 <= n {
             let b = 2 * i;
-            let g_w3 = load_s2_f64(r0, b);
-            let c_w2 = load_s2_f64(r0, b + 1);
-            let g_w = load_s2_f64(r0, b + 2);
-            let c = load_s2_f64(r0, b + 3);
-            let g_e = load_s2_f64(r0, b + 4);
-            let c_e2 = load_s2_f64(r0, b + 5);
-            let g_e3 = load_s2_f64(r0, b + 6);
-            let g_n = load_s2_f64(rm1, b + 3);
-            let g_s = load_s2_f64(rp1, b + 3);
-            let c_n2 = load_s2_f64(rm2, b + 3);
-            let c_s2 = load_s2_f64(rp2, b + 3);
-            let g_n3 = load_s2_f64(rm3, b + 3);
-            let g_s3 = load_s2_f64(rp3, b + 3);
-            let vh_w = load_s2_f64(v0, b);
-            let vh_c = load_s2_f64(v0, b + 1);
-            let vh_e = load_s2_f64(v0, b + 2);
-            let vh_n = load_s2_f64(vm1, b + 1);
-            let vh_s = load_s2_f64(vp1, b + 1);
+            // SAFETY: `i + 2 <= n` implies `min_row >= 2 * (i + 2) + 5 = b + 9`,
+            // `min_vh >= 2 * (i + 2) + 1 = b + 5`, and `out.len() >= i + 2`.
+            // All `v128_load`s stay within `rows[*][b..b + 9]` and `vh_rows[*][b..b + 5]`,
+            // and `v128_store64_lane` writes `out[i..i + 2]`.
+            unsafe {
+                // Phase 1: horizontal estimate (3 overlapping loads cover `r0[b..b + 9]`;
+                // `g_w` and `c` reuse already-promoted `f64x2` lanes via `i64x2_shuffle`).
+                let r0a = v128_load(r0_p.add(b).cast::<v128>());
+                let r0b = v128_load(r0_p.add(b + 4).cast::<v128>());
+                let r0c = v128_load(r0_p.add(b + 5).cast::<v128>());
+                let g_w3 = f64x2_promote_low_f32x4(i32x4_shuffle::<0, 2, 0, 2>(r0a, r0a));
+                let c_w2 = f64x2_promote_low_f32x4(i32x4_shuffle::<1, 3, 1, 3>(r0a, r0a));
+                let g_e = f64x2_promote_low_f32x4(i32x4_shuffle::<0, 2, 0, 2>(r0b, r0b));
+                let c_e2 = f64x2_promote_low_f32x4(i32x4_shuffle::<1, 3, 1, 3>(r0b, r0b));
+                let g_w = i64x2_shuffle::<1, 2>(g_w3, g_e);
+                let c = i64x2_shuffle::<1, 2>(c_w2, c_e2);
+                let num = f64x2_mul(two, f64x2_add(c, eps));
+                let we_mid = f64x2_mul(half, f64x2_abs(f64x2_sub(g_w, g_e)));
 
-            let ns_mid = f64x2_mul(half, f64x2_abs(f64x2_sub(g_n, g_s)));
-            let we_mid = f64x2_mul(half, f64x2_abs(f64x2_sub(g_w, g_e)));
-            let n_grad = f64x2_add(
-                f64x2_add(
-                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_n2))),
-                    f64x2_abs(f64x2_sub(g_n, g_n3)),
-                ),
-                ns_mid,
-            );
-            let s_grad = f64x2_add(
-                f64x2_add(
-                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_s2))),
-                    f64x2_abs(f64x2_sub(g_s, g_s3)),
-                ),
-                ns_mid,
-            );
-            let w_grad = f64x2_add(
-                f64x2_add(
-                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_w2))),
-                    f64x2_abs(f64x2_sub(g_w, g_w3)),
-                ),
-                we_mid,
-            );
-            let e_grad = f64x2_add(
-                f64x2_add(
-                    f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_e2))),
-                    f64x2_abs(f64x2_sub(g_e, g_e3)),
-                ),
-                we_mid,
-            );
-            let n_est = green_ratio_f64(g_n, c, c_n2);
-            let s_est = green_ratio_f64(g_s, c, c_s2);
-            let w_est = green_ratio_f64(g_w, c, c_w2);
-            let e_est = green_ratio_f64(g_e, c, c_e2);
-            let v_est = f64x2_add(
-                n_est,
-                f64x2_mul(f64x2_sub(s_est, n_est), safe_disc_f64(n_grad, s_grad)),
-            );
-            let h_est = f64x2_add(
-                w_est,
-                f64x2_mul(f64x2_sub(e_est, w_est), safe_disc_f64(w_grad, e_grad)),
-            );
-            let vh_sum = f64x2_add(f64x2_add(f64x2_add(vh_n, vh_s), vh_w), vh_e);
-            let vh = f64x2_add(f64x2_mul(half, vh_c), f64x2_mul(eighth, vh_sum));
-            let g = f64x2_add(v_est, f64x2_mul(f64x2_sub(h_est, v_est), vh));
-            let fin = f64x2_le(f64x2_abs(g), dmax);
-            let gc = v128_bitselect(zero, g, f64x2_lt(g, zero));
-            let gc = v128_bitselect(fmax, gc, f64x2_gt(gc, fmax));
-            let res = f32x4_demote_f64x2_zero(v128_bitselect(gc, zero, fin));
-            out[i] = f32x4_extract_lane::<0>(res);
-            out[i + 1] = f32x4_extract_lane::<1>(res);
+                let w_est = green_ratio_f64(g_w, c, c_w2, num, two_eps);
+                let w_grad = f64x2_add(
+                    f64x2_add(
+                        f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_w2))),
+                        f64x2_abs(f64x2_sub(g_w, g_w3)),
+                    ),
+                    we_mid,
+                );
+
+                let g_e3 = f64x2_promote_low_f32x4(i32x4_shuffle::<1, 3, 1, 3>(r0c, r0c));
+                let e_est = green_ratio_f64(g_e, c, c_e2, num, two_eps);
+                let e_grad = f64x2_add(
+                    f64x2_add(
+                        f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_e2))),
+                        f64x2_abs(f64x2_sub(g_e, g_e3)),
+                    ),
+                    we_mid,
+                );
+                let h_est = f64x2_add(
+                    w_est,
+                    f64x2_mul(
+                        f64x2_sub(e_est, w_est),
+                        safe_disc_pos_f64(w_grad, e_grad, half, dmax),
+                    ),
+                );
+
+                // Phase 2: vertical estimate (keeps only `c`, `num`, `h_est` live).
+                let b3 = b + 3;
+                let g_n = load_s2_f64_ptr(rm1_p.add(b3));
+                let g_s = load_s2_f64_ptr(rp1_p.add(b3));
+                let ns_mid = f64x2_mul(half, f64x2_abs(f64x2_sub(g_n, g_s)));
+
+                let c_n2 = load_s2_f64_ptr(rm2_p.add(b3));
+                let g_n3 = load_s2_f64_ptr(rm3_p.add(b3));
+                let n_est = green_ratio_f64(g_n, c, c_n2, num, two_eps);
+                let n_grad = f64x2_add(
+                    f64x2_add(
+                        f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_n2))),
+                        f64x2_abs(f64x2_sub(g_n, g_n3)),
+                    ),
+                    ns_mid,
+                );
+
+                let c_s2 = load_s2_f64_ptr(rp2_p.add(b3));
+                let g_s3 = load_s2_f64_ptr(rp3_p.add(b3));
+                let s_est = green_ratio_f64(g_s, c, c_s2, num, two_eps);
+                let s_grad = f64x2_add(
+                    f64x2_add(
+                        f64x2_add(eps, f64x2_abs(f64x2_sub(c, c_s2))),
+                        f64x2_abs(f64x2_sub(g_s, g_s3)),
+                    ),
+                    ns_mid,
+                );
+                let v_est = f64x2_add(
+                    n_est,
+                    f64x2_mul(
+                        f64x2_sub(s_est, n_est),
+                        safe_disc_pos_f64(n_grad, s_grad, half, dmax),
+                    ),
+                );
+
+                // Phase 3: directional blend & finite clamp (preserving `-0.0` via `pmax`).
+                let v0a = v128_load(v0_p.add(b).cast::<v128>());
+                let v0b = v128_load(v0_p.add(b + 1).cast::<v128>());
+                let vh_n = load_s2_f64_ptr(vm1_p.add(b + 1));
+                let vh_s = load_s2_f64_ptr(vp1_p.add(b + 1));
+                let vh_w = f64x2_promote_low_f32x4(i32x4_shuffle::<0, 2, 0, 2>(v0a, v0a));
+                let vh_c = f64x2_promote_low_f32x4(i32x4_shuffle::<1, 3, 1, 3>(v0a, v0a));
+                let vh_e = f64x2_promote_low_f32x4(i32x4_shuffle::<1, 3, 1, 3>(v0b, v0b));
+                let vh_sum = f64x2_add(f64x2_add(f64x2_add(vh_n, vh_s), vh_w), vh_e);
+                let vh = f64x2_add(f64x2_mul(half, vh_c), f64x2_mul(eighth, vh_sum));
+                let g = f64x2_add(v_est, f64x2_mul(f64x2_sub(h_est, v_est), vh));
+                let fin = f64x2_le(f64x2_abs(g), dmax);
+                let gc = f64x2_pmin(f64x2_pmax(g, zero), fmax);
+                let res = f32x4_demote_f64x2_zero(v128_and(gc, fin));
+                v128_store64_lane::<0>(res, out_p.add(i).cast::<u64>());
+            }
             i += 2;
         }
         if i < n {

@@ -1067,9 +1067,314 @@ impl DequantCache {
             .as_ref()
             .ok_or_else(|| ImgError::malformed("missing JXL VarDCT dequant matrix", None))
     }
+
+    /// Borrow a previously populated dequantization matrix without mutation (for
+    /// shared read-only access across sequential and parallel group workers).
+    #[inline]
+    pub(super) fn get_cached(&self, qk: usize) -> ImgResult<&[Vec<f32>; 3]> {
+        self.mats
+            .get(qk)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| ImgError::malformed("missing JXL VarDCT dequant matrix", None))
+    }
 }
 
 // --- Precomputed Lee O(N log N) DCT/IDCT twiddles (power-of-two N in 1..=256) ---
+
+/// Lee (1984) `f32` twiddles `0.5 / cos((i + 0.5) * pi / N)` for `N = 4, 8, 16, 32`,
+/// matching `libimg-simd` bit-for-bit (FMA-free).
+const INV_2COS_4_F32: [f32; 2] = [0.541_196_1, 1.306_563];
+const INV_2COS_8_F32: [f32; 4] = [0.509_795_6, 0.601_344_9, 0.899_976_2, 2.562_915_6];
+const INV_2COS_16_F32: [f32; 8] = [
+    0.502_419_3,
+    0.522_498_6,
+    0.566_944_06,
+    0.646_821_8,
+    0.788_154_6,
+    1.060_677_7,
+    1.722_447_1,
+    5.101_148_6,
+];
+const INV_2COS_32_F32: [f32; 16] = [
+    0.500_603,
+    0.505_470_96,
+    0.515_447_3,
+    0.531_042_6,
+    0.553_103_9,
+    0.582_935,
+    0.622_504_1,
+    0.674_808_3,
+    0.744_536_3,
+    0.839_349_6,
+    0.972_568_2,
+    1.169_439_9,
+    1.484_164_6,
+    2.057_781,
+    3.407_608_4,
+    10.190_008,
+];
+
+#[inline]
+fn idct_lee_4_f32(x: [f32; 4]) -> [f32; 4] {
+    let k = core::f32::consts::FRAC_1_SQRT_2;
+    let eb = x[2] * k;
+    let ev0 = x[0] + eb;
+    let ev1 = x[0] - eb;
+    let ob = (x[1] + x[3]) * k;
+    let od0 = (x[1] + ob) * INV_2COS_4_F32[0];
+    let od1 = (x[1] - ob) * INV_2COS_4_F32[1];
+    [ev0 + od0, ev1 + od1, ev1 - od1, ev0 - od0]
+}
+
+#[inline]
+fn idct_lee_8_f32(x: [f32; 8]) -> [f32; 8] {
+    let ev = idct_lee_4_f32([x[0], x[2], x[4], x[6]]);
+    let od = idct_lee_4_f32([x[1], x[1] + x[3], x[3] + x[5], x[5] + x[7]]);
+    let o0 = od[0] * INV_2COS_8_F32[0];
+    let o1 = od[1] * INV_2COS_8_F32[1];
+    let o2 = od[2] * INV_2COS_8_F32[2];
+    let o3 = od[3] * INV_2COS_8_F32[3];
+    [
+        ev[0] + o0,
+        ev[1] + o1,
+        ev[2] + o2,
+        ev[3] + o3,
+        ev[3] - o3,
+        ev[2] - o2,
+        ev[1] - o1,
+        ev[0] - o0,
+    ]
+}
+
+#[inline]
+fn idct_lee_16_f32(x: [f32; 16]) -> [f32; 16] {
+    let ev = idct_lee_8_f32([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]]);
+    let od = idct_lee_8_f32([
+        x[1],
+        x[1] + x[3],
+        x[3] + x[5],
+        x[5] + x[7],
+        x[7] + x[9],
+        x[9] + x[11],
+        x[11] + x[13],
+        x[13] + x[15],
+    ]);
+    let mut out = [0.0f32; 16];
+    for i in 0..8 {
+        let o = od[i] * INV_2COS_16_F32[i];
+        out[i] = ev[i] + o;
+        out[15 - i] = ev[i] - o;
+    }
+    out
+}
+
+#[inline]
+fn idct_lee_32_f32(x: [f32; 32]) -> [f32; 32] {
+    let mut ev_in = [0.0f32; 16];
+    let mut od_in = [0.0f32; 16];
+    ev_in[0] = x[0];
+    od_in[0] = x[1];
+    for i in 1..16 {
+        ev_in[i] = x[2 * i];
+        od_in[i] = x[2 * i - 1] + x[2 * i + 1];
+    }
+    let ev = idct_lee_16_f32(ev_in);
+    let od = idct_lee_16_f32(od_in);
+    let mut out = [0.0f32; 32];
+    for i in 0..16 {
+        let o = od[i] * INV_2COS_32_F32[i];
+        out[i] = ev[i] + o;
+        out[31 - i] = ev[i] - o;
+    }
+    out
+}
+
+#[inline]
+fn idct_1d_4_f32(v: [f32; 4]) -> [f32; 4] {
+    let s = core::f32::consts::SQRT_2;
+    idct_lee_4_f32([v[0], v[1] * s, v[2] * s, v[3] * s])
+}
+
+#[inline]
+fn idct_1d_8_f32(v: [f32; 8]) -> [f32; 8] {
+    let s = core::f32::consts::SQRT_2;
+    idct_lee_8_f32([
+        v[0],
+        v[1] * s,
+        v[2] * s,
+        v[3] * s,
+        v[4] * s,
+        v[5] * s,
+        v[6] * s,
+        v[7] * s,
+    ])
+}
+
+#[inline]
+fn idct_1d_16_f32(mut v: [f32; 16]) -> [f32; 16] {
+    let s = core::f32::consts::SQRT_2;
+    for slot in &mut v[1..] {
+        *slot *= s;
+    }
+    idct_lee_16_f32(v)
+}
+
+#[inline]
+fn idct_1d_32_f32(mut v: [f32; 32]) -> [f32; 32] {
+    let s = core::f32::consts::SQRT_2;
+    for slot in &mut v[1..] {
+        *slot *= s;
+    }
+    idct_lee_32_f32(v)
+}
+
+#[inline]
+fn idct_4x4_f32(block: &mut [f32; 16]) {
+    for c in 0..4 {
+        let col = idct_1d_4_f32([block[c], block[4 + c], block[8 + c], block[12 + c]]);
+        block[c] = col[0];
+        block[4 + c] = col[1];
+        block[8 + c] = col[2];
+        block[12 + c] = col[3];
+    }
+    for r in 0..4 {
+        let b = r * 4;
+        let row = idct_1d_4_f32([block[b], block[b + 1], block[b + 2], block[b + 3]]);
+        block[b..b + 4].copy_from_slice(&row);
+    }
+}
+
+#[inline]
+fn idct_4x8_f32(block: &mut [f32; 32]) {
+    for c in 0..8 {
+        let col = idct_1d_4_f32([block[c], block[8 + c], block[16 + c], block[24 + c]]);
+        block[c] = col[0];
+        block[8 + c] = col[1];
+        block[16 + c] = col[2];
+        block[24 + c] = col[3];
+    }
+    for r in 0..4 {
+        let b = r * 8;
+        let row = idct_1d_8_f32([
+            block[b],
+            block[b + 1],
+            block[b + 2],
+            block[b + 3],
+            block[b + 4],
+            block[b + 5],
+            block[b + 6],
+            block[b + 7],
+        ]);
+        block[b..b + 8].copy_from_slice(&row);
+    }
+}
+
+/// In-place 8×8 separable inverse DCT-II, dispatching to `libimg-simd` when enabled.
+#[inline]
+pub(super) fn idct_8x8_f32(block: &mut [f32; 64], simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::jxl_idct_8x8_f32(block);
+        return;
+    }
+    let _ = simd;
+    for c in 0..8 {
+        let col = idct_1d_8_f32([
+            block[c],
+            block[8 + c],
+            block[16 + c],
+            block[24 + c],
+            block[32 + c],
+            block[40 + c],
+            block[48 + c],
+            block[56 + c],
+        ]);
+        for (r, &val) in col.iter().enumerate() {
+            block[r * 8 + c] = val;
+        }
+    }
+    for r in 0..8 {
+        let b = r * 8;
+        let row = idct_1d_8_f32([
+            block[b],
+            block[b + 1],
+            block[b + 2],
+            block[b + 3],
+            block[b + 4],
+            block[b + 5],
+            block[b + 6],
+            block[b + 7],
+        ]);
+        block[b..b + 8].copy_from_slice(&row);
+    }
+}
+
+fn idct_2d_small_f32(block: &mut [f32], rows: usize, cols: usize) {
+    match rows {
+        8 => {
+            for c in 0..cols {
+                let mut v = [0.0f32; 8];
+                for (r, slot) in v.iter_mut().enumerate() {
+                    *slot = block[r * cols + c];
+                }
+                let out = idct_1d_8_f32(v);
+                for (r, &val) in out.iter().enumerate() {
+                    block[r * cols + c] = val;
+                }
+            }
+        }
+        16 => {
+            for c in 0..cols {
+                let mut v = [0.0f32; 16];
+                for (r, slot) in v.iter_mut().enumerate() {
+                    *slot = block[r * cols + c];
+                }
+                let out = idct_1d_16_f32(v);
+                for (r, &val) in out.iter().enumerate() {
+                    block[r * cols + c] = val;
+                }
+            }
+        }
+        _ => {
+            for c in 0..cols {
+                let mut v = [0.0f32; 32];
+                for (r, slot) in v.iter_mut().enumerate() {
+                    *slot = block[r * cols + c];
+                }
+                let out = idct_1d_32_f32(v);
+                for (r, &val) in out.iter().enumerate() {
+                    block[r * cols + c] = val;
+                }
+            }
+        }
+    }
+    match cols {
+        8 => {
+            for r in 0..rows {
+                let row = &mut block[r * 8..r * 8 + 8];
+                let mut v = [0.0f32; 8];
+                v.copy_from_slice(row);
+                row.copy_from_slice(&idct_1d_8_f32(v));
+            }
+        }
+        16 => {
+            for r in 0..rows {
+                let row = &mut block[r * 16..r * 16 + 16];
+                let mut v = [0.0f32; 16];
+                v.copy_from_slice(row);
+                row.copy_from_slice(&idct_1d_16_f32(v));
+            }
+        }
+        _ => {
+            for r in 0..rows {
+                let row = &mut block[r * 32..r * 32 + 32];
+                let mut v = [0.0f32; 32];
+                v.copy_from_slice(row);
+                row.copy_from_slice(&idct_1d_32_f32(v));
+            }
+        }
+    }
+}
 
 /// Precomputed `1 / (2 * cos((i + 0.5) * pi / N))` and LF resampling scales.
 pub(super) struct DctTables {
@@ -1158,12 +1463,11 @@ impl DctTables {
         x[n - 1] = odd[h - 1];
     }
 
-    /// In-place 1D inverse DCT-II (`x[n] = X[0] + sqrt(2) * sum_{u>=1} X[u] cos(...)`).
+    /// In-place 1D inverse DCT-II in `f64` for large transforms (`N in {64, 128, 256}`),
+    /// reusing caller-supplied scratch buffers.
     #[inline]
-    fn idct1d_f32(&self, v: &mut [f32]) {
+    fn idct1d_f64_scratch(&self, v: &mut [f32], buf: &mut [f64; 256], tmp: &mut [f64; 256]) {
         let n = v.len();
-        let mut buf = [0.0f64; 256];
-        let mut tmp = [0.0f64; 256];
         buf[0] = f64::from(v[0]);
         for i in 1..n {
             buf[i] = f64::from(v[i]) * SQRT_2;
@@ -1175,14 +1479,40 @@ impl DctTables {
     }
 
     /// In-place 2D inverse DCT-II on a `rows × cols` row-major buffer (`rows, cols <= 256`).
-    pub(super) fn idct2d(&self, block: &mut [f32], rows: usize, cols: usize) {
+    /// Uses FMA-free `f32` Lee butterflies (with optional `libimg-simd` dispatch) for
+    /// `rows, cols in {8, 16, 32}`, and `f64` Lee with reused scratch for `64..=256` to
+    /// preserve 16-bit precision at large `1 / (2 cos)` twiddles.
+    #[inline]
+    pub(super) fn idct2d(&self, block: &mut [f32], rows: usize, cols: usize, simd: bool) {
+        if rows == 8
+            && cols == 8
+            && let Ok(arr) = <&mut [f32; 64]>::try_from(&mut block[..64])
+        {
+            idct_8x8_f32(arr, simd);
+            return;
+        }
+        if matches!(rows, 8 | 16 | 32) && matches!(cols, 8 | 16 | 32) {
+            #[cfg(feature = "simd")]
+            if simd {
+                libimg_simd::jxl_idct_2d_f32(block, rows, cols);
+                return;
+            }
+            idct_2d_small_f32(block, rows, cols);
+            return;
+        }
+        self.idct2d_large_f64(block, rows, cols);
+    }
+
+    fn idct2d_large_f64(&self, block: &mut [f32], rows: usize, cols: usize) {
+        let mut buf = [0.0f64; 256];
+        let mut tmp = [0.0f64; 256];
         for r in 0..rows {
             let row = &mut block[r * cols..(r + 1) * cols];
             if row[1..].iter().all(|&v| v == 0.0) {
                 let dc = row[0];
                 row.fill(dc);
             } else {
-                self.idct1d_f32(row);
+                self.idct1d_f64_scratch(row, &mut buf, &mut tmp);
             }
         }
         let mut col = [0.0f32; 256];
@@ -1190,7 +1520,7 @@ impl DctTables {
             for r in 0..rows {
                 col[r] = block[r * cols + c];
             }
-            self.idct1d_f32(&mut col[..rows]);
+            self.idct1d_f64_scratch(&mut col[..rows], &mut buf, &mut tmp);
             for r in 0..rows {
                 block[r * cols + c] = col[r];
             }
@@ -1325,7 +1655,7 @@ impl DctTables {
                             }
                         }
                         sub[0] = dcs[qy][qx];
-                        self.idct2d(&mut sub, 4, 4);
+                        idct_4x4_f32(&mut sub);
                         for y in 0..4 {
                             for x in 0..4 {
                                 out[qy * 4 + y][qx * 4 + x] = sub[y * 4 + x];
@@ -1346,7 +1676,7 @@ impl DctTables {
                         }
                     }
                     sub[0] = dc;
-                    self.idct2d(&mut sub, 4, 8);
+                    idct_4x8_f32(&mut sub);
                     for y in 0..4 {
                         for x in 0..8 {
                             if acs_id == 13 {
@@ -1392,7 +1722,7 @@ impl DctTables {
                     }
                 }
                 tr[0] = dc_tr;
-                self.idct2d(&mut tr, 4, 4);
+                idct_4x4_f32(&mut tr);
 
                 let mut bot = [0.0f32; 32];
                 for u in 0..4 {
@@ -1401,7 +1731,7 @@ impl DctTables {
                     }
                 }
                 bot[0] = dc_bot;
-                self.idct2d(&mut bot, 4, 8);
+                idct_4x8_f32(&mut bot);
 
                 let mut base = [[0.0f32; 8]; 8];
                 for y in 0..4 {

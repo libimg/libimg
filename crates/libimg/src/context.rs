@@ -1830,4 +1830,26 @@ impl ImgContext {
         std::fs::write(path, encoded)?;
         Ok(())
     }
+
+    /// Decode a JPEG XL image under `self.budget`, honoring [`Self::simd_enabled`]
+    /// and dispatching eligible multi-group VarDCT tiles and restoration row bands
+    /// through `executor` (e.g. [`SequentialExecutor`] or `RayonExecutor` under
+    /// `feature = "parallel"`).
+    #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+    pub fn decode_jxl_with<E: TileExecutor + ?Sized>(
+        &self,
+        src: &[u8],
+        executor: &E,
+    ) -> ImgResult<DecodedImage> {
+        let run = |bands: &mut [&mut [f32]], task: &libimg_codec::JxlBandTask<'_>| {
+            executor.try_for_each_mut_band(bands, &|idx, band| task(idx, band))
+        };
+        libimg_codec::decode_jxl_with_bands(
+            src,
+            &self.budget,
+            self.simd_enabled(),
+            executor.max_workers(),
+            Some(&run),
+        )
+    }
 }

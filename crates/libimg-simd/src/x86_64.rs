@@ -4215,7 +4215,7 @@ pub(crate) mod codec_kernels {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn transpose_8x8_ps(p: [__m256; 8]) -> [__m256; 8] {
+    pub(super) fn transpose_8x8_ps(p: [__m256; 8]) -> [__m256; 8] {
         let t0 = _mm256_unpacklo_ps(p[0], p[1]);
         let t1 = _mm256_unpackhi_ps(p[0], p[1]);
         let t2 = _mm256_unpacklo_ps(p[2], p[3]);
@@ -13106,6 +13106,698 @@ pub(crate) mod demosaic_kernels {
                 &mut mu_h[i..n],
                 &mut mu_v[i..n],
             );
+        }
+    }
+}
+
+pub(crate) mod jxl_kernels {
+    use core::arch::x86_64::*;
+
+    use super::codec_kernels::transpose_8x8_ps;
+    use crate::scalar::{
+        self, JXL_EPF_CROSS4, JXL_EPF_DIAMOND12, JXL_EPF_INV_SIGMA_NUM, JXL_EPF_MIN_SIGMA,
+        JXL_INV_2COS_4, JXL_INV_2COS_8, JXL_INV_2COS_16, JXL_INV_2COS_32, L2S_POLY,
+        LINEAR_TO_SRGB_KNEE, SRGB_SLOPE,
+    };
+    use crate::{JxlEpfRowParams, JxlXybParams};
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_lee_4(x: [__m256; 4]) -> [__m256; 4] {
+        let k = _mm256_set1_ps(core::f32::consts::FRAC_1_SQRT_2);
+        let eb = _mm256_mul_ps(x[2], k);
+        let ev0 = _mm256_add_ps(x[0], eb);
+        let ev1 = _mm256_sub_ps(x[0], eb);
+        let ob = _mm256_mul_ps(_mm256_add_ps(x[1], x[3]), k);
+        let od0 = _mm256_mul_ps(_mm256_add_ps(x[1], ob), _mm256_set1_ps(JXL_INV_2COS_4[0]));
+        let od1 = _mm256_mul_ps(_mm256_sub_ps(x[1], ob), _mm256_set1_ps(JXL_INV_2COS_4[1]));
+        [
+            _mm256_add_ps(ev0, od0),
+            _mm256_add_ps(ev1, od1),
+            _mm256_sub_ps(ev1, od1),
+            _mm256_sub_ps(ev0, od0),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_lee_8(x: [__m256; 8]) -> [__m256; 8] {
+        let ev = idct_lee_4([x[0], x[2], x[4], x[6]]);
+        let od = idct_lee_4([
+            x[1],
+            _mm256_add_ps(x[1], x[3]),
+            _mm256_add_ps(x[3], x[5]),
+            _mm256_add_ps(x[5], x[7]),
+        ]);
+        let o0 = _mm256_mul_ps(od[0], _mm256_set1_ps(JXL_INV_2COS_8[0]));
+        let o1 = _mm256_mul_ps(od[1], _mm256_set1_ps(JXL_INV_2COS_8[1]));
+        let o2 = _mm256_mul_ps(od[2], _mm256_set1_ps(JXL_INV_2COS_8[2]));
+        let o3 = _mm256_mul_ps(od[3], _mm256_set1_ps(JXL_INV_2COS_8[3]));
+        [
+            _mm256_add_ps(ev[0], o0),
+            _mm256_add_ps(ev[1], o1),
+            _mm256_add_ps(ev[2], o2),
+            _mm256_add_ps(ev[3], o3),
+            _mm256_sub_ps(ev[3], o3),
+            _mm256_sub_ps(ev[2], o2),
+            _mm256_sub_ps(ev[1], o1),
+            _mm256_sub_ps(ev[0], o0),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_lee_16(x: [__m256; 16]) -> [__m256; 16] {
+        let ev = idct_lee_8([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]]);
+        let od = idct_lee_8([
+            x[1],
+            _mm256_add_ps(x[1], x[3]),
+            _mm256_add_ps(x[3], x[5]),
+            _mm256_add_ps(x[5], x[7]),
+            _mm256_add_ps(x[7], x[9]),
+            _mm256_add_ps(x[9], x[11]),
+            _mm256_add_ps(x[11], x[13]),
+            _mm256_add_ps(x[13], x[15]),
+        ]);
+        let mut out = [_mm256_setzero_ps(); 16];
+        for i in 0..8 {
+            let o = _mm256_mul_ps(od[i], _mm256_set1_ps(JXL_INV_2COS_16[i]));
+            out[i] = _mm256_add_ps(ev[i], o);
+            out[15 - i] = _mm256_sub_ps(ev[i], o);
+        }
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_lee_32(x: [__m256; 32]) -> [__m256; 32] {
+        let mut ev_in = [_mm256_setzero_ps(); 16];
+        let mut od_in = [_mm256_setzero_ps(); 16];
+        ev_in[0] = x[0];
+        od_in[0] = x[1];
+        for i in 1..16 {
+            ev_in[i] = x[2 * i];
+            od_in[i] = _mm256_add_ps(x[2 * i - 1], x[2 * i + 1]);
+        }
+        let ev = idct_lee_16(ev_in);
+        let od = idct_lee_16(od_in);
+        let mut out = [_mm256_setzero_ps(); 32];
+        for i in 0..16 {
+            let o = _mm256_mul_ps(od[i], _mm256_set1_ps(JXL_INV_2COS_32[i]));
+            out[i] = _mm256_add_ps(ev[i], o);
+            out[31 - i] = _mm256_sub_ps(ev[i], o);
+        }
+        out
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_1d_8(v: [__m256; 8]) -> [__m256; 8] {
+        let s = _mm256_set1_ps(core::f32::consts::SQRT_2);
+        idct_lee_8([
+            v[0],
+            _mm256_mul_ps(v[1], s),
+            _mm256_mul_ps(v[2], s),
+            _mm256_mul_ps(v[3], s),
+            _mm256_mul_ps(v[4], s),
+            _mm256_mul_ps(v[5], s),
+            _mm256_mul_ps(v[6], s),
+            _mm256_mul_ps(v[7], s),
+        ])
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_1d_16(mut v: [__m256; 16]) -> [__m256; 16] {
+        let s = _mm256_set1_ps(core::f32::consts::SQRT_2);
+        for slot in &mut v[1..] {
+            *slot = _mm256_mul_ps(*slot, s);
+        }
+        idct_lee_16(v)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn idct_1d_32(mut v: [__m256; 32]) -> [__m256; 32] {
+        let s = _mm256_set1_ps(core::f32::consts::SQRT_2);
+        for slot in &mut v[1..] {
+            *slot = _mm256_mul_ps(*slot, s);
+        }
+        idct_lee_32(v)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_tile_8x8(p: *const f32, stride: usize) -> [__m256; 8] {
+        // SAFETY: caller ensures 8 rows of 8 `f32`s at `p + r * stride` are readable.
+        unsafe {
+            [
+                _mm256_loadu_ps(p),
+                _mm256_loadu_ps(p.add(stride)),
+                _mm256_loadu_ps(p.add(2 * stride)),
+                _mm256_loadu_ps(p.add(3 * stride)),
+                _mm256_loadu_ps(p.add(4 * stride)),
+                _mm256_loadu_ps(p.add(5 * stride)),
+                _mm256_loadu_ps(p.add(6 * stride)),
+                _mm256_loadu_ps(p.add(7 * stride)),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_tile_8x8(p: *mut f32, stride: usize, v: [__m256; 8]) {
+        // SAFETY: caller ensures 8 rows of 8 `f32`s at `p + r * stride` are writable.
+        unsafe {
+            for (r, row) in v.into_iter().enumerate() {
+                _mm256_storeu_ps(p.add(r * stride), row);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn jxl_idct_8x8_f32(block: &mut [f32; 64]) {
+        let p = block.as_mut_ptr();
+        // SAFETY: `block` is 64 contiguous `f32`s (8 rows of stride 8).
+        let r = unsafe { load_tile_8x8(p, 8) };
+        let c = idct_1d_8(r);
+        let t = transpose_8x8_ps(c);
+        let out = transpose_8x8_ps(idct_1d_8(t));
+        // SAFETY: `block` is 64 contiguous writable `f32`s.
+        unsafe { store_tile_8x8(p, 8, out) };
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn jxl_idct_2d_f32(block: &mut [f32], rows: usize, cols: usize) {
+        if !scalar::jxl_idct_dims_valid(block.len(), rows, cols) {
+            return;
+        }
+        if rows == 8
+            && cols == 8
+            && let Ok(arr) = <&mut [f32; 64]>::try_from(&mut block[..64])
+        {
+            jxl_idct_8x8_f32(arr);
+            return;
+        }
+        let p = block.as_mut_ptr();
+        // Column pass in 8-column strips (`rows, cols in {8, 16, 32}`).
+        for c0 in (0..cols).step_by(8) {
+            // SAFETY: `c0 + 8 <= cols` and `block.len() >= rows * cols`.
+            unsafe {
+                let cp = p.add(c0);
+                match rows {
+                    8 => {
+                        let out = idct_1d_8(load_tile_8x8(cp, cols));
+                        store_tile_8x8(cp, cols, out);
+                    }
+                    16 => {
+                        let mut v = [_mm256_setzero_ps(); 16];
+                        for (r, slot) in v.iter_mut().enumerate() {
+                            *slot = _mm256_loadu_ps(cp.add(r * cols));
+                        }
+                        let out = idct_1d_16(v);
+                        for (r, row) in out.into_iter().enumerate() {
+                            _mm256_storeu_ps(cp.add(r * cols), row);
+                        }
+                    }
+                    _ => {
+                        let mut v = [_mm256_setzero_ps(); 32];
+                        for (r, slot) in v.iter_mut().enumerate() {
+                            *slot = _mm256_loadu_ps(cp.add(r * cols));
+                        }
+                        let out = idct_1d_32(v);
+                        for (r, row) in out.into_iter().enumerate() {
+                            _mm256_storeu_ps(cp.add(r * cols), row);
+                        }
+                    }
+                }
+            }
+        }
+        // Row pass in 8-row strips using 8×8 register transposes.
+        for r0 in (0..rows).step_by(8) {
+            // SAFETY: `r0 + 8 <= rows` and `block.len() >= rows * cols`.
+            unsafe {
+                let rp = p.add(r0 * cols);
+                match cols {
+                    8 => {
+                        let t = transpose_8x8_ps(load_tile_8x8(rp, 8));
+                        store_tile_8x8(rp, 8, transpose_8x8_ps(idct_1d_8(t)));
+                    }
+                    16 => {
+                        let mut v = [_mm256_setzero_ps(); 16];
+                        v[0..8].copy_from_slice(&transpose_8x8_ps(load_tile_8x8(rp, 16)));
+                        v[8..16].copy_from_slice(&transpose_8x8_ps(load_tile_8x8(rp.add(8), 16)));
+                        let out = idct_1d_16(v);
+                        for t in 0..2 {
+                            let b = t * 8;
+                            let tile = [
+                                out[b],
+                                out[b + 1],
+                                out[b + 2],
+                                out[b + 3],
+                                out[b + 4],
+                                out[b + 5],
+                                out[b + 6],
+                                out[b + 7],
+                            ];
+                            store_tile_8x8(rp.add(b), 16, transpose_8x8_ps(tile));
+                        }
+                    }
+                    _ => {
+                        let mut v = [_mm256_setzero_ps(); 32];
+                        for t in 0..4 {
+                            let b = t * 8;
+                            v[b..b + 8]
+                                .copy_from_slice(&transpose_8x8_ps(load_tile_8x8(rp.add(b), 32)));
+                        }
+                        let out = idct_1d_32(v);
+                        for t in 0..4 {
+                            let b = t * 8;
+                            let tile = [
+                                out[b],
+                                out[b + 1],
+                                out[b + 2],
+                                out[b + 3],
+                                out[b + 4],
+                                out[b + 5],
+                                out[b + 6],
+                                out[b + 7],
+                            ];
+                            store_tile_8x8(rp.add(b), 32, transpose_8x8_ps(tile));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn jxl_dequant_block_f32(
+        q: &[i32],
+        dq: &[f32],
+        dst: &mut [f32],
+        bias1: f32,
+        bias_num: f32,
+        inv_q: f32,
+    ) {
+        let n = q.len().min(dq.len()).min(dst.len());
+        let zero_i = _mm256_setzero_si256();
+        let zero_f = _mm256_setzero_ps();
+        let p1_i = _mm256_set1_epi32(1);
+        let m1_i = _mm256_set1_epi32(-1);
+        let bp1 = _mm256_set1_ps(bias1);
+        let bm1 = _mm256_set1_ps(-bias1);
+        let bnum = _mm256_set1_ps(bias_num);
+        let iq = _mm256_set1_ps(inv_q);
+        let qp = q.as_ptr();
+        let dqp = dq.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n <= min(q.len(), dq.len(), dst.len())`.
+            unsafe {
+                let qv = _mm256_loadu_si256(qp.add(i).cast::<__m256i>());
+                if _mm256_testz_si256(qv, qv) != 0 {
+                    _mm256_storeu_ps(dp.add(i), zero_f);
+                } else {
+                    let is_z = _mm256_cmpeq_epi32(qv, zero_i);
+                    let is_p1 = _mm256_cmpeq_epi32(qv, p1_i);
+                    let is_m1 = _mm256_cmpeq_epi32(qv, m1_i);
+                    let small = _mm256_or_si256(is_z, _mm256_or_si256(is_p1, is_m1));
+                    let base = if _mm256_movemask_epi8(small) == -1 {
+                        zero_f
+                    } else {
+                        let qf = _mm256_cvtepi32_ps(qv);
+                        _mm256_sub_ps(qf, _mm256_div_ps(bnum, qf))
+                    };
+                    let adj = _mm256_blendv_ps(base, bp1, _mm256_castsi256_ps(is_p1));
+                    let adj = _mm256_blendv_ps(adj, bm1, _mm256_castsi256_ps(is_m1));
+                    let dqv = _mm256_loadu_ps(dqp.add(i));
+                    let val = _mm256_mul_ps(_mm256_mul_ps(adj, dqv), iq);
+                    let out = _mm256_andnot_ps(_mm256_castsi256_ps(is_z), val);
+                    _mm256_storeu_ps(dp.add(i), out);
+                }
+            }
+            i += 8;
+        }
+        if i < n {
+            scalar::jxl_dequant_block_f32(
+                &q[i..n],
+                &dq[i..n],
+                &mut dst[i..n],
+                bias1,
+                bias_num,
+                inv_q,
+            );
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn jxl_cfl_add_f32(
+        dy: &[f32],
+        dx: &mut [f32],
+        db: &mut [f32],
+        ytox: f32,
+        ytob: f32,
+    ) {
+        if !ytox.is_finite() || !ytob.is_finite() || (ytox == 0.0 && ytob == 0.0) {
+            scalar::jxl_cfl_add_f32(dy, dx, db, ytox, ytob);
+            return;
+        }
+        let n = dy.len().min(dx.len()).min(db.len());
+        let yp = dy.as_ptr();
+        let xp = dx.as_mut_ptr();
+        let bp = db.as_mut_ptr();
+        let vx = _mm256_set1_ps(ytox);
+        let vb = _mm256_set1_ps(ytob);
+        let mut i = 0usize;
+        match (ytox != 0.0, ytob != 0.0) {
+            (true, true) => {
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n <= min(dy.len(), dx.len(), db.len())`.
+                    unsafe {
+                        let yv = _mm256_loadu_ps(yp.add(i));
+                        let xv = _mm256_loadu_ps(xp.add(i));
+                        let bv = _mm256_loadu_ps(bp.add(i));
+                        _mm256_storeu_ps(xp.add(i), _mm256_add_ps(xv, _mm256_mul_ps(vx, yv)));
+                        _mm256_storeu_ps(bp.add(i), _mm256_add_ps(bv, _mm256_mul_ps(vb, yv)));
+                    }
+                    i += 8;
+                }
+            }
+            (false, true) => {
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n <= min(dy.len(), db.len())`.
+                    unsafe {
+                        let yv = _mm256_loadu_ps(yp.add(i));
+                        let bv = _mm256_loadu_ps(bp.add(i));
+                        _mm256_storeu_ps(bp.add(i), _mm256_add_ps(bv, _mm256_mul_ps(vb, yv)));
+                    }
+                    i += 8;
+                }
+            }
+            (true, false) => {
+                while i + 8 <= n {
+                    // SAFETY: `i + 8 <= n <= min(dy.len(), dx.len())`.
+                    unsafe {
+                        let yv = _mm256_loadu_ps(yp.add(i));
+                        let xv = _mm256_loadu_ps(xp.add(i));
+                        _mm256_storeu_ps(xp.add(i), _mm256_add_ps(xv, _mm256_mul_ps(vx, yv)));
+                    }
+                    i += 8;
+                }
+            }
+            (false, false) => return,
+        }
+        if i < n {
+            scalar::jxl_cfl_add_f32(&dy[i..n], &mut dx[i..n], &mut db[i..n], ytox, ytob);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn linear_to_srgb_i32_x8(
+        v: __m256,
+        poly: &[__m256; 8],
+        zero: __m256,
+        one: __m256,
+        knee: __m256,
+        slope: __m256,
+    ) -> __m256i {
+        // x86 `vmaxps(v, 0.0)` maps `NaN` and `<= 0.0` to `+0.0`; `vminps` clamps `> 1.0` to `1.0`.
+        let c = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+        let lin = _mm256_mul_ps(c, slope);
+        let t = _mm256_sqrt_ps(_mm256_sqrt_ps(c));
+        let mut acc = poly[7];
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[6]);
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[5]);
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[4]);
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[3]);
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[2]);
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[1]);
+        acc = _mm256_add_ps(_mm256_mul_ps(acc, t), poly[0]);
+        let curve = _mm256_min_ps(acc, one);
+        let s = _mm256_blendv_ps(curve, lin, _mm256_cmp_ps::<_CMP_LE_OQ>(c, knee));
+        let scaled = _mm256_add_ps(_mm256_mul_ps(s, _mm256_set1_ps(255.0)), _mm256_set1_ps(0.5));
+        _mm256_cvttps_epi32(scaled)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn jxl_xyb_to_srgb_u8(
+        x: &[f32],
+        y: &[f32],
+        b: &[f32],
+        params: &JxlXybParams,
+        out_rgb: &mut [u8],
+    ) {
+        let n = x.len().min(y.len()).min(b.len()).min(out_rgb.len() / 3);
+        let bc0 = _mm256_set1_ps(params.bias_cbrt[0]);
+        let bc1 = _mm256_set1_ps(params.bias_cbrt[1]);
+        let bc2 = _mm256_set1_ps(params.bias_cbrt[2]);
+        let ob0 = _mm256_set1_ps(params.opsin_biases[0]);
+        let ob1 = _mm256_set1_ps(params.opsin_biases[1]);
+        let ob2 = _mm256_set1_ps(params.opsin_biases[2]);
+        let m0 = params.mat[0].map(|v| _mm256_set1_ps(v));
+        let m1 = params.mat[1].map(|v| _mm256_set1_ps(v));
+        let m2 = params.mat[2].map(|v| _mm256_set1_ps(v));
+        let poly = L2S_POLY.map(|v| _mm256_set1_ps(v));
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let knee = _mm256_set1_ps(LINEAR_TO_SRGB_KNEE);
+        let slope = _mm256_set1_ps(SRGB_SLOPE);
+        // Pack 4 `0x00BBGGRR` lanes into 12 contiguous `RGB` bytes.
+        let shuf_rgb = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let bp = b.as_ptr();
+        let op = out_rgb.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`, so `x/y/b[i..i+8]` and `out_rgb[3*i..3*i+24]` are valid.
+            unsafe {
+                let xv = _mm256_loadu_ps(xp.add(i));
+                let yv = _mm256_loadu_ps(yp.add(i));
+                let bv = _mm256_loadu_ps(bp.add(i));
+                let gl = _mm256_sub_ps(_mm256_add_ps(yv, xv), bc0);
+                let gm = _mm256_sub_ps(_mm256_sub_ps(yv, xv), bc1);
+                let gs = _mm256_sub_ps(bv, bc2);
+                let ml = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(gl, gl), gl), ob0);
+                let mm = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(gm, gm), gm), ob1);
+                let ms = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(gs, gs), gs), ob2);
+                let r = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(m0[0], ml), _mm256_mul_ps(m0[1], mm)),
+                    _mm256_mul_ps(m0[2], ms),
+                );
+                let g = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(m1[0], ml), _mm256_mul_ps(m1[1], mm)),
+                    _mm256_mul_ps(m1[2], ms),
+                );
+                let bl = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(m2[0], ml), _mm256_mul_ps(m2[1], mm)),
+                    _mm256_mul_ps(m2[2], ms),
+                );
+                let ri = linear_to_srgb_i32_x8(r, &poly, zero, one, knee, slope);
+                let gi = linear_to_srgb_i32_x8(g, &poly, zero, one, knee, slope);
+                let bi = linear_to_srgb_i32_x8(bl, &poly, zero, one, knee, slope);
+                let packed = _mm256_or_si256(
+                    ri,
+                    _mm256_or_si256(_mm256_slli_epi32::<8>(gi), _mm256_slli_epi32::<16>(bi)),
+                );
+                let lo = _mm_shuffle_epi8(_mm256_castsi256_si128(packed), shuf_rgb);
+                let hi = _mm_shuffle_epi8(_mm256_extracti128_si256::<1>(packed), shuf_rgb);
+                let dst = op.add(i * 3);
+                // Store 16 bytes of `lo` (bytes 12..16 overwritten below, within 24 B),
+                // then 8 + 4 = 12 bytes of `hi` at `dst + 12..24`.
+                _mm_storeu_si128(dst.cast::<__m128i>(), lo);
+                dst.add(12)
+                    .cast::<i64>()
+                    .write_unaligned(_mm_cvtsi128_si64(hi));
+                dst.add(20)
+                    .cast::<i32>()
+                    .write_unaligned(_mm_extract_epi32::<2>(hi));
+            }
+            i += 8;
+        }
+        if i < n {
+            scalar::jxl_xyb_to_srgb_u8(
+                &x[i..n],
+                &y[i..n],
+                &b[i..n],
+                params,
+                &mut out_rgb[i * 3..n * 3],
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn abs_diff_ps(a: __m256, b: __m256, abs_mask: __m256) -> __m256 {
+        _mm256_and_ps(_mm256_sub_ps(a, b), abs_mask)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn plus_sad_ps(
+        c: &[__m256; 5],
+        np: *const f32,
+        w: usize,
+        abs_mask: __m256,
+    ) -> (__m256, __m256) {
+        // SAFETY: caller ensures `np` is an interior 8-lane slice with 1-pixel halo in `w`.
+        unsafe {
+            let n0 = _mm256_loadu_ps(np);
+            let d0 = abs_diff_ps(c[0], n0, abs_mask);
+            let d1 = abs_diff_ps(c[1], _mm256_loadu_ps(np.sub(w)), abs_mask);
+            let d2 = abs_diff_ps(c[2], _mm256_loadu_ps(np.add(w)), abs_mask);
+            let d3 = abs_diff_ps(c[3], _mm256_loadu_ps(np.sub(1)), abs_mask);
+            let d4 = abs_diff_ps(c[4], _mm256_loadu_ps(np.add(1)), abs_mask);
+            let s = _mm256_add_ps(
+                _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3)),
+                d4,
+            );
+            (s, n0)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_plus_ps(cp: *const f32, w: usize) -> [__m256; 5] {
+        // SAFETY: caller ensures `cp` has a valid 1-pixel halo around its 8 lanes.
+        unsafe {
+            [
+                _mm256_loadu_ps(cp),
+                _mm256_loadu_ps(cp.sub(w)),
+                _mm256_loadu_ps(cp.add(w)),
+                _mm256_loadu_ps(cp.sub(1)),
+                _mm256_loadu_ps(cp.add(1)),
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn sanitize_ps(v: __m256, abs_mask: __m256, fmax: __m256) -> __m256 {
+        let fin = _mm256_cmp_ps::<_CMP_LE_OQ>(_mm256_and_ps(v, abs_mask), fmax);
+        _mm256_and_ps(v, fin)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn jxl_epf_row_f32(
+        src: [&[f32]; 3],
+        dst: [&mut [f32]; 3],
+        sigma_row: &[f32],
+        params: &JxlEpfRowParams,
+    ) {
+        let Some((_margin, bx_end)) = scalar::jxl_epf_validate(
+            &src,
+            [dst[0].len(), dst[1].len(), dst[2].len()],
+            sigma_row.len(),
+            params,
+        ) else {
+            return;
+        };
+        let w = params.width;
+        let y = params.row_y;
+        let row = y * w;
+        let y_border = (y & 7) == 0 || (y & 7) == 7;
+        let (offsets, use_plus): (&[(isize, isize)], bool) = match params.pass_kind {
+            0 => (&JXL_EPF_DIAMOND12, true),
+            1 => (&JXL_EPF_CROSS4, true),
+            _ => (&JXL_EPF_CROSS4, false),
+        };
+        let [s0, s1, s2] = [src[0].as_ptr(), src[1].as_ptr(), src[2].as_ptr()];
+        let [d0, d1, d2] = [
+            dst[0].as_mut_ptr(),
+            dst[1].as_mut_ptr(),
+            dst[2].as_mut_ptr(),
+        ];
+        let cs0 = _mm256_set1_ps(params.channel_scale[0]);
+        let cs1 = _mm256_set1_ps(params.channel_scale[1]);
+        let cs2 = _mm256_set1_ps(params.channel_scale[2]);
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+        let fmax = _mm256_set1_ps(f32::MAX);
+        let scale_ok = params.sigma_scale > 0.0 && params.sigma_scale.is_finite();
+        let num_base = JXL_EPF_INV_SIGMA_NUM * params.sigma_scale;
+        let num_border = num_base * params.border_sad_mul;
+
+        for (bx, &sig) in sigma_row.iter().enumerate().take(bx_end).skip(1) {
+            let x0 = bx * 8;
+            let ci = row + x0;
+            // SAFETY: `jxl_epf_validate` guarantees `y >= margin`, `src[c].len() >=
+            // (y + margin + 1) * w`, `dst[c].len() >= w`, `x0 >= 8 >= margin`, and
+            // `x0 + 8 + margin <= w`, so every 8-lane load and its halo stay in bounds.
+            unsafe {
+                if !(scale_ok && sig >= JXL_EPF_MIN_SIGMA && sig.is_finite()) {
+                    _mm256_storeu_ps(d0.add(x0), _mm256_loadu_ps(s0.add(ci)));
+                    _mm256_storeu_ps(d1.add(x0), _mm256_loadu_ps(s1.add(ci)));
+                    _mm256_storeu_ps(d2.add(x0), _mm256_loadu_ps(s2.add(ci)));
+                    continue;
+                }
+                let inv_b = num_border / sig;
+                let inv_i = if y_border { inv_b } else { num_base / sig };
+                let inv_s = _mm256_setr_ps(inv_b, inv_i, inv_i, inv_i, inv_i, inv_i, inv_i, inv_b);
+                let mut wsum = one;
+                let (mut sum0, mut sum1, mut sum2) = if use_plus {
+                    let cp0 = load_plus_ps(s0.add(ci), w);
+                    let cp1 = load_plus_ps(s1.add(ci), w);
+                    let cp2 = load_plus_ps(s2.add(ci), w);
+                    let (mut a0, mut a1, mut a2) = (cp0[0], cp1[0], cp2[0]);
+                    for &(dy, dx) in offsets {
+                        let ni = y.wrapping_add_signed(dy) * w + x0.wrapping_add_signed(dx);
+                        let (sc0, n0) = plus_sad_ps(&cp0, s0.add(ni), w, abs_mask);
+                        let (sc1, n1) = plus_sad_ps(&cp1, s1.add(ni), w, abs_mask);
+                        let (sc2, n2) = plus_sad_ps(&cp2, s2.add(ni), w, abs_mask);
+                        let sad = _mm256_add_ps(
+                            _mm256_add_ps(_mm256_mul_ps(sc0, cs0), _mm256_mul_ps(sc1, cs1)),
+                            _mm256_mul_ps(sc2, cs2),
+                        );
+                        let raw_w = _mm256_sub_ps(one, _mm256_mul_ps(sad, inv_s));
+                        let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(raw_w, zero);
+                        let wt = _mm256_and_ps(raw_w, pos);
+                        a0 = _mm256_add_ps(a0, _mm256_and_ps(_mm256_mul_ps(wt, n0), pos));
+                        a1 = _mm256_add_ps(a1, _mm256_and_ps(_mm256_mul_ps(wt, n1), pos));
+                        a2 = _mm256_add_ps(a2, _mm256_and_ps(_mm256_mul_ps(wt, n2), pos));
+                        wsum = _mm256_add_ps(wsum, wt);
+                    }
+                    (a0, a1, a2)
+                } else {
+                    let c0 = _mm256_loadu_ps(s0.add(ci));
+                    let c1 = _mm256_loadu_ps(s1.add(ci));
+                    let c2 = _mm256_loadu_ps(s2.add(ci));
+                    let (mut a0, mut a1, mut a2) = (c0, c1, c2);
+                    for &(dy, dx) in offsets {
+                        let ni = y.wrapping_add_signed(dy) * w + x0.wrapping_add_signed(dx);
+                        let n0 = _mm256_loadu_ps(s0.add(ni));
+                        let n1 = _mm256_loadu_ps(s1.add(ni));
+                        let n2 = _mm256_loadu_ps(s2.add(ni));
+                        let sad = _mm256_add_ps(
+                            _mm256_add_ps(
+                                _mm256_mul_ps(abs_diff_ps(c0, n0, abs_mask), cs0),
+                                _mm256_mul_ps(abs_diff_ps(c1, n1, abs_mask), cs1),
+                            ),
+                            _mm256_mul_ps(abs_diff_ps(c2, n2, abs_mask), cs2),
+                        );
+                        let raw_w = _mm256_sub_ps(one, _mm256_mul_ps(sad, inv_s));
+                        let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(raw_w, zero);
+                        let wt = _mm256_and_ps(raw_w, pos);
+                        a0 = _mm256_add_ps(a0, _mm256_and_ps(_mm256_mul_ps(wt, n0), pos));
+                        a1 = _mm256_add_ps(a1, _mm256_and_ps(_mm256_mul_ps(wt, n1), pos));
+                        a2 = _mm256_add_ps(a2, _mm256_and_ps(_mm256_mul_ps(wt, n2), pos));
+                        wsum = _mm256_add_ps(wsum, wt);
+                    }
+                    (a0, a1, a2)
+                };
+                let inv_w = _mm256_div_ps(one, wsum);
+                sum0 = sanitize_ps(_mm256_mul_ps(sum0, inv_w), abs_mask, fmax);
+                sum1 = sanitize_ps(_mm256_mul_ps(sum1, inv_w), abs_mask, fmax);
+                sum2 = sanitize_ps(_mm256_mul_ps(sum2, inv_w), abs_mask, fmax);
+                _mm256_storeu_ps(d0.add(x0), sum0);
+                _mm256_storeu_ps(d1.add(x0), sum1);
+                _mm256_storeu_ps(d2.add(x0), sum2);
+            }
         }
     }
 }

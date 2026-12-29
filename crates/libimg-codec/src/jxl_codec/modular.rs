@@ -2057,6 +2057,12 @@ impl<'a> ModularFrameState<'a> {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn has_pass_groups(&self) -> bool {
+        self.pass_idx.iter().any(|p| !p.is_empty())
+    }
+
     pub(super) fn decode_pass_group(
         &mut self,
         br: &mut BitReader<'_>,

@@ -43,7 +43,9 @@ pub(crate) use header::{encode_jhgm_box, parse_jhgm_box};
 use bits::{BitReader, try_alloc_filled};
 use header::{parse_container, read_codestream_header, read_frame_header, read_toc};
 use modular::decode_modular_frame;
-use vardct::{XybTarget, decode_vardct_frame, quantize_sample, xyb_to_encoded_rgb};
+use vardct::{
+    VarDctDecodeOpts, XybTarget, decode_vardct_frame, quantize_sample, xyb_to_encoded_rgb,
+};
 
 /// Encode an interleaved 8- or 16-bit image as lossless Modular JPEG XL using
 /// [`ResourceBudget::default`].
@@ -67,7 +69,7 @@ pub(crate) fn encode_jxl_dispatch(
 /// image with B1–B10 preflight checks enforced against `budget`.
 pub fn decode_jxl(src: &[u8], budget: &ResourceBudget) -> ImgResult<DecodedImage> {
     let report = preflight::preflight_jxl(src, true, budget)?;
-    decode_jxl_preflighted(src, budget, &report)
+    decode_jxl_preflighted(src, budget, &report, false)
 }
 
 /// Decode a JPEG XL (Modular or lossy VarDCT/XYB) image after
@@ -76,6 +78,25 @@ pub(crate) fn decode_jxl_preflighted(
     src: &[u8],
     budget: &ResourceBudget,
     report: &PreflightReport,
+    simd_enabled: bool,
+) -> ImgResult<DecodedImage> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        decode_jxl_inner(src, budget, report, simd_enabled, 1, None)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        decode_jxl_inner(src, budget, report, simd_enabled)
+    }
+}
+
+fn decode_jxl_inner(
+    src: &[u8],
+    budget: &ResourceBudget,
+    report: &PreflightReport,
+    simd_enabled: bool,
+    #[cfg(not(target_arch = "wasm32"))] max_workers: usize,
+    #[cfg(not(target_arch = "wasm32"))] executor: Option<&JxlBandExecutor<'_>>,
 ) -> ImgResult<DecodedImage> {
     if report.container != ContainerKind::Jxl {
         return Err(ImgError::malformed(
@@ -161,9 +182,18 @@ pub(crate) fn decode_jxl_preflighted(
             &hdr,
             &fh,
             &sections,
-            alpha_ec.map(|(i, _)| i),
-            out_bytes,
-            src.len() as u64,
+            VarDctDecodeOpts {
+                alpha_ec_idx: alpha_ec.map(|(i, _)| i),
+                out_bytes,
+                compressed_bytes: src.len() as u64,
+                simd: simd_enabled,
+                #[cfg(not(target_arch = "wasm32"))]
+                max_workers,
+                #[cfg(not(target_arch = "wasm32"))]
+                executor,
+                #[cfg(target_arch = "wasm32")]
+                _marker: core::marker::PhantomData,
+            },
             budget,
         )?
     } else {
@@ -341,4 +371,41 @@ pub(crate) fn probe_codestream_color(
     let mut br = BitReader::new(prefix);
     let hdr = read_codestream_header(&mut br, total_compressed_bytes, budget)?;
     Ok(hdr.color)
+}
+
+/// Fallible per-band worker closure invoked by [`JxlBandExecutor`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type JxlBandTask<'a> = dyn Fn(usize, &mut [f32]) -> ImgResult<()> + Send + Sync + 'a;
+
+/// Zero-dependency parallel `f32` band/group dispatch callback for [`decode_jxl_with_bands`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type JxlBandExecutor<'a> =
+    dyn Fn(&mut [&mut [f32]], &JxlBandTask<'_>) -> ImgResult<()> + Sync + 'a;
+
+/// Decode a bare or container-wrapped JPEG XL image with explicit SIMD dispatch control
+/// (active only when the `simd` Cargo feature is enabled).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_jxl_with_simd(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+) -> ImgResult<DecodedImage> {
+    let report = preflight::preflight_jxl(src, true, budget)?;
+    decode_jxl_inner(src, budget, &report, simd_enabled, 1, None)
+}
+
+/// Decode a bare or container-wrapped JPEG XL image, dispatching eligible multi-group
+/// VarDCT `PassGroup` tiles and Gaborish/EPF restoration row bands through `executor`
+/// while capping concurrent group scratch strictly within [`ResourceBudget::max_live_bytes`]
+/// (falling back to sequential execution when the budget cannot fit two worker tiles).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_jxl_with_bands(
+    src: &[u8],
+    budget: &ResourceBudget,
+    simd_enabled: bool,
+    max_workers: usize,
+    executor: Option<&JxlBandExecutor<'_>>,
+) -> ImgResult<DecodedImage> {
+    let report = preflight::preflight_jxl(src, true, budget)?;
+    decode_jxl_inner(src, budget, &report, simd_enabled, max_workers, executor)
 }

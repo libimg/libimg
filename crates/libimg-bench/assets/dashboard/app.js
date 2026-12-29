@@ -3409,7 +3409,10 @@ function computeSotaMatchups(rows) {
 
   // 2. Native JXL
   const jxlRows = rows.filter((r) => r.category === "jxl");
-  const jxlLib = jxlRows.filter((r) => r.is_libimg);
+  const jxlLib = jxlRows.filter((r) => r.is_libimg && r.engine_id === "libimg-jxl-safe" && r.threads === 1);
+  const jxlVdSimd1 = jxlRows.filter(
+    (r) => r.is_libimg && r.engine_id === "libimg-jxl-simd" && r.threads === 1 && r.workload_id === "jxl_decode_vardct"
+  );
   const djxlLossless = jxlRows.filter(
     (r) => !r.is_libimg && r.engine_id.startsWith("djxl") && r.workload_id !== "jxl_decode_vardct"
   );
@@ -3428,14 +3431,16 @@ function computeSotaMatchups(rows) {
     "#/leaderboard?category=jxl"
   ));
   if (djxlVardct.length) {
+    const vdLib = jxlVdSimd1.length ? jxlVdSimd1 : jxlLib;
+    const vdLabel = jxlVdSimd1.length ? "libimg JXL (SIMD 1T)" : "libimg JXL (safe)";
     push(buildMatchup(
       "jxl-vardct-vs-djxl",
       "jxl",
       "JXL VarDCT Decode: libimg vs djxl CLI",
-      "libimg JXL (safe)",
+      vdLabel,
       djxlVardct[0]?.engine_label || "djxl CLI",
       "in-proc vs CLI",
-      pairByInput(jxlLib, djxlVardct),
+      pairByInput(vdLib, djxlVardct),
       "#/leaderboard?category=jxl"
     ));
   }

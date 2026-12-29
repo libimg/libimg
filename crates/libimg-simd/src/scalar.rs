@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    Av1CdefParams, Av1InvTxParams, Av1LpfParams, Av1SmoothMode, Av1Tx1d, Av1Yuv8Params, SimdBorder,
+    Av1CdefParams, Av1InvTxParams, Av1LpfParams, Av1SmoothMode, Av1Tx1d, Av1Yuv8Params,
+    JxlEpfRowParams, JxlXybParams, SimdBorder,
 };
 
 /// Reciprocal `1.0 / 255.0` in IEEE-754 `f32` (`0.0 * INV_255 == 0.0`, `255.0 * INV_255 == 1.0`).
@@ -18,17 +19,7 @@ pub(crate) const INV_255: f32 = 1.0 / 255.0;
     all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 pub(crate) const SRGB_TO_LINEAR_KNEE: f32 = 0.04045;
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const LINEAR_TO_SRGB_KNEE: f32 = 0.003_130_8;
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const SRGB_SLOPE: f32 = 12.92;
 #[cfg(any(
     target_arch = "x86_64",
@@ -65,11 +56,6 @@ pub(crate) const S2L_POLY: [f32; 8] = [
 /// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
 /// `1.055 * t^(5/3) - 0.055` on `t = sqrt(sqrt(x))`, `x in [0.0031308, 1.0]`, with max abs
 /// error `< 6e-7` in `f32`.
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const L2S_POLY: [f32; 8] = [
     -5.844_659e-2,
     1.235_758_7e-1,
@@ -4902,5 +4888,538 @@ pub fn bayer_amaze_var_row_f32(
         let e = vp2[i];
         mu_v[i] = 0.0625 * (a + e) + 0.25 * (b + d) + 0.375 * c;
         ev[i] = (c - b).abs() + (c - d).abs() + 0.5 * ((b - a).abs() + (d - e).abs());
+    }
+}
+
+// ============================================================================
+// Clean-room ISO/IEC 18181-1 JXL VarDCT kernels (FMA-free, bit-exact across ISAs)
+// ============================================================================
+
+/// Lee (1984) IDCT twiddles `0.5 / cos((i + 0.5) * pi / 4)`.
+pub(crate) const JXL_INV_2COS_4: [f32; 2] = [0.541_196_1, 1.306_563];
+/// Lee (1984) IDCT twiddles `0.5 / cos((i + 0.5) * pi / 8)`.
+pub(crate) const JXL_INV_2COS_8: [f32; 4] = [0.509_795_6, 0.601_344_9, 0.899_976_2, 2.562_915_6];
+/// Lee (1984) IDCT twiddles `0.5 / cos((i + 0.5) * pi / 16)`.
+pub(crate) const JXL_INV_2COS_16: [f32; 8] = [
+    0.502_419_3,
+    0.522_498_6,
+    0.566_944_06,
+    0.646_821_8,
+    0.788_154_6,
+    1.060_677_7,
+    1.722_447_1,
+    5.101_148_6,
+];
+/// Lee (1984) IDCT twiddles `0.5 / cos((i + 0.5) * pi / 32)`.
+pub(crate) const JXL_INV_2COS_32: [f32; 16] = [
+    0.500_603,
+    0.505_470_96,
+    0.515_447_3,
+    0.531_042_6,
+    0.553_103_9,
+    0.582_935,
+    0.622_504_1,
+    0.674_808_3,
+    0.744_536_3,
+    0.839_349_6,
+    0.972_568_2,
+    1.169_439_9,
+    1.484_164_6,
+    2.057_781,
+    3.407_608_4,
+    10.190_008,
+];
+
+/// ISO/IEC 18181-1 §J.2 EPF minimum active sigma threshold.
+pub(crate) const JXL_EPF_MIN_SIGMA: f32 = 0.3;
+/// ISO/IEC 18181-1 §J.2 EPF numerator `1.65 * (4 - 2 * sqrt(2))`.
+pub(crate) const JXL_EPF_INV_SIGMA_NUM: f32 = 1.933_095_2;
+/// ISO/IEC 18181-1 §J.2 4-neighbor cross offsets `(dy, dx)`.
+pub(crate) const JXL_EPF_CROSS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+/// ISO/IEC 18181-1 §J.2 12-neighbor diamond offsets `(dy, dx)`.
+pub(crate) const JXL_EPF_DIAMOND12: [(isize, isize); 12] = [
+    (-2, 0),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -2),
+    (0, -1),
+    (0, 1),
+    (0, 2),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (2, 0),
+];
+
+#[inline]
+fn jxl_idct_lee_4(x: [f32; 4]) -> [f32; 4] {
+    let k = core::f32::consts::FRAC_1_SQRT_2;
+    let eb = x[2] * k;
+    let ev0 = x[0] + eb;
+    let ev1 = x[0] - eb;
+    let ob = (x[1] + x[3]) * k;
+    let od0 = (x[1] + ob) * JXL_INV_2COS_4[0];
+    let od1 = (x[1] - ob) * JXL_INV_2COS_4[1];
+    [ev0 + od0, ev1 + od1, ev1 - od1, ev0 - od0]
+}
+
+#[inline]
+fn jxl_idct_lee_8(x: [f32; 8]) -> [f32; 8] {
+    let ev = jxl_idct_lee_4([x[0], x[2], x[4], x[6]]);
+    let od = jxl_idct_lee_4([x[1], x[1] + x[3], x[3] + x[5], x[5] + x[7]]);
+    let o0 = od[0] * JXL_INV_2COS_8[0];
+    let o1 = od[1] * JXL_INV_2COS_8[1];
+    let o2 = od[2] * JXL_INV_2COS_8[2];
+    let o3 = od[3] * JXL_INV_2COS_8[3];
+    [
+        ev[0] + o0,
+        ev[1] + o1,
+        ev[2] + o2,
+        ev[3] + o3,
+        ev[3] - o3,
+        ev[2] - o2,
+        ev[1] - o1,
+        ev[0] - o0,
+    ]
+}
+
+#[inline]
+fn jxl_idct_lee_16(x: [f32; 16]) -> [f32; 16] {
+    let ev = jxl_idct_lee_8([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]]);
+    let od = jxl_idct_lee_8([
+        x[1],
+        x[1] + x[3],
+        x[3] + x[5],
+        x[5] + x[7],
+        x[7] + x[9],
+        x[9] + x[11],
+        x[11] + x[13],
+        x[13] + x[15],
+    ]);
+    let mut out = [0.0f32; 16];
+    for i in 0..8 {
+        let o = od[i] * JXL_INV_2COS_16[i];
+        out[i] = ev[i] + o;
+        out[15 - i] = ev[i] - o;
+    }
+    out
+}
+
+#[inline]
+fn jxl_idct_lee_32(x: [f32; 32]) -> [f32; 32] {
+    let mut ev_in = [0.0f32; 16];
+    let mut od_in = [0.0f32; 16];
+    ev_in[0] = x[0];
+    od_in[0] = x[1];
+    for i in 1..16 {
+        ev_in[i] = x[2 * i];
+        od_in[i] = x[2 * i - 1] + x[2 * i + 1];
+    }
+    let ev = jxl_idct_lee_16(ev_in);
+    let od = jxl_idct_lee_16(od_in);
+    let mut out = [0.0f32; 32];
+    for i in 0..16 {
+        let o = od[i] * JXL_INV_2COS_32[i];
+        out[i] = ev[i] + o;
+        out[31 - i] = ev[i] - o;
+    }
+    out
+}
+
+#[inline]
+fn jxl_idct_1d_8(v: [f32; 8]) -> [f32; 8] {
+    let s = core::f32::consts::SQRT_2;
+    jxl_idct_lee_8([
+        v[0],
+        v[1] * s,
+        v[2] * s,
+        v[3] * s,
+        v[4] * s,
+        v[5] * s,
+        v[6] * s,
+        v[7] * s,
+    ])
+}
+
+#[inline]
+fn jxl_idct_1d_16(mut v: [f32; 16]) -> [f32; 16] {
+    let s = core::f32::consts::SQRT_2;
+    for slot in &mut v[1..] {
+        *slot *= s;
+    }
+    jxl_idct_lee_16(v)
+}
+
+#[inline]
+fn jxl_idct_1d_32(mut v: [f32; 32]) -> [f32; 32] {
+    let s = core::f32::consts::SQRT_2;
+    for slot in &mut v[1..] {
+        *slot *= s;
+    }
+    jxl_idct_lee_32(v)
+}
+
+/// Scalar reference for [`crate::jxl_idct_8x8_f32`].
+pub fn jxl_idct_8x8_f32(block: &mut [f32; 64]) {
+    for c in 0..8 {
+        let col = jxl_idct_1d_8([
+            block[c],
+            block[8 + c],
+            block[16 + c],
+            block[24 + c],
+            block[32 + c],
+            block[40 + c],
+            block[48 + c],
+            block[56 + c],
+        ]);
+        for (r, &val) in col.iter().enumerate() {
+            block[r * 8 + c] = val;
+        }
+    }
+    for r in 0..8 {
+        let base = r * 8;
+        let row = jxl_idct_1d_8([
+            block[base],
+            block[base + 1],
+            block[base + 2],
+            block[base + 3],
+            block[base + 4],
+            block[base + 5],
+            block[base + 6],
+            block[base + 7],
+        ]);
+        block[base..base + 8].copy_from_slice(&row);
+    }
+}
+
+#[inline]
+pub(crate) fn jxl_idct_dims_valid(len: usize, rows: usize, cols: usize) -> bool {
+    matches!(rows, 8 | 16 | 32) && matches!(cols, 8 | 16 | 32) && len >= rows * cols
+}
+
+/// Scalar reference for [`crate::jxl_idct_2d_f32`].
+pub fn jxl_idct_2d_f32(block: &mut [f32], rows: usize, cols: usize) {
+    if !jxl_idct_dims_valid(block.len(), rows, cols) {
+        return;
+    }
+    if rows == 8
+        && cols == 8
+        && let Ok(arr) = <&mut [f32; 64]>::try_from(&mut block[..64])
+    {
+        jxl_idct_8x8_f32(arr);
+        return;
+    }
+    match rows {
+        8 => {
+            for c in 0..cols {
+                let mut v = [0.0f32; 8];
+                for (r, slot) in v.iter_mut().enumerate() {
+                    *slot = block[r * cols + c];
+                }
+                let out = jxl_idct_1d_8(v);
+                for (r, &val) in out.iter().enumerate() {
+                    block[r * cols + c] = val;
+                }
+            }
+        }
+        16 => {
+            for c in 0..cols {
+                let mut v = [0.0f32; 16];
+                for (r, slot) in v.iter_mut().enumerate() {
+                    *slot = block[r * cols + c];
+                }
+                let out = jxl_idct_1d_16(v);
+                for (r, &val) in out.iter().enumerate() {
+                    block[r * cols + c] = val;
+                }
+            }
+        }
+        _ => {
+            for c in 0..cols {
+                let mut v = [0.0f32; 32];
+                for (r, slot) in v.iter_mut().enumerate() {
+                    *slot = block[r * cols + c];
+                }
+                let out = jxl_idct_1d_32(v);
+                for (r, &val) in out.iter().enumerate() {
+                    block[r * cols + c] = val;
+                }
+            }
+        }
+    }
+    match cols {
+        8 => {
+            for r in 0..rows {
+                let row = &mut block[r * 8..r * 8 + 8];
+                let mut v = [0.0f32; 8];
+                v.copy_from_slice(row);
+                row.copy_from_slice(&jxl_idct_1d_8(v));
+            }
+        }
+        16 => {
+            for r in 0..rows {
+                let row = &mut block[r * 16..r * 16 + 16];
+                let mut v = [0.0f32; 16];
+                v.copy_from_slice(row);
+                row.copy_from_slice(&jxl_idct_1d_16(v));
+            }
+        }
+        _ => {
+            for r in 0..rows {
+                let row = &mut block[r * 32..r * 32 + 32];
+                let mut v = [0.0f32; 32];
+                v.copy_from_slice(row);
+                row.copy_from_slice(&jxl_idct_1d_32(v));
+            }
+        }
+    }
+}
+
+/// Scalar reference for [`crate::jxl_dequant_block_f32`].
+pub fn jxl_dequant_block_f32(
+    q: &[i32],
+    dq: &[f32],
+    dst: &mut [f32],
+    bias1: f32,
+    bias_num: f32,
+    inv_q: f32,
+) {
+    let n = q.len().min(dq.len()).min(dst.len());
+    for i in 0..n {
+        let qv = q[i];
+        dst[i] = match qv {
+            0 => 0.0,
+            1 => (bias1 * dq[i]) * inv_q,
+            -1 => ((-bias1) * dq[i]) * inv_q,
+            _ => {
+                let qf = qv as f32;
+                ((qf - bias_num / qf) * dq[i]) * inv_q
+            }
+        };
+    }
+}
+
+/// Scalar reference for [`crate::jxl_cfl_add_f32`].
+pub fn jxl_cfl_add_f32(dy: &[f32], dx: &mut [f32], db: &mut [f32], ytox: f32, ytob: f32) {
+    let n = dy.len().min(dx.len()).min(db.len());
+    if !ytox.is_finite() || !ytob.is_finite() {
+        for i in 0..n {
+            let yv = dy[i];
+            if yv != 0.0 {
+                if ytox != 0.0 {
+                    dx[i] += ytox * yv;
+                }
+                if ytob != 0.0 {
+                    db[i] += ytob * yv;
+                }
+            }
+        }
+        return;
+    }
+    match (ytox != 0.0, ytob != 0.0) {
+        (false, false) => {}
+        (true, false) => {
+            for i in 0..n {
+                dx[i] += ytox * dy[i];
+            }
+        }
+        (false, true) => {
+            for i in 0..n {
+                db[i] += ytob * dy[i];
+            }
+        }
+        (true, true) => {
+            for i in 0..n {
+                let yv = dy[i];
+                dx[i] += ytox * yv;
+                db[i] += ytob * yv;
+            }
+        }
+    }
+}
+
+#[inline]
+fn jxl_linear_to_srgb_u8(v: f32) -> u8 {
+    let pos = if v > 0.0 { v } else { 0.0 };
+    let c = if pos < 1.0 { pos } else { 1.0 };
+    let s = if c <= LINEAR_TO_SRGB_KNEE {
+        c * SRGB_SLOPE
+    } else {
+        let t = c.sqrt().sqrt();
+        let mut acc = L2S_POLY[7];
+        acc = acc * t + L2S_POLY[6];
+        acc = acc * t + L2S_POLY[5];
+        acc = acc * t + L2S_POLY[4];
+        acc = acc * t + L2S_POLY[3];
+        acc = acc * t + L2S_POLY[2];
+        acc = acc * t + L2S_POLY[1];
+        acc = acc * t + L2S_POLY[0];
+        if acc < 1.0 { acc } else { 1.0 }
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
+/// Scalar reference for [`crate::jxl_xyb_to_srgb_u8`].
+pub fn jxl_xyb_to_srgb_u8(
+    x: &[f32],
+    y: &[f32],
+    b: &[f32],
+    params: &JxlXybParams,
+    out_rgb: &mut [u8],
+) {
+    let n = x.len().min(y.len()).min(b.len()).min(out_rgb.len() / 3);
+    let bc = params.bias_cbrt;
+    let ob = params.opsin_biases;
+    let m = params.mat;
+    for i in 0..n {
+        let xv = x[i];
+        let yv = y[i];
+        let bv = b[i];
+        let gl = (yv + xv) - bc[0];
+        let gm = (yv - xv) - bc[1];
+        let gs = bv - bc[2];
+        let ml = (gl * gl) * gl + ob[0];
+        let mm = (gm * gm) * gm + ob[1];
+        let ms = (gs * gs) * gs + ob[2];
+        let r = (m[0][0] * ml + m[0][1] * mm) + m[0][2] * ms;
+        let g = (m[1][0] * ml + m[1][1] * mm) + m[1][2] * ms;
+        let bl = (m[2][0] * ml + m[2][1] * mm) + m[2][2] * ms;
+        let base = i * 3;
+        out_rgb[base] = jxl_linear_to_srgb_u8(r);
+        out_rgb[base + 1] = jxl_linear_to_srgb_u8(g);
+        out_rgb[base + 2] = jxl_linear_to_srgb_u8(bl);
+    }
+}
+
+#[inline]
+pub(crate) fn jxl_epf_validate(
+    src: &[&[f32]; 3],
+    dst_lens: [usize; 3],
+    sigma_len: usize,
+    params: &JxlEpfRowParams,
+) -> Option<(usize, usize)> {
+    let margin = match params.pass_kind {
+        0 => 3usize,
+        1 => 2usize,
+        _ => 1usize,
+    };
+    let w = params.width;
+    if w == 0 || params.row_y < margin {
+        return None;
+    }
+    let need_rows = params.row_y.checked_add(margin)?.checked_add(1)?;
+    let need_len = need_rows.checked_mul(w)?;
+    if src[0].len() < need_len
+        || src[1].len() < need_len
+        || src[2].len() < need_len
+        || dst_lens[0] < w
+        || dst_lens[1] < w
+        || dst_lens[2] < w
+    {
+        return None;
+    }
+    let bx_end = (w.saturating_sub(margin) / 8).min(sigma_len);
+    if bx_end <= 1 {
+        return None;
+    }
+    Some((margin, bx_end))
+}
+
+#[inline]
+fn jxl_sanitize_f32(v: f32) -> f32 {
+    if v.abs() <= f32::MAX { v } else { 0.0 }
+}
+
+/// Scalar reference for [`crate::jxl_epf_row_f32`].
+pub fn jxl_epf_row_f32(
+    src: [&[f32]; 3],
+    dst: [&mut [f32]; 3],
+    sigma_row: &[f32],
+    params: &JxlEpfRowParams,
+) {
+    let Some((_margin, bx_end)) = jxl_epf_validate(
+        &src,
+        [dst[0].len(), dst[1].len(), dst[2].len()],
+        sigma_row.len(),
+        params,
+    ) else {
+        return;
+    };
+    let w = params.width;
+    let y = params.row_y;
+    let row = y * w;
+    let y_border = (y & 7) == 0 || (y & 7) == 7;
+    let (offsets, use_plus): (&[(isize, isize)], bool) = match params.pass_kind {
+        0 => (&JXL_EPF_DIAMOND12, true),
+        1 => (&JXL_EPF_CROSS4, true),
+        _ => (&JXL_EPF_CROSS4, false),
+    };
+    let [s0, s1, s2] = src;
+    let [d0, d1, d2] = dst;
+    let cs = params.channel_scale;
+    let scale_ok = params.sigma_scale > 0.0 && params.sigma_scale.is_finite();
+    let num_base = JXL_EPF_INV_SIGMA_NUM * params.sigma_scale;
+    let num_border = num_base * params.border_sad_mul;
+
+    for (bx, &sig) in sigma_row.iter().enumerate().take(bx_end).skip(1) {
+        let x0 = bx * 8;
+        if !(scale_ok && sig >= JXL_EPF_MIN_SIGMA && sig.is_finite()) {
+            d0[x0..x0 + 8].copy_from_slice(&s0[row + x0..row + x0 + 8]);
+            d1[x0..x0 + 8].copy_from_slice(&s1[row + x0..row + x0 + 8]);
+            d2[x0..x0 + 8].copy_from_slice(&s2[row + x0..row + x0 + 8]);
+            continue;
+        }
+        let inv_b = num_border / sig;
+        let inv_i = if y_border { inv_b } else { num_base / sig };
+        let inv_s = [inv_b, inv_i, inv_i, inv_i, inv_i, inv_i, inv_i, inv_b];
+        let mut sum0 = [0.0f32; 8];
+        let mut sum1 = [0.0f32; 8];
+        let mut sum2 = [0.0f32; 8];
+        sum0.copy_from_slice(&s0[row + x0..row + x0 + 8]);
+        sum1.copy_from_slice(&s1[row + x0..row + x0 + 8]);
+        sum2.copy_from_slice(&s2[row + x0..row + x0 + 8]);
+        let mut wsum = [1.0f32; 8];
+
+        for &(dy, dx) in offsets {
+            let ny = y.wrapping_add_signed(dy);
+            let nx0 = x0.wrapping_add_signed(dx);
+            let nrow = ny * w;
+            for k in 0..8 {
+                let ci = row + x0 + k;
+                let ni = nrow + nx0 + k;
+                let n0 = s0[ni];
+                let n1 = s1[ni];
+                let n2 = s2[ni];
+                let sad = if use_plus {
+                    let sc0 = (((s0[ci] - n0).abs() + (s0[ci - w] - s0[ni - w]).abs())
+                        + ((s0[ci + w] - s0[ni + w]).abs() + (s0[ci - 1] - s0[ni - 1]).abs()))
+                        + (s0[ci + 1] - s0[ni + 1]).abs();
+                    let sc1 = (((s1[ci] - n1).abs() + (s1[ci - w] - s1[ni - w]).abs())
+                        + ((s1[ci + w] - s1[ni + w]).abs() + (s1[ci - 1] - s1[ni - 1]).abs()))
+                        + (s1[ci + 1] - s1[ni + 1]).abs();
+                    let sc2 = (((s2[ci] - n2).abs() + (s2[ci - w] - s2[ni - w]).abs())
+                        + ((s2[ci + w] - s2[ni + w]).abs() + (s2[ci - 1] - s2[ni - 1]).abs()))
+                        + (s2[ci + 1] - s2[ni + 1]).abs();
+                    (sc0 * cs[0] + sc1 * cs[1]) + sc2 * cs[2]
+                } else {
+                    ((s0[ci] - n0).abs() * cs[0] + (s1[ci] - n1).abs() * cs[1])
+                        + (s2[ci] - n2).abs() * cs[2]
+                };
+                let raw_w = 1.0 - sad * inv_s[k];
+                let pos = raw_w > 0.0;
+                let wt = if pos { raw_w } else { 0.0 };
+                sum0[k] += if pos { wt * n0 } else { 0.0 };
+                sum1[k] += if pos { wt * n1 } else { 0.0 };
+                sum2[k] += if pos { wt * n2 } else { 0.0 };
+                wsum[k] += wt;
+            }
+        }
+        for k in 0..8 {
+            let inv_w = 1.0 / wsum[k];
+            d0[x0 + k] = jxl_sanitize_f32(sum0[k] * inv_w);
+            d1[x0 + k] = jxl_sanitize_f32(sum1[k] * inv_w);
+            d2[x0 + k] = jxl_sanitize_f32(sum2[k] * inv_w);
+        }
     }
 }

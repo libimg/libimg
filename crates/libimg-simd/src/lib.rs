@@ -3412,6 +3412,198 @@ pub fn bayer_amaze_var_row_f32(
     scalar::bayer_amaze_var_row_f32(cd_h_row, cd_v_rows, eh, ev, mu_h, mu_v);
 }
 
+/// Precomputed ISO/IEC 18181-1 §L.2 XYB-to-linear-RGB parameters for [`jxl_xyb_to_srgb_u8`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JxlXybParams {
+    /// Cube roots of the three `OpsinInverseMatrix` biases.
+    pub bias_cbrt: [f32; 3],
+    /// Raw `OpsinInverseMatrix` biases added after cubing.
+    pub opsin_biases: [f32; 3],
+    /// Fused 3×3 inverse-opsin (plus optional gamut-conversion and `opsin_scale`) matrix.
+    pub mat: [[f32; 3]; 3],
+}
+
+/// Parameters for one interior row of ISO/IEC 18181-1 §J.2 EPF in [`jxl_epf_row_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JxlEpfRowParams {
+    /// Plane width in pixels.
+    pub width: usize,
+    /// Target row index within `src` (must satisfy `row_y >= margin`).
+    pub row_y: usize,
+    /// EPF pass selector: `0` (12-tap diamond + plus), `1` (4-tap cross + plus), else `2` (4-tap cross).
+    pub pass_kind: u8,
+    /// Pass-specific sigma multiplier (`epf_pass0_sigma_scale`, `1.0`, or `epf_pass2_sigma_scale`).
+    pub sigma_scale: f32,
+    /// SAD multiplier applied on 8×8 block boundary pixels (`(x & 7)` or `(y & 7)` in `{0, 7}`).
+    pub border_sad_mul: f32,
+    /// Per-channel `[X, Y, B]` SAD weights.
+    pub channel_scale: [f32; 3],
+}
+
+/// In-place FMA-free 8×8 separable inverse DCT-II for JXL VarDCT (`x[n] = X[0] + sqrt(2) * sum
+/// X[u] cos((n + 0.5) * u * pi / 8)`), column pass then row pass, matching
+/// [`scalar::jxl_idct_8x8_f32`] bit-for-bit on all non-NaN lanes.
+#[inline]
+pub fn jxl_idct_8x8_f32(block: &mut [f32; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_idct_8x8_f32(block) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_idct_8x8_f32(block) };
+            return;
+        }
+    }
+    scalar::jxl_idct_8x8_f32(block);
+}
+
+/// In-place FMA-free separable 2D inverse DCT-II for JXL VarDCT blocks with `rows, cols` in
+/// `{8, 16, 32}`. No-op if `rows`/`cols` are outside `{8, 16, 32}` or `block.len() < rows * cols`.
+#[inline]
+pub fn jxl_idct_2d_f32(block: &mut [f32], rows: usize, cols: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_idct_2d_f32(block, rows, cols) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_idct_2d_f32(block, rows, cols) };
+            return;
+        }
+    }
+    scalar::jxl_idct_2d_f32(block, rows, cols);
+}
+
+/// ISO/IEC 18181-1 §G.2.2 quantization-bias adjustment and dequantization over
+/// `n = q.len().min(dq.len()).min(dst.len())` coefficients, writing `+0.0` for `q[i] == 0`.
+#[inline]
+pub fn jxl_dequant_block_f32(
+    q: &[i32],
+    dq: &[f32],
+    dst: &mut [f32],
+    bias1: f32,
+    bias_num: f32,
+    inv_q: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::jxl_kernels::jxl_dequant_block_f32(q, dq, dst, bias1, bias_num, inv_q)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::jxl_kernels::jxl_dequant_block_f32(q, dq, dst, bias1, bias_num, inv_q)
+            };
+            return;
+        }
+    }
+    scalar::jxl_dequant_block_f32(q, dq, dst, bias1, bias_num, inv_q);
+}
+
+/// Apply JXL VarDCT HF chroma-from-luma (`dx += ytox * dy`, `db += ytob * dy`) over
+/// `n = dy.len().min(dx.len()).min(db.len())` coefficients (FMA-free, skipping zero factors).
+#[inline]
+pub fn jxl_cfl_add_f32(dy: &[f32], dx: &mut [f32], db: &mut [f32], ytox: f32, ytob: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_cfl_add_f32(dy, dx, db, ytox, ytob) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_cfl_add_f32(dy, dx, db, ytox, ytob) };
+            return;
+        }
+    }
+    scalar::jxl_cfl_add_f32(dy, dx, db, ytox, ytob);
+}
+
+/// Convert planar JXL XYB `f32` samples to interleaved 8-bit sRGB-transfer RGB using the
+/// FMA-free degree-7 Remez sRGB OETF polynomial (`< 6e-7` max error), mapping `NaN` and `<= 0`
+/// to `0` and `>= 1` to `255`, over `n = min(x.len(), y.len(), b.len(), out_rgb.len() / 3)`.
+#[inline]
+pub fn jxl_xyb_to_srgb_u8(
+    x: &[f32],
+    y: &[f32],
+    b: &[f32],
+    params: &JxlXybParams,
+    out_rgb: &mut [u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_xyb_to_srgb_u8(x, y, b, params, out_rgb) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_xyb_to_srgb_u8(x, y, b, params, out_rgb) };
+            return;
+        }
+    }
+    scalar::jxl_xyb_to_srgb_u8(x, y, b, params, out_rgb);
+}
+
+/// Filter all fully-interior 8-pixel-aligned blocks (`bx in 1..bx_end` where
+/// `bx * 8 + 8 + margin <= width`) of one interior row `params.row_y` for ISO/IEC 18181-1 §J.2
+/// EPF, leaving border pixels (`0..8` and `bx_end * 8..width`) untouched for mirror-padded
+/// handling. No-op when `src`/`dst` lack the required halo or `bx_end <= 1`.
+#[inline]
+pub fn jxl_epf_row_f32(
+    src: [&[f32]; 3],
+    dst: [&mut [f32]; 3],
+    sigma_row: &[f32],
+    params: &JxlEpfRowParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::jxl_kernels::jxl_epf_row_f32(src, dst, sigma_row, params) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::jxl_kernels::jxl_epf_row_f32(src, dst, sigma_row, params) };
+            return;
+        }
+    }
+    scalar::jxl_epf_row_f32(src, dst, sigma_row, params);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

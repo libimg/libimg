@@ -1634,7 +1634,7 @@ define_formats! {
         magic_mask: None,
         priority: 95,
         decode_caps: dcaps(SeekTier::TierCMinusMultiPass, false, false, 16, 1),
-        caps: caps!(DECODE | ENCODE | HDR | ALPHA | ICC | EXIF),
+        caps: caps!(DECODE | ENCODE | HDR | ALPHA | ICC | EXIF | SIMD_DECODE),
         encode_policy: EncodePixelPolicy::AnyInterleaved8Or16 { full_range_u16: true },
         allow_magic_probe_fallback: true,
         direct_container_route: true,
@@ -1643,7 +1643,7 @@ define_formats! {
         decode: cfg_opt!("jxl", crate::jxl_codec::decode_jxl),
         decode_preflighted: cfg_opt!(
             "jxl",
-            |s, b, r, _, _| crate::jxl_codec::decode_jxl_preflighted(s, b, r)
+            |s, b, r, _, simd| crate::jxl_codec::decode_jxl_preflighted(s, b, r, simd)
         ),
         decode_err: None,
         // Forward optional `GainMap` payloads so JXL encoding can wrap a `jhgm`

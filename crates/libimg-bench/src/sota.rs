@@ -4127,6 +4127,13 @@ fn run_jxl_vardct(
 ) -> Result<()> {
     let w = ctx.protocol.jxl_warmup;
     let r = ctx.protocol.jxl_runs;
+    let mt = ctx.protocol.mt_threads.max(1);
+    let ctx_simd = ImgContext::new(large_budget())?.with_simd_enabled(cfg!(feature = "simd"));
+    let mt_exec = if mt > 1 {
+        Some(RayonExecutor::new(mt as usize)?)
+    } else {
+        None
+    };
     let mut cases: Vec<(&str, DecodedImage)> = vec![(
         "synth_rgb8_600x300_vardct_d1",
         make_synth_rgb8_image(600, 300)?,
@@ -4179,7 +4186,87 @@ fn run_jxl_vardct(
             Some(st_dec),
             SotaParityStatus::Verified,
         );
-        row_l.output_sha256 = Some(sha256_hex(&dec.data));
+        let safe_sha = sha256_hex(&dec.data);
+        row_l.output_sha256 = Some(safe_sha.clone());
+        let mut extra_rows: Vec<(SotaResultSpec, DecodedImage, String)> = Vec::new();
+        if cfg!(feature = "simd") {
+            let (st_s, dec_s) = time_op(w, r, 0, || Ok(ctx_simd.decode_bytes(&jxl_bytes)?))?;
+            let s_sha = sha256_hex(&dec_s.data);
+            let exact_vs_safe = s_sha == safe_sha;
+            let mut row_s = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: "libimg-jxl-simd",
+                    label: "libimg JXL (SIMD)",
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: UnsafeTier::IsolatedSimdAsm,
+                    methodology: SotaMethodology::InProcess,
+                    threads: 1,
+                },
+                Some(st_s),
+                SotaParityStatus::Verified,
+            );
+            row_s.output_sha256 = Some(s_sha);
+            if exact_vs_safe {
+                row_s.exact_mismatches = Some(0);
+            }
+            let tag = if exact_vs_safe {
+                "bit-exact vs safe".to_string()
+            } else {
+                let md_s = dec_s
+                    .data
+                    .iter()
+                    .zip(&dec.data)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                format!("max_diff={md_s} LSB vs safe")
+            };
+            extra_rows.push((row_s, dec_s, tag));
+        }
+        if let Some(ref exec) = mt_exec {
+            let (st_m, dec_m) =
+                time_op(w, r, 0, || Ok(ctx_simd.decode_jxl_with(&jxl_bytes, exec)?))?;
+            let m_sha = sha256_hex(&dec_m.data);
+            let ref_1t_sha = extra_rows
+                .first()
+                .and_then(|(r0, _, _)| r0.output_sha256.as_deref())
+                .unwrap_or(&safe_sha);
+            if m_sha != ref_1t_sha {
+                bail!("JXL VarDCT {mt}T != 1T sha256 on {case_id}");
+            }
+            let (eng_id, eng_lbl, tier) = if cfg!(feature = "simd") {
+                (
+                    "libimg-jxl-simd",
+                    "libimg JXL (SIMD)",
+                    UnsafeTier::IsolatedSimdAsm,
+                )
+            } else {
+                (
+                    "libimg-jxl-safe",
+                    "libimg JXL (native)",
+                    UnsafeTier::ForbidUnsafe,
+                )
+            };
+            let mut row_m = ctx.base_row(
+                &inp,
+                &EngineMeta {
+                    id: eng_id,
+                    label: eng_lbl,
+                    version: LIBIMG_VERSION,
+                    is_libimg: true,
+                    unsafe_tier: tier,
+                    methodology: SotaMethodology::InProcess,
+                    threads: mt,
+                },
+                Some(st_m),
+                SotaParityStatus::Verified,
+            );
+            row_m.output_sha256 = Some(m_sha);
+            row_m.exact_mismatches = Some(0);
+            extra_rows.push((row_m, dec_m, format!("bit-exact vs 1T ({mt}T)")));
+        }
         let mut dj_row_opt = None;
         if let Some(dj) = djxl {
             let pam_out = tmp_dir.join(format!("{case_id}_djxl.pam"));
@@ -4196,25 +4283,41 @@ fn run_jxl_vardct(
                 Ok(())
             })?;
             let dj_px = read_pam_pixels_ne(&pam_out)?;
-            if dj_px.len() == dec.data.len()
-                && dec.spec.format.sample_type == libimg::SampleType::U8
-            {
-                let mut md = 0u8;
-                let mut sq = 0.0f64;
-                for (&a, &b) in dec.data.iter().zip(&dj_px) {
-                    let d = a.abs_diff(b);
-                    md = md.max(d);
-                    let dn = f64::from(d) / 255.0;
-                    sq += dn * dn;
+            let score_vs_djxl = |row: &mut SotaResultSpec,
+                                 img: &DecodedImage,
+                                 extra: Option<&str>| {
+                if dj_px.len() == img.data.len()
+                    && img.spec.format.sample_type == libimg::SampleType::U8
+                {
+                    let mut md = 0u8;
+                    let mut sq = 0.0f64;
+                    for (&a, &b) in img.data.iter().zip(&dj_px) {
+                        let d = a.abs_diff(b);
+                        md = md.max(d);
+                        let dn = f64::from(d) / 255.0;
+                        sq += dn * dn;
+                    }
+                    let mse = sq / (img.data.len().max(1) as f64);
+                    row.parity_status = SotaParityStatus::WithinTol;
+                    if md > 0 {
+                        row.exact_mismatches = None;
+                    }
+                    row.max_abs_err = Some(f64::from(md));
+                    row.rmse = Some(mse.sqrt());
+                    row.psnr_db = Some(psnr_from_mse(mse));
+                    row.notes = Some(match extra {
+                        Some(ex) => format!(
+                            "cjxl {cjxl_ver} -d 1.0 -e 3; max_abs_err={md} LSB vs djxl {djxl_ver}; {ex}"
+                        ),
+                        None => format!(
+                            "cjxl {cjxl_ver} -d 1.0 -e 3; max_abs_err={md} LSB vs djxl {djxl_ver}"
+                        ),
+                    });
                 }
-                let mse = sq / (dec.data.len().max(1) as f64);
-                row_l.parity_status = SotaParityStatus::WithinTol;
-                row_l.max_abs_err = Some(f64::from(md));
-                row_l.rmse = Some(mse.sqrt());
-                row_l.psnr_db = Some(psnr_from_mse(mse));
-                row_l.notes = Some(format!(
-                    "cjxl {cjxl_ver} -d 1.0 -e 3; max_abs_err={md} LSB vs djxl {djxl_ver}"
-                ));
+            };
+            score_vs_djxl(&mut row_l, &dec, None);
+            for (er, eimg, etag) in &mut extra_rows {
+                score_vs_djxl(er, eimg, Some(etag.as_str()));
             }
             let dj_id = format!("djxl-{djxl_ver}");
             let dj_lbl = format!("djxl {djxl_ver} (CLI)");
@@ -4237,8 +4340,14 @@ fn run_jxl_vardct(
             dj_row_opt = Some(r_dj);
         } else {
             row_l.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e 3"));
+            for (er, _, etag) in &mut extra_rows {
+                er.notes = Some(format!("cjxl {cjxl_ver} -d 1.0 -e 3; {etag}"));
+            }
         }
         ctx.push_row(row_l)?;
+        for (er, _, _) in extra_rows {
+            ctx.push_row(er)?;
+        }
         if let Some(r_dj) = dj_row_opt {
             ctx.push_row(r_dj)?;
         }

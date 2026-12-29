@@ -214,6 +214,12 @@ pub struct DagExportSink {
     /// Allow resizing above the tapped node's width when `width` exceeds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_upscale: bool,
+    /// Compute a 3-channel RGB ISO/TS 21496-1 gain map (instead of the default
+    /// single-channel luminance gain map) when synthesizing an UltraHDR output
+    /// from linear HDR or a cross-gamut reconstructed HDR source. Ignored on
+    /// non-UltraHDR branches and same-gamut gain-map passthrough.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multichannel_gain_map: bool,
 }
 
 /// Declarative responsive `srcset` pyramid fan-out in `DagDocument::srcset`.
@@ -252,6 +258,12 @@ pub struct DagSrcsetSpec {
     /// deduplicated.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_upscale: bool,
+    /// Compute a 3-channel RGB ISO/TS 21496-1 gain map (instead of the default
+    /// single-channel luminance gain map) when synthesizing UltraHDR branches
+    /// from linear HDR or a cross-gamut reconstructed HDR source. Ignored on
+    /// non-UltraHDR branches and same-gamut gain-map passthrough.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multichannel_gain_map: bool,
 }
 
 /// Zero-pixel planned export branch emitted inside [`crate::DryRunPlan`].
@@ -351,6 +363,7 @@ pub(crate) struct ValidatedExportBranch {
     pub metadata_policy: DagMetadataPolicy,
     pub embed_icc: Option<bool>,
     pub allow_upscale: bool,
+    pub multichannel_gain_map: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +378,7 @@ pub(crate) struct ResolvedExportBranch {
     pub color_space: ExportColorSpace,
     pub metadata_policy: DagMetadataPolicy,
     pub embed_icc: Option<bool>,
+    pub multichannel_gain_map: bool,
 }
 
 fn validate_stem(stem: &str) -> AgentResult<()> {
@@ -547,6 +561,7 @@ pub(crate) fn validate_export_specs(
             metadata_policy: sink.metadata_policy.unwrap_or(DagMetadataPolicy::WebSafe),
             embed_icc: sink.embed_icc,
             allow_upscale: sink.allow_upscale,
+            multichannel_gain_map: sink.multichannel_gain_map,
         });
     }
 
@@ -639,6 +654,7 @@ pub(crate) fn validate_export_specs(
                         metadata_policy: ss.metadata_policy,
                         embed_icc: ss.embed_icc,
                         allow_upscale: ss.allow_upscale,
+                        multichannel_gain_map: ss.multichannel_gain_map,
                     });
                 }
             }
@@ -791,6 +807,7 @@ pub(crate) fn resolve_export_branches(
             color_space: b.color_space,
             metadata_policy: b.metadata_policy,
             embed_icc: b.embed_icc,
+            multichannel_gain_map: b.multichannel_gain_map,
         });
     }
 
@@ -1148,6 +1165,7 @@ fn build_ultrahdr_from_linear(
     hdr_src: &DecodedImage,
     branch: &ResolvedExportBranch,
     target_prim: Primaries,
+    multichannel: bool,
     budget: &ResourceBudget,
 ) -> AgentResult<(DecodedImage, GainMap)> {
     let (hdr_prim, _) =
@@ -1207,13 +1225,12 @@ fn build_ultrahdr_from_linear(
         .map_err(AgentError::from)?;
     drop(hdr_rgba);
 
-    let computed = compute_gain_map(
-        &sdr_img,
-        &hdr_img,
-        &GainMapComputeOptions::default(),
-        budget,
-    )
-    .map_err(AgentError::from)?;
+    let gm_opts = GainMapComputeOptions {
+        multichannel,
+        ..GainMapComputeOptions::default()
+    };
+    let computed =
+        compute_gain_map(&sdr_img, &hdr_img, &gm_opts, budget).map_err(AgentError::from)?;
     drop(hdr_img);
     let gm = encode_gain_map_for_format(&computed.image, &computed.params, branch.format, budget)?;
     Ok((sdr_img, gm))
@@ -1493,7 +1510,13 @@ pub(crate) fn execute_export_branches(
                         Some(h) => h,
                         None => return Err(AgentError::internal("HDR cache missing")),
                     };
-                    let (base, gm) = build_ultrahdr_from_linear(hdr, branch, target_prim, budget)?;
+                    let (base, gm) = build_ultrahdr_from_linear(
+                        hdr,
+                        branch,
+                        target_prim,
+                        branch.multichannel_gain_map,
+                        budget,
+                    )?;
                     (base, Some(gm))
                 }
             } else if matches!(
@@ -1501,7 +1524,13 @@ pub(crate) fn execute_export_branches(
                 SampleType::F16 | SampleType::F32
             ) && src_img.spec.color.transfer == TransferFn::Linear
             {
-                let (base, gm) = build_ultrahdr_from_linear(src_img, branch, target_prim, budget)?;
+                let (base, gm) = build_ultrahdr_from_linear(
+                    src_img,
+                    branch,
+                    target_prim,
+                    branch.multichannel_gain_map,
+                    budget,
+                )?;
                 (base, Some(gm))
             } else {
                 return Err(AgentError::unsupported(

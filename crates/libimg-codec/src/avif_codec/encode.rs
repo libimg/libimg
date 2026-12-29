@@ -1075,9 +1075,9 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
             .chain(gm_av1c),
         std::iter::empty(),
     );
-    let mut ftyp_buf = [0u8; 32];
-    let ftyp_len = if profile_brand.is_some() { 32 } else { 28 };
-    ftyp_buf[0..4].copy_from_slice(&(ftyp_len as u32).to_be_bytes());
+    let has_tmap = inp.gain_map.is_some_and(|gm| gm.iso_21496.is_some());
+    let mut ftyp_buf = [0u8; 36];
+    let mut ftyp_len = 28usize;
     ftyp_buf[4..8].copy_from_slice(b"ftyp");
     ftyp_buf[8..12].copy_from_slice(b"avif");
     ftyp_buf[12..16].copy_from_slice(&0u32.to_be_bytes());
@@ -1085,8 +1085,15 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
     ftyp_buf[20..24].copy_from_slice(b"mif1");
     ftyp_buf[24..28].copy_from_slice(b"miaf");
     if let Some(brand) = profile_brand {
-        ftyp_buf[28..32].copy_from_slice(brand);
+        ftyp_buf[ftyp_len..ftyp_len + 4].copy_from_slice(brand);
+        ftyp_len += 4;
     }
+    if has_tmap {
+        // ISO/IEC 23008-12 / AVIF `tmap` compatible brand for tone-mapped gain-map images.
+        ftyp_buf[ftyp_len..ftyp_len + 4].copy_from_slice(b"tmap");
+        ftyp_len += 4;
+    }
+    ftyp_buf[0..4].copy_from_slice(&(ftyp_len as u32).to_be_bytes());
 
     let mut iinf_entries = Vec::new();
     let mut iref_entries = Vec::new();
@@ -1243,12 +1250,13 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
         item_count += 1;
     }
 
-    // Optional unmodified AV1 HDR gain map (+ ISO 21496-1 `tmap` + XMP `mime`).
+    // Optional unmodified AV1 HDR gain map (+ ISO 21496-1 `tmap` + `grpl`/`altr` + XMP `mime`).
+    let mut tmap_item_id: Option<u16> = None;
     if let Some(gm) = inp.gain_map {
         let gm_id = next_id;
         next_id += 1;
         push_infe_v2(&mut iinf_entries, gm_id, [0, 0, 1], b"av01", None, live)?;
-        let mut gm_assocs = [0u8; 3];
+        let mut gm_assocs = [0u8; 4];
         let mut gm_len = 0usize;
         if let (Some(gw), Some(gh)) = (gm.width, gm.height)
             && gw > 0
@@ -1262,6 +1270,18 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
         if let Some(ref av1c) = gm.av1c
             && av1c.len() >= 4
         {
+            // MIAF / ISO/IEC 23000-22 mandatory `pixi` derived from `AV1CodecConfigurationRecord`
+            // byte 2: bit 6 `high_bitdepth`, bit 5 `twelve_bit`, bit 4 `monochrome`.
+            let gm_mono = (av1c[2] & 0x10) != 0;
+            let gm_bd = if (av1c[2] & 0x40) != 0 {
+                if (av1c[2] & 0x20) != 0 { 12 } else { 10 }
+            } else {
+                8
+            };
+            push_pixi(&mut ipco_body, gm_mono, gm_bd, live)?;
+            prop_count += 1;
+            gm_assocs[gm_len] = prop_count;
+            gm_len += 1;
             push_bmff_box(&mut ipco_body, b"av1C", av1c, live)?;
             prop_count += 1;
             gm_assocs[gm_len] = 0x80 | prop_count;
@@ -1294,7 +1314,7 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
                 &mut ipma_entries,
                 &mut ipma_count,
                 tmap_id,
-                &[ispe_idx],
+                &[ispe_idx, c_pixi_idx],
                 live,
             )?;
             push_iref_entry_v0(
@@ -1310,12 +1330,14 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
                 body: iso,
             };
             item_count += 1;
+            tmap_item_id = Some(tmap_id);
         }
 
         if let Some(ref xmp) = gm.xmp
             && !xmp.is_empty()
         {
             let xmp_id = next_id;
+            next_id += 1;
             push_infe_v2(
                 &mut iinf_entries,
                 xmp_id,
@@ -1358,8 +1380,12 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
         .and_then(|v| v.checked_add(ipma_len))
         .ok_or_else(|| ImgError::overflow("avif_iprp_size", None, None))?;
     let iloc_len = 16usize + item_count * 14;
+    // ISO/IEC 23008-12 §6.8 `grpl` (8 B) containing `altr` FullBox v0 (12 B + group_id
+    // + num_entities + [tmap_id, primary_id] = 28 B); `group_id` is distinct from all item IDs.
+    let altr_group_id = u32::from(next_id);
+    let grpl_len = if tmap_item_id.is_some() { 36usize } else { 0 };
     let meta_len = 12usize
-        .checked_add(hdlr_len + pitm_len + iloc_len)
+        .checked_add(hdlr_len + pitm_len + iloc_len + grpl_len)
         .and_then(|v| v.checked_add(iinf_len))
         .and_then(|v| v.checked_add(iref_len))
         .and_then(|v| v.checked_add(iprp_len))
@@ -1447,6 +1473,20 @@ fn mux_still_avif(inp: &StillMuxInput<'_>, live: &mut LiveBudget<'_>) -> ImgResu
         out.extend_from_slice(&cur_off.to_be_bytes());
         out.extend_from_slice(&len.to_be_bytes());
         cur_off += len;
+    }
+
+    // ISO/IEC 23008-12 `grpl`/`altr` entity group listing `tmap` ahead of `primary_id`
+    // in decreasing order of preference (ISO/TS 21496-1 / AVIF tone-mapped image signaling).
+    if let Some(tmap_id) = tmap_item_id {
+        out.extend_from_slice(&36u32.to_be_bytes());
+        out.extend_from_slice(b"grpl");
+        out.extend_from_slice(&28u32.to_be_bytes());
+        out.extend_from_slice(b"altr");
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&altr_group_id.to_be_bytes());
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&u32::from(tmap_id).to_be_bytes());
+        out.extend_from_slice(&u32::from(primary_id).to_be_bytes());
     }
 
     // mdat

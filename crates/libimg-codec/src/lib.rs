@@ -840,6 +840,8 @@ pub use metadata::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub mod probe_meta;
+#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+pub use jxl_codec::{JxlBandExecutor, JxlBandTask, decode_jxl_with_bands, decode_jxl_with_simd};
 #[cfg(not(target_arch = "wasm32"))]
 pub use probe_meta::{
     ContainerMetadata, ExifGps, ExifSummary, MetadataProbeOptions, XmpSummary, parse_exif_summary,

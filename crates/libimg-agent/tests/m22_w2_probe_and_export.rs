@@ -957,6 +957,7 @@ fn srcset_export_single_decode_deterministic_manifest_and_policy() {
             metadata_policy: DagMetadataPolicy::WebSafe,
             embed_icc: None,
             allow_upscale: false,
+            multichannel_gain_map: false,
         }),
     };
 
@@ -1184,6 +1185,7 @@ fn srcset_export_ultrahdr_multiterminal_and_validation_errors() {
             metadata_policy: DagMetadataPolicy::WebSafe,
             embed_icc: None,
             allow_upscale: false,
+            multichannel_gain_map: false,
         },
         &ctx,
     )
@@ -1760,6 +1762,7 @@ fn r1_review_regressions_p3_ultrahdr_redaction_and_large_header_jpeg() {
             metadata_policy: DagMetadataPolicy::WebSafe,
             embed_icc: None,
             allow_upscale: false,
+            multichannel_gain_map: false,
         }),
     };
     let pl = dry_run_path(&plan_dag, Some(&ex_path), &ctx).unwrap();
@@ -1947,4 +1950,200 @@ fn r1_review_regressions_p3_ultrahdr_redaction_and_large_header_jpeg() {
         .unwrap();
     assert!(!cli_res.status.success());
     assert!(!single_out.exists());
+}
+
+#[test]
+fn ultrahdr_multichannel_gain_map_export_and_hash_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = AgentContext::default_context().unwrap();
+    let budget = ResourceBudget::default();
+
+    // 1. Default `multichannel_gain_map = false` is omitted from serialized JSON and preserves
+    //    canonical `content_hash`; setting `true` changes `content_hash`.
+    let legacy: DagDocument = serde_json::from_value(json!({
+        "version": DAG_SCHEMA_VERSION,
+        "nodes": [],
+        "sinks": [{ "id": "s1", "path": "a.avif", "color_space": "ultra_hdr" }],
+        "srcset": { "widths": [64], "formats": ["avif"], "color_spaces": ["ultra_hdr"] }
+    }))
+    .unwrap();
+    assert!(!legacy.sinks[0].multichannel_gain_map);
+    assert!(!legacy.srcset.as_ref().unwrap().multichannel_gain_map);
+    let ser = serde_json::to_string(&legacy).unwrap();
+    assert!(!ser.contains("multichannel_gain_map"), "{ser}");
+
+    let mut explicit_mc = legacy.clone();
+    explicit_mc.sinks[0].multichannel_gain_map = true;
+    assert_ne!(
+        legacy.content_hash().unwrap(),
+        explicit_mc.content_hash().unwrap()
+    );
+    let mut srcset_mc = legacy.clone();
+    srcset_mc.srcset.as_mut().unwrap().multichannel_gain_map = true;
+    assert_ne!(
+        legacy.content_hash().unwrap(),
+        srcset_mc.content_hash().unwrap()
+    );
+
+    // 2. Saturated linear HDR source (bright primaries + neutral) exported with single- vs
+    //    multi-channel gain map across JPEG/AVIF/JXL (plus non-UltraHDR sRGB branch).
+    let (w, h) = (64u32, 48u32);
+    let mut hdr_px = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let px = match (x >= w / 2, y >= h / 2) {
+                (false, false) => [4.0, 0.08, 0.04, 1.0],
+                (true, false) => [0.04, 4.0, 0.08, 1.0],
+                (false, true) => [0.08, 0.04, 4.0, 1.0],
+                (true, true) => [0.3, 0.3, 0.3, 1.0],
+            };
+            hdr_px.push(px);
+        }
+    }
+    let mut hdr_spec = ImageSpec::new(w, h, PixelFormat::RGBA_F32).unwrap();
+    hdr_spec.color = ColorInfo {
+        primaries: Primaries::Srgb,
+        transfer: TransferFn::Linear,
+        alpha: AlphaMode::Opaque,
+        cicp: Some(Cicp {
+            color_primaries: 1,
+            transfer_characteristics: 8,
+            matrix_coefficients: 0,
+            full_range: true,
+        }),
+        icc_profile: None,
+    };
+    let hdr_img =
+        DecodedImage::from_rgba_f32(hdr_spec, DecodeCapabilities::default(), &hdr_px).unwrap();
+    let exr_path = dir.path().join("sat_hdr.exr");
+    std::fs::write(
+        &exr_path,
+        encode_format(&hdr_img, CodecFormat::Exr).unwrap(),
+    )
+    .unwrap();
+
+    let run_mode = |stem: &str, mc: bool| {
+        let out_dir = dir.path().join(stem);
+        export_srcset_path(
+            &exr_path,
+            DagSrcsetSpec {
+                from: None,
+                out_dir: Some(out_dir.display().to_string()),
+                stem: Some(stem.into()),
+                widths: vec![64],
+                formats: vec!["jpeg".into(), "avif".into(), "jxl".into()],
+                color_spaces: vec![
+                    ExportColorSpace::Srgb,
+                    ExportColorSpace::UltraHdr,
+                    ExportColorSpace::UltraHdrP3,
+                ],
+                metadata_policy: DagMetadataPolicy::WebSafe,
+                embed_icc: None,
+                allow_upscale: false,
+                multichannel_gain_map: mc,
+            },
+            &ctx,
+        )
+        .unwrap()
+    };
+    let m_sc = run_mode("sc", false);
+    let m_mc = run_mode("mc", true);
+    assert_eq!(m_sc.outputs.len(), 9);
+    assert_eq!(m_mc.outputs.len(), 9);
+
+    let rmse_vs_hdr = |path: &str| -> f64 {
+        let bytes = std::fs::read(path).unwrap();
+        let dec = ctx.img().decode_bytes(&bytes).unwrap();
+        let gm = dec.gain_map.as_ref().expect("gain map");
+        let params = libimg_codec::resolve_gain_map_params(gm, &budget).unwrap();
+        let rec =
+            libimg_codec::reconstruct_hdr(&dec, params.alternate_hdr_headroom, &budget).unwrap();
+        let rec_px = rec.to_rgba_f32().unwrap();
+        let mut sq = 0.0f64;
+        for (a, b) in rec_px.iter().zip(&hdr_px) {
+            for c in 0..3 {
+                let d = f64::from(a[c] - b[c]);
+                sq += d * d;
+            }
+        }
+        (sq / ((hdr_px.len() * 3) as f64)).sqrt()
+    };
+
+    for (es, em) in m_sc.outputs.iter().zip(&m_mc.outputs) {
+        assert_eq!((&es.format, &es.color_space), (&em.format, &em.color_space));
+        if es.color_space == ExportColorSpace::Srgb.as_str() {
+            assert!(!es.has_gain_map && !em.has_gain_map);
+            assert_eq!(es.sha256, em.sha256, "sRGB branch unaffected by mc flag");
+            continue;
+        }
+        let bs = std::fs::read(es.path.as_ref().unwrap()).unwrap();
+        let bm = std::fs::read(em.path.as_ref().unwrap()).unwrap();
+        let ds = ctx.img().decode_bytes(&bs).unwrap();
+        let dm = ctx.img().decode_bytes(&bm).unwrap();
+        let gms = ds.gain_map.as_ref().unwrap();
+        let gmm = dm.gain_map.as_ref().unwrap();
+        let imgs = libimg_codec::decode_gain_map_image(gms, &budget).unwrap();
+        let imgm = libimg_codec::decode_gain_map_image(gmm, &budget).unwrap();
+        assert_eq!(imgs.spec.format.channel_count(), 1, "sc {}", es.id);
+        assert_eq!(imgm.spec.format.channel_count(), 3, "mc {}", em.id);
+
+        if es.format == "avif" {
+            for (raw, gm, expect_mono) in [(&bs, gms, true), (&bm, gmm, false)] {
+                let ftyp_len = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
+                assert!(
+                    raw[16..ftyp_len]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|b| b == b"tmap")
+                );
+                assert!(raw.windows(4).any(|w| w == b"grpl"));
+                assert!(raw.windows(4).any(|w| w == b"altr"));
+                let av1c = gm.av1c.as_ref().unwrap();
+                assert_eq!((av1c[2] & 0x10) != 0, expect_mono);
+            }
+        }
+        if es.color_space == ExportColorSpace::UltraHdr.as_str() {
+            let r_sc = rmse_vs_hdr(es.path.as_ref().unwrap());
+            let r_mc = rmse_vs_hdr(em.path.as_ref().unwrap());
+            assert!(
+                r_mc < r_sc,
+                "{}: expected multichannel RMSE ({r_mc:.4}) < single-channel ({r_sc:.4})",
+                es.format
+            );
+        }
+    }
+
+    // 3. CLI `libimg export --multichannel-gain-map` matches API output.
+    let cli_dir = dir.path().join("cli_mc");
+    let out = Command::new(libimg_bin())
+        .args([
+            "export",
+            "--widths",
+            "64",
+            "--formats",
+            "avif",
+            "--color-spaces",
+            "ultrahdr",
+        ])
+        .args(["--stem", "cli", "--multichannel-gain-map", "--out-dir"])
+        .arg(&cli_dir)
+        .arg(&exr_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_avif = std::fs::read(cli_dir.join("cli-64w-ultrahdr.avif")).unwrap();
+    let api_mc_avif = m_mc
+        .outputs
+        .iter()
+        .find(|e| e.format == "avif" && e.color_space == ExportColorSpace::UltraHdr.as_str())
+        .unwrap();
+    assert_eq!(
+        cli_avif,
+        std::fs::read(api_mc_avif.path.as_ref().unwrap()).unwrap()
+    );
 }

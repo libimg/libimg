@@ -851,6 +851,12 @@ pub(super) struct EntropyCode {
 }
 
 impl EntropyCode {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn uses_lz77(&self) -> bool {
+        self.lz77.is_some()
+    }
+
     /// Approximate retained heap bytes for cumulative [`ResourceBudget`] tracking.
     pub(super) fn heap_bytes(&self) -> u64 {
         let mut total = (self.cluster_map.len() as u64).saturating_add(

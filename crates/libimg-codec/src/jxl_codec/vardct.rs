@@ -11,7 +11,8 @@ use super::header::{
 };
 use super::modular::{Channel, ModularFrameState};
 use super::vardct_transform::{
-    ACS_TABLE, DctTables, DequantCache, NUM_ACS, NUM_ORDERS, ORDER_DIMS, compute_natural_order,
+    ACS_TABLE, DctTables, DequantCache, NUM_ACS, NUM_ORDERS, NUM_QUANT_KINDS, ORDER_DIMS,
+    compute_natural_order, idct_8x8_f32,
 };
 
 const NONZERO_BUCKETS: usize = 37;
@@ -660,28 +661,83 @@ fn nonzero_bucket(pred: usize) -> usize {
     }
 }
 
-#[inline]
+const ZD_NZ_OFF: [u16; 64] = {
+    let mut t = [0u16; 64];
+    let mut i = 0;
+    while i < 64 {
+        let nb = match i {
+            0 => 0,
+            1 => 1,
+            2..=3 => 2,
+            4..=7 => 3,
+            8..=11 => 4,
+            12..=19 => 5,
+            20..=31 => 6,
+            _ => 7,
+        };
+        t[i] = ZD_OFFSETS[nb] as u16;
+        i += 1;
+    }
+    t
+};
+
+const ZD_KC2: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let k_s = if i == 0 { 1 } else { i };
+        let kc = if k_s < 16 {
+            k_s - 1
+        } else if k_s < 32 {
+            7 + (k_s >> 1)
+        } else {
+            15 + (k_s >> 2)
+        };
+        t[i] = (2 * kc) as u8;
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 fn zero_density_ctx(nzeros_left: usize, k: usize, log2_nb: u8, prev: usize) -> usize {
-    let nz_s = (nzeros_left - 1) >> log2_nb;
-    let nb = match nz_s {
-        0 => 0,
-        1 => 1,
-        2..=3 => 2,
-        4..=7 => 3,
-        8..=11 => 4,
-        12..=19 => 5,
-        20..=31 => 6,
-        _ => 7,
-    };
-    let k_s = (k >> log2_nb).clamp(1, 63);
-    let kc = if k_s < 16 {
-        k_s - 1
-    } else if k_s < 32 {
-        7 + (k_s >> 1)
-    } else {
-        15 + (k_s >> 2)
-    };
-    (ZD_OFFSETS[nb] + 2 * kc + prev).min(ZERO_DENSITY_CTXS - 1)
+    let nz_s = ((nzeros_left - 1) >> log2_nb).min(63);
+    let k_s = (k >> log2_nb).min(63);
+    (usize::from(ZD_NZ_OFF[nz_s]) + usize::from(ZD_KC2[k_s]) + prev).min(ZERO_DENSITY_CTXS - 1)
+}
+
+/// Precomputed ISO/IEC 18181-1 §G.2.2 quantization-bias table for `q in -16..=16`
+/// (avoids an `f32` division on the vast majority of non-zero HF coefficients).
+struct QuantBiasLut {
+    table: [[f32; 33]; 3],
+    numerator: f32,
+}
+
+impl QuantBiasLut {
+    fn new(opsin: &OpsinInverseMatrix) -> Self {
+        let mut table = [[0.0f32; 33]; 3];
+        for (c, row) in table.iter_mut().enumerate() {
+            for (idx, slot) in row.iter_mut().enumerate() {
+                let q = idx as i32 - 16;
+                *slot = adjust_quant_bias(opsin, c, q);
+            }
+        }
+        Self {
+            table,
+            numerator: opsin.quant_bias_numerator,
+        }
+    }
+
+    #[inline(always)]
+    fn adjust(&self, c: usize, q: i32) -> f32 {
+        let idx = q.wrapping_add(16) as u32;
+        if idx <= 32 {
+            self.table[c][idx as usize]
+        } else {
+            let qf = q as f32;
+            qf - self.numerator / qf
+        }
+    }
 }
 
 /// ISO/IEC 18181-1 §G.2.2 quantization-bias adjustment (also applies using the
@@ -743,40 +799,86 @@ struct GroupDecodeCtx<'a> {
     params: &'a LfGlobalParams,
     meta: &'a VarDctMeta,
     dct: &'a DctTables,
+    bias: &'a QuantBiasLut,
     budget: &'a ResourceBudget,
     w: usize,
     h: usize,
+    simd: bool,
+}
+
+/// Mutable view into either the full-frame XYB planes or one group's local tile buffer.
+struct PlaneTarget<'a> {
+    planes: [&'a mut [f32]; 3],
+    stride: usize,
+    origin_x: usize,
+    origin_y: usize,
+}
+
+#[inline]
+fn apply_cfl(dy: &[f32], dx: &mut [f32], db: &mut [f32], ytox: f32, ytob: f32, simd: bool) {
+    #[cfg(feature = "simd")]
+    if simd {
+        libimg_simd::jxl_cfl_add_f32(dy, dx, db, ytox, ytob);
+        return;
+    }
+    let _ = simd;
+    let n = dy.len().min(dx.len()).min(db.len());
+    if !ytox.is_finite() || !ytob.is_finite() {
+        for i in 0..n {
+            let yv = dy[i];
+            if yv != 0.0 {
+                if ytox != 0.0 {
+                    dx[i] += ytox * yv;
+                }
+                if ytob != 0.0 {
+                    db[i] += ytob * yv;
+                }
+            }
+        }
+        return;
+    }
+    match (ytox != 0.0, ytob != 0.0) {
+        (false, false) => {}
+        (true, false) => {
+            for (x, &y) in dx[..n].iter_mut().zip(&dy[..n]) {
+                *x += ytox * y;
+            }
+        }
+        (false, true) => {
+            for (b, &y) in db[..n].iter_mut().zip(&dy[..n]) {
+                *b += ytob * y;
+            }
+        }
+        (true, true) => {
+            for ((x, b), &y) in dx[..n].iter_mut().zip(&mut db[..n]).zip(&dy[..n]) {
+                *x += ytox * y;
+                *b += ytob * y;
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_sanitized_row(dst: &mut [f32], src: &[f32]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = sanitize_f32(s);
+    }
 }
 
 fn reconstruct_block(
     ctx: &GroupDecodeCtx<'_>,
     blk: GroupBlock,
-    gx0: usize,
-    gy0: usize,
+    origin: (usize, usize),
+    has_nz: [bool; 3],
     deq: &mut [Vec<f32>; 3],
     lf_tmp: &mut [f32; 1024],
-    planes: &mut [Vec<f32>; 3],
+    target: &mut PlaneTarget<'_>,
 ) {
     let info = ACS_TABLE[blk.acs_id as usize];
-    let bx = gx0 + usize::from(blk.bx_l);
-    let by = gy0 + usize::from(blk.by_l);
+    let bx = origin.0 + usize::from(blk.bx_l);
+    let by = origin.1 + usize::from(blk.by_l);
     let cx = usize::from(info.cx);
     let cy = usize::from(info.cy);
-    let n = 64 * cx * cy;
-    let ti = (by >> 3) * ctx.meta.tw + (bx >> 3);
-    let ytox = ctx.params.corr.ytox(ctx.meta.ytox[ti]);
-    let ytob = ctx.params.corr.ytob(ctx.meta.ytob[ti]);
-
-    // Apply HF chroma-from-luma (Y -> X, B); LF slots are overwritten below.
-    let [ref mut dx, ref mut dy, ref mut db] = *deq;
-    for i in 0..n {
-        let yv = dy[i];
-        if yv != 0.0 {
-            dx[i] += ytox * yv;
-            db[i] += ytob * yv;
-        }
-    }
-
     let px0 = bx * 8;
     let py0 = by * 8;
     let pw = (cx * 8).min(ctx.w.saturating_sub(px0));
@@ -784,20 +886,61 @@ fn reconstruct_block(
     if pw == 0 || ph == 0 {
         return;
     }
+    let dx0 = px0 - target.origin_x;
+    let dy0 = py0 - target.origin_y;
+    let stride = target.stride;
+    let n = 64 * cx * cy;
+    let ti = (by >> 3) * ctx.meta.tw + (bx >> 3);
+    let ytox = ctx.params.corr.ytox(ctx.meta.ytox[ti]);
+    let ytob = ctx.params.corr.ytob(ctx.meta.ytob[ti]);
+
+    // Apply HF chroma-from-luma (Y -> X, B) only when Y has non-zero HF; LF is overwritten below.
+    if has_nz[1] {
+        let [ref mut dx, ref mut dy, ref mut db] = *deq;
+        apply_cfl(&dy[..n], &mut dx[..n], &mut db[..n], ytox, ytob, ctx.simd);
+    }
+    let has_ac = [
+        has_nz[0] || (has_nz[1] && ytox != 0.0),
+        has_nz[1],
+        has_nz[2] || (has_nz[1] && ytob != 0.0),
+    ];
+
+    if blk.acs_id == 0 {
+        let lf_i = by * ctx.meta.bw + bx;
+        for (c, &ac) in has_ac.iter().enumerate() {
+            let plane = &mut *target.planes[c];
+            if !ac {
+                let dc = sanitize_f32(ctx.meta.lf[c][lf_i]);
+                for y in 0..ph {
+                    let drow = (dy0 + y) * stride + dx0;
+                    plane[drow..drow + pw].fill(dc);
+                }
+                continue;
+            }
+            if let Ok(arr) = <&mut [f32; 64]>::try_from(&mut deq[c][..64]) {
+                arr[0] = ctx.meta.lf[c][lf_i];
+                idct_8x8_f32(arr, ctx.simd);
+                for y in 0..ph {
+                    let drow = (dy0 + y) * stride + dx0;
+                    let srow = y * 8;
+                    write_sanitized_row(&mut plane[drow..drow + pw], &arr[srow..srow + pw]);
+                }
+            }
+        }
+        return;
+    }
 
     if info.order_id == 1 {
         let lf_i = by * ctx.meta.bw + bx;
-        for c in 0..3 {
+        for (c, deqc) in deq.iter().enumerate() {
             let mut arr = [0.0f32; 64];
-            arr.copy_from_slice(&deq[c][..64]);
+            arr.copy_from_slice(&deqc[..64]);
             arr[0] = ctx.meta.lf[c][lf_i];
             let pix = ctx.dct.inverse_special_8x8(blk.acs_id, &arr);
-            let plane = &mut planes[c];
+            let plane = &mut *target.planes[c];
             for (y, prow) in pix.iter().enumerate().take(ph) {
-                let drow = (py0 + y) * ctx.w + px0;
-                for (x, &pv) in prow.iter().enumerate().take(pw) {
-                    plane[drow + x] = sanitize_f32(pv);
-                }
+                let drow = (dy0 + y) * stride + dx0;
+                write_sanitized_row(&mut plane[drow..drow + pw], &prow[..pw]);
             }
         }
         return;
@@ -806,7 +949,7 @@ fn reconstruct_block(
     let (lf_rows, lf_cols) = if info.transposed { (cx, cy) } else { (cy, cx) };
     let rows = lf_rows * 8;
     let cols = lf_cols * 8;
-    for c in 0..3 {
+    for (c, deqc) in deq.iter_mut().enumerate() {
         let lf_plane = &ctx.meta.lf[c];
         for r in 0..lf_rows {
             for k in 0..lf_cols {
@@ -818,7 +961,7 @@ fn reconstruct_block(
                 lf_tmp[r * lf_cols + k] = lf_plane[ly * ctx.meta.bw + lx];
             }
         }
-        let buf = &mut deq[c][..n];
+        let buf = &mut deqc[..n];
         ctx.dct.fill_lf_dct(
             &mut lf_tmp[..lf_rows * lf_cols],
             lf_rows,
@@ -826,27 +969,26 @@ fn reconstruct_block(
             buf,
             cols,
         );
-        ctx.dct.idct2d(buf, rows, cols);
-        let plane = &mut planes[c];
+        ctx.dct.idct2d(buf, rows, cols, ctx.simd);
+        let plane = &mut *target.planes[c];
         if info.transposed {
             for y in 0..ph {
-                let drow = (py0 + y) * ctx.w + px0;
+                let drow = (dy0 + y) * stride + dx0;
                 for x in 0..pw {
                     plane[drow + x] = sanitize_f32(buf[x * cols + y]);
                 }
             }
         } else {
             for y in 0..ph {
-                let drow = (py0 + y) * ctx.w + px0;
+                let drow = (dy0 + y) * stride + dx0;
                 let srow = y * cols;
-                for x in 0..pw {
-                    plane[drow + x] = sanitize_f32(buf[srow + x]);
-                }
+                write_sanitized_row(&mut plane[drow..drow + pw], &buf[srow..srow + pw]);
             }
         }
     }
 }
 
+#[inline]
 fn ensure_len_f32(v: &mut Vec<f32>, n: usize, budget: &ResourceBudget) -> ImgResult<()> {
     if v.len() < n {
         *v = try_alloc_filled(n, 0.0f32, budget)?;
@@ -867,10 +1009,10 @@ fn decode_group_pass_single(
     br: &mut BitReader<'_>,
     ctx: &GroupDecodeCtx<'_>,
     hfg: &HfGlobal,
-    dq_cache: &mut DequantCache,
+    dq_cache: &DequantCache,
     origin: (usize, usize),
     sc: &mut GroupScratch,
-    planes: &mut [Vec<f32>; 3],
+    target: &mut PlaneTarget<'_>,
 ) -> ImgResult<()> {
     let (gx0, gy0) = origin;
     let preset_bits = ceil_log2(hfg.num_hf_presets as u32);
@@ -889,9 +1031,10 @@ fn decode_group_pass_single(
     let preset_off = preset * CTXS_PER_BLOCK_CTX * nbctx;
     let zd_off = preset_off + NONZERO_BUCKETS * nbctx;
     let mut reader = hfg.passes[0].histograms.reader(br, 0, ctx.budget)?;
+    let no_lz77 = reader.has_no_lz77();
     let mut nz_grid = [[[0u8; GROUP_BLOCKS]; GROUP_BLOCKS]; 3];
     let has_lf_idx = !ctx.meta.lf_idx.is_empty();
-    let opsin = &ctx.hdr.opsin;
+    let bias = ctx.bias;
 
     for &blk in &sc.blocks {
         let info = ACS_TABLE[blk.acs_id as usize];
@@ -908,10 +1051,9 @@ fn decode_group_pass_single(
             0
         };
         let inv_q = ctx.params.inv_global_scale / (blk.raw_quant as f32);
-        let dq = dq_cache.get(usize::from(info.quant_kind), ctx.budget)?;
-        for buf in &mut sc.deq {
-            ensure_len_f32(buf, n, ctx.budget)?;
-        }
+        let dq = dq_cache.get_cached(usize::from(info.quant_kind))?;
+        let mut has_nz = [false; 3];
+        let mut zeroed = [false; 3];
 
         for (c_idx, c) in [(0usize, 1usize), (1, 0), (2, 2)] {
             let bctx = ctx.params.hbc.context(c_idx, o, blk.raw_quant, lf_idx);
@@ -925,51 +1067,103 @@ fn decode_group_pass_single(
                 }
             };
             let nz_ctx = preset_off + nonzero_bucket(pred) * nbctx + bctx;
-            let nzeros = reader.read_symbol(br, nz_ctx)? as usize;
+            let nzeros = if no_lz77 {
+                reader.read_symbol_no_lz77(br, nz_ctx)? as usize
+            } else {
+                reader.read_symbol(br, nz_ctx)? as usize
+            };
             if nzeros > 63 * num_blocks {
                 return Err(ImgError::malformed(
                     "JXL VarDCT block nzeros exceeds 63 * covered_blocks",
                     Some(br.byte_offset() as u64),
                 ));
             }
-            let fill = ((nzeros + num_blocks - 1) >> info.log2_blocks) as u8;
-            for row in &mut grid[by_l..by_l + cy] {
-                row[bx_l..bx_l + cx].fill(fill);
+            if num_blocks == 1 {
+                grid[by_l][bx_l] = nzeros as u8;
+            } else {
+                let fill = ((nzeros + num_blocks - 1) >> info.log2_blocks) as u8;
+                for row in &mut grid[by_l..by_l + cy] {
+                    row[bx_l..bx_l + cx].fill(fill);
+                }
             }
             if nzeros == 0 {
                 continue;
             }
+            has_nz[c] = true;
+            ensure_len_f32(&mut sc.deq[c], n, ctx.budget)?;
+            zeroed[c] = true;
             let order = hfg.order(0, o, c)?;
             let dqc = &dq[c];
-            let dst = &mut sc.deq[c];
+            let dst = &mut sc.deq[c][..n];
             let zd_base = zd_off + bctx * ZERO_DENSITY_CTXS;
+            let log2_nb = info.log2_blocks;
             let mut prev = usize::from(nzeros <= (num_blocks << 2));
             let mut rem = nzeros;
             let mut k = num_blocks;
-            while rem > 0 {
-                if k >= n {
-                    return Err(ImgError::malformed(
-                        "JXL VarDCT block ran out of coefficients before nzeros",
-                        Some(br.byte_offset() as u64),
-                    ));
+            if no_lz77 {
+                while rem > 0 {
+                    if k >= n {
+                        return Err(ImgError::malformed(
+                            "JXL VarDCT block ran out of coefficients before nzeros",
+                            Some(br.byte_offset() as u64),
+                        ));
+                    }
+                    let u = reader.read_symbol_no_lz77(
+                        br,
+                        zd_base + zero_density_ctx(rem, k, log2_nb, prev),
+                    )?;
+                    if u != 0 {
+                        let q = unpack_signed(u);
+                        let pos = order[k] as usize;
+                        dst[pos] = (bias.adjust(c, q) * dqc[pos]) * inv_q;
+                        rem -= 1;
+                        prev = 1;
+                    } else {
+                        prev = 0;
+                    }
+                    k += 1;
                 }
-                let u = reader.read_symbol(
-                    br,
-                    zd_base + zero_density_ctx(rem, k, info.log2_blocks, prev),
-                )?;
-                if u != 0 {
-                    let q = unpack_signed(u);
-                    let pos = order[k] as usize;
-                    dst[pos] = adjust_quant_bias(opsin, c, q) * dqc[pos] * inv_q;
-                    rem -= 1;
-                    prev = 1;
-                } else {
-                    prev = 0;
+            } else {
+                while rem > 0 {
+                    if k >= n {
+                        return Err(ImgError::malformed(
+                            "JXL VarDCT block ran out of coefficients before nzeros",
+                            Some(br.byte_offset() as u64),
+                        ));
+                    }
+                    let u = reader
+                        .read_symbol(br, zd_base + zero_density_ctx(rem, k, log2_nb, prev))?;
+                    if u != 0 {
+                        let q = unpack_signed(u);
+                        let pos = order[k] as usize;
+                        dst[pos] = (bias.adjust(c, q) * dqc[pos]) * inv_q;
+                        rem -= 1;
+                        prev = 1;
+                    } else {
+                        prev = 0;
+                    }
+                    k += 1;
                 }
-                k += 1;
             }
         }
-        reconstruct_block(ctx, blk, gx0, gy0, &mut sc.deq, &mut sc.lf_tmp, planes);
+        // Only zero untouched channel buffers when `reconstruct_block` will actually read them
+        // (non-DCT8 blocks always read all 3; DCT8 reads X/B when Y has non-zero HF for CfL).
+        if blk.acs_id != 0 || has_nz[1] {
+            for (c, &z) in zeroed.iter().enumerate() {
+                if !z {
+                    ensure_len_f32(&mut sc.deq[c], n, ctx.budget)?;
+                }
+            }
+        }
+        reconstruct_block(
+            ctx,
+            blk,
+            origin,
+            has_nz,
+            &mut sc.deq,
+            &mut sc.lf_tmp,
+            target,
+        );
     }
     reader.check_final_state(br)
 }
@@ -1113,164 +1307,366 @@ fn apply_gaborish(
         let k0 = inv;
         let k1 = w1 * inv;
         let k2 = w2 * inv;
-        for y in 0..h {
-            let ym = mirror(y as isize - 1, h) * w;
-            let y0 = y * w;
-            let yp = mirror(y as isize + 1, h) * w;
-            if w >= 3 {
-                // Left and right border pixels.
-                for x in [0usize, w - 1] {
-                    let xm = mirror(x as isize - 1, w);
-                    let xp = mirror(x as isize + 1, w);
-                    let adj = plane[ym + x] + plane[yp + x] + plane[y0 + xm] + plane[y0 + xp];
-                    let diag = plane[ym + xm] + plane[ym + xp] + plane[yp + xm] + plane[yp + xp];
-                    tmp[y0 + x] = plane[y0 + x] * k0 + adj * k1 + diag * k2;
-                }
-                for x in 1..w - 1 {
-                    let adj = plane[ym + x] + plane[yp + x] + plane[y0 + x - 1] + plane[y0 + x + 1];
-                    let diag = plane[ym + x - 1]
-                        + plane[ym + x + 1]
-                        + plane[yp + x - 1]
-                        + plane[yp + x + 1];
-                    tmp[y0 + x] = plane[y0 + x] * k0 + adj * k1 + diag * k2;
-                }
-            } else {
-                for x in 0..w {
-                    let xm = mirror(x as isize - 1, w);
-                    let xp = mirror(x as isize + 1, w);
-                    let adj = plane[ym + x] + plane[yp + x] + plane[y0 + xm] + plane[y0 + xp];
-                    let diag = plane[ym + xm] + plane[ym + xp] + plane[yp + xm] + plane[yp + xp];
-                    tmp[y0 + x] = plane[y0 + x] * k0 + adj * k1 + diag * k2;
-                }
-            }
-        }
+        gaborish_rows(plane, tmp, (w, h), 0, h, (k0, k1, k2));
         core::mem::swap(plane, tmp);
     }
 }
 
-/// ISO/IEC 18181-1 §J.2 Edge-Preserving Filter (EPF) single pass.
-fn epf_pass(
-    src: &[Vec<f32>; 3],
-    dst: &mut [Vec<f32>; 3],
-    dims: (usize, usize, usize),
-    sigma_grid: &[f32],
-    rf: &RestorationFilter,
-    pass_kind: u8,
+fn gaborish_rows(
+    plane: &[f32],
+    dst: &mut [f32],
+    dims: (usize, usize),
+    y_start: usize,
+    y_count: usize,
+    ks: (f32, f32, f32),
 ) {
-    const MIN_SIGMA: f32 = 0.3;
-    // ISO/IEC 18181-1 §J.2: 1.65 * (4 - 2 * sqrt(2)) = 1.9330952.
-    const INV_SIGMA_NUM: f32 = 1.933_095_2;
-    const PLUS: [(isize, isize); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
-    const CROSS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-    const DIAMOND12: [(isize, isize); 12] = [
-        (-2, 0),
-        (-1, -1),
-        (-1, 0),
-        (-1, 1),
-        (0, -2),
-        (0, -1),
-        (0, 1),
-        (0, 2),
-        (1, -1),
-        (1, 0),
-        (1, 1),
-        (2, 0),
-    ];
-
-    let (w, h, bw) = dims;
-    let (offsets, sigma_scale, use_plus): (&[(isize, isize)], f32, bool) = match pass_kind {
-        0 => (&DIAMOND12, rf.epf_pass0_sigma_scale, true),
-        1 => (&CROSS4, 1.0, true),
-        _ => (&CROSS4, rf.epf_pass2_sigma_scale, false),
-    };
-    let cs = rf.epf_channel_scale;
-    let border_mul = rf.epf_border_sad_mul;
-    let margin = match pass_kind {
-        0 => 3usize,
-        1 => 2usize,
-        _ => 1usize,
-    };
-
-    for y in 0..h {
-        let by = y >> 3;
-        let y_border = (y & 7) == 0 || (y & 7) == 7;
-        let y_inner = y >= margin && y + margin < h;
-        let row = y * w;
-        for x in 0..w {
-            let sig = sigma_grid[by * bw + (x >> 3)];
-            if sig < MIN_SIGMA || !sig.is_finite() || sigma_scale <= 0.0 {
-                dst[0][row + x] = src[0][row + x];
-                dst[1][row + x] = src[1][row + x];
-                dst[2][row + x] = src[2][row + x];
-                continue;
+    let (w, h) = dims;
+    let (k0, k1, k2) = ks;
+    for ly in 0..y_count {
+        let y = y_start + ly;
+        let ym = mirror(y as isize - 1, h) * w;
+        let y0 = y * w;
+        let yp = mirror(y as isize + 1, h) * w;
+        let rm = &plane[ym..ym + w];
+        let r0 = &plane[y0..y0 + w];
+        let rp = &plane[yp..yp + w];
+        let dr = &mut dst[ly * w..(ly + 1) * w];
+        if w >= 3 {
+            for x in [0usize, w - 1] {
+                let xm = mirror(x as isize - 1, w);
+                let xp = mirror(x as isize + 1, w);
+                let adj = rm[x] + rp[x] + r0[xm] + r0[xp];
+                let diag = rm[xm] + rm[xp] + rp[xm] + rp[xp];
+                dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
             }
-            let sad_mul = if y_border || (x & 7) == 0 || (x & 7) == 7 {
-                border_mul
-            } else {
-                1.0
-            };
-            // `pass_kind == 0/1/2` uses `w = max(0, 1 - sad * sad_mul * INV_SIGMA_NUM * sigma_scale / sig)`.
-            let inv_s = (INV_SIGMA_NUM * sigma_scale * sad_mul) / sig;
-            let mut sum0 = src[0][row + x];
-            let mut sum1 = src[1][row + x];
-            let mut sum2 = src[2][row + x];
-            let mut wsum = 1.0f32;
-            let inner = y_inner && x >= margin && x + margin < w;
-            let yi = y as isize;
-            let xi = x as isize;
+            for x in 1..w - 1 {
+                let adj = rm[x] + rp[x] + r0[x - 1] + r0[x + 1];
+                let diag = rm[x - 1] + rm[x + 1] + rp[x - 1] + rp[x + 1];
+                dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
+            }
+        } else {
+            for x in 0..w {
+                let xm = mirror(x as isize - 1, w);
+                let xp = mirror(x as isize + 1, w);
+                let adj = rm[x] + rp[x] + r0[xm] + r0[xp];
+                let diag = rm[xm] + rm[xp] + rp[xm] + rp[xp];
+                dr[x] = r0[x] * k0 + adj * k1 + diag * k2;
+            }
+        }
+    }
+}
+
+const EPF_MIN_SIGMA: f32 = 0.3;
+/// ISO/IEC 18181-1 §J.2: `1.65 * (4 - 2 * sqrt(2)) = 1.9330952`.
+const EPF_INV_SIGMA_NUM: f32 = 1.933_095_2;
+const EPF_CROSS4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+const EPF_DIAMOND12: [(isize, isize); 12] = [
+    (-2, 0),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -2),
+    (0, -1),
+    (0, 1),
+    (0, 2),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (2, 0),
+];
+
+#[derive(Clone, Copy)]
+struct EpfPassCfg {
+    w: usize,
+    h: usize,
+    bw: usize,
+    pass_kind: u8,
+    margin: usize,
+    sigma_scale: f32,
+    border_mul: f32,
+    cs: [f32; 3],
+    simd: bool,
+}
+
+impl EpfPassCfg {
+    fn new(dims: (usize, usize, usize), rf: &RestorationFilter, pass_kind: u8, simd: bool) -> Self {
+        let (margin, sigma_scale) = match pass_kind {
+            0 => (3, rf.epf_pass0_sigma_scale),
+            1 => (2, 1.0),
+            _ => (1, rf.epf_pass2_sigma_scale),
+        };
+        Self {
+            w: dims.0,
+            h: dims.1,
+            bw: dims.2,
+            pass_kind,
+            margin,
+            sigma_scale,
+            border_mul: rf.epf_border_sad_mul,
+            cs: rf.epf_channel_scale,
+            simd,
+        }
+    }
+
+    #[inline]
+    fn offsets(self) -> (&'static [(isize, isize)], bool) {
+        match self.pass_kind {
+            0 => (&EPF_DIAMOND12, true),
+            1 => (&EPF_CROSS4, true),
+            _ => (&EPF_CROSS4, false),
+        }
+    }
+}
+
+#[inline]
+fn epf_plus_sad_8(s: &[f32], ci: usize, ni: usize, w: usize) -> ([f32; 8], [f32; 8]) {
+    let c0 = &s[ci..ci + 8];
+    let cu = &s[ci - w..ci - w + 8];
+    let cd = &s[ci + w..ci + w + 8];
+    let cl = &s[ci - 1..ci + 7];
+    let cr = &s[ci + 1..ci + 9];
+    let n0 = &s[ni..ni + 8];
+    let nu = &s[ni - w..ni - w + 8];
+    let nd = &s[ni + w..ni + w + 8];
+    let nl = &s[ni - 1..ni + 7];
+    let nr = &s[ni + 1..ni + 9];
+    let mut sad = [0.0f32; 8];
+    let mut nv = [0.0f32; 8];
+    for k in 0..8 {
+        let v = n0[k];
+        nv[k] = v;
+        sad[k] = (((c0[k] - v).abs() + (cu[k] - nu[k]).abs())
+            + ((cd[k] - nd[k]).abs() + (cl[k] - nl[k]).abs()))
+            + (cr[k] - nr[k]).abs();
+    }
+    (sad, nv)
+}
+
+fn epf_row_interior_safe(
+    src: [&[f32]; 3],
+    dst: [&mut [f32]; 3],
+    sigma_row: &[f32],
+    y: usize,
+    bx_end: usize,
+    cfg: EpfPassCfg,
+) {
+    let w = cfg.w;
+    let row = y * w;
+    let y_border = (y & 7) == 0 || (y & 7) == 7;
+    let (offsets, use_plus) = cfg.offsets();
+    let [s0, s1, s2] = src;
+    let [d0, d1, d2] = dst;
+    let cs = cfg.cs;
+    let scale_ok = cfg.sigma_scale > 0.0 && cfg.sigma_scale.is_finite();
+    let num_base = EPF_INV_SIGMA_NUM * cfg.sigma_scale;
+    let num_border = num_base * cfg.border_mul;
+
+    for (bx, &sig) in sigma_row.iter().enumerate().take(bx_end).skip(1) {
+        let x0 = bx * 8;
+        let ci = row + x0;
+        if !(scale_ok && sig >= EPF_MIN_SIGMA && sig.is_finite()) {
+            d0[x0..x0 + 8].copy_from_slice(&s0[ci..ci + 8]);
+            d1[x0..x0 + 8].copy_from_slice(&s1[ci..ci + 8]);
+            d2[x0..x0 + 8].copy_from_slice(&s2[ci..ci + 8]);
+            continue;
+        }
+        let inv_b = num_border / sig;
+        let inv_i = if y_border { inv_b } else { num_base / sig };
+        let inv_s = [inv_b, inv_i, inv_i, inv_i, inv_i, inv_i, inv_i, inv_b];
+        let mut sum0 = [0.0f32; 8];
+        let mut sum1 = [0.0f32; 8];
+        let mut sum2 = [0.0f32; 8];
+        sum0.copy_from_slice(&s0[ci..ci + 8]);
+        sum1.copy_from_slice(&s1[ci..ci + 8]);
+        sum2.copy_from_slice(&s2[ci..ci + 8]);
+        let mut wsum = [1.0f32; 8];
+
+        if use_plus {
             for &(dy, dx) in offsets {
-                let (sad, ni) = if inner {
-                    let ny = (yi + dy) as usize;
-                    let nx = (xi + dx) as usize;
-                    let ni = ny * w + nx;
-                    let mut s = 0.0f32;
-                    if use_plus {
-                        for &(py, px) in &PLUS {
-                            let i0 = ((yi + py) as usize) * w + ((xi + px) as usize);
-                            let i1 = ((yi + dy + py) as usize) * w + ((xi + dx + px) as usize);
-                            s += (src[0][i0] - src[0][i1]).abs() * cs[0]
-                                + (src[1][i0] - src[1][i1]).abs() * cs[1]
-                                + (src[2][i0] - src[2][i1]).abs() * cs[2];
-                        }
-                    } else {
-                        let i0 = row + x;
-                        s = (src[0][i0] - src[0][ni]).abs() * cs[0]
-                            + (src[1][i0] - src[1][ni]).abs() * cs[1]
-                            + (src[2][i0] - src[2][ni]).abs() * cs[2];
-                    }
-                    (s, ni)
-                } else {
-                    let ni = mirror(yi + dy, h) * w + mirror(xi + dx, w);
-                    let mut s = 0.0f32;
-                    if use_plus {
-                        for &(py, px) in &PLUS {
-                            let i0 = mirror(yi + py, h) * w + mirror(xi + px, w);
-                            let i1 = mirror(yi + dy + py, h) * w + mirror(xi + dx + px, w);
-                            s += (src[0][i0] - src[0][i1]).abs() * cs[0]
-                                + (src[1][i0] - src[1][i1]).abs() * cs[1]
-                                + (src[2][i0] - src[2][i1]).abs() * cs[2];
-                        }
-                    } else {
-                        let i0 = row + x;
-                        s = (src[0][i0] - src[0][ni]).abs() * cs[0]
-                            + (src[1][i0] - src[1][ni]).abs() * cs[1]
-                            + (src[2][i0] - src[2][ni]).abs() * cs[2];
-                    }
-                    (s, ni)
-                };
-                let wt = (1.0 - sad * inv_s).max(0.0);
-                if wt > 0.0 {
-                    sum0 += wt * src[0][ni];
-                    sum1 += wt * src[1][ni];
-                    sum2 += wt * src[2][ni];
-                    wsum += wt;
+                let ni = y.wrapping_add_signed(dy) * w + x0.wrapping_add_signed(dx);
+                let (sc0, n0) = epf_plus_sad_8(s0, ci, ni, w);
+                let (sc1, n1) = epf_plus_sad_8(s1, ci, ni, w);
+                let (sc2, n2) = epf_plus_sad_8(s2, ci, ni, w);
+                for k in 0..8 {
+                    let sad = (sc0[k] * cs[0] + sc1[k] * cs[1]) + sc2[k] * cs[2];
+                    let raw_w = 1.0 - sad * inv_s[k];
+                    let pos = raw_w > 0.0;
+                    let wt = if pos { raw_w } else { 0.0 };
+                    sum0[k] += if pos { wt * n0[k] } else { 0.0 };
+                    sum1[k] += if pos { wt * n1[k] } else { 0.0 };
+                    sum2[k] += if pos { wt * n2[k] } else { 0.0 };
+                    wsum[k] += wt;
                 }
             }
-            let inv_w = 1.0 / wsum;
-            dst[0][row + x] = sanitize_f32(sum0 * inv_w);
-            dst[1][row + x] = sanitize_f32(sum1 * inv_w);
-            dst[2][row + x] = sanitize_f32(sum2 * inv_w);
+        } else {
+            let c0 = &s0[ci..ci + 8];
+            let c1 = &s1[ci..ci + 8];
+            let c2 = &s2[ci..ci + 8];
+            for &(dy, dx) in offsets {
+                let ni = y.wrapping_add_signed(dy) * w + x0.wrapping_add_signed(dx);
+                let n0 = &s0[ni..ni + 8];
+                let n1 = &s1[ni..ni + 8];
+                let n2 = &s2[ni..ni + 8];
+                for k in 0..8 {
+                    let sad = ((c0[k] - n0[k]).abs() * cs[0] + (c1[k] - n1[k]).abs() * cs[1])
+                        + (c2[k] - n2[k]).abs() * cs[2];
+                    let raw_w = 1.0 - sad * inv_s[k];
+                    let pos = raw_w > 0.0;
+                    let wt = if pos { raw_w } else { 0.0 };
+                    sum0[k] += if pos { wt * n0[k] } else { 0.0 };
+                    sum1[k] += if pos { wt * n1[k] } else { 0.0 };
+                    sum2[k] += if pos { wt * n2[k] } else { 0.0 };
+                    wsum[k] += wt;
+                }
+            }
         }
+        let o0 = &mut d0[x0..x0 + 8];
+        let o1 = &mut d1[x0..x0 + 8];
+        let o2 = &mut d2[x0..x0 + 8];
+        for k in 0..8 {
+            let inv_w = 1.0 / wsum[k];
+            o0[k] = sanitize_f32(sum0[k] * inv_w);
+            o1[k] = sanitize_f32(sum1[k] * inv_w);
+            o2[k] = sanitize_f32(sum2[k] * inv_w);
+        }
+    }
+}
+
+fn epf_row_border_range(
+    src: [&[f32]; 3],
+    dst: &mut [&mut [f32]; 3],
+    sigma_row: &[f32],
+    y: usize,
+    x_range: core::ops::Range<usize>,
+    cfg: EpfPassCfg,
+) {
+    let (w, h) = (cfg.w, cfg.h);
+    let row = y * w;
+    let y_border = (y & 7) == 0 || (y & 7) == 7;
+    let (offsets, use_plus) = cfg.offsets();
+    let cs = cfg.cs;
+    let scale_ok = cfg.sigma_scale > 0.0 && cfg.sigma_scale.is_finite();
+    let num_base = EPF_INV_SIGMA_NUM * cfg.sigma_scale;
+    let num_border = num_base * cfg.border_mul;
+    let yi = y as isize;
+    let [s0, s1, s2] = src;
+
+    for x in x_range {
+        let sig = sigma_row[x >> 3];
+        if !(scale_ok && sig >= EPF_MIN_SIGMA && sig.is_finite()) {
+            dst[0][x] = s0[row + x];
+            dst[1][x] = s1[row + x];
+            dst[2][x] = s2[row + x];
+            continue;
+        }
+        let inv_s = if y_border || (x & 7) == 0 || (x & 7) == 7 {
+            num_border / sig
+        } else {
+            num_base / sig
+        };
+        let mut sum0 = s0[row + x];
+        let mut sum1 = s1[row + x];
+        let mut sum2 = s2[row + x];
+        let mut wsum = 1.0f32;
+        let xi = x as isize;
+        let ci = row + x;
+        for &(dy, dx) in offsets {
+            let ny = mirror(yi + dy, h) * w;
+            let nx = mirror(xi + dx, w);
+            let ni = ny + nx;
+            let (n0, n1, n2) = (s0[ni], s1[ni], s2[ni]);
+            let sad = if use_plus {
+                let cu = mirror(yi - 1, h) * w + x;
+                let cd = mirror(yi + 1, h) * w + x;
+                let cl = row + mirror(xi - 1, w);
+                let cr = row + mirror(xi + 1, w);
+                let nu = mirror(yi + dy - 1, h) * w + nx;
+                let nd = mirror(yi + dy + 1, h) * w + nx;
+                let nl = ny + mirror(xi + dx - 1, w);
+                let nr = ny + mirror(xi + dx + 1, w);
+                let ps = |s: &[f32], nv: f32| {
+                    (((s[ci] - nv).abs() + (s[cu] - s[nu]).abs())
+                        + ((s[cd] - s[nd]).abs() + (s[cl] - s[nl]).abs()))
+                        + (s[cr] - s[nr]).abs()
+                };
+                (ps(s0, n0) * cs[0] + ps(s1, n1) * cs[1]) + ps(s2, n2) * cs[2]
+            } else {
+                ((s0[ci] - n0).abs() * cs[0] + (s1[ci] - n1).abs() * cs[1])
+                    + (s2[ci] - n2).abs() * cs[2]
+            };
+            let raw_w = 1.0 - sad * inv_s;
+            let pos = raw_w > 0.0;
+            let wt = if pos { raw_w } else { 0.0 };
+            sum0 += if pos { wt * n0 } else { 0.0 };
+            sum1 += if pos { wt * n1 } else { 0.0 };
+            sum2 += if pos { wt * n2 } else { 0.0 };
+            wsum += wt;
+        }
+        let inv_w = 1.0 / wsum;
+        dst[0][x] = sanitize_f32(sum0 * inv_w);
+        dst[1][x] = sanitize_f32(sum1 * inv_w);
+        dst[2][x] = sanitize_f32(sum2 * inv_w);
+    }
+}
+
+fn epf_row(
+    src: [&[f32]; 3],
+    mut dst: [&mut [f32]; 3],
+    sigma_row: &[f32],
+    y: usize,
+    cfg: EpfPassCfg,
+) {
+    let bx_end = (cfg.w.saturating_sub(cfg.margin) / 8).min(sigma_row.len());
+    if y >= cfg.margin && y + cfg.margin < cfg.h && bx_end > 1 {
+        epf_row_border_range(src, &mut dst, sigma_row, y, 0..8, cfg);
+        #[cfg(feature = "simd")]
+        if cfg.simd {
+            let p = libimg_simd::JxlEpfRowParams {
+                width: cfg.w,
+                row_y: y,
+                pass_kind: cfg.pass_kind,
+                sigma_scale: cfg.sigma_scale,
+                border_sad_mul: cfg.border_mul,
+                channel_scale: cfg.cs,
+            };
+            let [ref mut d0, ref mut d1, ref mut d2] = dst;
+            libimg_simd::jxl_epf_row_f32(src, [d0, d1, d2], sigma_row, &p);
+        } else {
+            let [ref mut d0, ref mut d1, ref mut d2] = dst;
+            epf_row_interior_safe(src, [d0, d1, d2], sigma_row, y, bx_end, cfg);
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            let _ = cfg.simd;
+            let [ref mut d0, ref mut d1, ref mut d2] = dst;
+            epf_row_interior_safe(src, [d0, d1, d2], sigma_row, y, bx_end, cfg);
+        }
+        epf_row_border_range(src, &mut dst, sigma_row, y, bx_end * 8..cfg.w, cfg);
+    } else {
+        epf_row_border_range(src, &mut dst, sigma_row, y, 0..cfg.w, cfg);
+    }
+}
+
+/// ISO/IEC 18181-1 §J.2 Edge-Preserving Filter (EPF) single pass.
+fn epf_pass(src: &[Vec<f32>; 3], dst: &mut [Vec<f32>; 3], sigma_grid: &[f32], cfg: EpfPassCfg) {
+    let w = cfg.w;
+    let s = [src[0].as_slice(), src[1].as_slice(), src[2].as_slice()];
+    let [ref mut d0, ref mut d1, ref mut d2] = *dst;
+    for y in 0..cfg.h {
+        let row = y * w;
+        let by = y >> 3;
+        let srow = &sigma_grid[by * cfg.bw..(by + 1) * cfg.bw];
+        epf_row(
+            s,
+            [
+                &mut d0[row..row + w],
+                &mut d1[row..row + w],
+                &mut d2[row..row + w],
+            ],
+            srow,
+            y,
+            cfg,
+        );
     }
 }
 
@@ -1390,14 +1786,74 @@ fn apply_oetf(v: f32, tf: TransferFn, gamma_exp: Option<f32>) -> f32 {
             }
         }
         _ => {
-            // IEC 61966-2-1 sRGB OETF.
-            if x <= 0.003_130_8 {
-                12.92 * x
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
+            // IEC 61966-2-1 sRGB OETF (FMA-free degree-7 Remez polynomial, max err < 6e-7).
+            fast_linear_to_srgb(x)
+        }
+    }
+}
+
+/// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
+/// `1.055 * t^(5/3) - 0.055` on `t = sqrt(sqrt(x))`, `x in [0.0031308, 1.0]`, matching
+/// `libimg-simd`'s `L2S_POLY` bit-for-bit (max abs error `< 6e-7` in `f32`).
+const L2S_POLY: [f32; 8] = [
+    -5.844_659e-2,
+    1.235_758_7e-1,
+    1.461_525_9,
+    -1.155_896_4,
+    1.209_151_7,
+    -8.984_146e-1,
+    3.947_142_4e-1,
+    -7.621_052e-2,
+];
+
+#[inline]
+fn fast_linear_to_srgb(v: f32) -> f32 {
+    let pos = if v > 0.0 { v } else { 0.0 };
+    let c = if pos < 1.0 { pos } else { 1.0 };
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        let t = c.sqrt().sqrt();
+        let mut acc = L2S_POLY[7];
+        acc = acc * t + L2S_POLY[6];
+        acc = acc * t + L2S_POLY[5];
+        acc = acc * t + L2S_POLY[4];
+        acc = acc * t + L2S_POLY[3];
+        acc = acc * t + L2S_POLY[2];
+        acc = acc * t + L2S_POLY[1];
+        acc = acc * t + L2S_POLY[0];
+        if acc < 1.0 { acc } else { 1.0 }
+    }
+}
+
+fn fused_xyb_matrix(opsin: &OpsinInverseMatrix, target: &XybTarget) -> [[f32; 3]; 3] {
+    let pm = match target.primaries {
+        Primaries::DisplayP3 => Some(&SRGB_TO_P3),
+        Primaries::Rec2020 => Some(&SRGB_TO_REC2020),
+        _ => None,
+    };
+    let mut mat = if let Some(p) = pm {
+        let mut out = [[0.0f32; 3]; 3];
+        for (r, orow) in out.iter_mut().enumerate() {
+            for (c, slot) in orow.iter_mut().enumerate() {
+                *slot = (f64::from(p[r][0]) * f64::from(opsin.inv_mat[0][c])
+                    + f64::from(p[r][1]) * f64::from(opsin.inv_mat[1][c])
+                    + f64::from(p[r][2]) * f64::from(opsin.inv_mat[2][c]))
+                    as f32;
+            }
+        }
+        out
+    } else {
+        opsin.inv_mat
+    };
+    if target.opsin_scale != 1.0 {
+        for row in &mut mat {
+            for slot in row {
+                *slot *= target.opsin_scale;
             }
         }
     }
+    mat
 }
 
 /// Convert a single XYB triplet to target-space encoded `[R, G, B]` in `[0, 1]`.
@@ -1475,6 +1931,7 @@ fn pack_output(
     planes: &[Vec<f32>; 3],
     alpha: Option<&[i32]>,
     out: &mut [u8],
+    simd: bool,
 ) {
     let npx = (hdr.width as usize) * (hdr.height as usize);
     let is_u16 = hdr.bits_per_sample == 16;
@@ -1483,6 +1940,61 @@ fn pack_output(
     let num_color = if hdr.is_gray { 1usize } else { 3usize };
     let out_ch = num_color + usize::from(alpha.is_some());
     let target = XybTarget::from_header(hdr);
+
+    let is_srgb_oetf = target.gamma_exp.is_none()
+        && !matches!(
+            target.tf,
+            TransferFn::Linear
+                | TransferFn::Gamma22
+                | TransferFn::Gamma24
+                | TransferFn::Custom(1)
+                | TransferFn::Custom(17)
+                | TransferFn::Hlg
+                | TransferFn::Pq
+        );
+    if hdr.xyb_encoded && !is_u16 && !hdr.is_gray && alpha.is_none() && is_srgb_oetf {
+        let mat = fused_xyb_matrix(&hdr.opsin, &target);
+        #[cfg(feature = "simd")]
+        if simd {
+            let p = libimg_simd::JxlXybParams {
+                bias_cbrt: target.bias_cbrt,
+                opsin_biases: hdr.opsin.opsin_biases,
+                mat,
+            };
+            libimg_simd::jxl_xyb_to_srgb_u8(
+                &planes[0][..npx],
+                &planes[1][..npx],
+                &planes[2][..npx],
+                &p,
+                &mut out[..npx * 3],
+            );
+            return;
+        }
+        let _ = simd;
+        let bc = target.bias_cbrt;
+        let ob = hdr.opsin.opsin_biases;
+        let px = &planes[0][..npx];
+        let py = &planes[1][..npx];
+        let pb = &planes[2][..npx];
+        for (i, dst) in out[..npx * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let xv = px[i];
+            let yv = py[i];
+            let bv = pb[i];
+            let gl = (yv + xv) - bc[0];
+            let gm = (yv - xv) - bc[1];
+            let gs = bv - bc[2];
+            let ml = (gl * gl) * gl + ob[0];
+            let mm = (gm * gm) * gm + ob[1];
+            let ms = (gs * gs) * gs + ob[2];
+            let r = (mat[0][0] * ml + mat[0][1] * mm) + mat[0][2] * ms;
+            let g = (mat[1][0] * ml + mat[1][1] * mm) + mat[1][2] * ms;
+            let bl = (mat[2][0] * ml + mat[2][1] * mm) + mat[2][2] * ms;
+            dst[0] = (fast_linear_to_srgb(r) * 255.0 + 0.5) as u8;
+            dst[1] = (fast_linear_to_srgb(g) * 255.0 + 0.5) as u8;
+            dst[2] = (fast_linear_to_srgb(bl) * 255.0 + 0.5) as u8;
+        }
+        return;
+    }
 
     for i in 0..npx {
         let raw = [planes[0][i], planes[1][i], planes[2][i]];
@@ -1523,17 +2035,176 @@ fn pack_output(
     }
 }
 
+fn dequant_and_reconstruct_group(
+    ctx: &GroupDecodeCtx<'_>,
+    dq_cache: &DequantCache,
+    origin: (usize, usize),
+    sc: &mut GroupScratch,
+    target: &mut PlaneTarget<'_>,
+) -> ImgResult<()> {
+    for &blk in &sc.blocks {
+        let info = ACS_TABLE[blk.acs_id as usize];
+        let n = 64 * usize::from(info.cx) * usize::from(info.cy);
+        let inv_q = ctx.params.inv_global_scale / (blk.raw_quant as f32);
+        let dq = dq_cache.get_cached(usize::from(info.quant_kind))?;
+        for (c, dqc) in dq.iter().enumerate() {
+            let qs = &sc.q_group[c][blk.coeff_off..blk.coeff_off + n];
+            #[cfg(feature = "simd")]
+            if ctx.simd {
+                if sc.deq[c].len() < n {
+                    sc.deq[c] = try_alloc_filled(n, 0.0f32, ctx.budget)?;
+                }
+                libimg_simd::jxl_dequant_block_f32(
+                    qs,
+                    &dqc[..n],
+                    &mut sc.deq[c][..n],
+                    ctx.hdr.opsin.quant_biases[c],
+                    ctx.hdr.opsin.quant_bias_numerator,
+                    inv_q,
+                );
+                continue;
+            }
+            let _ = ctx.hdr;
+            ensure_len_f32(&mut sc.deq[c], n, ctx.budget)?;
+            let dst = &mut sc.deq[c][..n];
+            for i in 0..n {
+                if qs[i] != 0 {
+                    dst[i] = (ctx.bias.adjust(c, qs[i]) * dqc[i]) * inv_q;
+                }
+            }
+        }
+        reconstruct_block(
+            ctx,
+            blk,
+            origin,
+            [true; 3],
+            &mut sc.deq,
+            &mut sc.lf_tmp,
+            target,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn epf_pass_parallel(
+    planes: &mut [Vec<f32>; 3],
+    tmp_flat: &mut [f32],
+    sigma_grid: &[f32],
+    cfg: EpfPassCfg,
+    workers: usize,
+    exec: &super::JxlBandExecutor<'_>,
+) -> ImgResult<()> {
+    let (w, h) = (cfg.w, cfg.h);
+    let band_h = h.div_ceil(workers).max(16);
+    let band_elems = 3 * band_h * w;
+    {
+        let s = [
+            planes[0].as_slice(),
+            planes[1].as_slice(),
+            planes[2].as_slice(),
+        ];
+        let mut bands: Vec<&mut [f32]> = tmp_flat.chunks_mut(band_elems).collect();
+        exec(&mut bands, &|bi, band| {
+            let y0 = bi * band_h;
+            let bh = band_h.min(h - y0);
+            let plane_len = bh * w;
+            let (b0, rest) = band.split_at_mut(plane_len);
+            let (b1, b2) = rest.split_at_mut(plane_len);
+            for ly in 0..bh {
+                let y = y0 + ly;
+                let ro = ly * w;
+                let by = y >> 3;
+                let srow = &sigma_grid[by * cfg.bw..(by + 1) * cfg.bw];
+                epf_row(
+                    s,
+                    [
+                        &mut b0[ro..ro + w],
+                        &mut b1[ro..ro + w],
+                        &mut b2[ro..ro + w],
+                    ],
+                    srow,
+                    y,
+                    cfg,
+                );
+            }
+            Ok(())
+        })?;
+    }
+    for (bi, band) in tmp_flat.chunks(band_elems).enumerate() {
+        let y0 = bi * band_h;
+        let bh = band_h.min(h - y0);
+        let plane_len = bh * w;
+        let dst_off = y0 * w;
+        planes[0][dst_off..dst_off + plane_len].copy_from_slice(&band[..plane_len]);
+        planes[1][dst_off..dst_off + plane_len].copy_from_slice(&band[plane_len..2 * plane_len]);
+        planes[2][dst_off..dst_off + plane_len]
+            .copy_from_slice(&band[2 * plane_len..3 * plane_len]);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_gaborish_parallel(
+    planes: &mut [Vec<f32>; 3],
+    dims: (usize, usize),
+    rf: &RestorationFilter,
+    tmp: &mut [f32],
+    workers: usize,
+    exec: &super::JxlBandExecutor<'_>,
+) -> ImgResult<()> {
+    let (w, h) = dims;
+    let band_h = h.div_ceil(workers).max(16);
+    for (c, plane) in planes.iter_mut().enumerate() {
+        let (w1, w2) = rf.gab_weights[c];
+        let denom = 1.0 + 4.0 * (w1 + w2);
+        if !denom.is_finite() || denom.abs() < 1e-6 {
+            continue;
+        }
+        let inv = 1.0 / denom;
+        let ks = (inv, w1 * inv, w2 * inv);
+        {
+            let src = plane.as_slice();
+            let mut bands: Vec<&mut [f32]> = tmp.chunks_mut(band_h * w).collect();
+            exec(&mut bands, &|bi, band| {
+                let y0 = bi * band_h;
+                let bh = band_h.min(h - y0);
+                gaborish_rows(src, band, dims, y0, bh, ks);
+                Ok(())
+            })?;
+        }
+        plane.copy_from_slice(tmp);
+    }
+    Ok(())
+}
+
+/// Execution options for [`decode_vardct_frame`].
+pub(super) struct VarDctDecodeOpts<'a> {
+    pub(super) alpha_ec_idx: Option<usize>,
+    pub(super) out_bytes: usize,
+    pub(super) compressed_bytes: u64,
+    pub(super) simd: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) max_workers: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) executor: Option<&'a super::JxlBandExecutor<'a>>,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) _marker: core::marker::PhantomData<&'a ()>,
+}
+
 /// Decode a complete ISO/IEC 18181-1 VarDCT frame into interleaved `u8`/`u16`
 /// output bytes (with strict [`ResourceBudget`] pre-allocation checks).
 pub(super) fn decode_vardct_frame(
     hdr: &CodestreamHeader,
     fh: &FrameHeader,
     sections: &[&[u8]],
-    alpha_ec_idx: Option<usize>,
-    out_bytes: usize,
-    compressed_bytes: u64,
+    opts: VarDctDecodeOpts<'_>,
     budget: &ResourceBudget,
 ) -> ImgResult<Vec<u8>> {
+    let alpha_ec_idx = opts.alpha_ec_idx;
+    let out_bytes = opts.out_bytes;
+    let compressed_bytes = opts.compressed_bytes;
+    let simd = cfg!(feature = "simd") && opts.simd;
     let w = hdr.width as usize;
     let h = hdr.height as usize;
     let npx = w
@@ -1703,107 +2374,233 @@ pub(super) fn decode_vardct_frame(
         try_alloc_filled(npx, 0.0f32, budget)?,
     ];
     let dct = DctTables::new();
+    let bias = QuantBiasLut::new(&hdr.opsin);
     let mut dq_cache = DequantCache::new_default(fh.x_qm_scale, fh.b_qm_scale);
-    let mut sc = GroupScratch {
-        blocks: try_alloc_cap(max_gb, budget)?,
-        deq: [Vec::new(), Vec::new(), Vec::new()],
-        lf_tmp: [0.0f32; 1024],
-        q_group: [Vec::new(), Vec::new(), Vec::new()],
-    };
+    for qk in 0..NUM_QUANT_KINDS {
+        if (used_qk_mask >> qk) & 1 != 0 {
+            let _ = dq_cache.get(qk, budget)?;
+        }
+    }
     let gctx = GroupDecodeCtx {
         hdr,
         params: &params,
         meta: &meta,
         dct: &dct,
+        bias: &bias,
         budget,
         w,
         h,
+        simd,
     };
     let pass_base_sec = 1 + fh.num_lf_groups + 1;
     let ngx = fh.num_groups_x as usize;
 
-    for g in 0..fh.num_groups {
-        let gx0 = (g % ngx) * GROUP_BLOCKS;
-        let gy0 = (g / ngx) * GROUP_BLOCKS;
-        let gbw = GROUP_BLOCKS.min(bw - gx0);
-        let gbh = GROUP_BLOCKS.min(bh - gy0);
-        let total_coeffs = collect_group_blocks(&meta, gx0, gy0, gbw, gbh, &mut sc.blocks);
-        if fh.num_passes == 1 {
-            if single_section {
-                decode_group_pass_single(
-                    &mut single_br,
-                    &gctx,
-                    &hfg,
-                    &mut dq_cache,
-                    (gx0, gy0),
-                    &mut sc,
-                    &mut planes,
-                )?;
-                mod_state.decode_pass_group(&mut single_br, fh, 0, g)?;
-            } else {
-                let mut br = BitReader::new(sections[pass_base_sec + g]);
-                decode_group_pass_single(
-                    &mut br,
-                    &gctx,
-                    &hfg,
-                    &mut dq_cache,
-                    (gx0, gy0),
-                    &mut sc,
-                    &mut planes,
-                )?;
-                mod_state.decode_pass_group(&mut br, fh, 0, g)?;
-            }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut decoded_parallel = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(exec) = opts.executor
+        && !single_section
+        && fh.num_groups > 1
+        && opts.max_workers > 1
+        && !mod_state.has_pass_groups()
+    {
+        let max_gpw = w.min(GROUP_BLOCKS * 8);
+        let max_gph = h.min(GROUP_BLOCKS * 8);
+        let max_gpx = max_gpw * max_gph;
+        let tile_elems = 3 * max_gpx;
+        let tile_bytes = (tile_elems as u64).saturating_mul(4);
+        let worker_scratch = blocks_bytes
+            .saturating_add(deq_bytes)
+            .saturating_add(q_group_bytes);
+        let lz77_reserve = if hfg.passes.iter().any(|p| p.histograms.uses_lz77()) {
+            (1u64 << 20) * 4
         } else {
-            for qg in &mut sc.q_group {
-                if qg.len() < total_coeffs {
-                    *qg = try_alloc_filled(total_coeffs, 0i32, budget)?;
-                } else {
-                    qg[..total_coeffs].fill(0);
+            0
+        };
+        let per_slot = tile_bytes
+            .saturating_add(worker_scratch)
+            .saturating_add(lz77_reserve);
+        let avail = budget.max_live_bytes.saturating_sub(decode_live);
+        let budget_cap = avail
+            .checked_div(per_slot)
+            .map_or(0, |q| usize::try_from(q).unwrap_or(usize::MAX));
+        let workers = opts.max_workers.min(fh.num_groups).min(budget_cap).min(64);
+        if workers >= 2 {
+            let mut batch_buf = try_alloc_filled(workers * tile_elems, 0.0f32, budget)?;
+            let dq_ref = &dq_cache;
+            let hfg_ref = &hfg;
+            let gctx_ref = &gctx;
+            let mut g_base = 0usize;
+            while g_base < fh.num_groups {
+                let count = workers.min(fh.num_groups - g_base);
+                let active = &mut batch_buf[..count * tile_elems];
+                {
+                    let mut bands: Vec<&mut [f32]> = active.chunks_exact_mut(tile_elems).collect();
+                    exec(&mut bands, &|slot, band| {
+                        let g = g_base + slot;
+                        let gx0 = (g % ngx) * GROUP_BLOCKS;
+                        let gy0 = (g / ngx) * GROUP_BLOCKS;
+                        let gbw = GROUP_BLOCKS.min(bw - gx0);
+                        let gbh = GROUP_BLOCKS.min(bh - gy0);
+                        let ox = gx0 * 8;
+                        let oy = gy0 * 8;
+                        let gpw = (gbw * 8).min(w - ox);
+                        let gph = (gbh * 8).min(h - oy);
+                        let gpx = gpw * gph;
+                        let (t0, rest) = band[..3 * gpx].split_at_mut(gpx);
+                        let (t1, t2) = rest.split_at_mut(gpx);
+                        let mut target = PlaneTarget {
+                            planes: [t0, t1, t2],
+                            stride: gpw,
+                            origin_x: ox,
+                            origin_y: oy,
+                        };
+                        let mut sc = GroupScratch {
+                            blocks: try_alloc_cap(gbw * gbh, budget)?,
+                            deq: [Vec::new(), Vec::new(), Vec::new()],
+                            lf_tmp: [0.0f32; 1024],
+                            q_group: [Vec::new(), Vec::new(), Vec::new()],
+                        };
+                        let total_coeffs =
+                            collect_group_blocks(&meta, gx0, gy0, gbw, gbh, &mut sc.blocks);
+                        if fh.num_passes == 1 {
+                            let mut br = BitReader::new(sections[pass_base_sec + g]);
+                            decode_group_pass_single(
+                                &mut br,
+                                gctx_ref,
+                                hfg_ref,
+                                dq_ref,
+                                (gx0, gy0),
+                                &mut sc,
+                                &mut target,
+                            )?;
+                        } else {
+                            for qg in &mut sc.q_group {
+                                *qg = try_alloc_filled(total_coeffs, 0i32, budget)?;
+                            }
+                            for p in 0..fh.num_passes {
+                                let mut br =
+                                    BitReader::new(sections[pass_base_sec + p * fh.num_groups + g]);
+                                decode_group_pass_accum(
+                                    &mut br,
+                                    gctx_ref,
+                                    hfg_ref,
+                                    p,
+                                    fh.min_shift[p],
+                                    (gx0, gy0),
+                                    &mut sc,
+                                )?;
+                            }
+                            dequant_and_reconstruct_group(
+                                gctx_ref,
+                                dq_ref,
+                                (gx0, gy0),
+                                &mut sc,
+                                &mut target,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                 }
-            }
-            for p in 0..fh.num_passes {
-                let mut br = BitReader::new(sections[pass_base_sec + p * fh.num_groups + g]);
-                decode_group_pass_accum(
-                    &mut br,
-                    &gctx,
-                    &hfg,
-                    p,
-                    fh.min_shift[p],
-                    (gx0, gy0),
-                    &mut sc,
-                )?;
-                mod_state.decode_pass_group(&mut br, fh, p, g)?;
-            }
-            for &blk in &sc.blocks {
-                let info = ACS_TABLE[blk.acs_id as usize];
-                let n = 64 * usize::from(info.cx) * usize::from(info.cy);
-                let inv_q = params.inv_global_scale / (blk.raw_quant as f32);
-                let dq = dq_cache.get(usize::from(info.quant_kind), budget)?;
-                for (c, dqc) in dq.iter().enumerate() {
-                    ensure_len_f32(&mut sc.deq[c], n, budget)?;
-                    let qs = &sc.q_group[c][blk.coeff_off..blk.coeff_off + n];
-                    let dst = &mut sc.deq[c];
-                    for i in 0..n {
-                        if qs[i] != 0 {
-                            dst[i] = adjust_quant_bias(&hdr.opsin, c, qs[i]) * dqc[i] * inv_q;
+                for slot in 0..count {
+                    let g = g_base + slot;
+                    let gx0 = (g % ngx) * GROUP_BLOCKS;
+                    let gy0 = (g / ngx) * GROUP_BLOCKS;
+                    let ox = gx0 * 8;
+                    let oy = gy0 * 8;
+                    let gpw = (GROUP_BLOCKS.min(bw - gx0) * 8).min(w - ox);
+                    let gph = (GROUP_BLOCKS.min(bh - gy0) * 8).min(h - oy);
+                    let gpx = gpw * gph;
+                    let tile = &active[slot * tile_elems..slot * tile_elems + 3 * gpx];
+                    for (c, plane) in planes.iter_mut().enumerate() {
+                        let tp = &tile[c * gpx..(c + 1) * gpx];
+                        for y in 0..gph {
+                            let drow = (oy + y) * w + ox;
+                            let srow = y * gpw;
+                            plane[drow..drow + gpw].copy_from_slice(&tp[srow..srow + gpw]);
                         }
                     }
                 }
-                reconstruct_block(
-                    &gctx,
-                    blk,
-                    gx0,
-                    gy0,
-                    &mut sc.deq,
-                    &mut sc.lf_tmp,
-                    &mut planes,
-                );
+                g_base += count;
+            }
+            decoded_parallel = true;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let decoded_parallel = false;
+
+    if !decoded_parallel {
+        let mut sc = GroupScratch {
+            blocks: try_alloc_cap(max_gb, budget)?,
+            deq: [Vec::new(), Vec::new(), Vec::new()],
+            lf_tmp: [0.0f32; 1024],
+            q_group: [Vec::new(), Vec::new(), Vec::new()],
+        };
+        let [ref mut p0, ref mut p1, ref mut p2] = planes;
+        let mut target = PlaneTarget {
+            planes: [p0.as_mut_slice(), p1.as_mut_slice(), p2.as_mut_slice()],
+            stride: w,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        for g in 0..fh.num_groups {
+            let gx0 = (g % ngx) * GROUP_BLOCKS;
+            let gy0 = (g / ngx) * GROUP_BLOCKS;
+            let gbw = GROUP_BLOCKS.min(bw - gx0);
+            let gbh = GROUP_BLOCKS.min(bh - gy0);
+            let total_coeffs = collect_group_blocks(&meta, gx0, gy0, gbw, gbh, &mut sc.blocks);
+            if fh.num_passes == 1 {
+                if single_section {
+                    decode_group_pass_single(
+                        &mut single_br,
+                        &gctx,
+                        &hfg,
+                        &dq_cache,
+                        (gx0, gy0),
+                        &mut sc,
+                        &mut target,
+                    )?;
+                    mod_state.decode_pass_group(&mut single_br, fh, 0, g)?;
+                } else {
+                    let mut br = BitReader::new(sections[pass_base_sec + g]);
+                    decode_group_pass_single(
+                        &mut br,
+                        &gctx,
+                        &hfg,
+                        &dq_cache,
+                        (gx0, gy0),
+                        &mut sc,
+                        &mut target,
+                    )?;
+                    mod_state.decode_pass_group(&mut br, fh, 0, g)?;
+                }
+            } else {
+                for qg in &mut sc.q_group {
+                    if qg.len() < total_coeffs {
+                        *qg = try_alloc_filled(total_coeffs, 0i32, budget)?;
+                    } else {
+                        qg[..total_coeffs].fill(0);
+                    }
+                }
+                for p in 0..fh.num_passes {
+                    let mut br = BitReader::new(sections[pass_base_sec + p * fh.num_groups + g]);
+                    decode_group_pass_accum(
+                        &mut br,
+                        &gctx,
+                        &hfg,
+                        p,
+                        fh.min_shift[p],
+                        (gx0, gy0),
+                        &mut sc,
+                    )?;
+                    mod_state.decode_pass_group(&mut br, fh, p, g)?;
+                }
+                dequant_and_reconstruct_group(&gctx, &dq_cache, (gx0, gy0), &mut sc, &mut target)?;
             }
         }
     }
 
     // Free decode scratch before allocating restoration buffers.
-    drop(sc);
     drop(hfg);
     drop(dq_cache);
     meta.lf = [Vec::new(), Vec::new(), Vec::new()];
@@ -1811,30 +2608,45 @@ pub(super) fn decode_vardct_frame(
     // 5. Restoration filters: Gaborish then EPF (ISO/IEC 18181-1 Annex J).
     let rf = &fh.restoration;
     if rf.epf_iters > 0 {
-        let mut tmp = [
-            try_alloc_filled(npx, 0.0f32, budget)?,
-            try_alloc_filled(npx, 0.0f32, budget)?,
-            try_alloc_filled(npx, 0.0f32, budget)?,
-        ];
-        if rf.gab {
-            apply_gaborish(&mut planes, w, h, rf, &mut tmp[0]);
-        }
         let mut sigma = try_alloc_filled(nb, 0.0f32, budget)?;
         let qmul = inv_global_scale * rf.epf_quant_mul;
         for (i, slot) in sigma.iter_mut().enumerate() {
             let s = rf.epf_sharp_lut[usize::from(meta.sharpness[i]) & 7];
             *slot = (qmul / (meta.raw_quant[i] as f32)) * s;
         }
-        if rf.epf_iters == 3 {
-            epf_pass(&planes, &mut tmp, (w, h, bw), &sigma, rf, 0);
-            core::mem::swap(&mut planes, &mut tmp);
+        #[cfg(not(target_arch = "wasm32"))]
+        let par_rest = opts
+            .executor
+            .filter(|_| opts.max_workers > 1 && h >= 64 && npx >= 65_536);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(exec) = par_rest {
+            let workers = opts.max_workers.min(h / 16).min(64);
+            let mut tmp_flat = try_alloc_filled(npx * 3, 0.0f32, budget)?;
+            if rf.gab {
+                apply_gaborish_parallel(
+                    &mut planes,
+                    (w, h),
+                    rf,
+                    &mut tmp_flat[..npx],
+                    workers,
+                    exec,
+                )?;
+            }
+            if rf.epf_iters == 3 {
+                let cfg = EpfPassCfg::new((w, h, bw), rf, 0, simd);
+                epf_pass_parallel(&mut planes, &mut tmp_flat, &sigma, cfg, workers, exec)?;
+            }
+            let cfg1 = EpfPassCfg::new((w, h, bw), rf, 1, simd);
+            epf_pass_parallel(&mut planes, &mut tmp_flat, &sigma, cfg1, workers, exec)?;
+            if rf.epf_iters >= 2 {
+                let cfg2 = EpfPassCfg::new((w, h, bw), rf, 2, simd);
+                epf_pass_parallel(&mut planes, &mut tmp_flat, &sigma, cfg2, workers, exec)?;
+            }
+        } else {
+            run_restoration_seq(&mut planes, (w, h, bw), &sigma, rf, simd, budget)?;
         }
-        epf_pass(&planes, &mut tmp, (w, h, bw), &sigma, rf, 1);
-        core::mem::swap(&mut planes, &mut tmp);
-        if rf.epf_iters >= 2 {
-            epf_pass(&planes, &mut tmp, (w, h, bw), &sigma, rf, 2);
-            core::mem::swap(&mut planes, &mut tmp);
-        }
+        #[cfg(target_arch = "wasm32")]
+        run_restoration_seq(&mut planes, (w, h, bw), &sigma, rf, simd, budget)?;
     } else if rf.gab {
         let mut tmp = try_alloc_filled(npx, 0.0f32, budget)?;
         apply_gaborish(&mut planes, w, h, rf, &mut tmp);
@@ -1858,6 +2670,37 @@ pub(super) fn decode_vardct_frame(
         None
     };
     let mut out = try_alloc_filled(out_bytes, 0u8, budget)?;
-    pack_output(hdr, &planes, alpha, &mut out);
+    pack_output(hdr, &planes, alpha, &mut out, simd);
     Ok(out)
+}
+
+fn run_restoration_seq(
+    planes: &mut [Vec<f32>; 3],
+    dims: (usize, usize, usize),
+    sigma: &[f32],
+    rf: &RestorationFilter,
+    simd: bool,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let (w, h, _) = dims;
+    let npx = w * h;
+    let mut tmp = [
+        try_alloc_filled(npx, 0.0f32, budget)?,
+        try_alloc_filled(npx, 0.0f32, budget)?,
+        try_alloc_filled(npx, 0.0f32, budget)?,
+    ];
+    if rf.gab {
+        apply_gaborish(planes, w, h, rf, &mut tmp[0]);
+    }
+    if rf.epf_iters == 3 {
+        epf_pass(planes, &mut tmp, sigma, EpfPassCfg::new(dims, rf, 0, simd));
+        core::mem::swap(planes, &mut tmp);
+    }
+    epf_pass(planes, &mut tmp, sigma, EpfPassCfg::new(dims, rf, 1, simd));
+    core::mem::swap(planes, &mut tmp);
+    if rf.epf_iters >= 2 {
+        epf_pass(planes, &mut tmp, sigma, EpfPassCfg::new(dims, rf, 2, simd));
+        core::mem::swap(planes, &mut tmp);
+    }
+    Ok(())
 }

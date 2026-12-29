@@ -709,6 +709,165 @@ mod jxl_vardct_tests {
             Err(ImgError::BudgetExceeded { .. })
         ));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn jxl_vardct_simd_and_parallel_bands_parity_and_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use libimg::{
+            CodecFormat, ImgContext, JxlBandTask, SequentialExecutor, decode_jxl_with_bands,
+            decode_jxl_with_simd,
+        };
+
+        // Synthetic VarDCT bitstreams generated black-box via `cjxl 0.11.2` (`--noise=0`).
+        const VD_1X1: &str = "ff0a0090010013080100d800671328010050a132cab8c1cbb99e2f3f74584cdbb8ced056db1696248a8c639374028724b10c6c5c800c00cc0066eeefef0e102b4900";
+        const VD_3X5: &str = "ff0a2000040c00130801001001671328010050a132cab8c1cbb99e2f3f74584cdbb8ced056db1696248a8c639374028724b10e6c5c800c001e00cc5cb16a0e102b499c237aa62b9b83570332927dff2628";
+        const VD_33X35_E7: &str = "ff0a1001400c001d48000006d34f1200800a9551c60d5ecef57cf9a1c362dac67586b6dab6b084b1d95e18244c00a84203a1257a506d2084a2d6c494fc46511f5c0f1e3eb67de798bf3f5e3e46e6fe070e68e6820bf881230207b9130bcf07e088c0f965a77ceca10dc808739a2070c4070d4c640420000428762411ce013dbbc09be3a3abe8d3ebe1def6335d8936318a8111530190fb5c7701b975eb023bb9ae9002396d5b55128f77c99b1893bafb26e15b09ef1b23a6241112a28b948180d205fbf7171fb8e9119ddc6eed7e43d8139a112383e0f1f84341fb70af3d195ce0b191a5176454e040e54f5c2eb10a0fea387771db7b89e1bad1396592e53b01af4b65e2db3a0ea7d0da4efc9bedcd5fb8796be40758a539b0f12084abb381ee1f73dc470c85e67d57ca1af77252f603a1039e323372288a4779ae7b4be83a1df0483d9d9b013e82ceee3d8e30857046c940765c700e8289aca1ef58668d054976e7e681b51f8220e2741caccd8c6438213f4369143024dcf1d209a3f75f7d47c4fd3d9009b384706c833406";
+        const VD_273X259_MG_EPF3: &str = "ff0a1008200e001488060034914e0055bd0b40020b1800db500a00800a9551c60d5ecef57cf9a1c362dac67586b6dab6b024910099b77201784ff0301894240505c50efecf4a4168c8ecf534bc635e7ed30b58e97028d0e7ec2832f27232630c16bf92340c00a113005828281e10905881c81520734002960a09540000933531bd0c88b498704602affe79980404ca4a40820e49d4958170705080be3724416331e8e036ec48c18320cff9e0e1a6f19f1f9220acaf299fb4d5643e3bd5643d53088017f8ef5d4ff12df24c298783b37d5de601466fe1fa3c4cf86ffbfff9844a87e04be71bdc63aeefc7dfa53bb19f58eeefae41efb53bdd3f1d4acf40d6bed49df46d1d7e7aa51d9136d24f11ee4d99ae541d13eb1399a54965add5fc80b8876de133f6ea69833c75ebfe9ce00bdbfac3bf02f6d1b3db1af5c97ccf71d7dffc9ee2387727a3bc4743d86dfff69bf0b2b842b7ee344c140e4c18701251a73cbe3e14b8f6752ff38896ea1333e6bfd2911a80123864858f63cfa6bf1356867f5c98c7f5c4dbf3d95eb305a1c93e898db732121e12e0ae1d02950a766f356bf4eec574aeec13dae470e47ed31fd5a5e92ce1f0dd1db59cf5fbff400386ce3fac76ef7f98cf1dfc78a5120610184dbf6575ffff4e5d9f5fc3c16e4bdfb017bdf77abffa0f3f2ff6b3bf180f5e865ffc93ce71d6ea0ffe8d19f9f5e84a5d3cf87406f00dcc983eb254ca1331dfe78f4b68d7df9d2a8173815087cbbb7ee1b91d38b5c5ab93327b483565278d808fed1ffa840b5a1a0df8cef8eb14e7845b1b9debdf14c75770f4a98de71cf8b3fcf2351ce2de61e396f6985fd0f0eddc4b6fd718887e022e463f8bfd527a15ebb3418858c4f938e8a4dea8f3ab93ae18ba843f48d90d487c4279c3eba85e0147d08ba77ae330a419fa0edfedc58881f295b789a588f97f07ae4fa595d924efe36fa60d66f8e184efe9b7261f0a5f6810e14dc220e74481fb3de9982fb12218e7780ae272640102a0f3ff0882da490d1429b73788e9c06cf38b4bed407fad7286d41293f623b0389a059a45280982adcc7341da2163b02a3d8a4178567949cf85fa5697337243bcfbdac0a0441b2c673d2da8deabb8a6c1a743bcf40e43e0e6f9db16db09965c212096cc7388abc9eabbf2ebb4c84284e887f5febc080dd4f19a0c4a2b86d9efb8b1a9110d08a1028a2d3fbe0c8939e633a794f13dd0148f5b89d5ce5f6a72fbdc8f16f9b65a3bf38cadaa583ca3c3864a00304d2f8daaa6db6c17be361d35c2806df4d5e5f6463563f58949b274ad6720d6cf3ae5e61dce1825e7b463c1fd1393825f0fd39044828af7ac4376959a48ecf4825d65bbbabf15bfa00f14bd2b5537a9981e46e9480e14264d6d74de77d0921f2ac3853669819ab5566644251557ea3cf8fe7931a51a0f8a686b2869d86eafa38db335f6258da7e80aad4ca738ddb32793d5f1c0d4a69ba1a57ba1f4c5396f581a559b0fd74bbaed2db723f9c79fccbde7e19a0f556045607ac1a7fae7fefdfb87329183503c14b96ba44a84401aa404fa81a55b51c91238f7809473409e19041bf2b158150f88460f18935328ca34cf9b560c0e6974faddf623a6e1f22df0e6511f1a99664068d6e324a45d1cd9fe09e4cfa41491eeeaa30c8b8d63f5b0825dd749ecd74a244df284a40e6a574f7f44ca62899f02d67d9948e4561bd0cf0a26d1801611c8600b544c2fe803874ee774cfc7ca6e4eccb2ec26286127ba5aa1cb86320c197bdc776711e78ee47f696f8dfbe6ef0b51868d32d3d082595a56f9b02ca6f1df296ad84adac94474e193dea4028da451b06e5e2bd373228c0e2046a8a82cdc692499900ae66ffbb1350bd6ccad4b135b171432e0cb4a2a5be54b0fe2688e2d56722e741a542131b858632a689869f2ea602a87270ee67d5fc422b7926b559fe5d84b0e5967848b7014522eab19e199e8cd1aa7c8be84c423841c6e65119e04d8afa35ceba1257b2600cf3f5933590972e2ab7233c0ce003900c8d131b8b92bcb45451774ef29ed481eed2a643136d278b40394d723fd290d50848afcbbbb11e82e76b07f647baf7d659d7b00bfeb68948b185513c43c3200e8c0a4930681a305021f98770f2d688481418c08704060c8851e886138283d8127436018006118c2c0131a05802f1d160f4041010a02280c6018804170068322cf3dac0034c69b698bb9a5f342adc63e83df27e180294a860c0a04060c140c2c0a040b04472b66c828404f615852252e0a0c06229816882f1e47b56ce0ba85a74b8a009f80592302118c084cee911f1b5204dcbc3dd295d10205e9058a050618080a0c3138e5ec0c3902a5a828e073c91d0fc7073020f0c09a8238fe2de05d86d1d7922085a8372928282828282828282858651870c61873340a5b9c98a81008f0e6865645182767e2d408a121c388133d018661c8540a3d3b0c15052006c7112d43847564bc58e50380fbff97687161685f060176650035948b0130b6e666cf6c7aa63257327f5b4e9227a533e575d32d14f7ef4dbed9100979e6366a9b0e32a11b9dea139ca05af82326c01ccfe067c044eb91f5ed3d0646325d6d7b4f4761de923f7965fd5fb621fab8a53d2e35b0b53f2ec1110a18235ccd90aa1973df89d0b6e7af6917152f3ae0449f3664b91e7a280692f48f7f8157203c59fa8829d0e13ab4de7a0b2c752aa5acd28ff416669c0c1102b44545af7319f5f1ffa5d45383e1bcbb8300679b73dd77b546b15fa242c784276e80d1fa337055a4445567a4aa9133289ce38387f8900acb960fd5a075ab582a288175bba59e3344bd20839925476ec61af12d8b6462c470eb9c7a65593a7ad1833533e4798b2b2ff7f5f80d9ca0e9fd2d9827cba2e6edec062283919faacd33f0ba1131635c4d2198f5da2b08c65f8760e146308d2dcc4c91529f3f165309a3c06a87180a6759d773c3333ac8ffa35c8d964bb0078ffb6062b9e219a1413a3685ec2955db63ddd4d5aa57166823ac29dba81997f804249a8c8bf885c2b823d4bc8655365159072caaec8e5aa64cc1de28618082e8449c31cba051c9c52ad6e940842df2d655bd38cf2893d36a9c175a1ac7201e9d5008c96c32cfdef3d6771666550eacea8fc2fee7e5441cd0d02f32a6db368afc3eceb68e36e3efcd8eae46de01cbb7ada9c50b64217085ae46b308858d75677d97d2de0960cb810a88e4508c067994d39dbc32efbf34fe9b873812bbdd7701bbba7c2e852f06448a52448143f53fe781714e44a1b13d6c47ebb28ddf1aa904fa8b0761dd0c236e0c0adc0c8fcb5f7f5f15fbf77c15611ee9eb8ca6c44271118195cdba3eaea7d6de6ae72046f8383e5f8dc861ddb98e77fc9ac12e37ac070b8e7fb2ba7dc53c9bd34e003d1e8575198549cd021b2fd34a1b0019b6ed68f3d514e6d5deea3f837c583f60232c6f9c1f33f86d57eba2266489eb4dd25ebfcad7c24dcc6557a51fadc4bc59e68d8d9c42387d98a7098a8287c63710d8d29459753c4fa4bbe8cd201bae0853e9440592e2ddc9e4d6857193f727a8b83bd65236201a021a4079bbdc199f461bd6a77c514e29755b1c500be64ab5480263ce2eead9fe0b82a958f2e62e6c9d8cf0eb4f4020e612791b7ca8bb183b95c2eb6dc5d7504ea7f28b90ec4aec02ecd4ccb9ee4064ef0b470f0302a29886843d17daaa093845b800a23e87f99522e2f68157280700c8a174c966930546004298d787b0210b9a12905eea388c5adeaa96e2e14a185f01cbce00d9bbcdec57bd02bf4f4d80e1a8ac6d02223b68a545b66ee784016454c9b7bfb40917deca73db5f10af50ecc052e1835a8234884276857be3a0074da9cf714c3207f64774f07d73da369500846c427af57bd0d8b3d672c99640de15b1f7c9935d467841df9fcb419b3a14400eeba0e01fb39cfd4eb4abfc4d8338cef4951455b89895b775fcdc77f90104662f6b5af33453f77f55458953845edd5cc95daf9ae9cb6eae941eb25c2b8f478d50f2525784bb14336071b17ef76cef8d9c35ef3fd24aa3838f0bf1df601fd69af0d28973d5aef75912bda1fc9aa3a14614905d00568698511c7f187ab1b684d0a96b7ed7fee49e4506f221efa223e904e1f91dab7115eb519b7420588df692507e649e98e96cbf258f5dbc4507e1a7d113d42d4f4fb155c804d9246857fde9ebb8c83bc72e202383ec21b2990522f77e36a4d141784a87b98d8762eeff076315d96e08809473a070c30b9ae5ed102fae3c3f0176e64e85fa10bb119f6e294bf1f259bbad0af38364ae09345e1bdb795dc955aa17a8f1fc05e92da1b051b96ef78ce87da7d4ba62811e54c2b856314663a0eae100fb27e8e1e4d24fc04c4fa3e8be9e47f36c03dc8a59dde967bd237bd867d29fece09a1ccfa0c73b995d81b09c4b7a193d0fc6356514570a0fc48b074d2bbccf31efa7dd52aea5102ec0a844f7a806046604d5c41aba4c4da22a6bd1522d9cb0c9268692cca770f326cd97df870670373e2dad6e28fcea62a9a636c373ea6fdcecd84d5e344ca95d79ffb7aae76ff6f02bed086dd972c6af8e8aac5abaa3f2d19b89d85fa7c82b8f67dd6c5e3269255dc941b6aedf9d54c12f2dd0dfe6e4fb6e37552c4d6d10f8dda24c4b55feb5205c60ad5e5372e3a73f81ce9d7e1c7f597701e8b8cb0343cbb824559614eb78e16e30a7dffa121f2f84547e82bae9be8618395b07d30505cfb8f1e3aad2ce50b7754f453e042be49d4b48b604c480ab06af7e5aeaab260fd3fa1d420277f0e05cff2b4cfbb952376705c4b2b75faabf73dff4fabaea8e1bef73cf5296833945738178a59d906f13d27a6e276776603652181b42c20c55c6827fb2cf6bb1a27d57654c393df3a40d8ebe492dbd47c3937fadfe5a79296a79db91df59c3029be5676c0fe6a3145bcc20e816aa2434c66ff8903aec3d022a3d0ecb4906689909482a2205511dde2902bea722693d78753a68258ef0caa35983b403992f04003b1fe9b54d19e3a0760619ace5b0fdd8285a64ccda3a403838636a6f911b20d2ae598b801cc0ae6aec08f315c5e6e249baa5c3015fbbbb0defe57fac5270ed813434a0c66c35a70b4c65295522d72ff4e0f11077ffe335a3ca0b356af6b7de1762f1552b570a32381fb238b2f97df325ae099c00b92037c63aa526b570545b958ac2d6e8ece66df32066241214490e03f50721b97f47f373a251631bd34393e971341a03c2a52343e32228093cd7cc5fa8889bc2a1d200d6fc903700c033";
+        const VD_273X65_MG_PROG: &str = "ff0a0002200e0054150802001cc16f440451600086a000d36b0900800a9551c60d5ecef57cf9a1c362dac67586b6dab6b024910099b77201784ff0301894240505c50ef84f53101ab52c511229528ce6c32804f9cc9e62c9231963b0c8000c09d59000473275f86729ca9c43190e1583a2a50042110b920d3ad1bb9e640ffb2c520ae54a484032f61b7850101b7248fd2c52d75864deef3873e3b37a16643d7a3c84e0fffdb4b92ef92f5d71071f6d51f835de819c3ee93ad21f3d12874b220eafc52361bc5f1c2dd22f909970e5db4fc02fbfd8717eb4a87d76fa6ff63ba6c17affc8fcbe7ff8cd16ced467a7074717d2cb1bf7e9732b7b73bb698aaebb75a782bb356e67ac63f07683d416ef8ef1025ee9cda6d56bceda204f539be81de6f5bb58689b762a0ed377677792e697aced3c750c79b829051ac77ad53c818eefc76b7be02dc94b772252f6dc0bdea32ab01340f65f9b987881a01a86e9d2a1384b78e73eb5721e636b9f2447401c6e062b5ce40cf52e30a0b16957b699e6b28a784e75475d58f64a95ebddb44b387ae14a3b2ce641741ea79059995aef1be550dfc8aad36393badddd9cdbfbeddf233bff783f8bd1fec906f772b27426aa30e7868937a99c1451b51f9704efe96fa56bd39c75ad81982e26dc55005cee408250ca17984ce7d8c15e03984f5b6c5f645450e92e02de66fe130d2ddd90819e50a7fb1e7e2ec794acde9c0acf5a5e64031c559b288de19de99c11d9f900086e1d00e4e814c62e873d3df46482be5ef0e4144011c6913308501701266429ea39ded7f858448a525a0dd06240204520b13c42c0d8ab5b004bf24c0b00000100917dfa537467c60006c1807cf89eed4db467b7d1311a5482fd2bf5a6addfbd9a23da170014519653104e445e220916e38b68156ae80a282a9defd9dec47a7670475250505050d0220c71ca0c459b314ea25020d0e6d00b00da508cf14ca72d180f0072740a6e73b7a08c7bc0cb92badd3f06d24e899a0d95793d17285a7c3f713806c036204911a3be7ae41831f827f9ef7db559dafd63fc0b613920b1ddf0b596765d0d54fe4b3e9720f876ed43f6a39ff9f31018f82bf88b5cfea830b6beac0c2928587518e22e27c68768ed30a4c88c13c317fc00931e3470aba35ab84fdb5007d8df20290ae2a21cea9dda03db294d84470b4670b310ea09587fe1c8605b11d0881bbccd5499620d4129e4a7b1533c1f3e61266e33c0fc3169107971a3d3c817110306df4b5fb23b9049b4ee5c3fca1bd9dc33109a275876a501cfc090ee03b8f2be19ff0ad0dbcebb6ca74bcf8f14754f1f5222474b6663b35eeb9c28d1799116449155886bd9d20b300d321524eff6e743fa90392c5c87b0eb05fff3851c9f215d902a95de3d3658f3cb62c464fdd9fd9d5a557b7a06b3dc008aa739fe533f2ce628a3dc4d5914e5dd04ff927481b645641529a5444fce9024a00626745e22ff8e4fddcd2e6e15cfb71f75a4e53a776d65a853d9612bff1fa5de01940b0bee2cb997c3f1040f04d679843501498b312233a5c2442ee038cd8a40398ff748aa74aa9cc94b4d5d80a6419377a462dc232f860c679b6a3a02efcfa2f3f15bb114283d693f915f1831fc31fc8e38820200f0cb52e25a95fca01c37561775bff37d2fa70dacb8c5628f9e3f0278facb8f2bfc06a1aa76eb2bb1a3f81df6cd0a77a42895bd618040733937c2e2b41c32b482481ca61475138ff0e73e9d06b27989a3f3dce0b9e1d8db804c757edbfad061d00a2172c279e06890c6f6c462b66439516aaa26fc501cbaa9687dcc09eece67e953fa8d40abaef57fc1d89790c42d7ce3fb9f90a07fa02d742110fa89f9d9753f3d0a7d935407391907b3db00ed05857c13a54a3951b3ab71d59aaa86a1ee1377e3c1a38083ebae60d605998fc02b125f9bdd753963903c4fc0dcb8679b2f6a0876f00ad0ff2387857b16894111255a9f6bef3ef726b45a2316a2d04a7f4dbadd5b70d3d1cba4bcb5287fb56b553bf26c0c1e36b01803ba52280eb12290a4a2c6a43969437e59171f511e3d87b4522e53b9c66627df9d21bf97858693b2cfc4fcbe2dac00bb8a2221d66e57b94842e4a890b9b4dd4553353b7d327275152b3e9b6fbe7f40f4e2f0e3f3a81683247af843164799bb33d05fea379b0124cabbb0338b5b021c19738e5ea4cb43947b8ec483da53e70ea21597ed2eb3dd051104b486702b309b9a64bb7b208d870d4a1e7a85eb0cde2933ed543b525ce77257d82424d852f689549760290b742b91271a76a94b2af7ae81024098898734ed386f8b3d99043c458a115bfcbcfc0b1a857791f6f6809480a9c36745e6429a41055de8d03bb530d2f5f7f29ccb000992ce72985212e34289096f01000074a3bebe2cda4abab195b1fab7ee715f30e810c5fb7aabb12c97d14438caa4f63b58b3";
+        const VD_273X17_MG_RGBA: &str = "ff0a800020829d005080300080412de04186bc00db500a00800a9551c60d5ecef57cf9a1c362dac67586b6dab6b0249192b0dbf5320083bce6cec3281c088af2bd6ccbf7b2150804028140205012d5220505054a29638c3126d201d876dbb214cb4a8cc171f18ec5e72e000200f8c00400e800040c035d3808e833caf8545d1fffef3f1c9507fa84a924ed457f7624bf37f5a49ec2a06e0fa59849f2e352109774faad593b5ace3ecb30f6961ba1f13da191dc9cde789cc72de6a0fde7bcde9f3249df0d0b17e5cd26e37fa45593218e142e76b0845531a6909262065fd6bf0c0bce369a5f53275a977a1ab4c82e118fbf2ccb52ae9b3247ee691e1390701cac8b8b2ec63df4ac9cc83358a8d88dac1f730c6b492e1a9483a65ad8322a6a6101a9a1674e2c4e15b11a1d00e4e8149c37fd14ac90ac592159b38773a008a8cc80d641ab3675b166a3681b63f73bd8455563db4200f98278f3c212320038841b08fef6d057ead3af743a76b79cde62fafe27805522e6827d203eb842db3d02fc953c4ea904a7ea861e240505052e4688b08e1763a20c43e84e1a7a12180ac031c64b6a7ceb00340912457f8926e1a834bc8569b8e1604c8cb29a4ed5837cffbb367b54ba18fb786900def04eb91010dfdff9694ae9e9f2f5fb46b12bb3ed3c7eecbbc55155ba53ec4b1caddb6c1f33f8fdcfa70ddc26be982820e9b1ff6a0fdcf1f74a11e75c5232acc7e2b99595950db6dc85e7e7641f54328ddf7fa7c0d2062dc3f1932789ed4f18d56fa41c0ac36c8885ef4f3c8161212d6e8b9143cfad6f42c4e752dd02b68f7555707d5dc0ce2f1ffefa4e977cf62de1aff436b4f540c7e86b7b36fa643771c4d0d42d5fa0a17a447d1e518882c8b9e9e6837648a51c7a41dc1de364f12cb85f3c83ab571e7d59ce82259da4cbdf474801f5ba87c81d91c2608b5ebb1289bbcd2844018ca0f4389fc365b8aec02531e6a1ab1696c8e81d5659dd143663f6525c025c6537d01b68574628b914b1911d22d6a79892b84ab39915d59c8c8953efe805a691a5995e9bf6f0e028e111b0e8c5bb865ff336ac4c4adb85e158c5e0a7690af1857d05eec37af6e96bc9844c65a5650b97b94dfae9a4db771f3e9af654c24b847c16d049c43ea5d38a939d3fca932845593dc597ed552ecffc3eb9e169b9062fbe5d55848aec3fdb32a91db6dd8bbda9b33908d25390694600d08c92ff5a5d2062ff180a74635de32eb1ba737d302d8bdb5d0a8edb1e64b2b43c57a3a36e5db570f86cfebbcfd8b7c2b45feaae8133bf4dcaea34b9e169a9708c9e2a8d2956be292cdadb29cb4ecc28f3d5ff6a087204771efa0c2b444833c4c2d080baca02d1a4e560b6e36112cac06623f1f4b680977f89c04f6be5164e3852978404450b";
+        const VD_273X17_MG_EPF0: &str = "ff0a8000200e00148800d4c02da0c25a7000db500a00800a9551c60d5ecef57cf9a1c362dac67586b6dab6b02451641c9ba413384c5250ec60fe488761db75c5525756620c56074c024100c05f1c981e1093fc5f1b7dee3ffc1502faa4a9e4ec457f7614c237f5a49cc2a076df359559f5add42fb5c3369edb5bcfbee34aa79e2fc16c210397b9edd57ea38723a1d69b4a1da34eddef8b5aa4db50ad8473d54783f9eaa2b095e266ae46652f6316a3f8ed35735dd8c18f40e0747389390033b372608de2325325aa602b1cb3baed5182e1816310719ee340b726d0b12e1eb060df5d83b0a691ce1d140ab9540a945775a577367a059f861e52291c001c5e1d0024c964e0bce95c1d806e90d2c620a5cdc2dc3f5084a03201000200ce86470528f912f8de9738c020e7b6ee4f2d07cb0b94a242634b508f28002c6083146e98ec16dc74cebe35f938da4440c8ce6c1436e162a41accc605e3153112483122bf65ab87c00a844a80c61aa9bc4ce4668987b506e53e104e69c7f0ddbd0d81f7f7d10449414141412f4508c8773166e81930ef64c5e09838216cd8508e3146e214638c75881096009a4364c625474789ccde161f60475c69ce0048d40d00e482aeb1c743a2bbe17d85ee8b6e97dcdd6dbcdc7475bc80534d460b03ae7119a4c9563d59abaabfeb8bef936fbc2893901ba753b8ddcf1a0be1b9ff2346aca75b98f8daa6c8bead0d263fd2d94c8d510dd505abec677a04ae71aa5e48bc3bbacb25629969d6775761e493dd7f7f8640855e2bdb922e0711843895c3037945ab2d7e6c943ce9ada3024653c28d0acdef6bdce583a98d07b399c45dff1e93ad11ab0139fad2657aa09dd7465984fc1869dec71ddfb9f17fff66121f2b84d0a7b806d53a83affda36f86ffff23f4bcfab0bd9c85023968274561ac6db8e29463f7c7ce03ed3c6ea8b894a31c8e22d008927bf8a89c34d3ef3361b1255dddc16afc0e7db8c7bed7e0c1f31b4e14b57c78b37f49abcd153372421fc2fa38b88b73bfb909a4096c4b99161b00b39bb49c6d962a67174f55150b73f746a39ddcad35b5edcd2f0f26102ed9846ddcdbc01ca34bbacf512d0374e69f0496927127f75b3b8448f479628074864a7ed4e510ed16a814";
+
+        assert_eq!(
+            CodecFormat::Jxl.as_descriptor().supports_simd_decode(),
+            cfg!(feature = "simd")
+        );
+
+        let budget = ResourceBudget::default();
+        let ctx_safe = ImgContext::new(budget.clone())
+            .unwrap()
+            .with_simd_enabled(false);
+        let ctx_simd = ImgContext::new(budget.clone())
+            .unwrap()
+            .with_simd_enabled(true);
+        let seq_exec = SequentialExecutor;
+        #[cfg(feature = "parallel")]
+        let ray_exec = libimg::RayonExecutor::new(4).unwrap();
+
+        let cases: &[(&str, &str, (u32, u32))] = &[
+            ("1x1", VD_1X1, (1, 1)),
+            ("3x5", VD_3X5, (3, 5)),
+            ("33x35_e7", VD_33X35_E7, (33, 35)),
+            ("epf3", EPF3_JXL, (13, 17)),
+            ("prog", PROG_JXL, (13, 17)),
+            ("toc_perm_512x8", TOC_PERM_512X8_JXL, (512, 8)),
+            ("273x259_mg_epf3", VD_273X259_MG_EPF3, (273, 259)),
+            ("273x65_mg_prog", VD_273X65_MG_PROG, (273, 65)),
+            ("273x17_mg_rgba", VD_273X17_MG_RGBA, (273, 17)),
+            ("273x17_mg_epf0", VD_273X17_MG_EPF0, (273, 17)),
+        ];
+
+        for &(label, hx, (ew, eh)) in cases {
+            let raw = from_hex(hx);
+            let base = decode_jxl(&raw, &budget).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(base.dimensions(), (ew, eh), "{label} dims");
+            let s_off = decode_jxl_with_simd(&raw, &budget, false).unwrap();
+            let s_on = decode_jxl_with_simd(&raw, &budget, true).unwrap();
+            assert_eq!(s_off.data, base.data, "{label} simd=false");
+            assert_eq!(s_on.data, base.data, "{label} simd=true bit-exact");
+            assert_eq!(ctx_safe.decode_bytes(&raw).unwrap().data, base.data);
+            assert_eq!(ctx_simd.decode_bytes(&raw).unwrap().data, base.data);
+            assert_eq!(
+                ctx_simd
+                    .decode_bytes_as(&raw, CodecFormat::Jxl)
+                    .unwrap()
+                    .data,
+                base.data
+            );
+            assert_eq!(
+                ctx_simd.decode_jxl_with(&raw, &seq_exec).unwrap().data,
+                base.data
+            );
+            #[cfg(feature = "parallel")]
+            assert_eq!(
+                ctx_simd.decode_jxl_with(&raw, &ray_exec).unwrap().data,
+                base.data,
+                "{label} rayon 4T"
+            );
+
+            for mw in [0usize, 1, 2, 4, 8] {
+                let calls = AtomicUsize::new(0);
+                let max_batch = AtomicUsize::new(0);
+                let exec = |bands: &mut [&mut [f32]], task: &JxlBandTask<'_>| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    max_batch.fetch_max(bands.len(), Ordering::Relaxed);
+                    // Execute in reverse order to catch any cross-band dependency.
+                    for (idx, band) in bands.iter_mut().enumerate().rev() {
+                        task(idx, band)?;
+                    }
+                    Ok(())
+                };
+                let got = decode_jxl_with_bands(&raw, &budget, true, mw, Some(&exec)).unwrap();
+                assert_eq!(got.data, base.data, "{label} mw={mw}");
+                let c = calls.load(Ordering::Relaxed);
+                let mb = max_batch.load(Ordering::Relaxed);
+                if mw <= 1 {
+                    assert_eq!(c, 0, "{label} mw={mw} must not invoke executor");
+                } else if label == "273x259_mg_epf3" {
+                    // 4 PassGroups (in ceil(4/mw) batches) + 3 Gaborish + 3 EPF passes.
+                    let exp_pg = 4usize.div_ceil(mw.min(4));
+                    assert_eq!(c, exp_pg + 6, "{label} mw={mw} calls={c}");
+                    assert!(mb >= 2 && mb <= mw, "{label} mw={mw} mb={mb}");
+                } else if label == "273x65_mg_prog" || label == "273x17_mg_epf0" {
+                    // 2 PassGroups, npx < 65536 (so restoration stays sequential).
+                    assert_eq!(c, 1, "{label} mw={mw} calls={c}");
+                    assert_eq!(mb, 2, "{label} mw={mw} mb={mb}");
+                } else if label == "273x17_mg_rgba" {
+                    // Alpha modular pass group forces sequential PassGroup decode.
+                    assert_eq!(c, 0, "{label} alpha must stay sequential");
+                }
+            }
+            assert_eq!(
+                decode_jxl_with_bands(&raw, &budget, true, 4, None)
+                    .unwrap()
+                    .data,
+                base.data
+            );
+        }
+
+        // Tight `max_live_bytes` on `273x17_mg_epf0` falls back to sequential PassGroup decode
+        // (0 executor calls) while still decoding bit-exactly at the minimum sequential budget.
+        let epf0 = from_hex(VD_273X17_MG_EPF0);
+        let epf0_ref = decode_jxl(&epf0, &budget).unwrap();
+        let (mut lo, mut hi) = (1024u64, 4 * 1024 * 1024);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut b = budget.clone();
+            b.max_live_bytes = mid;
+            if decode_jxl(&epf0, &b).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let mut tight = budget.clone();
+        tight.max_live_bytes = lo;
+        let tight_calls = AtomicUsize::new(0);
+        let tight_exec = |bands: &mut [&mut [f32]], task: &JxlBandTask<'_>| {
+            tight_calls.fetch_add(1, Ordering::Relaxed);
+            for (idx, band) in bands.iter_mut().enumerate() {
+                task(idx, band)?;
+            }
+            Ok(())
+        };
+        let tight_dec = decode_jxl_with_bands(&epf0, &tight, true, 8, Some(&tight_exec)).unwrap();
+        assert_eq!(tight_dec.data, epf0_ref.data);
+        assert_eq!(
+            tight_calls.load(Ordering::Relaxed),
+            0,
+            "tight budget {lo} must fall back to sequential PassGroup decode"
+        );
+
+        // Executor errors propagate cleanly.
+        let fail_exec = |_bands: &mut [&mut [f32]], _task: &JxlBandTask<'_>| {
+            Err(ImgError::malformed("injected band failure", None))
+        };
+        assert!(matches!(
+            decode_jxl_with_bands(&epf0, &budget, true, 4, Some(&fail_exec)),
+            Err(ImgError::MalformedContainer { .. })
+        ));
+    }
 }
 
 #[cfg(feature = "qoi")]

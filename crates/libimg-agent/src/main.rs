@@ -187,6 +187,9 @@ enum Commands {
         /// Allow upscaling above the source width (default: clamp & deduplicate)
         #[arg(long = "allow-upscale", default_value_t = false)]
         allow_upscale: bool,
+        /// Emit 3-channel RGB gain maps when synthesizing UltraHDR outputs (default: single-channel)
+        #[arg(long = "multichannel-gain-map", default_value_t = false)]
+        multichannel_gain_map: bool,
         /// Optional path to write the export manifest (JSON, or NDJSON with `--ndjson`)
         #[arg(long)]
         manifest: Option<PathBuf>,
@@ -566,6 +569,7 @@ fn run_cli(cli: Cli, out_fmt: OutputMode) -> AgentResult<u8> {
             metadata,
             embed_icc,
             allow_upscale,
+            multichannel_gain_map,
             manifest,
             ndjson,
         } => {
@@ -584,6 +588,7 @@ fn run_cli(cli: Cli, out_fmt: OutputMode) -> AgentResult<u8> {
                 metadata_policy,
                 embed_icc,
                 allow_upscale,
+                multichannel_gain_map,
             };
             let result = export_srcset_path(&input, spec, &ctx)?;
             let want_ndjson = ndjson || out_fmt.format == CliFormat::Ndjson;

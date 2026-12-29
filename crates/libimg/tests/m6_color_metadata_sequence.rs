@@ -1306,8 +1306,20 @@ fn avif_gainmap_tmap_and_auxl_roundtrip_and_spatial_drop() {
 
     // (d) pitm pointing directly to the tmap item decodes base image + attaches GainMap.
     let mut pitm_tmap = avif.clone();
-    // Find `tmap` item_id in its `infe` v2 box and rewrite `pitm` v0 item_id.
-    let tmap_pos = pitm_tmap.windows(4).position(|w| w == b"tmap").unwrap();
+    // Skip `ftyp` (which carries the `tmap` compatible brand) to find the `tmap` `infe` v2 box.
+    let ftyp_len = u32::from_be_bytes(pitm_tmap[0..4].try_into().unwrap()) as usize;
+    assert!(
+        pitm_tmap[16..ftyp_len]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| b == b"tmap")
+    );
+    let tmap_pos = ftyp_len
+        + pitm_tmap[ftyp_len..]
+            .windows(4)
+            .position(|w| w == b"tmap")
+            .unwrap();
     let tmap_id = u16::from_be_bytes([pitm_tmap[tmap_pos - 4], pitm_tmap[tmap_pos - 3]]);
     let pitm_pos = pitm_tmap.windows(4).position(|w| w == b"pitm").unwrap();
     pitm_tmap[pitm_pos + 8..pitm_pos + 10].copy_from_slice(&tmap_id.to_be_bytes());
@@ -1374,6 +1386,145 @@ fn avif_gainmap_tmap_and_auxl_roundtrip_and_spatial_drop() {
         ..gm_aux
     };
     assert!(encode_avif_with_gain_map(&plain.spec, &plain.data, opts, Some(&gm_empty)).is_err());
+}
+
+#[test]
+fn avif_gainmap_grpl_altr_ftyp_and_pixi_signaling() {
+    fn iter_boxes(buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < buf.len() {
+            assert!(off + 8 <= buf.len(), "truncated BMFF box at {off}");
+            let sz = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            assert!(sz >= 8 && off + sz <= buf.len(), "bad BMFF box size {sz}");
+            let ty: [u8; 4] = buf[off + 4..off + 8].try_into().unwrap();
+            out.push((ty, &buf[off + 8..off + sz]));
+            off += sz;
+        }
+        out
+    }
+
+    let plain = make_solid_rgba8(16, 12, [120, 80, 40, 255]);
+    let iso = build_iso_21496_payload(false, true);
+    let xmp = br#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#;
+    let fake_av1: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(13)).collect();
+    let opts = AvifEncodeOptions {
+        speed: 10,
+        ..AvifEncodeOptions::default()
+    };
+
+    // (av1C byte 2, expected pixi channels, expected bit depth, include XMP)
+    for (b2, exp_ch, exp_bd, with_xmp) in [
+        (0x1Cu8, 1u8, 8u8, true),  // 8-bit monochrome
+        (0x0Cu8, 3u8, 8u8, false), // 8-bit 3-channel YUV420
+        (0x4Cu8, 3u8, 10u8, true), // 10-bit 3-channel (high_bitdepth)
+        (0x7Cu8, 1u8, 12u8, true), // 12-bit monochrome (high_bitdepth + twelve_bit)
+    ] {
+        let gm = GainMap {
+            kind: GainMapKind::Iso21496,
+            image_format: GainMapImageFormat::Av1,
+            image_data: Arc::from(fake_av1.as_slice()),
+            width: Some(8),
+            height: Some(6),
+            iso_21496: Some(Arc::from(iso.as_slice())),
+            xmp: with_xmp.then(|| Arc::from(&xmp[..])),
+            primary_xmp: None,
+            av1c: Some(Arc::from([0x81u8, 0x00, b2, 0x00].as_slice())),
+        };
+        let avif = encode_avif_with_gain_map(&plain.spec, &plain.data, opts, Some(&gm)).unwrap();
+        let top = iter_boxes(&avif);
+        let ftyp = top.iter().find(|(t, _)| t == b"ftyp").unwrap().1;
+        assert!(ftyp[8..].as_chunks::<4>().0.iter().any(|b| b == b"tmap"));
+
+        let meta = top.iter().find(|(t, _)| t == b"meta").unwrap().1;
+        let mboxes = iter_boxes(&meta[4..]);
+        let pitm = mboxes.iter().find(|(t, _)| t == b"pitm").unwrap().1;
+        let primary_id = u32::from(u16::from_be_bytes(pitm[4..6].try_into().unwrap()));
+
+        let iinf = mboxes.iter().find(|(t, _)| t == b"iinf").unwrap().1;
+        let mut item_ids = Vec::new();
+        let mut tmap_id = None;
+        for (ty, body) in iter_boxes(&iinf[6..]) {
+            assert_eq!(&ty, b"infe");
+            let id = u32::from(u16::from_be_bytes(body[4..6].try_into().unwrap()));
+            item_ids.push(id);
+            if &body[8..12] == b"tmap" {
+                tmap_id = Some(id);
+            }
+        }
+        let tmap_id = tmap_id.expect("tmap infe present");
+
+        // Exact ISO/IEC 23008-12 `grpl`/`altr` v0 box with distinct group_id and [tmap, primary].
+        let grpl = mboxes.iter().find(|(t, _)| t == b"grpl").unwrap().1;
+        let gboxes = iter_boxes(grpl);
+        assert_eq!(gboxes.len(), 1);
+        assert_eq!(&gboxes[0].0, b"altr");
+        let altr = gboxes[0].1;
+        assert_eq!(altr.len(), 20);
+        assert_eq!(&altr[0..4], &[0, 0, 0, 0]);
+        let group_id = u32::from_be_bytes(altr[4..8].try_into().unwrap());
+        let num_ent = u32::from_be_bytes(altr[8..12].try_into().unwrap());
+        let e0 = u32::from_be_bytes(altr[12..16].try_into().unwrap());
+        let e1 = u32::from_be_bytes(altr[16..20].try_into().unwrap());
+        assert!(
+            !item_ids.contains(&group_id),
+            "group_id collided with item ID"
+        );
+        assert_eq!((num_ent, e0, e1), (2, tmap_id, primary_id));
+
+        // Verify gain-map `pixi` matches av1C byte 2 and `tmap` `ipma` references `[ispe, pixi]`.
+        let iprp = mboxes.iter().find(|(t, _)| t == b"iprp").unwrap().1;
+        let ipboxes = iter_boxes(iprp);
+        let ipco = iter_boxes(ipboxes.iter().find(|(t, _)| t == b"ipco").unwrap().1);
+        let last_pixi = ipco.iter().rfind(|(t, _)| t == b"pixi").unwrap().1;
+        assert_eq!(last_pixi[4], exp_ch, "b2={b2:#x}");
+        assert_eq!(
+            &last_pixi[5..],
+            vec![exp_bd; usize::from(exp_ch)].as_slice()
+        );
+
+        let ipma = ipboxes.iter().find(|(t, _)| t == b"ipma").unwrap().1;
+        let entry_cnt = u32::from_be_bytes(ipma[4..8].try_into().unwrap()) as usize;
+        let mut p = 8usize;
+        let mut tmap_props = None;
+        for _ in 0..entry_cnt {
+            let iid = u32::from(u16::from_be_bytes(ipma[p..p + 2].try_into().unwrap()));
+            let ac = usize::from(ipma[p + 2]);
+            let props: Vec<[u8; 4]> = ipma[p + 3..p + 3 + ac]
+                .iter()
+                .map(|&a| ipco[usize::from(a & 0x7F) - 1].0)
+                .collect();
+            if iid == tmap_id {
+                tmap_props = Some(props);
+            }
+            p += 3 + ac;
+        }
+        assert_eq!(tmap_props.as_deref(), Some(&[*b"ispe", *b"pixi"][..]));
+
+        // Full libimg round-trip preserves GainMap verbatim.
+        assert_eq!(decode_bytes(&avif).unwrap().gain_map(), Some(&gm));
+    }
+
+    // Without `iso_21496` (plain AVIF or auxl-only), neither `ftyp` `tmap` nor `grpl`/`altr` appears.
+    let gm_aux = GainMap {
+        kind: GainMapKind::Auxiliary,
+        image_format: GainMapImageFormat::Av1,
+        image_data: Arc::from(fake_av1.as_slice()),
+        width: Some(8),
+        height: Some(6),
+        iso_21496: None,
+        xmp: None,
+        primary_xmp: None,
+        av1c: Some(Arc::from([0x81u8, 0x00, 0x1C, 0x00].as_slice())),
+    };
+    for opt_gm in [None, Some(&gm_aux)] {
+        let avif = encode_avif_with_gain_map(&plain.spec, &plain.data, opts, opt_gm).unwrap();
+        let top = iter_boxes(&avif);
+        let ftyp = top.iter().find(|(t, _)| t == b"ftyp").unwrap().1;
+        assert!(!ftyp[8..].as_chunks::<4>().0.iter().any(|b| b == b"tmap"));
+        let meta = top.iter().find(|(t, _)| t == b"meta").unwrap().1;
+        assert!(iter_boxes(&meta[4..]).iter().all(|(t, _)| t != b"grpl"));
+    }
 }
 
 // ============================================================================
