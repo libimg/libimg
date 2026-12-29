@@ -89,6 +89,27 @@ fn style_profile_and_color_match_report_json_roundtrip() {
     assert_eq!(back_json, profile);
     assert_eq!(back_json, back_toml);
 
+    // LookFitOptions & StyleApplyOptions default cleanly when new spatial keys are omitted.
+    let legacy_opts = serde_json::json!({
+        "lut_size": 33,
+        "color_space": "srgb",
+        "fit_parametric": true,
+        "smoothness": 0.6,
+        "identity_weight": 0.08,
+        "enforce_monotonic": true,
+        "tone_curve_knots": 33,
+        "min_samples": 8,
+        "max_samples_per_pair": 131072,
+        "clip_threshold": 0.995
+    });
+    let parsed_opts: LookFitOptions = serde_json::from_value(legacy_opts).unwrap();
+    assert!(parsed_opts.fit_spatial);
+    assert_eq!(parsed_opts.grain_seed, 0);
+    let apply_js = serde_json::to_string(&libimg::StyleApplyOptions::default()).unwrap();
+    assert!(!apply_js.contains("grain_seed"));
+    let apply_back: libimg::StyleApplyOptions = serde_json::from_str(&apply_js).unwrap();
+    assert_eq!(apply_back, libimg::StyleApplyOptions::default());
+
     // ColorMatchReport roundtrips in JSON for both exact (psnr_db = None) and non-zero MSE.
     for (p, t) in [(&src, &src), (&src, &tgt)] {
         let rep = evaluate_color_match(

@@ -18,11 +18,22 @@
 //! - **Stage 2 (scene-adaptive edit):** [`measure_headroom_rgba_f32`], paired
 //!   [`EditDelta`] fitting (reusing [`crate::look`]), and smooth `C1`
 //!   monotonic [`HighlightCompression`] with [`AdaptiveApplyMode`].
+//! - **Stage 3 (optical character):** Radial optical [`VignetteStage`] and
+//!   thresholded linear-light highlight bloom / [`HalationStage`]
+//!   ([`apply_vignette_rgba_f32`], [`apply_halation_rgba_f32`]).
 //! - **Stage 4 (`T2` global color & tone grade):** Monotonic PAVA
 //!   [`ToneCurve1D`] and coarse-to-fine 3D Laplacian / identity-regularized
 //!   residual [`CubeLut`] fitting ([`fit_look_from_patches`],
-//!   [`fit_look_from_pairs`]) plus [`apply_look_stages_rgba_f32`] and
-//!   [`FittedLook::bake_combined_lut`].
+//!   [`fit_look_from_pairs`]) plus [`apply_look_stages_rgba_f32`],
+//!   [`apply_style_stages_rgba_f32`], and [`FittedLook::bake_combined_lut`].
+//! - **Stage 5 (local contrast & acutance):** Edge-preserving `OKLab`-`L`
+//!   Gaussian self-guided [`ClarityStage`] and thresholded unsharp/soften
+//!   [`SharpenStage`] ([`apply_clarity_rgba_f32`], [`apply_sharpen_rgba_f32`]).
+//! - **Stage 6 (film grain / texture):** Deterministic luminance-keyed,
+//!   spatially correlated [`GrainStage`] ([`apply_grain_rgba_f32`]), bundled
+//!   with Stages 3 & 5 in [`SpatialStages`] and estimated from aligned pairs via
+//!   [`fit_look_from_pairs`], [`fit_spatial_stages_from_pair`], and
+//!   [`fit_detail_stages_from_pair`].
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use serde::{Deserialize, Serialize};
@@ -33,9 +44,14 @@ use crate::icc::{ClutInterpolation, color_math, tetra_weights_3d};
 use crate::look::{
     CreativeLutRef, EditDelta, LOOK_QUANTILE_COUNT, LookProfile, QUANTILE_PROBS, TonalEnvelope,
     apply_delta_pixel, extract_look_profile_from_refs, linear_srgb_to_oklab,
-    look_profile_from_rgb_samples, sorted_quantile, tonal_from_percentiles, wb_gains,
+    look_profile_from_rgb_samples, oklab_to_linear_srgb, sorted_quantile, tonal_from_percentiles,
+    wb_gains,
 };
-use crate::lut::{CubeLut, LutApplyOptions, LutColorSpace};
+use crate::lut::{CubeLut, LutApplyOptions, LutColorSpace, MAX_CUBE_1D_SIZE, MIN_CUBE_LUT_SIZE};
+use crate::spatial::{
+    BorderMode, MAX_STACK_TAPS, convolve_h_row_safe, convolve_v_row_safe, gaussian_kernel_1d,
+    resolve_border_coord,
+};
 
 /// ICC / DNG standard CIE D50 white point (`Y = 1.0`).
 pub const CIE_D50_XYZ: [f64; 3] = color_math::D50_XYZ;
@@ -67,7 +83,32 @@ pub const MAX_TOTAL_FIT_SAMPLES: usize = 524_288;
 const MAX_HEADROOM_SAMPLES: usize = 65_536;
 const MAX_LOOK_PROFILE_SAMPLES: usize = 4_096;
 const MAX_LINEAR_SRC: f32 = 64.0;
+const MAX_APPLY_LINEAR: f32 = 1_024.0;
 const DEFAULT_CLIP_THRESHOLD: f32 = 0.995;
+
+/// Maximum Gaussian `sigma` (in pixels) accepted for
+/// [`HalationStage::bloom_radius`] and [`HalationStage::halation_radius`].
+/// Note that [`gaussian_kernel_1d`] clamps the kernel half-width to `1..=64`.
+pub const MAX_HALATION_RADIUS: f32 = 64.0;
+/// Maximum linear-light highlight threshold accepted for
+/// [`HalationStage::threshold`].
+pub const MAX_HALATION_THRESHOLD: f32 = 64.0;
+/// Maximum Gaussian `sigma` (in pixels) accepted for [`ClarityStage::radius`].
+/// Note that [`gaussian_kernel_1d`] clamps the kernel half-width to `1..=64`.
+pub const MAX_CLARITY_RADIUS: f32 = 64.0;
+/// Maximum edge-preserving variance regularization accepted for
+/// [`ClarityStage::edge_eps`].
+pub const MAX_CLARITY_EDGE_EPS: f32 = 16.0;
+/// Maximum Gaussian `sigma` (in pixels) accepted for [`SharpenStage::radius`].
+pub const MAX_SHARPEN_RADIUS: f32 = 16.0;
+
+const MAX_VIGNETTE_GAIN: f64 = 5.0;
+const VIGNETTE_PROXY_MAX_EDGE: usize = 128;
+const SPATIAL_FIT_MAX_EDGE: usize = 256;
+const GRAIN_BLOCK_SIZE: usize = 8;
+const GRAIN_BLOCK_MARGIN: usize = 2;
+const MAX_GRAIN_BLOCKS: usize = 1_024;
+const MIN_GRAIN_STRENGTH: f64 = 0.005;
 
 const LAB_EPSILON: f64 = 216.0 / 24_389.0;
 const LAB_KAPPA: f64 = 24_389.0 / 27.0;
@@ -1685,7 +1726,14 @@ pub fn fit_sensor_matrix(
 
     let mut wbs = Vec::with_capacity(cams.len());
     for c in &cams {
-        wbs.push([c[0] / neutral[0], c[1] / neutral[1], c[2] / neutral[2]]);
+        let wb = [c[0] / neutral[0], c[1] / neutral[1], c[2] / neutral[2]];
+        if wb.iter().any(|v| !v.is_finite()) {
+            return Err(ImgError::malformed(
+                "white-balanced sensor patch overflowed f64",
+                None,
+            ));
+        }
+        wbs.push(wb);
     }
 
     let mut exp_scale = 1.0f64;
@@ -1697,8 +1745,21 @@ pub fn fit_sensor_matrix(
             num += w * m * y[1];
             den += w * m * m;
         }
+        if !num.is_finite() || !den.is_finite() {
+            return Err(ImgError::malformed(
+                "sensor matrix exposure scale overflowed f64",
+                None,
+            ));
+        }
         if den > 1.0e-18 && num > 1.0e-18 {
-            exp_scale = num / den;
+            let cand = num / den;
+            if !cand.is_finite() || cand <= 0.0 {
+                return Err(ImgError::malformed(
+                    "sensor matrix exposure scale overflowed f64",
+                    None,
+                ));
+            }
+            exp_scale = cand;
         }
     }
 
@@ -1730,8 +1791,20 @@ pub fn fit_sensor_matrix(
                     den += w * p[c] * p[c];
                 }
             }
+            if !num.is_finite() || !den.is_finite() {
+                return Err(ImgError::malformed(
+                    "sensor matrix exposure scale overflowed f64",
+                    None,
+                ));
+            }
             if den > 1.0e-18 && num > 1.0e-18 {
                 let next = num / den;
+                if !next.is_finite() || next <= 0.0 {
+                    return Err(ImgError::malformed(
+                        "sensor matrix exposure scale overflowed f64",
+                        None,
+                    ));
+                }
                 if (next - exp_scale).abs() <= 1.0e-12 * exp_scale {
                     exp_scale = next;
                     break;
@@ -1761,22 +1834,48 @@ pub fn fit_sensor_matrix(
     for (wb, y) in wbs.iter().zip(refs.iter()) {
         let sx = [wb[0] * exp_scale, wb[1] * exp_scale, wb[2] * exp_scale];
         let pred = color_math::mul_mat3_vec(&fm, sx);
+        if sx.iter().any(|v| !v.is_finite()) || pred.iter().any(|v| !v.is_finite()) {
+            return Err(ImgError::malformed(
+                "sensor matrix predicted XYZ overflowed f64",
+                None,
+            ));
+        }
         let de = delta_e_2000_lab(xyz_to_lab(pred, CIE_D50_XYZ), xyz_to_lab(*y, CIE_D50_XYZ));
+        if !de.is_finite() {
+            return Err(ImgError::malformed(
+                "sensor matrix residual delta-E overflowed f64",
+                None,
+            ));
+        }
         des.push(de);
         sum_de += de;
         if de > max_de {
             max_de = de;
         }
     }
+    if !sum_de.is_finite() {
+        return Err(ImgError::malformed(
+            "sensor matrix residual delta-E overflowed f64",
+            None,
+        ));
+    }
     des.sort_unstable_by(f64::total_cmp);
+    let mean_de2000 = sum_de / (wbs.len() as f64);
+    let p95_de2000 = sorted_quantile_f64(&des, 0.95);
+    if !mean_de2000.is_finite() || !p95_de2000.is_finite() {
+        return Err(ImgError::malformed(
+            "sensor matrix residual delta-E overflowed f64",
+            None,
+        ));
+    }
 
     Ok(SensorMatrixFit {
         forward_matrix: fm_f32,
         camera_neutral: [neutral[0] as f32, neutral[1] as f32, neutral[2] as f32],
         exposure_scale: exp_scale,
         valid_patches: wbs.len(),
-        mean_de2000: sum_de / (wbs.len() as f64),
-        p95_de2000: sorted_quantile_f64(&des, 0.95),
+        mean_de2000,
+        p95_de2000,
         max_de2000: max_de,
     })
 }
@@ -1942,8 +2041,9 @@ pub fn measure_headroom_rgba_f32(
 /// For `x <= knee` (or when `rolloff == 0.0`), acts as identity. For
 /// `x > knee`, maps `u = (x - knee) / (ceiling - knee)` via
 /// `knee + (ceiling - knee) * u / (1 + u^p)^(1/p)` with `p = rolloff`, which
-/// has unit slope at `knee` and stays strictly below `ceiling` for all finite
-/// `x`.
+/// has unit slope at `knee` and stays strictly below `ceiling` analytically
+/// (`<= ceiling` in `f32`, saturating at `ceiling` when `ceiling - knee <= 1e-6`,
+/// `u > 1e6`, or due to `f32` rounding).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HighlightCompression {
     /// Linear threshold below which pixels remain untouched (`[0.05, 1.0]`).
@@ -2098,6 +2198,39 @@ impl RawEditStage {
         self.reference_source_headroom.validate()?;
         self.target_headroom.validate()
     }
+
+    #[inline]
+    fn static_gains(&self) -> [f32; 3] {
+        let ev = self.edit_delta.ev_delta.exp2();
+        let wb = wb_gains(self.edit_delta.wb_temp_delta, self.edit_delta.wb_tint_delta);
+        [wb[0] * ev, wb[1] * ev, wb[2] * ev]
+    }
+
+    #[inline]
+    fn apply_static_rgb(&self, rgb: [f32; 3], gains: [f32; 3], max_in: f32) -> [f32; 3] {
+        let src = [
+            sanitize_nonneg_f32(rgb[0]).min(max_in),
+            sanitize_nonneg_f32(rgb[1]).min(max_in),
+            sanitize_nonneg_f32(rgb[2]).min(max_in),
+        ];
+        self.highlight_compression
+            .apply_rgb(apply_delta_pixel(src, gains, &self.edit_delta))
+    }
+
+    /// Apply static Stage 2 (`edit_delta` + `highlight_compression`, without
+    /// per-image headroom adaptation) in place to linear sRGB `RGBA_F32`
+    /// pixels, preserving alpha.
+    pub fn apply_static_rgba_f32(&self, rgba: &mut [[f32; 4]]) -> ImgResult<()> {
+        self.validate()?;
+        let gains = self.static_gains();
+        for px in rgba.iter_mut() {
+            let s2 = self.apply_static_rgb([px[0], px[1], px[2]], gains, MAX_APPLY_LINEAR);
+            px[0] = s2[0];
+            px[1] = s2[1];
+            px[2] = s2[2];
+        }
+        Ok(())
+    }
 }
 
 /// How Stage 2 adapts to a new target image's measured headroom at apply time.
@@ -2132,6 +2265,10 @@ pub struct StyleApplyOptions {
     pub highlight_adapt_strength: f32,
     /// Clipping threshold used for input/output [`HeadroomStats`] (default `0.995`).
     pub clip_threshold: f32,
+    /// Optional deterministic PRNG seed override for Stage 6 [`GrainStage`].
+    /// When `None`, uses [`GrainStage::seed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain_seed: Option<u32>,
 }
 
 impl Default for StyleApplyOptions {
@@ -2143,6 +2280,7 @@ impl Default for StyleApplyOptions {
             shadow_adapt_strength: 0.5,
             highlight_adapt_strength: 1.0,
             clip_threshold: DEFAULT_CLIP_THRESHOLD,
+            grain_seed: None,
         }
     }
 }
@@ -2298,13 +2436,47 @@ impl ToneCurve1D {
         y0 * (1.0 - t) + y1 * t
     }
 
+    /// Pseudo-inverse of this non-decreasing curve in `self.color_space`,
+    /// mapping `y in [0, 1]` back to `x in [0, 1]`.
+    #[inline]
+    fn eval_inv(&self, y: f32) -> f32 {
+        let v = if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pts = &self.points;
+        let n = pts.len();
+        if n < 2 {
+            return v;
+        }
+        if v <= pts[0][1] {
+            return pts[0][0];
+        }
+        if v >= pts[n - 1][1] {
+            return pts[n - 1][0];
+        }
+        let idx = pts.partition_point(|p| p[1] <= v).clamp(1, n - 1);
+        let [x0, y0] = pts[idx - 1];
+        let [x1, y1] = pts[idx];
+        let span = y1 - y0;
+        if span <= 1.0e-7 {
+            return 0.5 * (x0 + x1);
+        }
+        let t = ((v - y0) / span).clamp(0.0, 1.0);
+        x0 * (1.0 - t) + x1 * t
+    }
+
     /// Export this curve as a uniform 1D [`CubeLut`] of `size` entries under `budget`.
     pub fn to_cube_lut_1d(&self, size: usize, budget: &ResourceBudget) -> ImgResult<CubeLut> {
+        budget.validate()?;
         self.validate()?;
-        if size < 2 {
-            return Err(ImgError::malformed(
-                "ToneCurve1D::to_cube_lut_1d requires size >= 2",
+        if !(MIN_CUBE_LUT_SIZE..=MAX_CUBE_1D_SIZE).contains(&size) {
+            return Err(ImgError::malformed_bounds(
+                "ToneCurve1D::to_cube_lut_1d size must lie in MIN_CUBE_LUT_SIZE..=MAX_CUBE_1D_SIZE",
                 None,
+                MAX_CUBE_1D_SIZE as u64,
+                size as u64,
             ));
         }
         let mut entries = try_alloc_cap::<[f32; 3]>(size, budget)?;
@@ -2405,6 +2577,16 @@ pub struct LookFitOptions {
     pub max_samples_per_pair: usize,
     /// Clipping threshold recorded in [`HeadroomStats`] (default `0.995`).
     pub clip_threshold: f32,
+    /// Estimate spatial and texture stages (Stages 3, 5 & 6: vignette,
+    /// bloom/halation, clarity, sharpening, and luminance-keyed film grain)
+    /// when fitting from aligned image/RAW pairs (default `true`). Ignored by
+    /// [`fit_look_from_patches`].
+    #[serde(default = "default_true")]
+    pub fit_spatial: bool,
+    /// Deterministic PRNG seed recorded on a fitted Stage 6 [`GrainStage`]
+    /// (default `0`).
+    #[serde(default)]
+    pub grain_seed: u32,
 }
 
 impl Default for LookFitOptions {
@@ -2420,6 +2602,8 @@ impl Default for LookFitOptions {
             min_samples: 8,
             max_samples_per_pair: 131_072,
             clip_threshold: DEFAULT_CLIP_THRESHOLD,
+            fit_spatial: true,
+            grain_seed: 0,
         }
     }
 }
@@ -2503,14 +2687,17 @@ impl LookFitOptions {
     }
 }
 
-/// Fitted Stage 2 + Stage 4 look returned by [`fit_look_from_patches`] and
-/// [`fit_look_from_pairs`].
+/// Fitted Stage 2–6 look returned by [`fit_look_from_patches`] (Stages 2 & 4)
+/// and [`fit_look_from_pairs`] (Stages 2–6 when [`LookFitOptions::fit_spatial`]
+/// is enabled).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedLook {
     pub raw_edit: RawEditStage,
     pub color_grade: ColorGradeStage,
     /// Smoothly identity-regularized Stage 4b residual 3D [`CubeLut`].
     pub residual_lut: CubeLut,
+    /// Optional fitted spatial and texture stages (Stages 3, 5 & 6).
+    pub spatial: SpatialStages,
 }
 
 impl FittedLook {
@@ -3584,6 +3771,7 @@ fn fit_look_from_linear_samples(
         raw_edit,
         color_grade,
         residual_lut,
+        spatial: SpatialStages::default(),
     })
 }
 
@@ -3741,7 +3929,11 @@ pub fn fit_look_from_pairs(
             }
         }
     }
-    fit_look_from_linear_samples(samples, target_look_override, opts, budget)
+    let mut fitted = fit_look_from_linear_samples(samples, target_look_override, opts, budget)?;
+    if opts.fit_spatial {
+        peel_spatial_stages_for_pairs(pairs, &mut fitted, opts, per_pair_cap, total_cap, budget)?;
+    }
+    Ok(fitted)
 }
 
 fn resolve_adaptive_delta(
@@ -3757,15 +3949,21 @@ fn resolve_adaptive_delta(
     let ref_h = &raw_edit.reference_source_headroom;
     let mut adapt_ev = 0.0f32;
     if ref_h.luma_p50 > 1.0e-4 && src_headroom.luma_p50 > 1.0e-4 {
-        let raw_shift = (ref_h.luma_p50 / src_headroom.luma_p50).log2();
-        adapt_ev = (raw_shift * opts.exposure_adapt_strength)
-            .clamp(-opts.max_adaptive_ev, opts.max_adaptive_ev);
-        delta.ev_delta = (delta.ev_delta + adapt_ev).clamp(-12.0, 12.0);
+        let raw_shift = ref_h.luma_p50.log2() - src_headroom.luma_p50.log2();
+        if raw_shift.is_finite() {
+            adapt_ev = (raw_shift * opts.exposure_adapt_strength)
+                .clamp(-opts.max_adaptive_ev, opts.max_adaptive_ev);
+            delta.ev_delta = (delta.ev_delta + adapt_ev).clamp(-12.0, 12.0);
+        }
     }
-    let shifted_p05 = src_headroom.luma_p05.max(0.0) * adapt_ev.exp2();
-    let sh_diff =
-        (ref_h.luma_p05.max(0.0).cbrt() - shifted_p05.cbrt()) * opts.shadow_adapt_strength;
-    let mut sh_step = sh_diff.clamp(-0.15, 0.20);
+    let shifted_p05 = f64::from(src_headroom.luma_p05.max(0.0)) * f64::from(adapt_ev).exp2();
+    let ref_p05 = f64::from(ref_h.luma_p05.max(0.0));
+    let sh_diff = (ref_p05.cbrt() - shifted_p05.cbrt()) * f64::from(opts.shadow_adapt_strength);
+    let mut sh_step = if sh_diff.is_finite() {
+        sh_diff.clamp(-0.15, 0.20) as f32
+    } else {
+        0.0
+    };
     for _ in 0..8 {
         let cand = (raw_edit.edit_delta.shadow_lift + sh_step).clamp(-0.25, 0.25);
         if shape_is_monotonic([
@@ -3798,8 +3996,8 @@ fn resolve_adaptive_compression(
         return base;
     }
     let strength = opts.highlight_adapt_strength;
-    let excess_ev = if post_peak_p999 > ceiling {
-        (post_peak_p999 / ceiling).log2().clamp(0.0, 3.0)
+    let excess_ev = if post_peak_p999 > ceiling && post_peak_p999.is_finite() {
+        (post_peak_p999.log2() - ceiling.log2()).clamp(0.0, 3.0)
     } else {
         0.0
     };
@@ -3820,7 +4018,8 @@ fn resolve_adaptive_compression(
     }
 }
 
-/// Bundled Stage 2 + Stage 4 inputs for [`apply_look_stages_rgba_f32`].
+/// Bundled Stage 2 + Stage 4 inputs for [`apply_look_stages_rgba_f32`] and
+/// [`apply_style_stages_rgba_f32`].
 #[derive(Debug, Clone, Copy)]
 pub struct LookStageApply<'a> {
     pub raw_edit: &'a RawEditStage,
@@ -3830,11 +4029,39 @@ pub struct LookStageApply<'a> {
     pub options: StyleApplyOptions,
 }
 
+fn resolve_stage4_lut<'a>(
+    color_grade: &ColorGradeStage,
+    residual_lut: Option<&'a CubeLut>,
+) -> ImgResult<Option<(&'a CubeLut, LutApplyOptions)>> {
+    match (color_grade.residual_lut, residual_lut) {
+        (Some(_), None) => Err(ImgError::malformed(
+            "ColorGradeStage references a residual LUT, but no CubeLut was supplied",
+            None,
+        )),
+        (Some(r), Some(lut)) => {
+            let opts = r.to_apply_options();
+            opts.validate()?;
+            Ok(Some((lut, opts)))
+        }
+        (None, Some(lut)) => Ok(Some((
+            lut,
+            LutApplyOptions {
+                interpolation: ClutInterpolation::Tetrahedral,
+                color_space: color_grade.lut_color_space,
+                strength: 1.0,
+            },
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Apply Stage 2 (parametric edit + optional scene-adaptive highlight
 /// compression) and Stage 4 (monotonic 1D tone curve + residual 3D [`CubeLut`])
 /// in place to a linear sRGB `RGBA_F32` image, preserving alpha.
 ///
-/// Validates all inputs and LUT presence before mutating `rgba`.
+/// Validates all inputs and LUT presence before mutating `rgba`. Does not
+/// verify [`CreativeLutRef::digest`]; callers should check it beforehand via
+/// [`CreativeLutRef::matches_digest`].
 pub fn apply_look_stages_rgba_f32(
     width: u32,
     height: u32,
@@ -3842,35 +4069,49 @@ pub fn apply_look_stages_rgba_f32(
     apply: &LookStageApply<'_>,
     budget: &ResourceBudget,
 ) -> ImgResult<LookApplyReport> {
+    apply_style_stages_rgba_f32(
+        width,
+        height,
+        rgba,
+        apply,
+        &SpatialStages::default(),
+        budget,
+    )
+}
+
+/// Apply Stages 2–6 in physical ISP order in place to a linear sRGB `RGBA_F32`
+/// image, preserving alpha:
+/// Stage 2 (`raw_edit` + adaptive highlight compression) → Stage 3a
+/// ([`VignetteStage`]) → Stage 3b ([`HalationStage`]) → Stage 4
+/// (`color_grade` tone curve + residual 3D [`CubeLut`]) → Stage 5a
+/// ([`ClarityStage`]) → Stage 5b ([`SharpenStage`]) → Stage 6 ([`GrainStage`]).
+///
+/// Validates all inputs, LUT presence, and peak spatial scratch budget before
+/// mutating `rgba`. Does not verify [`CreativeLutRef::digest`]; callers should
+/// check it beforehand via [`CreativeLutRef::matches_digest`].
+pub fn apply_style_stages_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &mut [[f32; 4]],
+    apply: &LookStageApply<'_>,
+    spatial: &SpatialStages,
+    budget: &ResourceBudget,
+) -> ImgResult<LookApplyReport> {
     budget.validate()?;
     apply.raw_edit.validate()?;
     apply.color_grade.validate()?;
     apply.options.validate()?;
+    spatial.validate()?;
     let _ = budget.check_dimensions(width, height)?;
     let _ = check_rgba_slice(width, height, rgba.len(), "apply_look_stages")?;
 
-    let active_lut = match (apply.color_grade.residual_lut, apply.residual_lut) {
-        (Some(_), None) => {
-            return Err(ImgError::malformed(
-                "ColorGradeStage references a residual LUT, but no CubeLut was supplied",
-                None,
-            ));
-        }
-        (Some(r), Some(lut)) => {
-            let opts = r.to_apply_options();
-            opts.validate()?;
-            Some((lut, opts))
-        }
-        (None, Some(lut)) => Some((
-            lut,
-            LutApplyOptions {
-                interpolation: ClutInterpolation::Tetrahedral,
-                color_space: apply.color_grade.lut_color_space,
-                strength: 1.0,
-            },
-        )),
-        (None, None) => None,
-    };
+    let active_lut = resolve_stage4_lut(apply.color_grade, apply.residual_lut)?;
+    let w = width as usize;
+    let h = height as usize;
+    let spatial_peak = spatial_apply_peak_scratch_bytes(w, h, spatial)?;
+    if spatial_peak > 0 {
+        budget.check_alloc_bytes(spatial_peak)?;
+    }
 
     let mode = apply.options.mode.unwrap_or(apply.default_mode);
     let clip_t = apply.options.clip_threshold;
@@ -3883,9 +4124,9 @@ pub fn apply_look_stages_rgba_f32(
     let gains = [wb[0] * ev, wb[1] * ev, wb[2] * ev];
     for px in rgba.iter_mut() {
         let src = [
-            sanitize_nonneg_f32(px[0]).min(1_024.0),
-            sanitize_nonneg_f32(px[1]).min(1_024.0),
-            sanitize_nonneg_f32(px[2]).min(1_024.0),
+            sanitize_nonneg_f32(px[0]).min(MAX_APPLY_LINEAR),
+            sanitize_nonneg_f32(px[1]).min(MAX_APPLY_LINEAR),
+            sanitize_nonneg_f32(px[2]).min(MAX_APPLY_LINEAR),
         ];
         let ed = apply_delta_pixel(src, gains, &delta);
         px[0] = ed[0];
@@ -3906,12 +4147,49 @@ pub fn apply_look_stages_rgba_f32(
         )
     };
 
-    for px in rgba.iter_mut() {
-        let s2 = hc.apply_rgb([px[0], px[1], px[2]]);
-        let out = apply_stage4_pixel(s2, &apply.color_grade.tone_curve, active_lut);
-        px[0] = out[0];
-        px[1] = out[1];
-        px[2] = out[2];
+    let active_vig = spatial.vignette.filter(|v| !v.is_identity());
+    let active_hal = spatial.halation.filter(|hl| !hl.is_identity());
+    if active_vig.is_none() && active_hal.is_none() {
+        for px in rgba.iter_mut() {
+            let s2 = hc.apply_rgb([px[0], px[1], px[2]]);
+            let out = apply_stage4_pixel(s2, &apply.color_grade.tone_curve, active_lut);
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
+        }
+    } else {
+        for px in rgba.iter_mut() {
+            let s2 = hc.apply_rgb([px[0], px[1], px[2]]);
+            px[0] = s2[0];
+            px[1] = s2[1];
+            px[2] = s2[2];
+        }
+        if let Some(ref vig) = active_vig {
+            apply_vignette_unchecked(w, h, rgba, vig);
+        }
+        if let Some(ref hal) = active_hal {
+            apply_halation_unchecked(w, h, rgba, hal, budget)?;
+        }
+        for px in rgba.iter_mut() {
+            let out = apply_stage4_pixel(
+                [px[0], px[1], px[2]],
+                &apply.color_grade.tone_curve,
+                active_lut,
+            );
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
+        }
+    }
+
+    if let Some(ref clarity) = spatial.clarity.filter(|c| !c.is_identity()) {
+        apply_clarity_unchecked(w, h, rgba, clarity, budget)?;
+    }
+    if let Some(ref sharpen) = spatial.sharpen.filter(|s| !s.is_identity()) {
+        apply_sharpen_unchecked(w, h, rgba, sharpen, budget)?;
+    }
+    if let Some(ref grain) = spatial.grain.filter(|g| !g.is_identity()) {
+        apply_grain_unchecked(w, h, rgba, grain, apply.options.grain_seed);
     }
 
     let output_headroom = measure_headroom_rgba_f32(width, height, rgba, clip_t, budget)?;
@@ -3923,4 +4201,3790 @@ pub fn apply_look_stages_rgba_f32(
         applied_highlight_compression: hc,
         output_headroom,
     })
+}
+
+// ============================================================================
+// Stages 3, 5 & 6: Spatial & Texture Stage Schemas & Streaming Operators
+// ============================================================================
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_center_f32() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+const fn default_halation_tint() -> [f32; 3] {
+    [1.0, 0.25, 0.05]
+}
+
+const fn default_one_f32() -> f32 {
+    1.0
+}
+
+const fn default_clarity_radius() -> f32 {
+    8.0
+}
+
+const fn default_clarity_eps() -> f32 {
+    0.04
+}
+
+const fn default_bloom_threshold() -> f32 {
+    0.85
+}
+
+/// Stage 3a: radial optical vignette parameters (`1 + k2 * r^2 + k4 * r^4`),
+/// applied in linear sRGB where `r` is the isotropic distance from `center`
+/// normalized by the frame half-diagonal (`r = 1` at the corners for
+/// `center = [0.5, 0.5]`). The resulting gain is clamped to `[0.0, 5.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VignetteStage {
+    #[serde(default)]
+    pub k2: f32,
+    #[serde(default)]
+    pub k4: f32,
+    #[serde(default = "default_center_f32")]
+    pub center: [f32; 2],
+}
+
+impl Default for VignetteStage {
+    fn default() -> Self {
+        Self {
+            k2: 0.0,
+            k4: 0.0,
+            center: default_center_f32(),
+        }
+    }
+}
+
+impl VignetteStage {
+    /// Return `true` when this stage is an exact no-op.
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.k2 == 0.0 && self.k4 == 0.0
+    }
+
+    /// Validate finiteness and parameter bounds (`k2, k4 in [-2, 2]`,
+    /// `center in [0, 1]`).
+    pub fn validate(&self) -> ImgResult<()> {
+        if !self.k2.is_finite()
+            || !self.k4.is_finite()
+            || !self.center[0].is_finite()
+            || !self.center[1].is_finite()
+            || !(-2.0..=2.0).contains(&self.k2)
+            || !(-2.0..=2.0).contains(&self.k4)
+            || !(0.0..=1.0).contains(&self.center[0])
+            || !(0.0..=1.0).contains(&self.center[1])
+        {
+            return Err(ImgError::malformed(
+                "VignetteStage parameters must be finite (k2/k4 in [-2, 2], center in [0, 1])",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn gain_at_r2(&self, r2: f64) -> f32 {
+        let g = 1.0 + r2 * (f64::from(self.k2) + r2 * f64::from(self.k4));
+        if g.is_finite() {
+            g.clamp(0.0, MAX_VIGNETTE_GAIN) as f32
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Stage 3b: thresholded linear-light highlight bloom and halation parameters.
+///
+/// Radii are Gaussian standard deviations in pixels (`0..=MAX_HALATION_RADIUS`,
+/// evaluated with [`gaussian_kernel_1d`], which clamps kernel half-width to
+/// `1..=64`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HalationStage {
+    #[serde(default = "default_bloom_threshold")]
+    pub threshold: f32,
+    #[serde(default)]
+    pub bloom_strength: f32,
+    #[serde(default)]
+    pub bloom_radius: f32,
+    #[serde(default)]
+    pub halation_strength: f32,
+    #[serde(default)]
+    pub halation_radius: f32,
+    #[serde(default = "default_halation_tint")]
+    pub tint: [f32; 3],
+}
+
+impl Default for HalationStage {
+    fn default() -> Self {
+        Self {
+            threshold: default_bloom_threshold(),
+            bloom_strength: 0.0,
+            bloom_radius: 0.0,
+            halation_strength: 0.0,
+            halation_radius: 0.0,
+            tint: default_halation_tint(),
+        }
+    }
+}
+
+impl HalationStage {
+    /// Return `true` when both bloom and halation are disabled.
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        (self.bloom_strength == 0.0 || self.bloom_radius == 0.0)
+            && (self.halation_strength == 0.0 || self.halation_radius == 0.0)
+    }
+
+    #[inline]
+    const fn bloom_active(&self) -> bool {
+        self.bloom_strength > 0.0 && self.bloom_radius > 0.0
+    }
+
+    #[inline]
+    const fn halation_active(&self) -> bool {
+        self.halation_strength > 0.0 && self.halation_radius > 0.0
+    }
+
+    /// Validate finiteness and bounds (`threshold in [0, MAX_HALATION_THRESHOLD]`,
+    /// strengths in `[0, 2]`, radii in `[0, MAX_HALATION_RADIUS]`, `tint` in
+    /// `[0, 4]`).
+    pub fn validate(&self) -> ImgResult<()> {
+        let vals = [
+            self.threshold,
+            self.bloom_strength,
+            self.bloom_radius,
+            self.halation_strength,
+            self.halation_radius,
+            self.tint[0],
+            self.tint[1],
+            self.tint[2],
+        ];
+        if vals.iter().any(|&v| !v.is_finite() || v < 0.0)
+            || self.threshold > MAX_HALATION_THRESHOLD
+            || self.bloom_strength > 2.0
+            || self.halation_strength > 2.0
+            || self.bloom_radius > MAX_HALATION_RADIUS
+            || self.halation_radius > MAX_HALATION_RADIUS
+            || self.tint.iter().any(|&v| v > 4.0)
+        {
+            return Err(ImgError::malformed(
+                "HalationStage parameters must be finite and within valid bounds (threshold in [0, 64], strengths in [0, 2], radii in [0, 64], tint in [0, 4])",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Stage 5a: edge-preserving mid-frequency local contrast (Clarity) parameters,
+/// applied as a Gaussian-weighted self-guided filter on `OKLab` lightness `L`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClarityStage {
+    #[serde(default)]
+    pub amount: f32,
+    #[serde(default = "default_clarity_radius")]
+    pub radius: f32,
+    #[serde(default = "default_clarity_eps")]
+    pub edge_eps: f32,
+}
+
+impl Default for ClarityStage {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            radius: default_clarity_radius(),
+            edge_eps: default_clarity_eps(),
+        }
+    }
+}
+
+impl ClarityStage {
+    /// Return `true` when this stage is an exact no-op.
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.amount == 0.0 || self.radius == 0.0
+    }
+
+    /// Validate finiteness and bounds (`amount in [-1, 2]`,
+    /// `radius in [0, MAX_CLARITY_RADIUS]`, `edge_eps in (0, MAX_CLARITY_EDGE_EPS]`).
+    pub fn validate(&self) -> ImgResult<()> {
+        if !self.amount.is_finite()
+            || !(-1.0..=2.0).contains(&self.amount)
+            || !self.radius.is_finite()
+            || !(0.0..=MAX_CLARITY_RADIUS).contains(&self.radius)
+            || !self.edge_eps.is_finite()
+            || self.edge_eps <= 0.0
+            || self.edge_eps > MAX_CLARITY_EDGE_EPS
+        {
+            return Err(ImgError::malformed(
+                "ClarityStage requires amount in [-1, 2], radius in [0, 64], and edge_eps in (0, 16]",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Stage 5b: high-frequency acutance / sharpening (or softness) parameters,
+/// applied as a thresholded separable Gaussian unsharp mask on `OKLab`
+/// lightness `L`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SharpenStage {
+    #[serde(default)]
+    pub amount: f32,
+    #[serde(default = "default_one_f32")]
+    pub radius: f32,
+    #[serde(default)]
+    pub threshold: f32,
+}
+
+impl Default for SharpenStage {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            radius: 1.0,
+            threshold: 0.0,
+        }
+    }
+}
+
+impl SharpenStage {
+    /// Return `true` when this stage is an exact no-op.
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.amount == 0.0 || self.radius == 0.0
+    }
+
+    /// Validate finiteness and bounds (`amount in [-1, 3]`,
+    /// `radius in [0, MAX_SHARPEN_RADIUS]`, `threshold in [0, 1]`).
+    pub fn validate(&self) -> ImgResult<()> {
+        if !self.amount.is_finite()
+            || !(-1.0..=3.0).contains(&self.amount)
+            || !self.radius.is_finite()
+            || !(0.0..=MAX_SHARPEN_RADIUS).contains(&self.radius)
+            || !self.threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.threshold)
+        {
+            return Err(ImgError::malformed(
+                "SharpenStage requires amount in [-1, 3], radius in [0, 16], and threshold in [0, 1]",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Stage 6: deterministic luminance-keyed film grain / texture parameters,
+/// applied in perceptual sRGB `[0, 1]` using a smooth quadratic Bernstein
+/// envelope `(1-y)^2 * shadow_weight + 2*y*(1-y) * midtone_weight + y^2 * highlight_weight`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GrainStage {
+    #[serde(default)]
+    pub strength: f32,
+    #[serde(default = "default_one_f32")]
+    pub size: f32,
+    #[serde(default = "default_one_f32")]
+    pub shadow_weight: f32,
+    #[serde(default = "default_one_f32")]
+    pub midtone_weight: f32,
+    #[serde(default = "default_one_f32")]
+    pub highlight_weight: f32,
+    #[serde(default)]
+    pub chroma_ratio: f32,
+    /// Deterministic PRNG seed (`u32` for lossless TOML `i64` and JSON parity).
+    #[serde(default)]
+    pub seed: u32,
+}
+
+impl Default for GrainStage {
+    fn default() -> Self {
+        Self {
+            strength: 0.0,
+            size: 1.0,
+            shadow_weight: 1.0,
+            midtone_weight: 1.0,
+            highlight_weight: 1.0,
+            chroma_ratio: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+impl GrainStage {
+    /// Return `true` when this stage is an exact no-op.
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.strength == 0.0
+    }
+
+    /// Validate finiteness and parameter bounds.
+    pub fn validate(&self) -> ImgResult<()> {
+        let weights = [
+            self.shadow_weight,
+            self.midtone_weight,
+            self.highlight_weight,
+        ];
+        if !self.strength.is_finite()
+            || !(0.0..=1.0).contains(&self.strength)
+            || !self.size.is_finite()
+            || !(0.25..=16.0).contains(&self.size)
+            || !self.chroma_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.chroma_ratio)
+            || weights
+                .iter()
+                .any(|&w| !w.is_finite() || !(0.0..=4.0).contains(&w))
+        {
+            return Err(ImgError::malformed(
+                "GrainStage parameters must be finite and within valid bounds",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sigma_at_luma(&self, y: f32) -> f32 {
+        let [ws, wm, wh] = grain_luma_basis(f64::from(y.clamp(0.0, 1.0)));
+        let env = ws * f64::from(self.shadow_weight)
+            + wm * f64::from(self.midtone_weight)
+            + wh * f64::from(self.highlight_weight);
+        (f64::from(self.strength) * env) as f32
+    }
+}
+
+/// Optional spatial and texture stages (Stages 3, 5 & 6) of the 6-stage
+/// sequential-peel style pipeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpatialStages {
+    /// Stage 3a: radial optical vignette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<VignetteStage>,
+    /// Stage 3b: thresholded linear-light bloom and halation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halation: Option<HalationStage>,
+    /// Stage 5a: edge-preserving mid-frequency local contrast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarity: Option<ClarityStage>,
+    /// Stage 5b: high-frequency acutance / sharpening (or softness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpen: Option<SharpenStage>,
+    /// Stage 6: deterministic luminance-keyed film grain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<GrainStage>,
+}
+
+impl SpatialStages {
+    /// Return `true` when every spatial stage is absent or identity.
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.vignette.is_none_or(|v| v.is_identity())
+            && self.halation.is_none_or(|h| h.is_identity())
+            && self.clarity.is_none_or(|c| c.is_identity())
+            && self.sharpen.is_none_or(|s| s.is_identity())
+            && self.grain.is_none_or(|g| g.is_identity())
+    }
+
+    /// Validate every present spatial stage.
+    pub fn validate(&self) -> ImgResult<()> {
+        if let Some(ref v) = self.vignette {
+            v.validate()?;
+        }
+        if let Some(ref h) = self.halation {
+            h.validate()?;
+        }
+        if let Some(ref c) = self.clarity {
+            c.validate()?;
+        }
+        if let Some(ref s) = self.sharpen {
+            s.validate()?;
+        }
+        if let Some(ref g) = self.grain {
+            g.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Deterministically combine per-pair fitted [`SpatialStages`] estimates
+    /// from a multi-pair calibration sweep, assigning `grain_seed` when grain
+    /// is present.
+    pub fn merge_estimates(estimates: &[Self], grain_seed: u32) -> Self {
+        if estimates.is_empty() {
+            return Self::default();
+        }
+        if estimates.len() == 1 {
+            let mut s = estimates[0];
+            if let Some(ref mut g) = s.grain {
+                g.seed = grain_seed;
+            }
+            return s;
+        }
+        Self {
+            vignette: merge_vignette(estimates),
+            halation: merge_halation(estimates),
+            clarity: merge_clarity(estimates),
+            sharpen: merge_sharpen(estimates),
+            grain: merge_grain(estimates, grain_seed),
+        }
+    }
+}
+
+fn sub_budget(budget: &ResourceBudget, reserved: u64) -> ImgResult<ResourceBudget> {
+    let rem_live = budget.max_live_bytes.saturating_sub(reserved);
+    if rem_live == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::LiveBytes,
+            budget.max_live_bytes,
+            reserved.saturating_add(1),
+        ));
+    }
+    let rem_total = budget.max_total_bytes.saturating_sub(reserved);
+    if rem_total == 0 {
+        return Err(ImgError::budget_exceeded(
+            BudgetKind::TotalBytes,
+            budget.max_total_bytes,
+            reserved.saturating_add(1),
+        ));
+    }
+    Ok(ResourceBudget {
+        max_live_bytes: rem_live,
+        max_total_bytes: rem_total,
+        ..*budget
+    })
+}
+
+#[inline]
+fn gaussian_kernel_taps(sigma: f32) -> usize {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return 1;
+    }
+    let denom = 2.0 * sigma * sigma;
+    if !denom.is_finite() || denom <= 0.0 {
+        return 1;
+    }
+    let rad = (sigma * 3.0).ceil().clamp(1.0, 64.0) as usize;
+    2 * rad + 1
+}
+
+#[inline]
+fn checked_add_bytes(a: u64, b: u64, label: &'static str) -> ImgResult<u64> {
+    a.checked_add(b)
+        .ok_or_else(|| ImgError::overflow(label, Some(a), Some(b)))
+}
+
+#[inline]
+fn checked_mul_bytes(a: u64, b: u64, label: &'static str) -> ImgResult<u64> {
+    a.checked_mul(b)
+        .ok_or_else(|| ImgError::overflow(label, Some(a), Some(b)))
+}
+
+fn ring_scratch_bytes(w: usize, h: usize, sigma: f32, elem_bytes: u64) -> ImgResult<u64> {
+    let taps = gaussian_kernel_taps(sigma);
+    let ring_rows = taps.min(h);
+    let k_bytes = (taps as u64) * 4;
+    let elems = checked_mul_bytes(ring_rows as u64, w as u64, "spatial_ring_elems")?;
+    let r_bytes = checked_mul_bytes(elems, elem_bytes, "spatial_ring_bytes")?;
+    checked_add_bytes(k_bytes, r_bytes, "spatial_ring_total")
+}
+
+/// Streaming separable 2D Gaussian ring buffer over `[f32; 4]` rows reusing
+/// [`gaussian_kernel_1d`], [`convolve_h_row_safe`], and [`convolve_v_row_safe`].
+struct GaussianRing4 {
+    w: usize,
+    h: usize,
+    ring_rows: usize,
+    kernel: Vec<f32>,
+    ring: Vec<[f32; 4]>,
+    next_y: usize,
+}
+
+impl GaussianRing4 {
+    fn new(w: usize, h: usize, sigma: f32, budget: &ResourceBudget) -> ImgResult<Self> {
+        let total = ring_scratch_bytes(w, h, sigma, 16)?;
+        budget.check_alloc_bytes(total)?;
+        let kernel = gaussian_kernel_1d(sigma);
+        let ring_rows = kernel.len().min(h);
+        let ring_len = ring_rows
+            .checked_mul(w)
+            .ok_or_else(|| ImgError::overflow("gaussian_ring4_len", None, None))?;
+        let ring = try_alloc_filled(ring_len, [0.0f32; 4], budget)?;
+        Ok(Self {
+            w,
+            h,
+            ring_rows,
+            kernel,
+            ring,
+            next_y: 0,
+        })
+    }
+
+    #[inline]
+    fn rad(&self) -> usize {
+        self.kernel.len() / 2
+    }
+
+    fn push_next(&mut self, raw_row: &[[f32; 4]]) {
+        let slot = self.next_y % self.ring_rows;
+        let dst = &mut self.ring[slot * self.w..(slot + 1) * self.w];
+        convolve_h_row_safe(raw_row, dst, &self.kernel, BorderMode::Clamp);
+        self.next_y += 1;
+    }
+
+    fn eval_row(&self, y: usize, out_row: &mut [[f32; 4]]) {
+        let r_is = (self.kernel.len() / 2) as isize;
+        let mut refs: [&[[f32; 4]]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+        let mut ws = [0.0f32; MAX_STACK_TAPS];
+        let mut active = 0usize;
+        for (ki, &wt) in self.kernel.iter().enumerate().take(MAX_STACK_TAPS) {
+            if let Some(sy) = resolve_border_coord(
+                (y as isize) + (ki as isize) - r_is,
+                self.h,
+                BorderMode::Clamp,
+            ) {
+                let slot = sy % self.ring_rows;
+                refs[active] = &self.ring[slot * self.w..(slot + 1) * self.w];
+                ws[active] = wt;
+                active += 1;
+            }
+        }
+        convolve_v_row_safe(&refs[..active], out_row, &ws[..active]);
+    }
+}
+
+/// Streaming separable 2D Gaussian ring buffer over scalar `f32` rows reusing
+/// [`gaussian_kernel_1d`] and [`resolve_border_coord`].
+struct GaussianRing1 {
+    w: usize,
+    h: usize,
+    ring_rows: usize,
+    kernel: Vec<f32>,
+    ring: Vec<f32>,
+    next_y: usize,
+}
+
+impl GaussianRing1 {
+    fn new(w: usize, h: usize, sigma: f32, budget: &ResourceBudget) -> ImgResult<Self> {
+        let total = ring_scratch_bytes(w, h, sigma, 4)?;
+        budget.check_alloc_bytes(total)?;
+        let kernel = gaussian_kernel_1d(sigma);
+        let ring_rows = kernel.len().min(h);
+        let ring_len = ring_rows
+            .checked_mul(w)
+            .ok_or_else(|| ImgError::overflow("gaussian_ring1_len", None, None))?;
+        let ring = try_alloc_filled(ring_len, 0.0f32, budget)?;
+        Ok(Self {
+            w,
+            h,
+            ring_rows,
+            kernel,
+            ring,
+            next_y: 0,
+        })
+    }
+
+    #[inline]
+    fn rad(&self) -> usize {
+        self.kernel.len() / 2
+    }
+
+    fn push_next(&mut self, raw_row: &[f32]) {
+        let slot = self.next_y % self.ring_rows;
+        let dst = &mut self.ring[slot * self.w..(slot + 1) * self.w];
+        let rad = self.kernel.len() / 2;
+        let r_is = rad as isize;
+        let w = self.w;
+        let w0 = self.kernel[rad];
+        for (x, out) in dst.iter_mut().enumerate() {
+            if x >= rad && x + rad < w {
+                let mut acc = w0 * raw_row[x];
+                for d in 1..=rad {
+                    acc += self.kernel[rad - d] * (raw_row[x - d] + raw_row[x + d]);
+                }
+                *out = acc;
+            } else {
+                let mut acc = 0.0f32;
+                let xi = x as isize;
+                for (ki, &wt) in self.kernel.iter().enumerate() {
+                    if let Some(sx) =
+                        resolve_border_coord(xi + (ki as isize) - r_is, w, BorderMode::Clamp)
+                    {
+                        acc += wt * raw_row[sx];
+                    }
+                }
+                *out = acc;
+            }
+        }
+        self.next_y += 1;
+    }
+
+    fn eval_row(&self, y: usize, out_row: &mut [f32]) {
+        let r_is = (self.kernel.len() / 2) as isize;
+        let mut refs: [&[f32]; MAX_STACK_TAPS] = [&[]; MAX_STACK_TAPS];
+        let mut ws = [0.0f32; MAX_STACK_TAPS];
+        let mut active = 0usize;
+        for (ki, &wt) in self.kernel.iter().enumerate().take(MAX_STACK_TAPS) {
+            if let Some(sy) = resolve_border_coord(
+                (y as isize) + (ki as isize) - r_is,
+                self.h,
+                BorderMode::Clamp,
+            ) {
+                let slot = sy % self.ring_rows;
+                refs[active] = &self.ring[slot * self.w..(slot + 1) * self.w];
+                ws[active] = wt;
+                active += 1;
+            }
+        }
+        out_row.fill(0.0);
+        for (row, &wt) in refs[..active].iter().zip(&ws[..active]) {
+            for (d, &s) in out_row.iter_mut().zip(row.iter()) {
+                *d += wt * s;
+            }
+        }
+    }
+}
+
+fn halation_scratch_bytes(w: usize, h: usize, stage: &HalationStage) -> ImgResult<u64> {
+    let ba = stage.bloom_active();
+    let ha = stage.halation_active();
+    if (!ba && !ha) || w == 0 || h == 0 {
+        return Ok(0);
+    }
+    let row4 = checked_mul_bytes(w as u64, 16, "halation_row4")?;
+    let row1 = checked_mul_bytes(w as u64, 4, "halation_row1")?;
+    let mut total = 0u64;
+    if ba {
+        total = checked_add_bytes(
+            total,
+            ring_scratch_bytes(w, h, stage.bloom_radius, 16)?,
+            "halation_scratch",
+        )?;
+        total = checked_add_bytes(
+            total,
+            checked_mul_bytes(row4, 2, "halation_rows")?,
+            "halation_scratch",
+        )?;
+    }
+    if ha && !(ba && stage.bloom_radius == stage.halation_radius) {
+        total = checked_add_bytes(
+            total,
+            ring_scratch_bytes(w, h, stage.halation_radius, 4)?,
+            "halation_scratch",
+        )?;
+        total = checked_add_bytes(
+            total,
+            checked_mul_bytes(row1, 2, "halation_rows")?,
+            "halation_scratch",
+        )?;
+    }
+    Ok(total)
+}
+
+fn clarity_scratch_bytes(w: usize, h: usize, stage: &ClarityStage) -> ImgResult<u64> {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return Ok(0);
+    }
+    let one_ring = ring_scratch_bytes(w, h, stage.radius, 16)?;
+    let two_rings = checked_mul_bytes(one_ring, 2, "clarity_rings")?;
+    let rows = checked_mul_bytes(w as u64, 32, "clarity_rows")?;
+    checked_add_bytes(two_rings, rows, "clarity_scratch")
+}
+
+fn sharpen_scratch_bytes(w: usize, h: usize, stage: &SharpenStage) -> ImgResult<u64> {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return Ok(0);
+    }
+    let ring = ring_scratch_bytes(w, h, stage.radius, 4)?;
+    let rows = checked_mul_bytes(w as u64, 8, "sharpen_rows")?;
+    checked_add_bytes(ring, rows, "sharpen_scratch")
+}
+
+fn spatial_apply_peak_scratch_bytes(w: usize, h: usize, spatial: &SpatialStages) -> ImgResult<u64> {
+    let mut peak = 0u64;
+    if let Some(ref hal) = spatial.halation {
+        peak = peak.max(halation_scratch_bytes(w, h, hal)?);
+    }
+    if let Some(ref cl) = spatial.clarity {
+        peak = peak.max(clarity_scratch_bytes(w, h, cl)?);
+    }
+    if let Some(ref sh) = spatial.sharpen {
+        peak = peak.max(sharpen_scratch_bytes(w, h, sh)?);
+    }
+    Ok(peak)
+}
+
+#[derive(Clone, Copy)]
+struct VignetteGeom {
+    cx: f64,
+    cy: f64,
+    inv_half_diag_sq: f64,
+}
+
+impl VignetteGeom {
+    #[inline]
+    fn new(w: usize, h: usize, center: [f32; 2]) -> Self {
+        let wf = w as f64;
+        let hf = h as f64;
+        let half_diag_sq = 0.25 * (wf * wf + hf * hf);
+        Self {
+            cx: f64::from(center[0]) * wf,
+            cy: f64::from(center[1]) * hf,
+            inv_half_diag_sq: if half_diag_sq > 0.0 {
+                1.0 / half_diag_sq
+            } else {
+                0.0
+            },
+        }
+    }
+
+    #[inline]
+    fn r2_at(&self, px: f64, py: f64) -> f64 {
+        let dx = px - self.cx;
+        let dy = py - self.cy;
+        (dx * dx + dy * dy) * self.inv_half_diag_sq
+    }
+}
+
+fn apply_vignette_unchecked(w: usize, h: usize, rgba: &mut [[f32; 4]], stage: &VignetteStage) {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return;
+    }
+    let geom = VignetteGeom::new(w, h, stage.center);
+    for y in 0..h {
+        let py = (y as f64) + 0.5;
+        let row = &mut rgba[y * w..(y + 1) * w];
+        for (x, px) in row.iter_mut().enumerate() {
+            let gain = stage.gain_at_r2(geom.r2_at((x as f64) + 0.5, py));
+            px[0] = (sanitize_nonneg_f32(px[0]).min(MAX_APPLY_LINEAR) * gain).min(MAX_APPLY_LINEAR);
+            px[1] = (sanitize_nonneg_f32(px[1]).min(MAX_APPLY_LINEAR) * gain).min(MAX_APPLY_LINEAR);
+            px[2] = (sanitize_nonneg_f32(px[2]).min(MAX_APPLY_LINEAR) * gain).min(MAX_APPLY_LINEAR);
+        }
+    }
+}
+
+/// Apply Stage 3a radial optical [`VignetteStage`] in place to a linear sRGB
+/// `RGBA_F32` image, preserving alpha (zero heap scratch).
+pub fn apply_vignette_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &mut [[f32; 4]],
+    stage: &VignetteStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.validate()?;
+    stage.validate()?;
+    let _ = budget.check_dimensions(width, height)?;
+    let _ = check_rgba_slice(width, height, rgba.len(), "apply_vignette")?;
+    apply_vignette_unchecked(width as usize, height as usize, rgba, stage);
+    Ok(())
+}
+
+#[inline]
+fn highlight_excess(rgb: [f32; 3], threshold: f32) -> [f32; 4] {
+    let r = sanitize_nonneg_f32(rgb[0]).min(MAX_APPLY_LINEAR);
+    let g = sanitize_nonneg_f32(rgb[1]).min(MAX_APPLY_LINEAR);
+    let b = sanitize_nonneg_f32(rgb[2]).min(MAX_APPLY_LINEAR);
+    let peak = r.max(g).max(b);
+    if peak > threshold {
+        let ex = peak - threshold;
+        let s = ex / peak;
+        [r * s, g * s, b * s, ex]
+    } else {
+        [0.0; 4]
+    }
+}
+
+struct BloomStream {
+    ring: GaussianRing4,
+    raw: Vec<[f32; 4]>,
+    out: Vec<[f32; 4]>,
+}
+
+struct HalationStreamer {
+    h: usize,
+    stage: HalationStage,
+    shared: bool,
+    bloom: Option<BloomStream>,
+    hal: Option<(GaussianRing1, Vec<f32>, Vec<f32>)>,
+}
+
+impl HalationStreamer {
+    fn new(w: usize, h: usize, stage: &HalationStage, budget: &ResourceBudget) -> ImgResult<Self> {
+        let scratch = halation_scratch_bytes(w, h, stage)?;
+        if scratch > 0 {
+            budget.check_alloc_bytes(scratch)?;
+        }
+        let ba = stage.bloom_active();
+        let ha = stage.halation_active();
+        let shared = ba && ha && stage.bloom_radius == stage.halation_radius;
+        let bloom = if ba {
+            Some(BloomStream {
+                ring: GaussianRing4::new(w, h, stage.bloom_radius, budget)?,
+                raw: try_alloc_filled(w, [0.0f32; 4], budget)?,
+                out: try_alloc_filled(w, [0.0f32; 4], budget)?,
+            })
+        } else {
+            None
+        };
+        let hal = if ha && !shared {
+            Some((
+                GaussianRing1::new(w, h, stage.halation_radius, budget)?,
+                try_alloc_filled(w, 0.0f32, budget)?,
+                try_alloc_filled(w, 0.0f32, budget)?,
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            h,
+            stage: *stage,
+            shared,
+            bloom,
+            hal,
+        })
+    }
+
+    fn prepare_row<F>(&mut self, y: usize, mut pixel_at: F)
+    where
+        F: FnMut(usize, usize) -> [f32; 3],
+    {
+        let thresh = self.stage.threshold;
+        if let Some(ref mut bs) = self.bloom {
+            let need = (y + bs.ring.rad()).min(self.h - 1);
+            while bs.ring.next_y <= need {
+                let sy = bs.ring.next_y;
+                for (x, slot) in bs.raw.iter_mut().enumerate() {
+                    *slot = highlight_excess(pixel_at(x, sy), thresh);
+                }
+                bs.ring.push_next(&bs.raw);
+            }
+            bs.ring.eval_row(y, &mut bs.out);
+        }
+        if let Some((ref mut ring, ref mut raw, ref mut out)) = self.hal {
+            let need = (y + ring.rad()).min(self.h - 1);
+            while ring.next_y <= need {
+                let sy = ring.next_y;
+                for (x, slot) in raw.iter_mut().enumerate() {
+                    *slot = highlight_excess(pixel_at(x, sy), thresh)[3];
+                }
+                ring.push_next(raw);
+            }
+            ring.eval_row(y, out);
+        }
+    }
+
+    #[inline]
+    fn add_glow(&self, x: usize, orig: [f32; 3]) -> [f32; 3] {
+        let mut r = sanitize_nonneg_f32(orig[0]).min(MAX_APPLY_LINEAR);
+        let mut g = sanitize_nonneg_f32(orig[1]).min(MAX_APPLY_LINEAR);
+        let mut b = sanitize_nonneg_f32(orig[2]).min(MAX_APPLY_LINEAR);
+        let mut hal_l = 0.0f32;
+        if let Some(ref bloom) = self.bloom {
+            let bv = bloom.out[x];
+            let bs = self.stage.bloom_strength;
+            r += bs * bv[0];
+            g += bs * bv[1];
+            b += bs * bv[2];
+            if self.shared {
+                hal_l = bv[3];
+            }
+        }
+        if let Some((_, _, ref out)) = self.hal {
+            hal_l = out[x];
+        }
+        if hal_l > 0.0 && self.stage.halation_active() {
+            let hs = self.stage.halation_strength * hal_l;
+            r += hs * self.stage.tint[0];
+            g += hs * self.stage.tint[1];
+            b += hs * self.stage.tint[2];
+        }
+        [
+            r.clamp(0.0, MAX_APPLY_LINEAR),
+            g.clamp(0.0, MAX_APPLY_LINEAR),
+            b.clamp(0.0, MAX_APPLY_LINEAR),
+        ]
+    }
+}
+
+fn apply_halation_unchecked(
+    w: usize,
+    h: usize,
+    rgba: &mut [[f32; 4]],
+    stage: &HalationStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return Ok(());
+    }
+    let mut streamer = HalationStreamer::new(w, h, stage, budget)?;
+    for y in 0..h {
+        streamer.prepare_row(y, |x, sy| {
+            let p = rgba[sy * w + x];
+            [p[0], p[1], p[2]]
+        });
+        let row = &mut rgba[y * w..(y + 1) * w];
+        for (x, px) in row.iter_mut().enumerate() {
+            let out = streamer.add_glow(x, [px[0], px[1], px[2]]);
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
+        }
+    }
+    Ok(())
+}
+
+/// Apply Stage 3b thresholded linear-light bloom and [`HalationStage`] in place
+/// to a linear sRGB `RGBA_F32` image using `O(width * min(taps, height))`
+/// streaming ring scratch, preserving alpha.
+pub fn apply_halation_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &mut [[f32; 4]],
+    stage: &HalationStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.validate()?;
+    stage.validate()?;
+    let _ = budget.check_dimensions(width, height)?;
+    let _ = check_rgba_slice(width, height, rgba.len(), "apply_halation")?;
+    apply_halation_unchecked(width as usize, height as usize, rgba, stage, budget)
+}
+
+#[inline]
+fn clamp_unit_rgb(px: [f32; 4]) -> [f32; 3] {
+    [
+        sanitize_nonneg_f32(px[0]).min(1.0),
+        sanitize_nonneg_f32(px[1]).min(1.0),
+        sanitize_nonneg_f32(px[2]).min(1.0),
+    ]
+}
+
+fn apply_clarity_unchecked(
+    w: usize,
+    h: usize,
+    rgba: &mut [[f32; 4]],
+    stage: &ClarityStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return Ok(());
+    }
+    let scratch = clarity_scratch_bytes(w, h, stage)?;
+    budget.check_alloc_bytes(scratch)?;
+    let mut l_ring = GaussianRing4::new(w, h, stage.radius, budget)?;
+    let mut ab_ring = GaussianRing4::new(w, h, stage.radius, budget)?;
+    let mut raw_row = try_alloc_filled(w, [0.0f32; 4], budget)?;
+    let mut tmp_row = try_alloc_filled(w, [0.0f32; 4], budget)?;
+    let rad = l_ring.rad();
+    let eps = f64::from(stage.edge_eps);
+    let amount = stage.amount;
+
+    for y in 0..h {
+        let need_ab = (y + rad).min(h - 1);
+        while ab_ring.next_y <= need_ab {
+            let sy = ab_ring.next_y;
+            let need_l = (sy + rad).min(h - 1);
+            while l_ring.next_y <= need_l {
+                let ly = l_ring.next_y;
+                let src = &rgba[ly * w..(ly + 1) * w];
+                for (px, slot) in src.iter().zip(raw_row.iter_mut()) {
+                    let l = linear_srgb_to_oklab(clamp_unit_rgb(*px))[0].clamp(0.0, 1.0);
+                    *slot = [l, l * l, 0.0, 0.0];
+                }
+                l_ring.push_next(&raw_row);
+            }
+            l_ring.eval_row(sy, &mut tmp_row);
+            for (m, slot) in tmp_row.iter().zip(raw_row.iter_mut()) {
+                let mean_l = f64::from(m[0]);
+                let var_l = (f64::from(m[1]) - mean_l * mean_l).max(0.0);
+                let a = var_l / (var_l + eps);
+                let b = (1.0 - a) * mean_l;
+                *slot = [a as f32, b as f32, 0.0, 0.0];
+            }
+            ab_ring.push_next(&raw_row);
+        }
+        ab_ring.eval_row(y, &mut tmp_row);
+        let row = &mut rgba[y * w..(y + 1) * w];
+        for (px, ab) in row.iter_mut().zip(tmp_row.iter()) {
+            let rgb = clamp_unit_rgb(*px);
+            let lab = linear_srgb_to_oklab(rgb);
+            let l = lab[0].clamp(0.0, 1.0);
+            let base = (ab[0] * l + ab[1]).clamp(0.0, 1.0);
+            let detail = l - base;
+            if detail.abs() > 1.0e-7 {
+                let l_new = (l + amount * detail).clamp(0.0, 1.0);
+                let out = oklab_to_linear_srgb([l_new, lab[1], lab[2]]);
+                px[0] = out[0].clamp(0.0, 1.0);
+                px[1] = out[1].clamp(0.0, 1.0);
+                px[2] = out[2].clamp(0.0, 1.0);
+            } else {
+                px[0] = rgb[0];
+                px[1] = rgb[1];
+                px[2] = rgb[2];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply Stage 5a edge-preserving [`ClarityStage`] (Gaussian self-guided filter
+/// on `OKLab` lightness `L`) in place to a linear sRGB `RGBA_F32` image using
+/// `O(width * min(taps, height))` streaming ring scratch, preserving alpha and
+/// clamping RGB to `[0, 1]`.
+pub fn apply_clarity_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &mut [[f32; 4]],
+    stage: &ClarityStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.validate()?;
+    stage.validate()?;
+    let _ = budget.check_dimensions(width, height)?;
+    let _ = check_rgba_slice(width, height, rgba.len(), "apply_clarity")?;
+    apply_clarity_unchecked(width as usize, height as usize, rgba, stage, budget)
+}
+
+fn apply_sharpen_unchecked(
+    w: usize,
+    h: usize,
+    rgba: &mut [[f32; 4]],
+    stage: &SharpenStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return Ok(());
+    }
+    let scratch = sharpen_scratch_bytes(w, h, stage)?;
+    budget.check_alloc_bytes(scratch)?;
+    let mut ring = GaussianRing1::new(w, h, stage.radius, budget)?;
+    let mut raw_row = try_alloc_filled(w, 0.0f32, budget)?;
+    let mut blur_row = try_alloc_filled(w, 0.0f32, budget)?;
+    let rad = ring.rad();
+    let thresh = stage.threshold;
+    let amount = stage.amount;
+
+    for y in 0..h {
+        let need = (y + rad).min(h - 1);
+        while ring.next_y <= need {
+            let sy = ring.next_y;
+            let src = &rgba[sy * w..(sy + 1) * w];
+            for (px, slot) in src.iter().zip(raw_row.iter_mut()) {
+                *slot = linear_srgb_to_oklab(clamp_unit_rgb(*px))[0].clamp(0.0, 1.0);
+            }
+            ring.push_next(&raw_row);
+        }
+        ring.eval_row(y, &mut blur_row);
+        let row = &mut rgba[y * w..(y + 1) * w];
+        for (px, &blur) in row.iter_mut().zip(blur_row.iter()) {
+            let rgb = clamp_unit_rgb(*px);
+            let lab = linear_srgb_to_oklab(rgb);
+            let l = lab[0].clamp(0.0, 1.0);
+            let diff = l - blur;
+            let ad = diff.abs();
+            if ad > thresh && ad > 1.0e-7 {
+                let delta = diff.signum() * (ad - thresh) * amount;
+                let l_new = (l + delta).clamp(0.0, 1.0);
+                let out = oklab_to_linear_srgb([l_new, lab[1], lab[2]]);
+                px[0] = out[0].clamp(0.0, 1.0);
+                px[1] = out[1].clamp(0.0, 1.0);
+                px[2] = out[2].clamp(0.0, 1.0);
+            } else {
+                px[0] = rgb[0];
+                px[1] = rgb[1];
+                px[2] = rgb[2];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply Stage 5b thresholded Gaussian [`SharpenStage`] (or softness when
+/// `amount < 0`) on `OKLab` lightness `L` in place to a linear sRGB `RGBA_F32`
+/// image using `O(width * min(taps, height))` streaming ring scratch, preserving
+/// alpha and clamping RGB to `[0, 1]`.
+pub fn apply_sharpen_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &mut [[f32; 4]],
+    stage: &SharpenStage,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.validate()?;
+    stage.validate()?;
+    let _ = budget.check_dimensions(width, height)?;
+    let _ = check_rgba_slice(width, height, rgba.len(), "apply_sharpen")?;
+    apply_sharpen_unchecked(width as usize, height as usize, rgba, stage, budget)
+}
+
+#[inline]
+fn grain_luma_basis(y: f64) -> [f64; 3] {
+    let om = 1.0 - y;
+    [om * om, 2.0 * y * om, y * y]
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic, zero-mean, unit-variance Irwin-Hall (n = 4) lattice sample
+/// (transcendental-free and FMA-free for cross-architecture reproducibility).
+#[inline]
+fn lattice_grain(ix: u64, iy: u64, ch_seed: u64) -> f64 {
+    const SQRT_3: f64 = 1.732_050_807_568_877_2;
+    let h = splitmix64(
+        ch_seed.wrapping_add(ix.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ splitmix64(iy.wrapping_add(ch_seed.rotate_left(17))),
+    );
+    let s0 = (h & 0xFFFF) as u32;
+    let s1 = ((h >> 16) & 0xFFFF) as u32;
+    let s2 = ((h >> 32) & 0xFFFF) as u32;
+    let s3 = ((h >> 48) & 0xFFFF) as u32;
+    let sum = (f64::from(s0 + s1 + s2 + s3) + 2.0) * (1.0 / 65_536.0) - 2.0;
+    sum * SQRT_3
+}
+
+#[inline]
+fn sample_grain_2d(x: usize, y: usize, ch_seed: u64, inv_size: f64) -> f32 {
+    if inv_size == 1.0 {
+        return lattice_grain(x as u64, y as u64, ch_seed) as f32;
+    }
+    let gx = (x as f64) * inv_size;
+    let gy = (y as f64) * inv_size;
+    let ix = gx.floor() as u64;
+    let iy = gy.floor() as u64;
+    let fx = gx - (ix as f64);
+    let fy = gy - (iy as f64);
+    let wx0 = 1.0 - fx;
+    let wx1 = fx;
+    let wy0 = 1.0 - fy;
+    let wy1 = fy;
+    let g00 = lattice_grain(ix, iy, ch_seed);
+    let g10 = lattice_grain(ix.wrapping_add(1), iy, ch_seed);
+    let g01 = lattice_grain(ix, iy.wrapping_add(1), ch_seed);
+    let g11 = lattice_grain(ix.wrapping_add(1), iy.wrapping_add(1), ch_seed);
+    let norm = ((wx0 * wx0 + wx1 * wx1) * (wy0 * wy0 + wy1 * wy1)).sqrt();
+    let v = (wx0 * wy0 * g00 + wx1 * wy0 * g10 + wx0 * wy1 * g01 + wx1 * wy1 * g11) / norm;
+    v as f32
+}
+
+fn apply_grain_unchecked(
+    w: usize,
+    h: usize,
+    rgba: &mut [[f32; 4]],
+    stage: &GrainStage,
+    seed_override: Option<u32>,
+) {
+    if stage.is_identity() || w == 0 || h == 0 {
+        return;
+    }
+    let seed = u64::from(seed_override.unwrap_or(stage.seed));
+    let ch_seeds = [
+        splitmix64(seed),
+        splitmix64(seed ^ 0xD1B5_4A32_D192_ED03),
+        splitmix64(seed ^ 0x94D0_49BB_1331_11EB),
+        splitmix64(seed ^ 0xBF58_476D_1CE4_E5B9),
+    ];
+    let inv_size = if stage.size == 1.0 {
+        1.0
+    } else {
+        1.0 / f64::from(stage.size)
+    };
+    let cw = stage.chroma_ratio.clamp(0.0, 1.0);
+    let lw = (1.0 - cw * cw).max(0.0).sqrt();
+
+    for y in 0..h {
+        let row = &mut rgba[y * w..(y + 1) * w];
+        for (x, px) in row.iter_mut().enumerate() {
+            let rgb = clamp_unit_rgb(*px);
+            let s = [
+                linear_to_srgb_channel(rgb[0]).clamp(0.0, 1.0),
+                linear_to_srgb_channel(rgb[1]).clamp(0.0, 1.0),
+                linear_to_srgb_channel(rgb[2]).clamp(0.0, 1.0),
+            ];
+            let sigma = stage.sigma_at_luma(rec709_luma(s));
+            if sigma <= 0.0 {
+                px[0] = rgb[0];
+                px[1] = rgb[1];
+                px[2] = rgb[2];
+                continue;
+            }
+            let nl = sample_grain_2d(x, y, ch_seeds[0], inv_size);
+            let (dr, dg, db) = if cw == 0.0 {
+                (nl, nl, nl)
+            } else {
+                (
+                    lw * nl + cw * sample_grain_2d(x, y, ch_seeds[1], inv_size),
+                    lw * nl + cw * sample_grain_2d(x, y, ch_seeds[2], inv_size),
+                    lw * nl + cw * sample_grain_2d(x, y, ch_seeds[3], inv_size),
+                )
+            };
+            px[0] = srgb_to_linear_channel((s[0] + sigma * dr).clamp(0.0, 1.0));
+            px[1] = srgb_to_linear_channel((s[1] + sigma * dg).clamp(0.0, 1.0));
+            px[2] = srgb_to_linear_channel((s[2] + sigma * db).clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// Apply Stage 6 deterministic luminance-keyed [`GrainStage`] in place to a
+/// linear sRGB `RGBA_F32` image (zero heap scratch), preserving alpha and
+/// clamping RGB to `[0, 1]`. When `seed_override` is `None`, uses
+/// [`GrainStage::seed`].
+pub fn apply_grain_rgba_f32(
+    width: u32,
+    height: u32,
+    rgba: &mut [[f32; 4]],
+    stage: &GrainStage,
+    seed_override: Option<u32>,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    budget.validate()?;
+    stage.validate()?;
+    let _ = budget.check_dimensions(width, height)?;
+    let _ = check_rgba_slice(width, height, rgba.len(), "apply_grain")?;
+    apply_grain_unchecked(width as usize, height as usize, rgba, stage, seed_override);
+    Ok(())
+}
+
+// ============================================================================
+// Stages 3, 5 & 6: Bounded Sequential-Peel Estimators
+// ============================================================================
+
+fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let a4 = [
+        [a[0][0], a[0][1], a[0][2], 0.0],
+        [a[1][0], a[1][1], a[1][2], 0.0],
+        [a[2][0], a[2][1], a[2][2], 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let x = solve_4x4(a4, [b[0], b[1], b[2], 0.0])?;
+    if x[0].is_finite() && x[1].is_finite() && x[2].is_finite() {
+        Some([x[0], x[1], x[2]])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn inv_tone_curve_linear(lin: [f32; 3], curve: &ToneCurve1D) -> [f32; 3] {
+    let enc = encode_rgb(
+        [
+            lin[0].clamp(0.0, 1.0),
+            lin[1].clamp(0.0, 1.0),
+            lin[2].clamp(0.0, 1.0),
+        ],
+        curve.color_space,
+    );
+    let inv = [
+        curve.eval_inv(enc[0]),
+        curve.eval_inv(enc[1]),
+        curve.eval_inv(enc[2]),
+    ];
+    let out = decode_rgb(inv, curve.color_space);
+    [
+        out[0].clamp(0.0, 1.0),
+        out[1].clamp(0.0, 1.0),
+        out[2].clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn linear_rgb_to_srgb_unit(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        linear_to_srgb_channel(rgb[0].clamp(0.0, 1.0)).clamp(0.0, 1.0),
+        linear_to_srgb_channel(rgb[1].clamp(0.0, 1.0)).clamp(0.0, 1.0),
+        linear_to_srgb_channel(rgb[2].clamp(0.0, 1.0)).clamp(0.0, 1.0),
+    ]
+}
+
+fn blur_plane_f32(
+    src: &[f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let mut ring = GaussianRing1::new(w, h, sigma, budget)?;
+    let rad = ring.rad();
+    for y in 0..h {
+        let need = (y + rad).min(h - 1);
+        while ring.next_y <= need {
+            let sy = ring.next_y;
+            ring.push_next(&src[sy * w..(sy + 1) * w]);
+        }
+        ring.eval_row(y, &mut dst[y * w..(y + 1) * w]);
+    }
+    Ok(())
+}
+
+fn validate_aligned_pair(pair: &AlignedImagePair<'_>, budget: &ResourceBudget) -> ImgResult<()> {
+    let _ = budget.check_dimensions(pair.width, pair.height)?;
+    let _ = check_rgba_slice(
+        pair.width,
+        pair.height,
+        pair.source_linear.len(),
+        "spatial_fit source",
+    )?;
+    let _ = check_rgba_slice(
+        pair.width,
+        pair.height,
+        pair.target.len(),
+        "spatial_fit target",
+    )?;
+    Ok(())
+}
+
+fn clamp_vignette_coeffs(mut k2: f64, mut k4: f64) -> (f64, f64) {
+    let max_abs = k2.abs().max(k4.abs());
+    if max_abs > 2.0 {
+        let s = 2.0 / max_abs;
+        k2 *= s;
+        k4 *= s;
+    }
+    let mut scale = 1.0f64;
+    let mut check_r2 = |r2: f64| {
+        let d = r2 * (k2 + r2 * k4);
+        if d < -0.95 {
+            scale = scale.min(-0.95 / d);
+        } else if d > 3.0 {
+            scale = scale.min(3.0 / d);
+        }
+    };
+    check_r2(1.0);
+    if k4.abs() > 1.0e-12 {
+        let rv = -k2 / (2.0 * k4);
+        if rv > 0.0 && rv < 1.0 {
+            check_r2(rv);
+        }
+    }
+    (k2 * scale, k4 * scale)
+}
+
+fn vignette_max_dev(k2: f64, k4: f64) -> f64 {
+    let mut m = 0.0f64;
+    for r2 in [0.25, 0.5, 0.75, 1.0] {
+        m = m.max((r2 * (k2 + r2 * k4)).abs());
+    }
+    m
+}
+
+#[derive(Clone, Copy)]
+struct Stage4Eval<'a> {
+    curve: &'a ToneCurve1D,
+    lut: Option<(&'a CubeLut, LutApplyOptions)>,
+}
+
+impl Stage4Eval<'_> {
+    #[inline]
+    fn apply(&self, lin: [f32; 3]) -> [f32; 3] {
+        apply_stage4_pixel(lin, self.curve, self.lut)
+    }
+
+    fn invert_luma_gain(&self, s2: [f32; 3], y_tgt: f32) -> Option<f64> {
+        let peak = s2[0].max(s2[1]).max(s2[2]);
+        if peak <= 1.0e-4 {
+            return None;
+        }
+        let mut lo = 0.08f32;
+        let mut hi = (0.99 / peak).min(4.0);
+        if hi <= lo + 0.05 {
+            return None;
+        }
+        let y_lo = rec709_luma(self.apply([s2[0] * lo, s2[1] * lo, s2[2] * lo]));
+        let y_hi = rec709_luma(self.apply([s2[0] * hi, s2[1] * hi, s2[2] * hi]));
+        if y_hi - y_lo < 0.02 || y_tgt < y_lo || y_tgt > y_hi {
+            return None;
+        }
+        for _ in 0..12 {
+            let mid = 0.5 * (lo + hi);
+            let ym = rec709_luma(self.apply([s2[0] * mid, s2[1] * mid, s2[2] * mid]));
+            if ym < y_tgt {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(f64::from(0.5 * (lo + hi)))
+    }
+}
+
+/// Estimate Stage 3a radial optical vignette (or residual vignette on top of
+/// `prior_vig`) and the center gain factor `a0` relative to the current global
+/// `stage4` fit.
+fn fit_vignette_inner(
+    pair: &AlignedImagePair<'_>,
+    raw_edit: &RawEditStage,
+    prior_vig: Option<VignetteStage>,
+    s4: Stage4Eval<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<(VignetteStage, f32)>> {
+    let w = pair.width as usize;
+    let h = pair.height as usize;
+    if w < 16 || h < 16 {
+        return Ok(None);
+    }
+    let mut ds = w.max(h).div_ceil(64).max(1);
+    if w / ds < 16 || h / ds < 16 {
+        ds = (w / 16).min(h / 16).max(1);
+    }
+    ds = ds.max(w.max(h).div_ceil(VIGNETTE_PROXY_MAX_EDGE));
+    let pw = w.div_ceil(ds);
+    let ph = h.div_ceil(ds);
+    if pw < 8 || ph < 8 {
+        return Ok(None);
+    }
+    let pn = pw * ph;
+    // `s2_proxy` (16) + `t_proxy` (16) + `obs` (16) = 48 B/proxy pixel.
+    budget.check_alloc_bytes((pn as u64) * 48)?;
+    let mut s2_proxy = try_alloc_filled(pn, [0.0f32; 4], budget)?;
+    let mut t_proxy = try_alloc_filled(pn, [0.0f32; 4], budget)?;
+    let gains = raw_edit.static_gains();
+    let prior_geom = prior_vig.map(|v| VignetteGeom::new(w, h, v.center));
+
+    for py in 0..ph {
+        let y0 = py * ds;
+        let y1 = (y0 + ds).min(h);
+        for px in 0..pw {
+            let x0 = px * ds;
+            let x1 = (x0 + ds).min(w);
+            let mut sum_s = [0.0f64; 3];
+            let mut sum_t = [0.0f64; 3];
+            let mut min_y = f32::MAX;
+            let mut max_y = 0.0f32;
+            let mut max_pk = 0.0f32;
+            let mut cnt = 0u32;
+            for y in y0..y1 {
+                let row_off = y * w;
+                let yf = (y as f64) + 0.5;
+                for x in x0..x1 {
+                    let sp = pair.source_linear[row_off + x];
+                    let tp = pair.target[row_off + x];
+                    let Some((sl, tl)) = sanitize_fit_pair(
+                        [sp[0], sp[1], sp[2]],
+                        [tp[0], tp[1], tp[2]],
+                        pair.target_color_space,
+                    ) else {
+                        continue;
+                    };
+                    let mut s2 = raw_edit.apply_static_rgb(sl, gains, MAX_LINEAR_SRC);
+                    if let (Some(ref pv), Some(ref pg)) = (prior_vig, prior_geom) {
+                        let vg = pv.gain_at_r2(pg.r2_at((x as f64) + 0.5, yf));
+                        s2 = [s2[0] * vg, s2[1] * vg, s2[2] * vg];
+                    }
+                    let ys = rec709_luma(s2);
+                    min_y = min_y.min(ys);
+                    max_y = max_y.max(ys);
+                    max_pk = max_pk.max(s2[0].max(s2[1]).max(s2[2]));
+                    for c in 0..3 {
+                        sum_s[c] += f64::from(s2[c]);
+                        sum_t[c] += f64::from(tl[c]);
+                    }
+                    cnt += 1;
+                }
+            }
+            let idx = py * pw + px;
+            if cnt > 0 {
+                let inv = 1.0 / f64::from(cnt);
+                // Store box max peak in `s2_proxy[3]` (for halo exclusion) and
+                // validity (non-edge) flag in `t_proxy[3]`.
+                s2_proxy[idx] = [
+                    (sum_s[0] * inv) as f32,
+                    (sum_s[1] * inv) as f32,
+                    (sum_s[2] * inv) as f32,
+                    max_pk,
+                ];
+                let ok = if max_y - min_y <= 0.20 { 1.0 } else { 0.0 };
+                t_proxy[idx] = [
+                    (sum_t[0] * inv) as f32,
+                    (sum_t[1] * inv) as f32,
+                    (sum_t[2] * inv) as f32,
+                    ok,
+                ];
+            }
+        }
+    }
+
+    let geom = VignetteGeom::new(w, h, default_center_f32());
+    let mut obs = try_alloc_cap::<(f64, f64)>(pn, budget)?;
+    let mut r2_min = f64::MAX;
+    let mut r2_max = 0.0f64;
+    let mut rad_bins = [0usize; 4];
+    let mut quads = [0usize; 4];
+
+    for py in 1..ph - 1 {
+        let cy = 0.5 * ((py * ds) as f64 + ((py * ds + ds).min(h)) as f64);
+        let ny0 = py.saturating_sub(2);
+        let ny1 = (py + 2).min(ph - 1);
+        for px in 1..pw - 1 {
+            let idx = py * pw + px;
+            let tp = t_proxy[idx];
+            if tp[3] <= 0.0 {
+                continue;
+            }
+            let sp = s2_proxy[idx];
+            let s2 = [sp[0], sp[1], sp[2]];
+            let tl = [tp[0], tp[1], tp[2]];
+            let ys = rec709_luma(s2);
+            let yt = rec709_luma(tl);
+            let pk_s = s2[0].max(s2[1]).max(s2[2]);
+            let pk_t = tl[0].max(tl[1]).max(tl[2]);
+            if !(0.025..=0.88).contains(&ys)
+                || pk_s > 0.90
+                || !(0.008..=0.92).contains(&yt)
+                || pk_t > 0.95
+            {
+                continue;
+            }
+            let nx0 = px.saturating_sub(2);
+            let nx1 = (px + 2).min(pw - 1);
+            let mut local_pk = 0.0f32;
+            for ny in ny0..=ny1 {
+                for nx in nx0..=nx1 {
+                    local_pk = local_pk.max(s2_proxy[ny * pw + nx][3]);
+                }
+            }
+            if local_pk > 0.60 && local_pk > 1.8 * ys {
+                continue;
+            }
+            let Some(g) = s4.invert_luma_gain(s2, yt) else {
+                continue;
+            };
+            let cx = 0.5 * ((px * ds) as f64 + ((px * ds + ds).min(w)) as f64);
+            let r2 = geom.r2_at(cx, cy).clamp(0.0, 1.0);
+            r2_min = r2_min.min(r2);
+            r2_max = r2_max.max(r2);
+            let rb = if r2 < 0.20 {
+                0
+            } else if r2 < 0.45 {
+                1
+            } else if r2 < 0.70 {
+                2
+            } else {
+                3
+            };
+            rad_bins[rb] += 1;
+            let q = usize::from(cx >= geom.cx) + 2 * usize::from(cy >= geom.cy);
+            quads[q] += 1;
+            obs.push((r2, g));
+        }
+    }
+
+    if obs.len() < 64
+        || r2_min > 0.18
+        || r2_max < 0.50
+        || rad_bins.iter().filter(|&&c| c >= 8).count() < 3
+        || quads.iter().filter(|&&c| c >= 8).count() < 3
+    {
+        return Ok(None);
+    }
+
+    // Robust Huber IRLS for `g ≈ a0 + a2 * r^2 + a4 * r^4`.
+    let mut coeff = [1.0f64, 0.0, 0.0];
+    let huber_delta = 0.08f64;
+    for iter in 0..6 {
+        let mut ata = [[0.0f64; 3]; 3];
+        let mut atb = [0.0f64; 3];
+        let mut w_sum = 0.0f64;
+        for &(r2, g) in &obs {
+            let r4 = r2 * r2;
+            let wt = if iter == 0 {
+                1.0
+            } else {
+                let err = (g - (coeff[0] + coeff[1] * r2 + coeff[2] * r4)).abs();
+                if err <= huber_delta {
+                    1.0
+                } else {
+                    huber_delta / err
+                }
+            };
+            let phi = [1.0, r2, r4];
+            for i in 0..3 {
+                atb[i] += wt * phi[i] * g;
+                for j in 0..3 {
+                    ata[i][j] += wt * phi[i] * phi[j];
+                }
+            }
+            w_sum += wt;
+        }
+        if w_sum <= 1.0e-6 {
+            return Ok(None);
+        }
+        ata[1][1] += 1.0e-3 * w_sum;
+        ata[2][2] += 1.5e-2 * w_sum;
+        let Some(next) = solve_3x3(ata, atb) else {
+            return Ok(None);
+        };
+        coeff = next;
+    }
+
+    let a0 = coeff[0];
+    if !a0.is_finite() || !(0.25..=4.0).contains(&a0) {
+        return Ok(None);
+    }
+    let (k2, k4) = clamp_vignette_coeffs(coeff[1] / a0, coeff[2] / a0);
+    let min_dev = if prior_vig.is_some() { 0.02 } else { 0.04 };
+    if vignette_max_dev(k2, k4) < min_dev {
+        return Ok(None);
+    }
+
+    let mut w_sum = 0.0f64;
+    let mut wg_sum = 0.0f64;
+    let mut sse_fit = 0.0f64;
+    for &(r2, g) in &obs {
+        let pred = a0 * (1.0 + r2 * (k2 + r2 * k4));
+        let err = g - pred;
+        let ae = err.abs();
+        let wt = if ae <= huber_delta {
+            1.0
+        } else {
+            huber_delta / ae
+        };
+        w_sum += wt;
+        wg_sum += wt * g;
+        sse_fit += wt * err * err;
+    }
+    if w_sum <= 1.0e-6 {
+        return Ok(None);
+    }
+    let g_mean = wg_sum / w_sum;
+    let mut sse_tot = 0.0f64;
+    for &(r2, g) in &obs {
+        let pred = a0 * (1.0 + r2 * (k2 + r2 * k4));
+        let ae = (g - pred).abs();
+        let wt = if ae <= huber_delta {
+            1.0
+        } else {
+            huber_delta / ae
+        };
+        let d = g - g_mean;
+        sse_tot += wt * d * d;
+    }
+    if sse_tot <= 1.0e-9 || (1.0 - sse_fit / sse_tot) < 0.20 {
+        return Ok(None);
+    }
+
+    let stage = VignetteStage {
+        k2: k2 as f32,
+        k4: k4 as f32,
+        center: default_center_f32(),
+    };
+    stage.validate()?;
+    Ok(Some((stage, a0 as f32)))
+}
+
+struct HalationProxy {
+    pw: usize,
+    ph: usize,
+    ds: usize,
+    peak_max: f32,
+    s3a: Vec<[f32; 4]>,
+    res: Vec<[f32; 4]>,
+    res_sm: Vec<[f32; 3]>,
+    adj_peak: Vec<f32>,
+}
+
+fn build_halation_proxy(
+    pair: &AlignedImagePair<'_>,
+    raw_edit: &RawEditStage,
+    vig: Option<(VignetteStage, f32)>,
+    clarity: Option<ClarityStage>,
+    s4: Stage4Eval<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<HalationProxy>> {
+    let w = pair.width as usize;
+    let h = pair.height as usize;
+    if w < 16 || h < 16 {
+        return Ok(None);
+    }
+    let ds = w.max(h).div_ceil(SPATIAL_FIT_MAX_EDGE).max(1);
+    let pw = w.div_ceil(ds);
+    let ph = h.div_ceil(ds);
+    if pw < 16 || ph < 16 {
+        return Ok(None);
+    }
+    let pn = pw * ph;
+    // Peak is 48 B/px: `s3a` (16) + `res` (16) + `pred` (16), and `pred` is
+    // dropped before allocating `res_sm` (12) + `adj_peak` (4).
+    let base_bytes = (pn as u64) * 48;
+    budget.check_alloc_bytes(base_bytes)?;
+    let mut s3a = try_alloc_filled(pn, [0.0f32; 4], budget)?;
+    let mut res = try_alloc_filled(pn, [0.0f32; 4], budget)?;
+    let mut pred = try_alloc_filled(pn, [0.0f32; 4], budget)?;
+    let gains = raw_edit.static_gains();
+    let vig_geom = vig.map(|(v, _)| VignetteGeom::new(w, h, v.center));
+    let mut peak_max = 0.0f32;
+
+    for py in 0..ph {
+        let y0 = py * ds;
+        let y1 = (y0 + ds).min(h);
+        for px in 0..pw {
+            let x0 = px * ds;
+            let x1 = (x0 + ds).min(w);
+            let mut sum_s = [0.0f64; 3];
+            let mut sum_t = [0.0f64; 3];
+            let mut cnt = 0u32;
+            for y in y0..y1 {
+                let row_off = y * w;
+                let yf = (y as f64) + 0.5;
+                for x in x0..x1 {
+                    let sp = pair.source_linear[row_off + x];
+                    let tp = pair.target[row_off + x];
+                    let Some((sl, tl)) = sanitize_fit_pair(
+                        [sp[0], sp[1], sp[2]],
+                        [tp[0], tp[1], tp[2]],
+                        pair.target_color_space,
+                    ) else {
+                        continue;
+                    };
+                    let mut sv = raw_edit.apply_static_rgb(sl, gains, MAX_LINEAR_SRC);
+                    if let (Some((ref v, scale)), Some(ref g)) = (vig, vig_geom) {
+                        let vg = v.gain_at_r2(g.r2_at((x as f64) + 0.5, yf)) * scale;
+                        sv = [sv[0] * vg, sv[1] * vg, sv[2] * vg];
+                    }
+                    for c in 0..3 {
+                        sum_s[c] += f64::from(sv[c]);
+                        sum_t[c] += f64::from(tl[c]);
+                    }
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let inv = 1.0 / f64::from(cnt);
+                let sv = [
+                    (sum_s[0] * inv) as f32,
+                    (sum_s[1] * inv) as f32,
+                    (sum_s[2] * inv) as f32,
+                ];
+                let tv = [
+                    (sum_t[0] * inv) as f32,
+                    (sum_t[1] * inv) as f32,
+                    (sum_t[2] * inv) as f32,
+                ];
+                let pk_s = sv[0].max(sv[1]).max(sv[2]);
+                peak_max = peak_max.max(pk_s);
+                let pv = s4.apply(sv);
+                let idx = py * pw + px;
+                s3a[idx] = [sv[0], sv[1], sv[2], pk_s];
+                pred[idx] = [pv[0], pv[1], pv[2], 1.0];
+                res[idx] = [tv[0], tv[1], tv[2], 1.0];
+            }
+        }
+    }
+
+    if peak_max < 0.35 {
+        return Ok(None);
+    }
+
+    // Account for already-estimated Stage 5a clarity so its dark undershoot
+    // around bright edges does not cancel linear bloom/halation.
+    if let Some(cl) = clarity.filter(|c| !c.is_identity()) {
+        let scaled = ClarityStage {
+            radius: cl.radius / (ds as f32),
+            ..cl
+        };
+        if scaled.radius >= 0.5 {
+            let cl_budget = sub_budget(budget, base_bytes)?;
+            apply_clarity_unchecked(pw, ph, &mut pred, &scaled, &cl_budget)?;
+        }
+    }
+
+    for i in 0..pn {
+        let tv4 = res[i];
+        if tv4[3] <= 0.0 {
+            continue;
+        }
+        let tv = [tv4[0], tv4[1], tv4[2]];
+        let pv = [pred[i][0], pred[i][1], pred[i][2]];
+        let pk_s = s3a[i][3];
+        let pk_t = tv[0].max(tv[1]).max(tv[2]);
+        let pk_p = pv[0].max(pv[1]).max(pv[2]);
+        if pk_t < 0.98 && pk_p < 0.95 && pk_s < 0.98 {
+            let it = inv_tone_curve_linear(tv, s4.curve);
+            let ip = inv_tone_curve_linear(pv, s4.curve);
+            res[i] = [
+                (it[0] - ip[0]).clamp(-1.5, 1.5),
+                (it[1] - ip[1]).clamp(-1.5, 1.5),
+                (it[2] - ip[2]).clamp(-1.5, 1.5),
+                1.0,
+            ];
+        } else {
+            res[i] = [0.0; 4];
+        }
+    }
+    drop(pred);
+
+    let mut res_sm = try_alloc_filled(pn, [0.0f32; 3], budget)?;
+    let mut adj_peak = try_alloc_filled(pn, 0.0f32, budget)?;
+    for py in 0..ph {
+        let ny0 = py.saturating_sub(1);
+        let ny1 = (py + 1).min(ph - 1);
+        for px in 0..pw {
+            let nx0 = px.saturating_sub(1);
+            let nx1 = (px + 1).min(pw - 1);
+            let mut mp = 0.0f32;
+            let mut sr = [0.0f32; 3];
+            let mut sc = 0u32;
+            for ny in ny0..=ny1 {
+                for nx in nx0..=nx1 {
+                    let ni = ny * pw + nx;
+                    mp = mp.max(s3a[ni][3]);
+                    let rv = res[ni];
+                    if rv[3] > 0.0 {
+                        sr[0] += rv[0];
+                        sr[1] += rv[1];
+                        sr[2] += rv[2];
+                        sc += 1;
+                    }
+                }
+            }
+            let idx = py * pw + px;
+            adj_peak[idx] = mp;
+            if sc > 0 {
+                let inv = 1.0 / (sc as f32);
+                res_sm[idx] = [sr[0] * inv, sr[1] * inv, sr[2] * inv];
+            }
+        }
+    }
+
+    Ok(Some(HalationProxy {
+        pw,
+        ph,
+        ds,
+        peak_max,
+        s3a,
+        res,
+        res_sm,
+        adj_peak,
+    }))
+}
+
+fn stream_proxy_excess_blur<F>(
+    proxy: &HalationProxy,
+    threshold: f32,
+    radius: f32,
+    budget: &ResourceBudget,
+    mut visit_row: F,
+) -> ImgResult<()>
+where
+    F: FnMut(usize, &[[f32; 4]]),
+{
+    let (pw, ph) = (proxy.pw, proxy.ph);
+    let scratch = checked_add_bytes(
+        ring_scratch_bytes(pw, ph, radius, 16)?,
+        checked_mul_bytes(pw as u64, 32, "hal_fit_rows")?,
+        "hal_fit_blur",
+    )?;
+    budget.check_alloc_bytes(scratch)?;
+    let mut ring = GaussianRing4::new(pw, ph, radius, budget)?;
+    let mut raw = try_alloc_filled(pw, [0.0f32; 4], budget)?;
+    let mut out = try_alloc_filled(pw, [0.0f32; 4], budget)?;
+    let rad = ring.rad();
+    for y in 0..ph {
+        let need = (y + rad).min(ph - 1);
+        while ring.next_y <= need {
+            let sy = ring.next_y;
+            let row = &proxy.s3a[sy * pw..(sy + 1) * pw];
+            for (p, slot) in row.iter().zip(raw.iter_mut()) {
+                *slot = highlight_excess([p[0], p[1], p[2]], threshold);
+            }
+            ring.push_next(&raw);
+        }
+        ring.eval_row(y, &mut out);
+        visit_row(y, &out);
+    }
+    Ok(())
+}
+
+fn fit_halation_for_threshold(
+    proxy: &HalationProxy,
+    threshold: f32,
+    score_cut: f32,
+    radii: &[f32],
+    rem: &mut [[f32; 3]],
+    budget: &ResourceBudget,
+) -> ImgResult<Option<(HalationStage, f64)>> {
+    let (pw, ph) = (proxy.pw, proxy.ph);
+    let fit_cut = threshold * 0.90;
+    let is_fit_px = |idx: usize| -> bool {
+        proxy.res[idx][3] > 0.0 && proxy.s3a[idx][3] < fit_cut && proxy.adj_peak[idx] < threshold
+    };
+
+    // Step A: common (source-colored) bloom, scored on the limiting channel so
+    // warm chromatic halation at a different radius cannot hijack `bloom_radius`.
+    let mut best_bloom: Option<(f32, f64, f64)> = None; // (radius, strength, score)
+    for &r in radii {
+        let mut num = [0.0f64; 3];
+        let mut den = [0.0f64; 3];
+        let mut max_b = 0.0f32;
+        stream_proxy_excess_blur(proxy, threshold, r, budget, |y, row| {
+            if y == 0 || y + 1 >= ph {
+                return;
+            }
+            for (x, bv) in row.iter().enumerate().skip(1).take(pw - 2) {
+                let idx = y * pw + x;
+                if !is_fit_px(idx) || bv[3] <= 1.0e-5 {
+                    continue;
+                }
+                let rv = proxy.res[idx];
+                for c in 0..3 {
+                    let bc = f64::from(bv[c]);
+                    num[c] += bc * f64::from(rv[c]);
+                    den[c] += bc * bc;
+                    max_b = max_b.max(bv[c]);
+                }
+            }
+        })?;
+        let max_den = den[0].max(den[1]).max(den[2]);
+        if max_den <= 1.0e-6 {
+            continue;
+        }
+        let mut min_gain = f64::MAX;
+        let mut min_ch = 0usize;
+        for c in 0..3 {
+            if den[c] >= 0.10 * max_den {
+                let gc = (num[c] / (den[c] + 1.0e-6)).max(0.0);
+                if gc < min_gain {
+                    min_gain = gc;
+                    min_ch = c;
+                }
+            }
+        }
+        if !min_gain.is_finite() {
+            continue;
+        }
+        let sb = min_gain.clamp(0.0, 2.0);
+        if sb < 0.025 || sb * f64::from(max_b) < 0.006 {
+            continue;
+        }
+        let score = 2.0 * sb * num[min_ch] - sb * sb * den[min_ch];
+        if score > 0.0 && best_bloom.is_none_or(|b| score > b.2) {
+            best_bloom = Some((r, sb, score));
+        }
+    }
+
+    for (dst, rv) in rem.iter_mut().zip(proxy.res.iter()) {
+        *dst = [rv[0], rv[1], rv[2]];
+    }
+    let (bloom_r, bloom_s) = if let Some((rb, sb, _)) = best_bloom {
+        let sbf = sb as f32;
+        stream_proxy_excess_blur(proxy, threshold, rb, budget, |y, row| {
+            let r_slice = &mut rem[y * pw..(y + 1) * pw];
+            for (dst, bv) in r_slice.iter_mut().zip(row.iter()) {
+                dst[0] -= sbf * bv[0];
+                dst[1] -= sbf * bv[1];
+                dst[2] -= sbf * bv[2];
+            }
+        })?;
+        (rb, sbf)
+    } else {
+        (0.0, 0.0)
+    };
+
+    // Step B: residual tinted halation on `rem`.
+    let mut best_hal: Option<(f32, f32, [f32; 3], f64)> = None;
+    for &r in radii {
+        let mut num = [0.0f64; 3];
+        let mut den = 0.0f64;
+        let mut max_l = 0.0f32;
+        stream_proxy_excess_blur(proxy, threshold, r, budget, |y, row| {
+            if y == 0 || y + 1 >= ph {
+                return;
+            }
+            for (x, bv) in row.iter().enumerate().skip(1).take(pw - 2) {
+                let idx = y * pw + x;
+                if !is_fit_px(idx) || bv[3] <= 1.0e-5 {
+                    continue;
+                }
+                let bl = f64::from(bv[3]);
+                let rv = rem[idx];
+                num[0] += bl * f64::from(rv[0]);
+                num[1] += bl * f64::from(rv[1]);
+                num[2] += bl * f64::from(rv[2]);
+                den += bl * bl;
+                max_l = max_l.max(bv[3]);
+            }
+        })?;
+        if den <= 1.0e-6 {
+            continue;
+        }
+        let hc = [
+            (num[0] / (den + 1.0e-6)).clamp(0.0, 2.0),
+            (num[1] / (den + 1.0e-6)).clamp(0.0, 2.0),
+            (num[2] / (den + 1.0e-6)).clamp(0.0, 2.0),
+        ];
+        let h_max = hc[0].max(hc[1]).max(hc[2]);
+        if h_max < 0.025 || h_max * f64::from(max_l) < 0.006 {
+            continue;
+        }
+        let mut score = 0.0f64;
+        for c in 0..3 {
+            score += 2.0 * hc[c] * num[c] - hc[c] * hc[c] * den;
+        }
+        if score > 0.0 && best_hal.is_none_or(|h| score > h.3) {
+            let tint = [
+                (hc[0] / h_max).clamp(0.0, 1.0) as f32,
+                (hc[1] / h_max).clamp(0.0, 1.0) as f32,
+                (hc[2] / h_max).clamp(0.0, 1.0) as f32,
+            ];
+            best_hal = Some((r, h_max as f32, tint, score));
+        }
+    }
+
+    let (hal_r, hal_s, tint) = match best_hal {
+        Some((rh, sh, t, _)) => (rh, sh, t),
+        None => (0.0, 0.0, default_halation_tint()),
+    };
+    if bloom_s == 0.0 && hal_s == 0.0 {
+        return Ok(None);
+    }
+
+    // Score candidate on the common unclipped receiver mask (and verify
+    // grain-robust R^2 on 3x3-smoothed residuals inside the active halo).
+    let proxy_stage = HalationStage {
+        threshold,
+        bloom_strength: bloom_s,
+        bloom_radius: bloom_r,
+        halation_strength: hal_s,
+        halation_radius: hal_r,
+        tint,
+    };
+    let mut streamer = HalationStreamer::new(pw, ph, &proxy_stage, budget)?;
+    let mut delta_sse = 0.0f64;
+    let mut halo_yy = 0.0f64;
+    let mut halo_err = 0.0f64;
+    let mut halo_count = 0usize;
+    let mut max_glow = 0.0f32;
+    let score_adj = score_cut / 0.90;
+    for y in 0..ph {
+        streamer.prepare_row(y, |x, sy| {
+            let p = proxy.s3a[sy * pw + x];
+            [p[0], p[1], p[2]]
+        });
+        if y == 0 || y + 1 >= ph {
+            continue;
+        }
+        for x in 1..pw - 1 {
+            let idx = y * pw + x;
+            if proxy.res[idx][3] <= 0.0
+                || proxy.s3a[idx][3] >= score_cut
+                || proxy.adj_peak[idx] >= score_adj
+            {
+                continue;
+            }
+            let glow = streamer.add_glow(x, [0.0; 3]);
+            let g_pk = glow[0].max(glow[1]).max(glow[2]);
+            if g_pk <= 1.0e-5 {
+                continue;
+            }
+            let rv = proxy.res[idx];
+            for c in 0..3 {
+                let gc = f64::from(glow[c]);
+                let rc = f64::from(rv[c]);
+                delta_sse += 2.0 * gc * rc - gc * gc;
+            }
+            if is_fit_px(idx) {
+                max_glow = max_glow.max(g_pk);
+                if g_pk >= 0.005 {
+                    let rs = proxy.res_sm[idx];
+                    for c in 0..3 {
+                        let rc = f64::from(rs[c]);
+                        let ec = rc - f64::from(glow[c]);
+                        halo_yy += rc * rc;
+                        halo_err += ec * ec;
+                    }
+                    halo_count += 1;
+                }
+            }
+        }
+    }
+
+    if delta_sse <= 0.0 || halo_count < 16 || max_glow < 0.008 || halo_yy <= 1.0e-9 {
+        return Ok(None);
+    }
+    let r2_halo = 1.0 - halo_err / halo_yy;
+    if r2_halo < 0.15 {
+        return Ok(None);
+    }
+
+    let dsf = proxy.ds as f32;
+    let stage = HalationStage {
+        threshold: threshold.clamp(0.0, MAX_HALATION_THRESHOLD),
+        bloom_strength: bloom_s,
+        bloom_radius: (bloom_r * dsf).min(MAX_HALATION_RADIUS),
+        halation_strength: hal_s,
+        halation_radius: (hal_r * dsf).min(MAX_HALATION_RADIUS),
+        tint,
+    };
+    stage.validate()?;
+    Ok(Some((stage, delta_sse)))
+}
+
+fn fit_halation_inner(
+    pair: &AlignedImagePair<'_>,
+    raw_edit: &RawEditStage,
+    vig: Option<(VignetteStage, f32)>,
+    clarity: Option<ClarityStage>,
+    s4: Stage4Eval<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<HalationStage>> {
+    let Some(proxy) = build_halation_proxy(pair, raw_edit, vig, clarity, s4, budget)? else {
+        return Ok(None);
+    };
+    let pn = proxy.pw * proxy.ph;
+    let dsf = proxy.ds as f32;
+    let max_r = (0.25 * (proxy.pw.min(proxy.ph) as f32)).min(MAX_HALATION_RADIUS / dsf);
+    let mut radii = [0.0f32; 5];
+    let mut nr = 0usize;
+    for r in [2.0f32, 4.0, 6.0, 10.0, 16.0] {
+        if r <= max_r {
+            radii[nr] = r;
+            nr += 1;
+        }
+    }
+    if nr == 0 {
+        return Ok(None);
+    }
+
+    // Use p99.9 of valid proxy peaks (rather than a single outlier/overshoot
+    // pixel) to anchor candidate highlight thresholds.
+    let rem_budget_base = sub_budget(budget, (pn as u64) * 48)?;
+    let peak_ref = {
+        let mut pks = try_alloc_cap::<f32>(pn, &rem_budget_base)?;
+        for p in &proxy.s3a {
+            if p[3].is_finite() {
+                pks.push(p[3]);
+            }
+        }
+        pks.sort_unstable_by(f32::total_cmp);
+        sorted_quantile(&pks, 0.999).min(proxy.peak_max)
+    };
+    if peak_ref < 0.35 {
+        return Ok(None);
+    }
+
+    let mut thresholds = [0.0f32; 4];
+    let mut nt = 0usize;
+    for frac in [0.50f32, 0.65, 0.78, 0.88] {
+        let t = (frac * peak_ref).clamp(0.25, peak_ref * 0.95);
+        if nt > 0 && (t - thresholds[nt - 1]).abs() < 0.03 {
+            continue;
+        }
+        let bright = proxy.s3a.iter().filter(|p| p[3] > t).count();
+        let bfrac = (bright as f64) / (pn as f64);
+        if bright >= 4 && (0.0005..=0.35).contains(&bfrac) {
+            thresholds[nt] = t;
+            nt += 1;
+        }
+    }
+    if nt == 0 {
+        return Ok(None);
+    }
+
+    // Reserve proxy (48 B/px) + `rem` (12 B/px) = 60 B/px before streaming blurs.
+    let mut rem = try_alloc_filled(pn, [0.0f32; 3], &rem_budget_base)?;
+    let blur_budget = sub_budget(budget, (pn as u64) * 60)?;
+    let score_cut = thresholds[nt - 1] * 0.90;
+
+    let mut best: Option<(HalationStage, f64)> = None;
+    for &t in &thresholds[..nt] {
+        if let Some(cand) =
+            fit_halation_for_threshold(&proxy, t, score_cut, &radii[..nr], &mut rem, &blur_budget)?
+            && best.is_none_or(|b| cand.1 > b.1)
+        {
+            best = Some(cand);
+        }
+    }
+    Ok(best.map(|b| b.0))
+}
+
+struct GuidedScratch<'a> {
+    l_s: &'a [f32],
+    mean_l: &'a [f32],
+    mean_l2: &'a [f32],
+    tmp_a: &'a mut [f32],
+    tmp_b: &'a mut [f32],
+    detail: &'a mut [f32],
+}
+
+fn compute_guided_detail(
+    sc: &mut GuidedScratch<'_>,
+    w: usize,
+    h: usize,
+    radius: f32,
+    edge_eps: f32,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let eps = f64::from(edge_eps);
+    for i in 0..sc.l_s.len() {
+        let ml = f64::from(sc.mean_l[i]);
+        let var = (f64::from(sc.mean_l2[i]) - ml * ml).max(0.0);
+        let a = var / (var + eps);
+        sc.tmp_a[i] = a as f32;
+        sc.tmp_b[i] = ((1.0 - a) * ml) as f32;
+    }
+    blur_plane_f32(sc.tmp_a, sc.detail, w, h, radius, budget)?;
+    blur_plane_f32(sc.tmp_b, sc.tmp_a, w, h, radius, budget)?;
+    for i in 0..sc.l_s.len() {
+        let l = sc.l_s[i];
+        let base = (sc.detail[i] * l + sc.tmp_a[i]).clamp(0.0, 1.0);
+        sc.detail[i] = l - base;
+    }
+    Ok(())
+}
+
+fn fit_clarity_and_sharpen(
+    l_s: &mut [f32],
+    l_t: &[f32],
+    valid: &[u8],
+    rw: usize,
+    rh: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<(Option<ClarityStage>, Option<SharpenStage>)> {
+    if rw < 8 || rh < 8 {
+        return Ok((None, None));
+    }
+    let n = rw * rh;
+    let border = 2usize;
+
+    let clarity = if rw >= 16 && rh >= 16 {
+        // 7 f32 planes: diff_lp, h_lp, mean_l, mean_l2, tmp_a, tmp_b, detail = 28 B/px.
+        let planes_bytes = (n as u64) * 28;
+        budget.check_alloc_bytes(planes_bytes)?;
+        let mut diff_lp = try_alloc_filled(n, 0.0f32, budget)?;
+        let mut h_lp = try_alloc_filled(n, 0.0f32, budget)?;
+        let mut mean_l = try_alloc_filled(n, 0.0f32, budget)?;
+        let mut mean_l2 = try_alloc_filled(n, 0.0f32, budget)?;
+        let mut tmp_a = try_alloc_filled(n, 0.0f32, budget)?;
+        let mut tmp_b = try_alloc_filled(n, 0.0f32, budget)?;
+        let mut detail = try_alloc_filled(n, 0.0f32, budget)?;
+        let blur_budget = sub_budget(budget, planes_bytes)?;
+
+        let sigma_lp = 2.0f32;
+        for i in 0..n {
+            tmp_a[i] = if valid[i] != 0 { l_t[i] - l_s[i] } else { 0.0 };
+        }
+        blur_plane_f32(&tmp_a, &mut diff_lp, rw, rh, sigma_lp, &blur_budget)?;
+
+        // High-frequency nuisance regressor so Stage 5b sharpening does not leak
+        // into the Stage 5a clarity estimate.
+        blur_plane_f32(l_s, &mut tmp_a, rw, rh, 1.2, &blur_budget)?;
+        for i in 0..n {
+            tmp_b[i] = l_s[i] - tmp_a[i];
+        }
+        blur_plane_f32(&tmp_b, &mut h_lp, rw, rh, sigma_lp, &blur_budget)?;
+
+        let max_r = 0.25 * (rw.min(rh) as f32);
+        let mut best: Option<(ClarityStage, f64)> = None;
+        for r in [4.0f32, 8.0, 14.0, 22.0] {
+            if r > max_r {
+                continue;
+            }
+            blur_plane_f32(l_s, &mut mean_l, rw, rh, r, &blur_budget)?;
+            for i in 0..n {
+                tmp_a[i] = l_s[i] * l_s[i];
+            }
+            blur_plane_f32(&tmp_a, &mut mean_l2, rw, rh, r, &blur_budget)?;
+
+            for eps in [0.01f32, 0.04, 0.12] {
+                let mut sc = GuidedScratch {
+                    l_s,
+                    mean_l: &mean_l,
+                    mean_l2: &mean_l2,
+                    tmp_a: &mut tmp_a,
+                    tmp_b: &mut tmp_b,
+                    detail: &mut detail,
+                };
+                compute_guided_detail(&mut sc, rw, rh, r, eps, &blur_budget)?;
+                blur_plane_f32(&detail, &mut tmp_b, rw, rh, sigma_lp, &blur_budget)?;
+
+                let (mut s_dd, mut s_hh, mut s_dh, mut s_dy, mut s_hy) =
+                    (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let mut cnt = 0usize;
+                for y in border..rh - border {
+                    for x in border..rw - border {
+                        let i = y * rw + x;
+                        if valid[i] == 0 {
+                            continue;
+                        }
+                        let d = f64::from(tmp_b[i]);
+                        let hv = f64::from(h_lp[i]);
+                        let yv = f64::from(diff_lp[i]);
+                        s_dd += d * d;
+                        s_hh += hv * hv;
+                        s_dh += d * hv;
+                        s_dy += d * yv;
+                        s_hy += hv * yv;
+                        cnt += 1;
+                    }
+                }
+                if cnt < 64 {
+                    continue;
+                }
+                let reg_d = 1.0e-6 * (cnt as f64) + 1.0e-4 * s_dd;
+                let reg_h = 1.0e-6 * (cnt as f64) + 1.0e-4 * s_hh;
+                let a00 = s_dd + reg_d;
+                let a11 = s_hh + reg_h;
+                let det = a00 * a11 - s_dh * s_dh;
+                if det <= 1.0e-18 {
+                    continue;
+                }
+                let amount = ((a11 * s_dy - s_dh * s_hy) / det).clamp(-1.0, 2.0);
+                let beta = ((a00 * s_hy - s_dh * s_dy) / det).clamp(-2.0, 4.0);
+                let beta0 = (s_hy / a11).clamp(-2.0, 4.0);
+                if amount.abs() < 0.05 {
+                    continue;
+                }
+                let red_dh = 2.0 * (amount * s_dy + beta * s_hy)
+                    - (amount * amount * s_dd + 2.0 * amount * beta * s_dh + beta * beta * s_hh);
+                let red_h = 2.0 * beta0 * s_hy - beta0 * beta0 * s_hh;
+                let inc_sse = red_dh - red_h;
+                if inc_sse <= 0.0 {
+                    continue;
+                }
+
+                // Evaluate R^2 and t^2 on active mid-frequency pixels so large
+                // flat grainy regions do not dilute localized texture patches.
+                let (mut act_cnt, mut act_dd, mut act_sse_h, mut act_sse_dh) =
+                    (0usize, 0.0f64, 0.0f64, 0.0f64);
+                for y in border..rh - border {
+                    for x in border..rw - border {
+                        let i = y * rw + x;
+                        if valid[i] == 0 {
+                            continue;
+                        }
+                        let d = f64::from(tmp_b[i]);
+                        if d.abs() < 0.012 {
+                            continue;
+                        }
+                        let hv = f64::from(h_lp[i]);
+                        let yv = f64::from(diff_lp[i]);
+                        let eh = yv - beta0 * hv;
+                        let edh = yv - amount * d - beta * hv;
+                        act_cnt += 1;
+                        act_dd += d * d;
+                        act_sse_h += eh * eh;
+                        act_sse_dh += edh * edh;
+                    }
+                }
+                if act_cnt < 32 || act_sse_h <= 1.0e-10 {
+                    continue;
+                }
+                let act_rms = (act_dd / (act_cnt as f64)).sqrt();
+                let act_inc = act_sse_h - act_sse_dh;
+                let r2 = act_inc / act_sse_h;
+                let t2 = act_inc / (act_sse_dh.max(1.0e-12) / (act_cnt as f64));
+                if act_rms < 0.008 || amount.abs() * act_rms < 0.0025 || r2 < 0.15 || t2 < 25.0 {
+                    continue;
+                }
+                let cand = ClarityStage {
+                    amount: amount as f32,
+                    radius: r,
+                    edge_eps: eps,
+                };
+                if best.is_none_or(|b| inc_sse > b.1) {
+                    best = Some((cand, inc_sse));
+                }
+            }
+        }
+
+        if let Some((cl, _)) = best {
+            blur_plane_f32(l_s, &mut mean_l, rw, rh, cl.radius, &blur_budget)?;
+            for i in 0..n {
+                tmp_a[i] = l_s[i] * l_s[i];
+            }
+            blur_plane_f32(&tmp_a, &mut mean_l2, rw, rh, cl.radius, &blur_budget)?;
+            let mut sc = GuidedScratch {
+                l_s,
+                mean_l: &mean_l,
+                mean_l2: &mean_l2,
+                tmp_a: &mut tmp_a,
+                tmp_b: &mut tmp_b,
+                detail: &mut detail,
+            };
+            compute_guided_detail(&mut sc, rw, rh, cl.radius, cl.edge_eps, &blur_budget)?;
+            for i in 0..n {
+                l_s[i] = (l_s[i] + cl.amount * detail[i]).clamp(0.0, 1.0);
+            }
+            Some(cl)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Stage 5b: thresholded Gaussian unsharp mask / softness on `l_s` (post-clarity).
+    let blur_bytes = (n as u64) * 4;
+    let mut blur = try_alloc_filled(n, 0.0f32, budget)?;
+    let ring_budget = sub_budget(budget, blur_bytes)?;
+    let max_sr = (0.25 * (rw.min(rh) as f32)).min(MAX_SHARPEN_RADIUS);
+    let mut best_sh: Option<(SharpenStage, f64)> = None;
+    for r in [0.6f32, 1.0, 1.5, 2.2, 3.5] {
+        if r > max_sr {
+            continue;
+        }
+        blur_plane_f32(l_s, &mut blur, rw, rh, r, &ring_budget)?;
+        for thresh in [0.0f32, 0.01, 0.02, 0.04] {
+            let (mut num, mut den, mut active_cnt) = (0.0f64, 0.0f64, 0usize);
+            let (mut e_num, mut e_den, mut e_yy, mut e_cnt) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+            for y in border..rh - border {
+                for x in border..rw - border {
+                    let i = y * rw + x;
+                    if valid[i] == 0 {
+                        continue;
+                    }
+                    let u = l_s[i] - blur[i];
+                    let au = u.abs();
+                    if au <= thresh {
+                        continue;
+                    }
+                    let f = f64::from(u.signum() * (au - thresh));
+                    let dv = f64::from(l_t[i] - l_s[i]);
+                    num += f * dv;
+                    den += f * f;
+                    active_cnt += 1;
+                    if f.abs() > 0.008 {
+                        e_num += f * dv;
+                        e_den += f * f;
+                        e_yy += dv * dv;
+                        e_cnt += 1;
+                    }
+                }
+            }
+            if e_cnt < 16 || den <= 1.0e-10 || e_yy <= 1.0e-10 {
+                continue;
+            }
+            let amount = (num / (den + 1.0e-6 * (active_cnt as f64))).clamp(-1.0, 3.0);
+            if amount.abs() < 0.06 {
+                continue;
+            }
+            let delta_sse = 2.0 * amount * num - amount * amount * den;
+            let e_delta = 2.0 * amount * e_num - amount * amount * e_den;
+            let e_rms = (e_den / (e_cnt as f64)).sqrt();
+            let r2_edge = e_delta / e_yy;
+            let e_resid = (e_yy - e_delta).max(1.0e-12);
+            let t2 = e_delta / (e_resid / (e_cnt as f64));
+            if delta_sse <= 0.0
+                || e_rms < 0.01
+                || amount.abs() * e_rms < 0.004
+                || r2_edge < 0.12
+                || t2 < 25.0
+            {
+                continue;
+            }
+            let cand = SharpenStage {
+                amount: amount as f32,
+                radius: r,
+                threshold: thresh,
+            };
+            if best_sh.is_none_or(|b| delta_sse > b.1) {
+                best_sh = Some((cand, delta_sse));
+            }
+        }
+    }
+
+    Ok((clarity, best_sh.map(|b| b.0)))
+}
+
+fn grain_corr_1d(lag: usize, size: f64) -> f64 {
+    if lag == 0 {
+        return 1.0;
+    }
+    let delta = (lag as f64) / size;
+    if delta >= 2.0 {
+        return 0.0;
+    }
+    const STEPS: usize = 32;
+    let mut sum = 0.0f64;
+    for k in 0..STEPS {
+        let u = ((k as f64) + 0.5) / (STEPS as f64);
+        let v = u + delta;
+        let iv = v.floor() as i32;
+        let fv = v - (iv as f64);
+        let dot = if iv == 0 {
+            (1.0 - u) * (1.0 - fv) + u * fv
+        } else if iv == 1 {
+            u * (1.0 - fv)
+        } else {
+            0.0
+        };
+        let nu = ((1.0 - u) * (1.0 - u) + u * u).sqrt();
+        let nv = ((1.0 - fv) * (1.0 - fv) + fv * fv).sqrt();
+        sum += dot / (nu * nv);
+    }
+    sum / (STEPS as f64)
+}
+
+fn grain_block_stats_for_size(size: f64) -> (f64, f64) {
+    let b = GRAIN_BLOCK_SIZE;
+    let bf = b as f64;
+    let mut r1 = 0.0f64;
+    let mut m1 = bf; // lag 0 contributes `b` pairs of 1.0
+    for d in 1..b {
+        let cd = grain_corr_1d(d, size);
+        if d == 1 {
+            r1 = cd;
+        }
+        m1 += 2.0 * ((b - d) as f64) * cd;
+    }
+    m1 /= bf * bf;
+    let c_mean = m1 * m1;
+    let var_factor = (1.0 - c_mean).max(0.25);
+    let rho1 = (r1 - c_mean) / (1.0 - c_mean).max(1.0e-6);
+    (var_factor, rho1)
+}
+
+fn invert_grain_size(rho1_obs: f64) -> (f32, f64) {
+    let white_vf = 1.0 - 1.0 / ((GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE) as f64);
+    if !rho1_obs.is_finite() || rho1_obs <= 0.18 {
+        return (1.0, white_vf);
+    }
+    let mut lo = 1.0f64;
+    let mut hi = 8.0f64;
+    let (vf_lo, r_lo) = grain_block_stats_for_size(lo);
+    if rho1_obs <= r_lo {
+        return (1.0, vf_lo);
+    }
+    let (vf_hi, r_hi) = grain_block_stats_for_size(hi);
+    if rho1_obs >= r_hi {
+        return (hi as f32, vf_hi);
+    }
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let (_, rm) = grain_block_stats_for_size(mid);
+        if rm < rho1_obs {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = 0.5 * (lo + hi);
+    let (vf, _) = grain_block_stats_for_size(s);
+    (s as f32, vf)
+}
+
+#[derive(Clone, Copy)]
+struct GrainBlockObs {
+    y_mean: f64,
+    excess_var: f64,
+    excess_diff: f64,
+    var_r: f64,
+    cov1_r: f64,
+}
+
+fn measure_grain_block(
+    s_blk: &[[f32; 3]; GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE],
+    t_blk: &[[f32; 3]; GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE],
+) -> Option<GrainBlockObs> {
+    let b = GRAIN_BLOCK_SIZE;
+    let n = (b * b) as f64;
+    let inv_n = 1.0 / n;
+    let mut ms = [0.0f64; 3];
+    let mut mt = [0.0f64; 3];
+    for (s, t) in s_blk.iter().zip(t_blk.iter()) {
+        for c in 0..3 {
+            ms[c] += f64::from(s[c]);
+            mt[c] += f64::from(t[c]);
+        }
+    }
+    for c in 0..3 {
+        ms[c] *= inv_n;
+        mt[c] *= inv_n;
+        if !(0.04..=0.96).contains(&ms[c]) {
+            return None;
+        }
+    }
+    let y_mean = 0.2126 * ms[0] + 0.7152 * ms[1] + 0.0722 * ms[2];
+    if !(0.06..=0.94).contains(&y_mean) {
+        return None;
+    }
+
+    let mr = [mt[0] - ms[0], mt[1] - ms[1], mt[2] - ms[2]];
+    let mut r_blk = [[0.0f64; 3]; GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE];
+    let (mut vs, mut vt, mut vr, mut vds, mut vdt) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut sx_num, mut sy_num, mut s_den) = (0.0f64, 0.0f64, 0.0f64);
+    let half = 0.5 * ((b - 1) as f64);
+    for by in 0..b {
+        let dy = (by as f64) - half;
+        for bx in 0..b {
+            let dx = (bx as f64) - half;
+            let i = by * b + bx;
+            let ds = [
+                f64::from(s_blk[i][0]) - ms[0],
+                f64::from(s_blk[i][1]) - ms[1],
+                f64::from(s_blk[i][2]) - ms[2],
+            ];
+            let dt = [
+                f64::from(t_blk[i][0]) - mt[0],
+                f64::from(t_blk[i][1]) - mt[1],
+                f64::from(t_blk[i][2]) - mt[2],
+            ];
+            let dr = [
+                f64::from(t_blk[i][0] - s_blk[i][0]) - mr[0],
+                f64::from(t_blk[i][1] - s_blk[i][1]) - mr[1],
+                f64::from(t_blk[i][2] - s_blk[i][2]) - mr[2],
+            ];
+            r_blk[i] = dr;
+            for c in 0..3 {
+                vs += ds[c] * ds[c];
+                vt += dt[c] * dt[c];
+                vr += dr[c] * dr[c];
+            }
+            let (srg, srb, sgb) = (ds[0] - ds[1], ds[0] - ds[2], ds[1] - ds[2]);
+            let (trg, trb, tgb) = (dt[0] - dt[1], dt[0] - dt[2], dt[1] - dt[2]);
+            vds += srg * srg + srb * srb + sgb * sgb;
+            vdt += trg * trg + trb * trb + tgb * tgb;
+            let rl = 0.2126 * dr[0] + 0.7152 * dr[1] + 0.0722 * dr[2];
+            sx_num += dx * rl;
+            sy_num += dy * rl;
+            s_den += dx * dx;
+        }
+    }
+    // Reject blocks carrying a strong residual gradient (e.g. unmodeled halo).
+    if s_den > 0.0 && ((sx_num / s_den).abs() > 0.02 || (sy_num / s_den).abs() > 0.02) {
+        return None;
+    }
+    let inv_3n = inv_n / 3.0;
+    let var_s = vs * inv_3n;
+    let var_t = vt * inv_3n;
+    let var_r = vr * inv_3n;
+    let excess_var = (var_t - var_s).max(0.0).min(var_r);
+    let excess_diff = (vdt - vds).max(0.0) * inv_3n;
+
+    let mut cov = 0.0f64;
+    let mut pairs = 0usize;
+    for by in 0..b {
+        for bx in 0..b {
+            let a = r_blk[by * b + bx];
+            if bx + 1 < b {
+                let nb = r_blk[by * b + bx + 1];
+                cov += a[0] * nb[0] + a[1] * nb[1] + a[2] * nb[2];
+                pairs += 1;
+            }
+            if by + 1 < b {
+                let nb = r_blk[(by + 1) * b + bx];
+                cov += a[0] * nb[0] + a[1] * nb[1] + a[2] * nb[2];
+                pairs += 1;
+            }
+        }
+    }
+    let cov1_r = cov / ((pairs * 3) as f64);
+    Some(GrainBlockObs {
+        y_mean,
+        excess_var,
+        excess_diff,
+        var_r,
+        cov1_r,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct DetailFitCtx<'a> {
+    raw_edit: &'a RawEditStage,
+    spatial: &'a SpatialStages,
+    s4: Stage4Eval<'a>,
+    grain_seed: u32,
+}
+
+fn fit_grain_inner(
+    pair: &AlignedImagePair<'_>,
+    ctx: DetailFitCtx<'_>,
+    s4_full: Option<&[[f32; 4]]>,
+    budget: &ResourceBudget,
+) -> ImgResult<Option<GrainStage>> {
+    let w = pair.width as usize;
+    let h = pair.height as usize;
+    let b = GRAIN_BLOCK_SIZE;
+    let m = GRAIN_BLOCK_MARGIN;
+    if w < 16 || h < 16 || w < b + 2 * m || h < b + 2 * m {
+        return Ok(None);
+    }
+    let nx = (w - 2 * m) / b;
+    let ny = (h - 2 * m) / b;
+    let total_blocks = nx * ny;
+    let step = total_blocks.div_ceil(MAX_GRAIN_BLOCKS).max(1);
+    let cap = total_blocks.div_ceil(step).min(MAX_GRAIN_BLOCKS);
+    let obs_bytes = (cap as u64) * (core::mem::size_of::<GrainBlockObs>() as u64);
+    let scratch_bytes = obs_bytes + (cap as u64) * 16;
+    budget.check_alloc_bytes(scratch_bytes)?;
+    let mut blocks = try_alloc_cap::<GrainBlockObs>(cap, budget)?;
+
+    let gains = ctx.raw_edit.static_gains();
+    let vig = ctx.spatial.vignette.filter(|v| !v.is_identity());
+    let vig_geom = vig.map(|v| VignetteGeom::new(w, h, v.center));
+    let hal_cut = ctx
+        .spatial
+        .halation
+        .filter(|hl| !hl.is_identity())
+        .map(|hl| hl.threshold * 0.90);
+
+    let mut s_blk = [[0.0f32; 3]; GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE];
+    let mut t_blk = [[0.0f32; 3]; GRAIN_BLOCK_SIZE * GRAIN_BLOCK_SIZE];
+    for bi in (0..total_blocks).step_by(step) {
+        if blocks.len() >= cap {
+            break;
+        }
+        let bx0 = m + (bi % nx) * b;
+        let by0 = m + (bi / nx) * b;
+        let mut min_l = f32::MAX;
+        let mut max_l = 0.0f32;
+        let mut flat_ok = true;
+        'blk: for y in (by0 - m)..(by0 + b + m) {
+            let row_off = y * w;
+            let yf = (y as f64) + 0.5;
+            for x in (bx0 - m)..(bx0 + b + m) {
+                let idx = row_off + x;
+                let sp = pair.source_linear[idx];
+                let tp = pair.target[idx];
+                let Some((sl, tl)) = sanitize_fit_pair(
+                    [sp[0], sp[1], sp[2]],
+                    [tp[0], tp[1], tp[2]],
+                    pair.target_color_space,
+                ) else {
+                    flat_ok = false;
+                    break 'blk;
+                };
+                let s4_lin = if let Some(full) = s4_full {
+                    let p = full[idx];
+                    [p[0], p[1], p[2]]
+                } else {
+                    let mut sv = ctx.raw_edit.apply_static_rgb(sl, gains, MAX_LINEAR_SRC);
+                    if let (Some(ref v), Some(ref g)) = (vig, vig_geom) {
+                        let vg = v.gain_at_r2(g.r2_at((x as f64) + 0.5, yf));
+                        sv = [sv[0] * vg, sv[1] * vg, sv[2] * vg];
+                    }
+                    if let Some(hc) = hal_cut
+                        && sv[0].max(sv[1]).max(sv[2]) >= hc
+                    {
+                        flat_ok = false;
+                        break 'blk;
+                    }
+                    ctx.s4.apply(sv)
+                };
+                let ss = linear_rgb_to_srgb_unit(s4_lin);
+                let l = rec709_luma(ss);
+                min_l = min_l.min(l);
+                max_l = max_l.max(l);
+                if max_l - min_l > 0.04 {
+                    flat_ok = false;
+                    break 'blk;
+                }
+                if x >= bx0 && x < bx0 + b && y >= by0 && y < by0 + b {
+                    let li = (y - by0) * b + (x - bx0);
+                    s_blk[li] = ss;
+                    t_blk[li] = linear_rgb_to_srgb_unit(tl);
+                }
+            }
+        }
+        if flat_ok && let Some(obs) = measure_grain_block(&s_blk, &t_blk) {
+            blocks.push(obs);
+        }
+    }
+
+    if blocks.len() < 3 {
+        return Ok(None);
+    }
+
+    let var_floor = 0.5 * MIN_GRAIN_STRENGTH * MIN_GRAIN_STRENGTH;
+    let (mut sum_cov, mut sum_vr, mut sum_ev, mut sum_ed) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for o in &blocks {
+        if o.excess_var >= var_floor {
+            sum_cov += o.cov1_r;
+            sum_vr += o.var_r;
+            sum_ev += o.excess_var;
+            sum_ed += o.excess_diff;
+        }
+    }
+    let rho1_obs = if sum_vr > 1.0e-12 {
+        sum_cov / sum_vr
+    } else {
+        0.0
+    };
+    let (size, var_factor) = invert_grain_size(rho1_obs);
+
+    const BINS: usize = 6;
+    let mut bin_y = try_alloc_cap::<f64>(blocks.len(), budget)?;
+    let mut bin_s = try_alloc_cap::<f64>(blocks.len(), budget)?;
+    let mut pts = [(0.0f64, 0.0f64); BINS];
+    let mut n_bins = 0usize;
+    let mut max_bin_s = 0.0f64;
+    let mut sum_bin_s = 0.0f64;
+    for k in 0..BINS {
+        bin_y.clear();
+        bin_s.clear();
+        for o in &blocks {
+            let bk = ((o.y_mean * (BINS as f64)).floor() as usize).min(BINS - 1);
+            if bk == k {
+                bin_y.push(o.y_mean);
+                bin_s.push((o.excess_var / var_factor).sqrt());
+            }
+        }
+        if !bin_s.is_empty() {
+            bin_y.sort_unstable_by(f64::total_cmp);
+            bin_s.sort_unstable_by(f64::total_cmp);
+            let ym = sorted_quantile_f64(&bin_y, 0.5);
+            let sm = sorted_quantile_f64(&bin_s, 0.5);
+            pts[n_bins] = (ym, sm);
+            n_bins += 1;
+            max_bin_s = max_bin_s.max(sm);
+            sum_bin_s += sm;
+        }
+    }
+    if n_bins == 0 {
+        return Ok(None);
+    }
+    let sigma_bar = sum_bin_s / (n_bins as f64);
+    if sigma_bar.max(0.5 * max_bin_s) < MIN_GRAIN_STRENGTH {
+        return Ok(None);
+    }
+
+    // Non-negative regularized Bernstein fit via projected coordinate descent.
+    let mut ata = [[0.0f64; 3]; 3];
+    let mut atb = [0.0f64; 3];
+    for &(ym, sm) in &pts[..n_bins] {
+        let phi = grain_luma_basis(ym);
+        for i in 0..3 {
+            atb[i] += phi[i] * sm;
+            for j in 0..3 {
+                ata[i][j] += phi[i] * phi[j];
+            }
+        }
+    }
+    let lambda = 0.002f64;
+    for i in 0..3 {
+        ata[i][i] += lambda;
+        atb[i] += lambda * sigma_bar;
+    }
+    let mut a = [sigma_bar; 3];
+    for _ in 0..48 {
+        for i in 0..3 {
+            let mut rhs = atb[i];
+            for (j, &aj) in a.iter().enumerate() {
+                if j != i {
+                    rhs -= ata[i][j] * aj;
+                }
+            }
+            a[i] = (rhs / ata[i][i]).max(0.0);
+        }
+    }
+
+    let a_max = a[0].max(a[1]).max(a[2]);
+    let mut strength = ((a[0] + a[1] + a[2]) / 3.0).max(a_max * 0.25);
+    if strength < MIN_GRAIN_STRENGTH {
+        return Ok(None);
+    }
+    strength = strength.min(1.0);
+    let mut chroma_ratio = if sum_ev > 1.0e-12 {
+        (sum_ed / (2.0 * sum_ev)).clamp(0.0, 1.0).sqrt() as f32
+    } else {
+        0.0
+    };
+    if chroma_ratio < 0.03 {
+        chroma_ratio = 0.0;
+    }
+
+    let stage = GrainStage {
+        strength: strength as f32,
+        size: size.clamp(0.25, 16.0),
+        shadow_weight: (a[0] / strength).clamp(0.0, 4.0) as f32,
+        midtone_weight: (a[1] / strength).clamp(0.0, 4.0) as f32,
+        highlight_weight: (a[2] / strength).clamp(0.0, 4.0) as f32,
+        chroma_ratio,
+        seed: ctx.grain_seed,
+    };
+    stage.validate()?;
+    Ok(Some(stage))
+}
+
+fn fit_detail_inner(
+    pair: &AlignedImagePair<'_>,
+    ctx: DetailFitCtx<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<(
+    Option<ClarityStage>,
+    Option<SharpenStage>,
+    Option<GrainStage>,
+)> {
+    let w = pair.width as usize;
+    let h = pair.height as usize;
+    if w < 8 || h < 8 {
+        return Ok((None, None, None));
+    }
+    let rw = w.min(SPATIAL_FIT_MAX_EDGE);
+    let rh = h.min(SPATIAL_FIT_MAX_EDGE);
+    let x0 = (w - rw) / 2;
+    let y0 = (h - rh) / 2;
+    let rn = rw * rh;
+    // `s4_roi` (16) + `l_s` (4) + `l_t` (4) + `valid` (1) = 25 B/px.
+    let roi_bytes = (rn as u64) * 16;
+    let mut s4_roi = try_alloc_filled(rn, [0.0f32; 4], budget)?;
+    let gains = ctx.raw_edit.static_gains();
+    let vig = ctx.spatial.vignette.filter(|v| !v.is_identity());
+    let vig_geom = vig.map(|v| VignetteGeom::new(w, h, v.center));
+    for ry in 0..rh {
+        let sy = y0 + ry;
+        let yf = (sy as f64) + 0.5;
+        for rx in 0..rw {
+            let sx = x0 + rx;
+            let sp = pair.source_linear[sy * w + sx];
+            let mut sv =
+                ctx.raw_edit
+                    .apply_static_rgb([sp[0], sp[1], sp[2]], gains, MAX_LINEAR_SRC);
+            if let (Some(ref v), Some(ref g)) = (vig, vig_geom) {
+                let vg = v.gain_at_r2(g.r2_at((sx as f64) + 0.5, yf));
+                sv = [sv[0] * vg, sv[1] * vg, sv[2] * vg];
+            }
+            s4_roi[ry * rw + rx] = [sv[0], sv[1], sv[2], 1.0];
+        }
+    }
+    let after_roi = sub_budget(budget, roi_bytes)?;
+    if let Some(ref hal) = ctx.spatial.halation.filter(|hl| !hl.is_identity()) {
+        apply_halation_unchecked(rw, rh, &mut s4_roi, hal, &after_roi)?;
+    }
+    for px in &mut s4_roi {
+        let out = ctx.s4.apply([px[0], px[1], px[2]]);
+        px[0] = out[0];
+        px[1] = out[1];
+        px[2] = out[2];
+    }
+
+    let s4_full = if rw == w && rh == h {
+        Some(s4_roi.as_slice())
+    } else {
+        None
+    };
+    let grain = fit_grain_inner(pair, ctx, s4_full, &after_roi)?;
+
+    let luma_bytes = (rn as u64) * 9;
+    after_roi.check_alloc_bytes(luma_bytes)?;
+    let mut l_s = try_alloc_filled(rn, 0.0f32, &after_roi)?;
+    let mut l_t = try_alloc_filled(rn, 0.0f32, &after_roi)?;
+    let mut valid = try_alloc_filled(rn, 0u8, &after_roi)?;
+    for ry in 0..rh {
+        let sy = y0 + ry;
+        for rx in 0..rw {
+            let sx = x0 + rx;
+            let ri = ry * rw + rx;
+            let p = s4_roi[ri];
+            let ls = linear_srgb_to_oklab([p[0], p[1], p[2]])[0].clamp(0.0, 1.0);
+            l_s[ri] = ls;
+            let sp = pair.source_linear[sy * w + sx];
+            let tp = pair.target[sy * w + sx];
+            if let Some((_, tl)) = sanitize_fit_pair(
+                [sp[0], sp[1], sp[2]],
+                [tp[0], tp[1], tp[2]],
+                pair.target_color_space,
+            ) {
+                let lt = linear_srgb_to_oklab(tl)[0].clamp(0.0, 1.0);
+                l_t[ri] = lt;
+                if (0.03..=0.97).contains(&ls) && (0.01..=0.99).contains(&lt) {
+                    valid[ri] = 1;
+                }
+            }
+        }
+    }
+    drop(s4_roi);
+    let cs_budget = sub_budget(budget, luma_bytes)?;
+    let (clarity, sharpen) = fit_clarity_and_sharpen(&mut l_s, &l_t, &valid, rw, rh, &cs_budget)?;
+    Ok((clarity, sharpen, grain))
+}
+
+/// Estimate Stage 3 (vignette, bloom/halation), Stage 5 (clarity, sharpen), and
+/// Stage 6 (luminance-keyed film grain) from a single aligned `(source, target)`
+/// pair relative to an already-fitted global [`FittedLook`].
+///
+/// Stages whose signal falls below significance thresholds (or on frames
+/// smaller than `8×8` / `16×16`) are returned as `None`.
+pub fn fit_spatial_stages_from_pair(
+    pair: &AlignedImagePair<'_>,
+    look: &FittedLook,
+    grain_seed: u32,
+    budget: &ResourceBudget,
+) -> ImgResult<SpatialStages> {
+    budget.validate()?;
+    look.raw_edit.validate()?;
+    look.color_grade.validate()?;
+    look.spatial.validate()?;
+    validate_aligned_pair(pair, budget)?;
+    let lut = resolve_stage4_lut(&look.color_grade, Some(&look.residual_lut))?;
+    let s4 = Stage4Eval {
+        curve: &look.color_grade.tone_curve,
+        lut,
+    };
+    let vig_fit = fit_vignette_inner(pair, &look.raw_edit, None, s4, budget)?;
+    let hal = fit_halation_inner(pair, &look.raw_edit, vig_fit, None, s4, budget)?;
+    let vignette = vig_fit.map(|v| v.0);
+    let mut detail_raw_edit = look.raw_edit;
+    if let Some((_, a0)) = vig_fit {
+        detail_raw_edit.edit_delta.ev_delta =
+            (detail_raw_edit.edit_delta.ev_delta + a0.log2()).clamp(-12.0, 12.0);
+    }
+    let optical = SpatialStages {
+        vignette,
+        halation: hal,
+        ..SpatialStages::default()
+    };
+    let ctx = DetailFitCtx {
+        raw_edit: &detail_raw_edit,
+        spatial: &optical,
+        s4,
+        grain_seed,
+    };
+    let (clarity, sharpen, grain) = fit_detail_inner(pair, ctx, budget)?;
+    Ok(SpatialStages {
+        vignette,
+        halation: hal,
+        clarity,
+        sharpen,
+        grain,
+    })
+}
+
+/// Estimate Stage 5 (clarity, sharpen) and Stage 6 (luminance-keyed film grain)
+/// from a single aligned pair while holding `look.spatial`'s Stage 3 optical
+/// stages (`vignette`, `halation`) fixed.
+pub fn fit_detail_stages_from_pair(
+    pair: &AlignedImagePair<'_>,
+    look: &FittedLook,
+    grain_seed: u32,
+    budget: &ResourceBudget,
+) -> ImgResult<SpatialStages> {
+    budget.validate()?;
+    look.raw_edit.validate()?;
+    look.color_grade.validate()?;
+    look.spatial.validate()?;
+    validate_aligned_pair(pair, budget)?;
+    let lut = resolve_stage4_lut(&look.color_grade, Some(&look.residual_lut))?;
+    let s4 = Stage4Eval {
+        curve: &look.color_grade.tone_curve,
+        lut,
+    };
+    let ctx = DetailFitCtx {
+        raw_edit: &look.raw_edit,
+        spatial: &look.spatial,
+        s4,
+        grain_seed,
+    };
+    let (clarity, sharpen, grain) = fit_detail_inner(pair, ctx, budget)?;
+    Ok(SpatialStages {
+        vignette: look.spatial.vignette,
+        halation: look.spatial.halation,
+        clarity,
+        sharpen,
+        grain,
+    })
+}
+
+fn merge_vignette(estimates: &[SpatialStages]) -> Option<VignetteStage> {
+    let (mut sk2, mut sk4, mut scx, mut scy, mut n_some) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+    for e in estimates {
+        if let Some(v) = e.vignette.filter(|v| !v.is_identity()) {
+            sk2 += f64::from(v.k2);
+            sk4 += f64::from(v.k4);
+            scx += f64::from(v.center[0]);
+            scy += f64::from(v.center[1]);
+            n_some += 1;
+        }
+    }
+    if n_some == 0 {
+        return None;
+    }
+    let inv_all = 1.0 / (estimates.len() as f64);
+    let inv_some = 1.0 / (n_some as f64);
+    let (k2, k4) = clamp_vignette_coeffs(sk2 * inv_all, sk4 * inv_all);
+    if vignette_max_dev(k2, k4) < 0.04 {
+        return None;
+    }
+    Some(VignetteStage {
+        k2: k2 as f32,
+        k4: k4 as f32,
+        center: [
+            (scx * inv_some).clamp(0.0, 1.0) as f32,
+            (scy * inv_some).clamp(0.0, 1.0) as f32,
+        ],
+    })
+}
+
+fn merge_halation(estimates: &[SpatialStages]) -> Option<HalationStage> {
+    let (mut st, mut n_all) = (0.0f64, 0usize);
+    let (mut sbs, mut sbr, mut nb) = (0.0f64, 0.0f64, 0usize);
+    let (mut shs, mut shr, mut nh) = (0.0f64, 0.0f64, 0usize);
+    let mut stint = [0.0f64; 3];
+    for e in estimates {
+        if let Some(h) = e.halation.filter(|h| !h.is_identity()) {
+            st += f64::from(h.threshold);
+            n_all += 1;
+            if h.bloom_active() {
+                sbs += f64::from(h.bloom_strength);
+                sbr += f64::from(h.bloom_radius);
+                nb += 1;
+            }
+            if h.halation_active() {
+                shs += f64::from(h.halation_strength);
+                shr += f64::from(h.halation_radius);
+                for (dst, &t) in stint.iter_mut().zip(&h.tint) {
+                    *dst += f64::from(t);
+                }
+                nh += 1;
+            }
+        }
+    }
+    if n_all == 0 {
+        return None;
+    }
+    let inv_all = 1.0 / (n_all as f64);
+    let (bloom_strength, bloom_radius) = if nb > 0 {
+        (
+            (sbs * inv_all).clamp(0.0, 2.0) as f32,
+            (sbr / (nb as f64)).clamp(0.0, f64::from(MAX_HALATION_RADIUS)) as f32,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let (halation_strength, halation_radius, tint) = if nh > 0 {
+        let inv_h = 1.0 / (nh as f64);
+        (
+            (shs * inv_all).clamp(0.0, 2.0) as f32,
+            (shr * inv_h).clamp(0.0, f64::from(MAX_HALATION_RADIUS)) as f32,
+            [
+                (stint[0] * inv_h).clamp(0.0, 4.0) as f32,
+                (stint[1] * inv_h).clamp(0.0, 4.0) as f32,
+                (stint[2] * inv_h).clamp(0.0, 4.0) as f32,
+            ],
+        )
+    } else {
+        (0.0, 0.0, default_halation_tint())
+    };
+    let out = HalationStage {
+        threshold: (st * inv_all).clamp(0.0, f64::from(MAX_HALATION_THRESHOLD)) as f32,
+        bloom_strength,
+        bloom_radius,
+        halation_strength,
+        halation_radius,
+        tint,
+    };
+    (!out.is_identity()).then_some(out)
+}
+
+fn merge_clarity(estimates: &[SpatialStages]) -> Option<ClarityStage> {
+    let (mut sa, mut sr, mut se, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for e in estimates {
+        if let Some(c) = e.clarity.filter(|c| !c.is_identity()) {
+            sa += f64::from(c.amount);
+            sr += f64::from(c.radius);
+            se += f64::from(c.edge_eps);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let inv = 1.0 / (n as f64);
+    let amount = (sa * inv).clamp(-1.0, 2.0);
+    if amount.abs() < 0.05 {
+        return None;
+    }
+    Some(ClarityStage {
+        amount: amount as f32,
+        radius: (sr * inv).clamp(0.0, f64::from(MAX_CLARITY_RADIUS)) as f32,
+        edge_eps: (se * inv).clamp(1.0e-6, f64::from(MAX_CLARITY_EDGE_EPS)) as f32,
+    })
+}
+
+fn merge_sharpen(estimates: &[SpatialStages]) -> Option<SharpenStage> {
+    let (mut sa, mut sr, mut st, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for e in estimates {
+        if let Some(s) = e.sharpen.filter(|s| !s.is_identity()) {
+            sa += f64::from(s.amount);
+            sr += f64::from(s.radius);
+            st += f64::from(s.threshold);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let inv = 1.0 / (n as f64);
+    let amount = (sa * inv).clamp(-1.0, 3.0);
+    if amount.abs() < 0.06 {
+        return None;
+    }
+    Some(SharpenStage {
+        amount: amount as f32,
+        radius: (sr * inv).clamp(0.0, f64::from(MAX_SHARPEN_RADIUS)) as f32,
+        threshold: (st * inv).clamp(0.0, 1.0) as f32,
+    })
+}
+
+fn merge_grain(estimates: &[SpatialStages], seed: u32) -> Option<GrainStage> {
+    let (mut ss, mut ssz, mut sws, mut swm, mut swh, mut sc, mut n) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+    for e in estimates {
+        if let Some(g) = e.grain.filter(|g| !g.is_identity()) {
+            ss += f64::from(g.strength);
+            ssz += f64::from(g.size);
+            sws += f64::from(g.shadow_weight);
+            swm += f64::from(g.midtone_weight);
+            swh += f64::from(g.highlight_weight);
+            sc += f64::from(g.chroma_ratio);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let inv = 1.0 / (n as f64);
+    let strength = (ss * inv).clamp(0.0, 1.0);
+    if strength < MIN_GRAIN_STRENGTH {
+        return None;
+    }
+    Some(GrainStage {
+        strength: strength as f32,
+        size: (ssz * inv).clamp(0.25, 16.0) as f32,
+        shadow_weight: (sws * inv).clamp(0.0, 4.0) as f32,
+        midtone_weight: (swm * inv).clamp(0.0, 4.0) as f32,
+        highlight_weight: (swh * inv).clamp(0.0, 4.0) as f32,
+        chroma_ratio: (sc * inv).clamp(0.0, 1.0) as f32,
+        seed,
+    })
+}
+
+fn compose_vignette(a: VignetteStage, b: VignetteStage) -> VignetteStage {
+    let (mut s22, mut s24, mut s44, mut s2y, mut s4y) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for i in 1..=16 {
+        let r2 = (i as f64) / 16.0;
+        let r4 = r2 * r2;
+        let ga = 1.0 + r2 * (f64::from(a.k2) + r2 * f64::from(a.k4));
+        let gb = 1.0 + r2 * (f64::from(b.k2) + r2 * f64::from(b.k4));
+        let y = ga * gb - 1.0;
+        s22 += r2 * r2;
+        s24 += r2 * r4;
+        s44 += r4 * r4;
+        s2y += r2 * y;
+        s4y += r4 * y;
+    }
+    let det = s22 * s44 - s24 * s24;
+    let (rk2, rk4) = if det > 1.0e-12 {
+        ((s44 * s2y - s24 * s4y) / det, (s22 * s4y - s24 * s2y) / det)
+    } else {
+        (
+            f64::from(a.k2) + f64::from(b.k2),
+            f64::from(a.k4) + f64::from(b.k4),
+        )
+    };
+    let (k2, k4) = clamp_vignette_coeffs(rk2, rk4);
+    VignetteStage {
+        k2: k2 as f32,
+        k4: k4 as f32,
+        center: a.center,
+    }
+}
+
+#[inline]
+fn src_srgb_luma(px: [f32; 4]) -> f32 {
+    let y = rec709_luma([
+        sanitize_nonneg_f32(px[0]).min(1.0),
+        sanitize_nonneg_f32(px[1]).min(1.0),
+        sanitize_nonneg_f32(px[2]).min(1.0),
+    ]);
+    linear_to_srgb_channel(y)
+}
+
+/// Return `true` when `(x, y)` sits on a flat region or smooth linear ramp
+/// (small multi-scale Laplacian at `d = 1, 2, 4`), so Stage 5 clarity and
+/// sharpening are negligible and will not bias global Stage 2/4 tone fitting.
+fn is_low_curvature_pixel(src: &[[f32; 4]], w: usize, h: usize, x: usize, y: usize) -> bool {
+    let c = src_srgb_luma(src[y * w + x]);
+    for (d, tol) in [(1usize, 0.015f32), (2, 0.018), (4, 0.022)] {
+        if x >= d && x + d < w {
+            let avg_x =
+                0.5 * (src_srgb_luma(src[y * w + x - d]) + src_srgb_luma(src[y * w + x + d]));
+            if (c - avg_x).abs() > tol {
+                return false;
+            }
+        }
+        if y >= d && y + d < h {
+            let avg_y =
+                0.5 * (src_srgb_luma(src[(y - d) * w + x]) + src_srgb_luma(src[(y + d) * w + x]));
+            if (c - avg_y).abs() > tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn should_filter_low_curvature(
+    pairs: &[AlignedImagePair<'_>],
+    per_pair_cap: usize,
+    min_samples: usize,
+) -> bool {
+    let mut total = 0usize;
+    let mut smooth = 0usize;
+    for pair in pairs {
+        let w = pair.width as usize;
+        let h = pair.height as usize;
+        if w < 16 || h < 16 {
+            return false;
+        }
+        let n = pair.source_linear.len();
+        let stride = n.div_ceil(per_pair_cap).max(1);
+        for idx in (0..n).step_by(stride) {
+            let sp = pair.source_linear[idx];
+            let tp = pair.target[idx];
+            if sanitize_fit_pair(
+                [sp[0], sp[1], sp[2]],
+                [tp[0], tp[1], tp[2]],
+                pair.target_color_space,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            total += 1;
+            if is_low_curvature_pixel(pair.source_linear, w, h, idx % w, idx / w) {
+                smooth += 1;
+            }
+        }
+    }
+    smooth >= min_samples
+        && smooth.saturating_mul(10) >= total.saturating_mul(4)
+        && (total - smooth).saturating_mul(50) >= total
+}
+
+#[derive(Clone, Copy)]
+struct SamplePlan {
+    per_pair_cap: usize,
+    total_cap: usize,
+    smooth_only: bool,
+}
+
+fn collect_stage3_samples(
+    pairs: &[AlignedImagePair<'_>],
+    raw_edit: &RawEditStage,
+    spatial: &SpatialStages,
+    plan: SamplePlan,
+    budget: &ResourceBudget,
+) -> ImgResult<Vec<([f32; 3], [f32; 3])>> {
+    let mut samples = try_alloc_cap::<([f32; 3], [f32; 3])>(plan.total_cap, budget)?;
+    let sample_bytes = (plan.total_cap as u64) * 24;
+    let gains = raw_edit.static_gains();
+    let vig = spatial.vignette.filter(|v| !v.is_identity());
+    let hal = spatial.halation.filter(|h| !h.is_identity());
+    for pair in pairs {
+        if samples.len() >= plan.total_cap {
+            break;
+        }
+        let w = pair.width as usize;
+        let h = pair.height as usize;
+        let n = pair.source_linear.len();
+        let stride = n.div_ceil(plan.per_pair_cap).max(1);
+        let vig_geom = vig.map(|v| VignetteGeom::new(w, h, v.center));
+        let s3a_at = |x: usize, y: usize| -> [f32; 3] {
+            let sp = pair.source_linear[y * w + x];
+            let mut sv = raw_edit.apply_static_rgb([sp[0], sp[1], sp[2]], gains, MAX_LINEAR_SRC);
+            if let (Some(ref v), Some(ref g)) = (vig, vig_geom) {
+                let vg = v.gain_at_r2(g.r2_at((x as f64) + 0.5, (y as f64) + 0.5));
+                sv = [sv[0] * vg, sv[1] * vg, sv[2] * vg];
+            }
+            sv
+        };
+        if let Some(ref hl) = hal {
+            let stream_budget = sub_budget(budget, sample_bytes)?;
+            let mut streamer = HalationStreamer::new(w, h, hl, &stream_budget)?;
+            for y in 0..h {
+                if samples.len() >= plan.total_cap {
+                    break;
+                }
+                streamer.prepare_row(y, s3a_at);
+                let row_start = y * w;
+                let rem = row_start % stride;
+                let first_x = if rem == 0 { 0 } else { stride - rem };
+                for x in (first_x..w).step_by(stride) {
+                    if samples.len() >= plan.total_cap {
+                        break;
+                    }
+                    if plan.smooth_only && !is_low_curvature_pixel(pair.source_linear, w, h, x, y) {
+                        continue;
+                    }
+                    let idx = row_start + x;
+                    let sp = pair.source_linear[idx];
+                    let tp = pair.target[idx];
+                    if let Some((_, tl)) = sanitize_fit_pair(
+                        [sp[0], sp[1], sp[2]],
+                        [tp[0], tp[1], tp[2]],
+                        pair.target_color_space,
+                    ) {
+                        let s3b = streamer.add_glow(x, s3a_at(x, y));
+                        samples.push((s3b, tl));
+                    }
+                }
+            }
+        } else {
+            for idx in (0..n).step_by(stride) {
+                if samples.len() >= plan.total_cap {
+                    break;
+                }
+                let (x, y) = (idx % w, idx / w);
+                if plan.smooth_only && !is_low_curvature_pixel(pair.source_linear, w, h, x, y) {
+                    continue;
+                }
+                let sp = pair.source_linear[idx];
+                let tp = pair.target[idx];
+                if let Some((_, tl)) = sanitize_fit_pair(
+                    [sp[0], sp[1], sp[2]],
+                    [tp[0], tp[1], tp[2]],
+                    pair.target_color_space,
+                ) {
+                    samples.push((s3a_at(x, y), tl));
+                }
+            }
+        }
+    }
+    Ok(samples)
+}
+
+fn refit_stage4_from_samples(
+    mut samples: Vec<([f32; 3], [f32; 3])>,
+    opts: &LookFitOptions,
+    budget: &ResourceBudget,
+) -> ImgResult<(ColorGradeStage, CubeLut)> {
+    let sample_bytes = (samples.capacity() as u64) * 24;
+    let peak = checked_add_bytes(
+        sample_bytes,
+        fit_look_aux_peak_bytes(opts.lut_size, samples.len()),
+        "refit_stage4_peak",
+    )?;
+    budget.check_alloc_bytes(peak)?;
+    for (s, t) in &mut samples {
+        let se = encode_rgb(
+            [
+                s[0].clamp(0.0, 1.0),
+                s[1].clamp(0.0, 1.0),
+                s[2].clamp(0.0, 1.0),
+            ],
+            opts.color_space,
+        );
+        let te = encode_rgb(*t, opts.color_space);
+        *s = [
+            se[0].clamp(0.0, 1.0),
+            se[1].clamp(0.0, 1.0),
+            se[2].clamp(0.0, 1.0),
+        ];
+        *t = [
+            te[0].clamp(0.0, 1.0),
+            te[1].clamp(0.0, 1.0),
+            te[2].clamp(0.0, 1.0),
+        ];
+    }
+    let tone_curve = fit_tone_curve_1d(
+        &samples,
+        opts.tone_curve_knots,
+        opts.color_space,
+        opts.identity_weight,
+    );
+    for (s, _) in &mut samples {
+        *s = [
+            tone_curve.eval(s[0]),
+            tone_curve.eval(s[1]),
+            tone_curve.eval(s[2]),
+        ];
+    }
+    let sample_count = samples.len() as u64;
+    let (residual_lut, covered_cell_fraction) = fit_residual_lut_3d(&samples, opts, budget)?;
+    let color_grade = ColorGradeStage {
+        lut_size: opts.lut_size,
+        lut_color_space: opts.color_space,
+        covered_cell_fraction,
+        sample_count,
+        tone_curve,
+        residual_lut: Some(CreativeLutRef {
+            digest: None,
+            color_space: opts.color_space,
+            interpolation: ClutInterpolation::Tetrahedral,
+            strength: 1.0,
+        }),
+    };
+    color_grade.validate()?;
+    Ok((color_grade, residual_lut))
+}
+
+fn refit_parametric_with_vignette(
+    pairs: &[AlignedImagePair<'_>],
+    vig: Option<&VignetteStage>,
+    target_ceiling: f32,
+    plan: SamplePlan,
+    budget: &ResourceBudget,
+) -> ImgResult<(EditDelta, HighlightCompression)> {
+    let mut samples = try_alloc_cap::<([f32; 3], [f32; 3])>(plan.total_cap, budget)?;
+    for pair in pairs {
+        if samples.len() >= plan.total_cap {
+            break;
+        }
+        let w = pair.width as usize;
+        let h = pair.height as usize;
+        let n = pair.source_linear.len();
+        let stride = n.div_ceil(plan.per_pair_cap).max(1);
+        let geom = vig.map(|v| VignetteGeom::new(w, h, v.center));
+        for idx in (0..n).step_by(stride) {
+            if samples.len() >= plan.total_cap {
+                break;
+            }
+            let (ix, iy) = (idx % w, idx / w);
+            if plan.smooth_only && !is_low_curvature_pixel(pair.source_linear, w, h, ix, iy) {
+                continue;
+            }
+            let sp = pair.source_linear[idx];
+            let tp = pair.target[idx];
+            if let Some((sl, tl)) = sanitize_fit_pair(
+                [sp[0], sp[1], sp[2]],
+                [tp[0], tp[1], tp[2]],
+                pair.target_color_space,
+            ) {
+                let g = if let (Some(v), Some(ref gm)) = (vig, geom) {
+                    v.gain_at_r2(gm.r2_at((ix as f64) + 0.5, (iy as f64) + 0.5))
+                } else {
+                    1.0
+                };
+                samples.push((
+                    [
+                        (sl[0] * g).min(MAX_LINEAR_SRC),
+                        (sl[1] * g).min(MAX_LINEAR_SRC),
+                        (sl[2] * g).min(MAX_LINEAR_SRC),
+                    ],
+                    tl,
+                ));
+            }
+        }
+    }
+    let rem = sub_budget(budget, (samples.capacity() as u64) * 24)?;
+    fit_parametric_edit(&samples, target_ceiling, &rem)
+}
+
+fn peel_spatial_stages_for_pairs(
+    pairs: &[AlignedImagePair<'_>],
+    fitted: &mut FittedLook,
+    opts: &LookFitOptions,
+    per_pair_cap: usize,
+    total_cap: usize,
+    budget: &ResourceBudget,
+) -> ImgResult<()> {
+    let lut_bytes = (fitted.residual_lut.entries().len() as u64) * 12;
+    let est_bytes = checked_mul_bytes(
+        pairs.len() as u64,
+        core::mem::size_of::<SpatialStages>() as u64,
+        "spatial_est_bytes",
+    )?;
+    let rem_base = sub_budget(budget, lut_bytes)?;
+    let mut ests = try_alloc_filled(pairs.len(), SpatialStages::default(), &rem_base)?;
+    let work_budget = sub_budget(&rem_base, est_bytes)?;
+    let smooth_only = should_filter_low_curvature(pairs, per_pair_cap, opts.min_samples);
+    let plan = SamplePlan {
+        per_pair_cap,
+        total_cap,
+        smooth_only,
+    };
+
+    // If the scene mixes smooth areas and edges/texture, refit Stage 2/4 on
+    // low-curvature pixels so clarity/sharpening are not absorbed into the
+    // global tone curve (reverted to all-pixel sampling if neither clarity nor
+    // sharpen is detected).
+    let mut used_smooth_refit = false;
+    if smooth_only {
+        if opts.fit_parametric {
+            let (ed, hc) = refit_parametric_with_vignette(
+                pairs,
+                None,
+                fitted.raw_edit.target_highlight_ceiling,
+                plan,
+                &work_budget,
+            )?;
+            fitted.raw_edit.edit_delta = ed;
+            fitted.raw_edit.highlight_compression = hc;
+            fitted.raw_edit.validate()?;
+        }
+        let s2_samples =
+            collect_stage3_samples(pairs, &fitted.raw_edit, &fitted.spatial, plan, &work_budget)?;
+        let (cg, rlut) = refit_stage4_from_samples(s2_samples, opts, &work_budget)?;
+        fitted.color_grade = cg;
+        fitted.residual_lut = rlut;
+        used_smooth_refit = true;
+    }
+
+    // Stage 3a: radial optical vignette (up to 2 alternating passes so global
+    // tone-curve slope changes cannot leave residual radial falloff).
+    for _ in 0..2 {
+        {
+            let lut = resolve_stage4_lut(&fitted.color_grade, Some(&fitted.residual_lut))?;
+            let s4 = Stage4Eval {
+                curve: &fitted.color_grade.tone_curve,
+                lut,
+            };
+            for (pair, slot) in pairs.iter().zip(ests.iter_mut()) {
+                slot.vignette = fit_vignette_inner(
+                    pair,
+                    &fitted.raw_edit,
+                    fitted.spatial.vignette,
+                    s4,
+                    &work_budget,
+                )?
+                .map(|v| v.0);
+            }
+        }
+        let Some(dv) = (if fitted.spatial.vignette.is_some() && ests.len() == 1 {
+            ests[0].vignette
+        } else {
+            merge_vignette(&ests)
+        }) else {
+            break;
+        };
+        let next_v = match fitted.spatial.vignette {
+            Some(prev) => compose_vignette(prev, dv),
+            None => dv,
+        };
+        fitted.spatial.vignette = Some(next_v);
+        if opts.fit_parametric {
+            let (ed, hc) = refit_parametric_with_vignette(
+                pairs,
+                Some(&next_v),
+                fitted.raw_edit.target_highlight_ceiling,
+                plan,
+                &work_budget,
+            )?;
+            fitted.raw_edit.edit_delta = ed;
+            fitted.raw_edit.highlight_compression = hc;
+            fitted.raw_edit.validate()?;
+        }
+        let s3a_samples =
+            collect_stage3_samples(pairs, &fitted.raw_edit, &fitted.spatial, plan, &work_budget)?;
+        let (cg, rlut) = refit_stage4_from_samples(s3a_samples, opts, &work_budget)?;
+        fitted.color_grade = cg;
+        fitted.residual_lut = rlut;
+    }
+
+    // Stage 3b: linear highlight bloom & halation (after vignette peel).
+    {
+        let lut = resolve_stage4_lut(&fitted.color_grade, Some(&fitted.residual_lut))?;
+        let s4 = Stage4Eval {
+            curve: &fitted.color_grade.tone_curve,
+            lut,
+        };
+        let vig_arg = fitted.spatial.vignette.map(|v| (v, 1.0));
+        for (pair, slot) in pairs.iter().zip(ests.iter_mut()) {
+            slot.halation =
+                fit_halation_inner(pair, &fitted.raw_edit, vig_arg, None, s4, &work_budget)?;
+        }
+    }
+    let hal = merge_halation(&ests);
+    if let Some(h) = hal {
+        fitted.spatial.halation = Some(h);
+        let s3b_samples =
+            collect_stage3_samples(pairs, &fitted.raw_edit, &fitted.spatial, plan, &work_budget)?;
+        let (cg, rlut) = refit_stage4_from_samples(s3b_samples, opts, &work_budget)?;
+        fitted.color_grade = cg;
+        fitted.residual_lut = rlut;
+    }
+
+    // Stages 5a, 5b & 6: clarity, sharpen, and luminance-keyed film grain.
+    let run_detail =
+        |fitted: &FittedLook, ests: &mut [SpatialStages]| -> ImgResult<SpatialStages> {
+            let lut = resolve_stage4_lut(&fitted.color_grade, Some(&fitted.residual_lut))?;
+            let s4 = Stage4Eval {
+                curve: &fitted.color_grade.tone_curve,
+                lut,
+            };
+            let ctx = DetailFitCtx {
+                raw_edit: &fitted.raw_edit,
+                spatial: &fitted.spatial,
+                s4,
+                grain_seed: opts.grain_seed,
+            };
+            for (pair, slot) in pairs.iter().zip(ests.iter_mut()) {
+                let (cl, sh, gr) = fit_detail_inner(pair, ctx, &work_budget)?;
+                slot.clarity = cl;
+                slot.sharpen = sh;
+                slot.grain = gr;
+            }
+            Ok(SpatialStages::merge_estimates(ests, opts.grain_seed))
+        };
+    let mut merged = run_detail(fitted, &mut ests)?;
+
+    // When Stage 5a clarity is active, its dark edge undershoot around bright
+    // highlights can mask Stage 3b bloom/halation; refine halation once against
+    // the clarity-adjusted prediction (and refresh Stage 4/5/6 if it changes).
+    if merged.clarity.is_some() {
+        {
+            let lut = resolve_stage4_lut(&fitted.color_grade, Some(&fitted.residual_lut))?;
+            let s4 = Stage4Eval {
+                curve: &fitted.color_grade.tone_curve,
+                lut,
+            };
+            let vig_arg = fitted.spatial.vignette.map(|v| (v, 1.0));
+            for (pair, slot) in pairs.iter().zip(ests.iter_mut()) {
+                slot.halation = fit_halation_inner(
+                    pair,
+                    &fitted.raw_edit,
+                    vig_arg,
+                    merged.clarity,
+                    s4,
+                    &work_budget,
+                )?;
+            }
+        }
+        let hal2 = merge_halation(&ests);
+        if hal2 != fitted.spatial.halation {
+            fitted.spatial.halation = hal2;
+            let s3b_samples = collect_stage3_samples(
+                pairs,
+                &fitted.raw_edit,
+                &fitted.spatial,
+                plan,
+                &work_budget,
+            )?;
+            let (cg, rlut) = refit_stage4_from_samples(s3b_samples, opts, &work_budget)?;
+            fitted.color_grade = cg;
+            fitted.residual_lut = rlut;
+            merged = run_detail(fitted, &mut ests)?;
+        }
+    }
+    fitted.spatial.clarity = merged.clarity;
+    fitted.spatial.sharpen = merged.sharpen;
+    fitted.spatial.grain = merged.grain;
+    if used_smooth_refit && fitted.spatial.clarity.is_none() && fitted.spatial.sharpen.is_none() {
+        let full_plan = SamplePlan {
+            smooth_only: false,
+            ..plan
+        };
+        if opts.fit_parametric {
+            let (ed, hc) = refit_parametric_with_vignette(
+                pairs,
+                fitted.spatial.vignette.as_ref(),
+                fitted.raw_edit.target_highlight_ceiling,
+                full_plan,
+                &work_budget,
+            )?;
+            fitted.raw_edit.edit_delta = ed;
+            fitted.raw_edit.highlight_compression = hc;
+            fitted.raw_edit.validate()?;
+        }
+        let all_samples = collect_stage3_samples(
+            pairs,
+            &fitted.raw_edit,
+            &fitted.spatial,
+            full_plan,
+            &work_budget,
+        )?;
+        let (cg, rlut) = refit_stage4_from_samples(all_samples, opts, &work_budget)?;
+        fitted.color_grade = cg;
+        fitted.residual_lut = rlut;
+    }
+    fitted.spatial.validate()?;
+    Ok(())
 }

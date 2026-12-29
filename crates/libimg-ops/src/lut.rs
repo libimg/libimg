@@ -87,6 +87,13 @@ pub struct CubeWriteOptions<'a> {
     /// Optional header comment lines emitted before `TITLE` (without a leading
     /// `#`). Lines must not contain `\r` or `\n`, and each emitted `# <line>`
     /// must fit within [`MAX_CUBE_LINE_BYTES`].
+    ///
+    /// When an effective color space is set (via [`Self::color_space`] or
+    /// [`CubeLut::color_space`]), any line whose horizontally trimmed text
+    /// starts with `libimg:color_space=` is rejected to avoid duplicate
+    /// directives. Callers re-emitting [`parse_cube_comments`] output should
+    /// filter that directive out (or clear the LUT's color space with
+    /// [`CubeLut::with_color_space`]`(None)` and leave `color_space: None`).
     pub comments: &'a [&'a str],
 }
 
@@ -1014,35 +1021,12 @@ pub fn parse_cube_lut(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<CubeLu
     })
 }
 
-/// Extract header `#` comment lines appearing before `.cube` table data under
-/// `budget`.
-///
-/// Strips the leading `#` and at most one immediately following ASCII space
-/// (preserving empty comments as `""` and including any
-/// `libimg:color_space=<tag>` directive line). Enforces [`MAX_CUBE_LUT_BYTES`],
-/// `budget.max_bytes_read`, [`MAX_CUBE_LINE_BYTES`], and
-/// `budget.check_alloc_bytes`.
-pub fn parse_cube_comments(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<String>> {
-    budget.validate()?;
-    let len_u64 = bytes.len() as u64;
-    if len_u64 > MAX_CUBE_LUT_BYTES {
-        return Err(ImgError::malformed_bounds(
-            ".cube LUT exceeds maximum byte size",
-            None,
-            MAX_CUBE_LUT_BYTES,
-            len_u64,
-        ));
-    }
-    budget.check_bytes_read(len_u64)?;
-    let text = core::str::from_utf8(bytes).map_err(|e| {
-        ImgError::malformed(".cube LUT is not valid UTF-8", Some(e.valid_up_to() as u64))
-    })?;
+fn for_each_cube_header_comment<'a, F>(text: &'a str, mut visit: F) -> ImgResult<()>
+where
+    F: FnMut(&'a str) -> ImgResult<()>,
+{
     let raw = text.as_bytes();
     let mut pos = if text.starts_with('\u{feff}') { 3 } else { 0 };
-    let mut out: Vec<String> = Vec::new();
-    let mut used_bytes = 0u64;
-    let slot_bytes = core::mem::size_of::<String>() as u64;
-
     while pos < raw.len() {
         let line_start = pos;
         while pos < raw.len() && raw[pos] != b'\n' && raw[pos] != b'\r' {
@@ -1071,45 +1055,104 @@ pub fn parse_cube_comments(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<V
         }
         if let Some(after_hash) = trimmed_start.strip_prefix('#') {
             let body = after_hash.strip_prefix(' ').unwrap_or(after_hash);
-            let add = slot_bytes
-                .checked_add(body.len() as u64)
-                .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
-            let next_used = used_bytes
-                .checked_add(add)
-                .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
-            budget.check_alloc_bytes(next_used)?;
-            if out.len() == out.capacity() {
-                let cap_bytes = budget.max_live_bytes.min(budget.max_total_bytes);
-                let text_bytes = used_bytes - (out.len() as u64) * slot_bytes + (body.len() as u64);
-                let max_slots =
-                    (cap_bytes.saturating_sub(text_bytes) / slot_bytes).max((out.len() as u64) + 1);
-                let target = ((out.capacity() as u64).saturating_mul(2))
-                    .max(4)
-                    .max((out.len() as u64) + 1)
-                    .min(max_slots);
-                let extra = usize::try_from(target - (out.len() as u64))
-                    .map_err(|_| ImgError::overflow("cube_comment_slots", None, None))?;
-                out.try_reserve_exact(extra).map_err(|_| {
-                    ImgError::budget_exceeded(
-                        BudgetKind::LiveBytes,
-                        budget.max_live_bytes,
-                        next_used,
-                    )
-                })?;
-            }
-            let mut owned = String::new();
-            owned.try_reserve_exact(body.len()).map_err(|_| {
-                ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, next_used)
-            })?;
-            owned.push_str(body);
-            out.push(owned);
-            used_bytes = next_used;
+            visit(body)?;
             continue;
         }
         if !trimmed_start.as_bytes()[0].is_ascii_alphabetic() {
             break;
         }
     }
+    Ok(())
+}
+
+/// Extract header `#` comment lines appearing before `.cube` table data under
+/// `budget`.
+///
+/// Strips the leading `#` and at most one immediately following ASCII space
+/// (preserving empty comments as `""` and including any
+/// `libimg:color_space=<tag>` directive line). Enforces [`MAX_CUBE_LUT_BYTES`],
+/// `budget.max_bytes_read`, [`MAX_CUBE_LINE_BYTES`], and
+/// `budget.check_alloc_bytes` (including reserved `Vec` and `String` capacity).
+pub fn parse_cube_comments(bytes: &[u8], budget: &ResourceBudget) -> ImgResult<Vec<String>> {
+    budget.validate()?;
+    let len_u64 = bytes.len() as u64;
+    if len_u64 > MAX_CUBE_LUT_BYTES {
+        return Err(ImgError::malformed_bounds(
+            ".cube LUT exceeds maximum byte size",
+            None,
+            MAX_CUBE_LUT_BYTES,
+            len_u64,
+        ));
+    }
+    budget.check_bytes_read(len_u64)?;
+    let text = core::str::from_utf8(bytes).map_err(|e| {
+        ImgError::malformed(".cube LUT is not valid UTF-8", Some(e.valid_up_to() as u64))
+    })?;
+    let slot_bytes = core::mem::size_of::<String>() as u64;
+    let mut comment_count = 0usize;
+    let mut total_bytes = 0u64;
+    for_each_cube_header_comment(text, |body| {
+        let add = slot_bytes
+            .checked_add(body.len() as u64)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        total_bytes = total_bytes
+            .checked_add(add)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        budget.check_alloc_bytes(total_bytes)?;
+        comment_count = comment_count
+            .checked_add(1)
+            .ok_or_else(|| ImgError::overflow("cube_comment_slots", None, None))?;
+        Ok(())
+    })?;
+
+    let mut out: Vec<String> = Vec::new();
+    out.try_reserve_exact(comment_count).map_err(|_| {
+        ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, total_bytes)
+    })?;
+    let cap_limit = budget.max_live_bytes.min(budget.max_total_bytes);
+    let mut text_cap_bytes = 0u64;
+    for_each_cube_header_comment(text, |body| {
+        let next_text = text_cap_bytes
+            .checked_add(body.len() as u64)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        let mut vec_bytes = (out.capacity() as u64)
+            .checked_mul(slot_bytes)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        if vec_bytes.saturating_add(next_text) > cap_limit {
+            let max_slots =
+                (cap_limit.saturating_sub(next_text) / slot_bytes).max(comment_count as u64);
+            let shrink_cap = usize::try_from(max_slots).unwrap_or(out.capacity());
+            if shrink_cap < out.capacity() {
+                out.shrink_to(shrink_cap);
+                vec_bytes = (out.capacity() as u64)
+                    .checked_mul(slot_bytes)
+                    .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+            }
+        }
+        let next_live = vec_bytes
+            .checked_add(next_text)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        budget.check_alloc_bytes(next_live)?;
+        let mut owned = String::new();
+        if !body.is_empty() {
+            owned.try_reserve_exact(body.len()).map_err(|_| {
+                ImgError::budget_exceeded(BudgetKind::LiveBytes, budget.max_live_bytes, next_live)
+            })?;
+            owned.push_str(body);
+            if owned.capacity() > body.len() {
+                owned.shrink_to_fit();
+            }
+        }
+        text_cap_bytes = text_cap_bytes
+            .checked_add(owned.capacity() as u64)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        let actual_live = vec_bytes
+            .checked_add(text_cap_bytes)
+            .ok_or_else(|| ImgError::overflow("cube_comment_bytes", None, None))?;
+        budget.check_alloc_bytes(actual_live)?;
+        out.push(owned);
+        Ok(())
+    })?;
     Ok(out)
 }
 

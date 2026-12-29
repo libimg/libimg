@@ -1,17 +1,22 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use libimg_core::{BudgetKind, ResourceBudget};
+use libimg_core::{BudgetKind, ImgError, ResourceBudget};
 use libimg_ops::color::{linear_to_srgb_channel, srgb_to_linear_channel};
 use libimg_ops::{
     AdaptiveApplyMode, AlignedImagePair, CIE_D50_XYZ, CIE_D65_XYZ, COLORCHECKER_CLASSIC_24,
     COLORCHECKER_CLASSIC_COLS, COLORCHECKER_CLASSIC_ROWS, ChartGeometry, ChartSampleOptions,
-    ClutInterpolation, ColorMatchOptions, CubeLut, CubeLutKind, CubeWriteOptions,
-    HighlightCompression, LookFitOptions, LookStageApply, LutColorSpace, MAX_CUBE_LINE_BYTES,
-    MAX_CUBE_LUT_BYTES, MAX_CUBE_TITLE_BYTES, PatchRejection, SensorFitOptions, SensorPatchPair,
-    StyleApplyOptions, apply_look_stages_rgba_f32, delta_e_2000_lab, delta_e_2000_rgb,
-    evaluate_color_match, evaluate_color_match_rgba_f32, fit_look_from_pairs,
-    fit_look_from_patches, fit_sensor_matrix, lab_to_xyz, linear_srgb_to_xyz_d50,
-    linear_srgb_to_xyz_d65, parse_cube_comments, parse_cube_lut, sample_chart_patches, xyz_to_lab,
+    ClarityStage, ClutInterpolation, ColorMatchOptions, CubeLut, CubeLutKind, CubeWriteOptions,
+    GrainStage, HalationStage, HighlightCompression, LookFitOptions, LookStageApply, LutColorSpace,
+    MAX_CLARITY_EDGE_EPS, MAX_CLARITY_RADIUS, MAX_CUBE_1D_SIZE, MAX_CUBE_LINE_BYTES,
+    MAX_CUBE_LUT_BYTES, MAX_CUBE_TITLE_BYTES, MAX_HALATION_RADIUS, MAX_HALATION_THRESHOLD,
+    MAX_SHARPEN_RADIUS, PatchRejection, SensorFitOptions, SensorPatchPair, SharpenStage,
+    SpatialStages, StyleApplyOptions, ToneCurve1D, VignetteStage, apply_clarity_rgba_f32,
+    apply_grain_rgba_f32, apply_halation_rgba_f32, apply_look_stages_rgba_f32,
+    apply_sharpen_rgba_f32, apply_style_stages_rgba_f32, apply_vignette_rgba_f32, delta_e_2000_lab,
+    delta_e_2000_rgb, evaluate_color_match, evaluate_color_match_rgba_f32, fit_look_from_pairs,
+    fit_look_from_patches, fit_sensor_matrix, lab_to_xyz, linear_srgb_to_lab_d65,
+    linear_srgb_to_xyz_d50, linear_srgb_to_xyz_d65, parse_cube_comments, parse_cube_lut,
+    sample_chart_patches, xyz_to_lab,
 };
 
 fn lcg_next(state: &mut u64) -> f32 {
@@ -1235,4 +1240,900 @@ fn fit_look_sparse_noisy_multi_ev_and_bounds() {
         .is_err()
     );
     assert_eq!(untouched, [[0.3, 0.4, 0.5, 1.0]]);
+}
+
+fn srgb_patch_std_and_rho1(rgba: &[[f32; 4]], w: usize, h: usize) -> (f64, f64) {
+    let n = (w * h) as f64;
+    let mut vals = Vec::with_capacity(w * h);
+    let mut mean = 0.0f64;
+    for px in rgba {
+        let s = f64::from(linear_to_srgb_channel(px[1]));
+        vals.push(s);
+        mean += s;
+    }
+    mean /= n;
+    let mut var = 0.0f64;
+    for v in &mut vals {
+        *v -= mean;
+        var += *v * *v;
+    }
+    var /= n;
+    let mut cov = 0.0f64;
+    let mut cnt = 0usize;
+    for y in 0..h {
+        for x in 0..w - 1 {
+            cov += vals[y * w + x] * vals[y * w + x + 1];
+            cnt += 1;
+        }
+    }
+    let rho1 = if var > 1.0e-12 && cnt > 0 {
+        (cov / (cnt as f64)) / var
+    } else {
+        0.0
+    };
+    (var.sqrt(), rho1)
+}
+
+#[test]
+fn headroom_overflow_cube1d_bounds_and_comment_capacity_regressions() {
+    let budget = ResourceBudget::default();
+    let src: Vec<[f32; 3]> = (0..12).map(|i| [(i as f32) / 11.0; 3]).collect();
+    let fit = fit_look_from_patches(
+        &src,
+        &src,
+        LutColorSpace::LinearSrgb,
+        &LookFitOptions {
+            lut_size: 17,
+            ..LookFitOptions::single_pair()
+        },
+        &budget,
+    )
+    .unwrap();
+
+    // P2-1a: extreme HeadroomStats (f32::MAX vs 1e-3, strength = 0.0) must not
+    // overflow `ref / src` to `+inf * 0.0 = NaN`.
+    let mut extreme_raw = fit.raw_edit;
+    extreme_raw.reference_source_headroom.luma_p50 = f32::MAX;
+    extreme_raw.reference_source_headroom.luma_p05 = f32::MAX;
+    extreme_raw.reference_source_headroom.peak_max = f32::MAX;
+    for (exp_s, sh_s, src_v) in [
+        (0.0, 0.0, 1.0e-3f32),
+        (1.0, 0.5, 1.0e-3f32),
+        (0.0, 0.0, f32::MAX),
+        (1.0, 0.0, f32::MAX * 0.5),
+    ] {
+        let mut px = [[src_v, src_v, src_v, 0.75]];
+        let rep = apply_look_stages_rgba_f32(
+            1,
+            1,
+            &mut px,
+            &LookStageApply {
+                raw_edit: &extreme_raw,
+                color_grade: &fit.color_grade,
+                residual_lut: Some(&fit.residual_lut),
+                default_mode: AdaptiveApplyMode::SceneAdaptive,
+                options: StyleApplyOptions {
+                    exposure_adapt_strength: exp_s,
+                    shadow_adapt_strength: sh_s,
+                    ..StyleApplyOptions::default()
+                },
+            },
+            &budget,
+        )
+        .unwrap();
+        assert!(rep.adaptive_ev_offset.is_finite());
+        assert!(rep.applied_edit_delta.ev_delta.is_finite());
+        assert!(rep.applied_edit_delta.shadow_lift.is_finite());
+        if exp_s == 0.0 {
+            assert_eq!(rep.adaptive_ev_offset, 0.0);
+        }
+        assert!(
+            px[0][..3]
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        assert_eq!(px[0][3], 0.75);
+    }
+
+    // P2-1b: fit_sensor_matrix rejects extreme f64 ref_xyz_d50 without NaN/Inf.
+    let extreme_patches: Vec<SensorPatchPair> = COLORCHECKER_CLASSIC_24
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let t = ((i + 1) as f32) / 25.0;
+            SensorPatchPair {
+                camera_rgb: [t, (t * 0.7 + 0.1).min(0.95), (1.0 - t * 0.6).max(0.05)],
+                ref_xyz_d50: [
+                    f64::MAX * 0.9,
+                    f64::MAX * (0.5 + 0.4 * (p.lab_d50[0] / 100.0)),
+                    f64::MAX * 0.8,
+                ],
+                weight: 1.0,
+            }
+        })
+        .collect();
+    for auto_exposure in [true, false] {
+        let res = fit_sensor_matrix(
+            &extreme_patches,
+            Some([1.0, 1.0, 1.0]),
+            &SensorFitOptions {
+                auto_exposure,
+                ..SensorFitOptions::default()
+            },
+        );
+        assert!(res.is_err(), "expected overflow rejection, got {res:?}");
+    }
+
+    // P2-2: ToneCurve1D::to_cube_lut_1d validates budget and size bounds BEFORE
+    // allocating (`try_alloc_cap`).
+    let curve: &ToneCurve1D = &fit.color_grade.tone_curve;
+    let invalid_budget = ResourceBudget {
+        max_live_bytes: 0,
+        ..ResourceBudget::default()
+    };
+    assert!(curve.to_cube_lut_1d(33, &invalid_budget).is_err());
+    let tiny_budget = ResourceBudget {
+        max_live_bytes: 1,
+        ..ResourceBudget::default()
+    };
+    for bad_size in [0usize, 1, MAX_CUBE_1D_SIZE + 1, 10_000_000] {
+        let err_tiny = curve.to_cube_lut_1d(bad_size, &tiny_budget).unwrap_err();
+        assert!(
+            matches!(err_tiny, ImgError::MalformedContainer { .. }),
+            "size {bad_size} must fail bounds before budget check, got {err_tiny:?}"
+        );
+        let err_def = curve.to_cube_lut_1d(bad_size, &budget).unwrap_err();
+        assert!(matches!(err_def, ImgError::MalformedContainer { .. }));
+    }
+    assert_eq!(curve.to_cube_lut_1d(2, &budget).unwrap().size(), 2);
+
+    // P2-3: parse_cube_comments accounts for Vec/String reserved capacity.
+    // Repro: 513 empty `#\n` lines followed by a 4,094-byte comment body.
+    let mut payload = String::new();
+    for _ in 0..513 {
+        payload.push_str("#\n");
+    }
+    let long_body = "x".repeat(4_094);
+    payload.push_str("# ");
+    payload.push_str(&long_body);
+    payload.push_str("\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n");
+    let slot = core::mem::size_of::<String>();
+    let exact_bytes = (514 * slot + 4_094) as u64;
+    assert!(exact_bytes <= 20_000);
+    for limit in [20_000u64, exact_bytes] {
+        let b = ResourceBudget {
+            max_live_bytes: limit,
+            ..ResourceBudget::default()
+        };
+        let out = parse_cube_comments(payload.as_bytes(), &b).unwrap();
+        assert_eq!(out.len(), 514);
+        assert_eq!(out[513].len(), 4_094);
+        let reserved =
+            (out.capacity() * slot + out.iter().map(String::capacity).sum::<usize>()) as u64;
+        assert!(
+            reserved <= limit,
+            "reserved {reserved} B exceeded max_live_bytes {limit} B (cap={})",
+            out.capacity()
+        );
+    }
+    assert_eq!(
+        parse_cube_comments(
+            payload.as_bytes(),
+            &ResourceBudget {
+                max_live_bytes: exact_bytes - 1,
+                ..ResourceBudget::default()
+            }
+        )
+        .unwrap_err()
+        .kind(),
+        Some(BudgetKind::LiveBytes)
+    );
+}
+
+#[test]
+fn spatial_stages_bounds_operators_budgets_and_edge_cases() {
+    let budget = ResourceBudget::default();
+
+    // Validation bounds (P3-2 radius/threshold/edge_eps caps + NaN/Inf).
+    assert!(
+        HalationStage {
+            threshold: MAX_HALATION_THRESHOLD,
+            bloom_radius: MAX_HALATION_RADIUS,
+            halation_radius: MAX_HALATION_RADIUS,
+            ..HalationStage::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    for bad in [
+        HalationStage {
+            bloom_radius: MAX_HALATION_RADIUS + 0.1,
+            ..HalationStage::default()
+        },
+        HalationStage {
+            halation_radius: MAX_HALATION_RADIUS + 0.1,
+            ..HalationStage::default()
+        },
+        HalationStage {
+            threshold: MAX_HALATION_THRESHOLD + 0.1,
+            ..HalationStage::default()
+        },
+        HalationStage {
+            bloom_radius: f32::INFINITY,
+            ..HalationStage::default()
+        },
+        HalationStage {
+            halation_radius: f32::NAN,
+            ..HalationStage::default()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    assert!(
+        ClarityStage {
+            amount: 0.5,
+            radius: MAX_CLARITY_RADIUS,
+            edge_eps: MAX_CLARITY_EDGE_EPS,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        ClarityStage {
+            amount: 0.5,
+            radius: 0.0,
+            edge_eps: 0.04,
+        }
+        .is_identity()
+    );
+    for bad in [
+        ClarityStage {
+            radius: MAX_CLARITY_RADIUS + 0.1,
+            ..ClarityStage::default()
+        },
+        ClarityStage {
+            edge_eps: MAX_CLARITY_EDGE_EPS + 0.1,
+            ..ClarityStage::default()
+        },
+        ClarityStage {
+            edge_eps: 0.0,
+            ..ClarityStage::default()
+        },
+        ClarityStage {
+            radius: f32::NAN,
+            ..ClarityStage::default()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    assert!(
+        SharpenStage {
+            amount: -1.0,
+            radius: MAX_SHARPEN_RADIUS,
+            threshold: 1.0,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SharpenStage {
+            amount: 0.5,
+            radius: 0.0,
+            threshold: 0.0,
+        }
+        .is_identity()
+    );
+    assert!(
+        SharpenStage {
+            radius: MAX_SHARPEN_RADIUS + 0.1,
+            ..SharpenStage::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SharpenStage {
+            radius: f32::INFINITY,
+            ..SharpenStage::default()
+        }
+        .validate()
+        .is_err()
+    );
+
+    // Vignette: 0 B scratch, center unchanged, symmetric corners, alpha kept,
+    // non-finite sanitized, off-center clamped to [0, 5].
+    let zero_scratch = ResourceBudget {
+        max_live_bytes: 1,
+        ..ResourceBudget::default()
+    };
+    let mut vig_img = vec![[0.5f32, 0.5, 0.5, 0.4]; 33 * 33];
+    apply_vignette_rgba_f32(
+        33,
+        33,
+        &mut vig_img,
+        &VignetteStage {
+            k2: -0.5,
+            k4: 0.1,
+            center: [0.5, 0.5],
+        },
+        &zero_scratch,
+    )
+    .unwrap();
+    assert!((vig_img[16 * 33 + 16][0] - 0.5).abs() < 1.0e-6);
+    assert!((vig_img[0][0] - vig_img[33 * 33 - 1][0]).abs() < 1.0e-6);
+    assert!(vig_img[0][0] < 0.33 && vig_img[0][0] > 0.29);
+    assert_eq!(vig_img[0][3], 0.4);
+    let mut off = vec![[1.0f32, f32::NAN, -1.0, 0.8]; 4 * 4];
+    apply_vignette_rgba_f32(
+        4,
+        4,
+        &mut off,
+        &VignetteStage {
+            k2: 2.0,
+            k4: 2.0,
+            center: [0.0, 0.0],
+        },
+        &zero_scratch,
+    )
+    .unwrap();
+    assert_eq!(off[15][0], 5.0);
+    assert_eq!(off[15][1], 0.0);
+    assert_eq!(off[15][2], 0.0);
+    assert_eq!(off[15][3], 0.8);
+
+    // Halation: warm tinted halo around bright spot, shared vs distinct radii,
+    // zero glow below threshold.
+    let mut base_spot = vec![[0.05f32, 0.05, 0.05, 0.6]; 33 * 33];
+    for y in 14..=18 {
+        for x in 14..=18 {
+            base_spot[y * 33 + x] = [1.2, 1.2, 1.2, 0.6];
+        }
+    }
+    let mut h_shared = base_spot.clone();
+    let mut h_distinct = base_spot.clone();
+    apply_halation_rgba_f32(
+        33,
+        33,
+        &mut h_shared,
+        &HalationStage {
+            threshold: 0.8,
+            bloom_strength: 0.2,
+            bloom_radius: 4.0,
+            halation_strength: 0.4,
+            halation_radius: 4.0,
+            tint: [1.0, 0.25, 0.05],
+        },
+        &budget,
+    )
+    .unwrap();
+    apply_halation_rgba_f32(
+        33,
+        33,
+        &mut h_distinct,
+        &HalationStage {
+            threshold: 0.8,
+            bloom_strength: 0.2,
+            bloom_radius: 4.0,
+            halation_strength: 0.4,
+            halation_radius: 4.000_1,
+            tint: [1.0, 0.25, 0.05],
+        },
+        &budget,
+    )
+    .unwrap();
+    let halo = h_shared[16 * 33 + 21];
+    assert!(
+        halo[0] > halo[1] && halo[1] > halo[2] && halo[2] > 0.05,
+        "{halo:?}"
+    );
+    assert_eq!(halo[3], 0.6);
+    for (a, b) in h_shared.iter().zip(h_distinct.iter()) {
+        for c in 0..3 {
+            assert!((a[c] - b[c]).abs() < 1.0e-4);
+        }
+    }
+    let mut below = vec![[0.5f32, 0.5, 0.5, 1.0]; 9];
+    apply_halation_rgba_f32(
+        3,
+        3,
+        &mut below,
+        &HalationStage {
+            threshold: 0.8,
+            bloom_strength: 0.5,
+            bloom_radius: 2.0,
+            ..HalationStage::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(below, vec![[0.5, 0.5, 0.5, 1.0]; 9]);
+
+    // Clarity: edge-preserving (boosts small step relatively more than huge
+    // step) and leaves flat image unchanged.
+    let mut flat = vec![[0.3f32, 0.4, 0.2, 0.9]; 16 * 16];
+    let flat_orig = flat.clone();
+    apply_clarity_rgba_f32(
+        16,
+        16,
+        &mut flat,
+        &ClarityStage {
+            amount: 0.8,
+            radius: 4.0,
+            edge_eps: 0.01,
+        },
+        &budget,
+    )
+    .unwrap();
+    for (a, b) in flat.iter().zip(flat_orig.iter()) {
+        for c in 0..3 {
+            assert!((a[c] - b[c]).abs() < 1.0e-4);
+        }
+        assert_eq!(a[3], 0.9);
+    }
+    let rel_boost = |lo: f32, hi: f32| -> f64 {
+        let (w, h) = (32usize, 32usize);
+        let mut img = vec![[lo, lo, lo, 1.0]; w * h];
+        for y in 0..h {
+            for x in 16..w {
+                img[y * w + x] = [hi, hi, hi, 1.0];
+            }
+        }
+        let before = linear_srgb_to_lab_d65([hi; 3])[0] - linear_srgb_to_lab_d65([lo; 3])[0];
+        apply_clarity_rgba_f32(
+            w as u32,
+            h as u32,
+            &mut img,
+            &ClarityStage {
+                amount: 0.8,
+                radius: 6.0,
+                edge_eps: 0.008,
+            },
+            &budget,
+        )
+        .unwrap();
+        let after = linear_srgb_to_lab_d65([
+            img[16 * w + 16][0],
+            img[16 * w + 16][1],
+            img[16 * w + 16][2],
+        ])[0]
+            - linear_srgb_to_lab_d65([
+                img[16 * w + 15][0],
+                img[16 * w + 15][1],
+                img[16 * w + 15][2],
+            ])[0];
+        (after - before) / before
+    };
+    let small_boost = rel_boost(0.20, 0.28);
+    let huge_boost = rel_boost(0.02, 0.80);
+    assert!(
+        small_boost > 0.3 && small_boost > 2.0 * huge_boost,
+        "expected edge preservation: small={small_boost:.3} huge={huge_boost:.3}"
+    );
+
+    // Sharpen: positive boosts, negative softens, threshold gates tiny steps.
+    let make_step = |lo: f32, hi: f32| {
+        let mut v = vec![[lo, lo, lo, 0.5]; 16 * 16];
+        for y in 0..16 {
+            for x in 8..16 {
+                v[y * 16 + x] = [hi, hi, hi, 0.5];
+            }
+        }
+        v
+    };
+    let mut sh_pos = make_step(0.2, 0.6);
+    let mut sh_neg = make_step(0.2, 0.6);
+    apply_sharpen_rgba_f32(
+        16,
+        16,
+        &mut sh_pos,
+        &SharpenStage {
+            amount: 0.8,
+            radius: 1.0,
+            threshold: 0.0,
+        },
+        &budget,
+    )
+    .unwrap();
+    apply_sharpen_rgba_f32(
+        16,
+        16,
+        &mut sh_neg,
+        &SharpenStage {
+            amount: -0.8,
+            radius: 1.0,
+            threshold: 0.0,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert!(sh_pos[8 * 16 + 8][0] - sh_pos[8 * 16 + 7][0] > 0.45);
+    assert!(sh_neg[8 * 16 + 8][0] - sh_neg[8 * 16 + 7][0] < 0.35);
+    let mut tiny_step = make_step(0.30, 0.31);
+    let tiny_orig = tiny_step.clone();
+    apply_sharpen_rgba_f32(
+        16,
+        16,
+        &mut tiny_step,
+        &SharpenStage {
+            amount: 2.0,
+            radius: 1.0,
+            threshold: 0.05,
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(tiny_step, tiny_orig);
+
+    // Grain: 0 B scratch, deterministic seed, override, mono vs chroma,
+    // luma stratification, and spatial autocorrelation vs size.
+    let (gw, gh) = (64usize, 64usize);
+    let g_mono = GrainStage {
+        strength: 0.04,
+        size: 1.0,
+        shadow_weight: 1.8,
+        midtone_weight: 1.0,
+        highlight_weight: 0.2,
+        chroma_ratio: 0.0,
+        seed: 42,
+    };
+    let mid_lin = srgb_to_linear_channel(0.5);
+    let mut ga = vec![[mid_lin, mid_lin, mid_lin, 0.3]; gw * gh];
+    let mut gb = ga.clone();
+    let mut gc = ga.clone();
+    apply_grain_rgba_f32(gw as u32, gh as u32, &mut ga, &g_mono, None, &zero_scratch).unwrap();
+    apply_grain_rgba_f32(
+        gw as u32,
+        gh as u32,
+        &mut gb,
+        &g_mono,
+        Some(42),
+        &zero_scratch,
+    )
+    .unwrap();
+    apply_grain_rgba_f32(
+        gw as u32,
+        gh as u32,
+        &mut gc,
+        &g_mono,
+        Some(99),
+        &zero_scratch,
+    )
+    .unwrap();
+    assert_eq!(ga, gb);
+    assert_ne!(ga, gc);
+    assert!(
+        ga.iter()
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 0.3)
+    );
+
+    let mut g_sh = vec![[srgb_to_linear_channel(0.2); 3]; gw * gh]
+        .into_iter()
+        .map(|c| [c[0], c[1], c[2], 1.0])
+        .collect::<Vec<_>>();
+    let mut g_hi = vec![[srgb_to_linear_channel(0.8); 3]; gw * gh]
+        .into_iter()
+        .map(|c| [c[0], c[1], c[2], 1.0])
+        .collect::<Vec<_>>();
+    apply_grain_rgba_f32(
+        gw as u32,
+        gh as u32,
+        &mut g_sh,
+        &g_mono,
+        None,
+        &zero_scratch,
+    )
+    .unwrap();
+    apply_grain_rgba_f32(
+        gw as u32,
+        gh as u32,
+        &mut g_hi,
+        &g_mono,
+        None,
+        &zero_scratch,
+    )
+    .unwrap();
+    let (std_sh, _) = srgb_patch_std_and_rho1(&g_sh, gw, gh);
+    let (std_mid, rho_1) = srgb_patch_std_and_rho1(&ga, gw, gh);
+    let (std_hi, _) = srgb_patch_std_and_rho1(&g_hi, gw, gh);
+    assert!(
+        std_sh > std_mid * 1.25 && std_mid > std_hi * 1.4,
+        "sh={std_sh:.4} mid={std_mid:.4} hi={std_hi:.4}"
+    );
+
+    let mut g_coarse = vec![[mid_lin, mid_lin, mid_lin, 1.0]; gw * gh];
+    apply_grain_rgba_f32(
+        gw as u32,
+        gh as u32,
+        &mut g_coarse,
+        &GrainStage {
+            size: 2.5,
+            chroma_ratio: 0.6,
+            ..g_mono
+        },
+        None,
+        &zero_scratch,
+    )
+    .unwrap();
+    let (_, rho_25) = srgb_patch_std_and_rho1(&g_coarse, gw, gh);
+    assert!(
+        rho_1.abs() < 0.1 && rho_25 > 0.55,
+        "rho1={rho_1:.3} rho25={rho_25:.3}"
+    );
+    assert!(g_coarse.iter().any(|p| (p[0] - p[2]).abs() > 0.01));
+
+    // Pre-mutation budget check in apply_style_stages_rgba_f32 + 1x1/3x1 tiny dims.
+    let src: Vec<[f32; 3]> = (0..12).map(|i| [(i as f32) / 11.0; 3]).collect();
+    let fit = fit_look_from_patches(
+        &src,
+        &src,
+        LutColorSpace::LinearSrgb,
+        &LookFitOptions {
+            lut_size: 17,
+            ..LookFitOptions::single_pair()
+        },
+        &budget,
+    )
+    .unwrap();
+    let spatial = SpatialStages {
+        clarity: Some(ClarityStage {
+            amount: 0.5,
+            radius: 8.0,
+            edge_eps: 0.04,
+        }),
+        halation: Some(HalationStage {
+            threshold: 0.7,
+            bloom_strength: 0.2,
+            bloom_radius: 4.0,
+            halation_strength: 0.1,
+            halation_radius: 2.0,
+            tint: [1.0, 0.25, 0.05],
+        }),
+        sharpen: Some(SharpenStage {
+            amount: 0.3,
+            radius: 1.0,
+            threshold: 0.01,
+        }),
+        grain: Some(g_mono),
+        vignette: Some(VignetteStage {
+            k2: -0.3,
+            k4: 0.0,
+            center: [0.5, 0.5],
+        }),
+    };
+    let mut buf = vec![[0.4f32, 0.5, 0.6, 0.7]; 32 * 32];
+    let snap = buf.clone();
+    let err = apply_style_stages_rgba_f32(
+        32,
+        32,
+        &mut buf,
+        &LookStageApply {
+            raw_edit: &fit.raw_edit,
+            color_grade: &fit.color_grade,
+            residual_lut: Some(&fit.residual_lut),
+            default_mode: AdaptiveApplyMode::Static,
+            options: StyleApplyOptions::default(),
+        },
+        &spatial,
+        &ResourceBudget {
+            max_live_bytes: 16 * 1024, // enough for headroom (8 KiB), too small for clarity ring
+            ..ResourceBudget::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), Some(BudgetKind::LiveBytes));
+    assert_eq!(buf, snap);
+
+    for (tw, th) in [(1u32, 1u32), (3, 1)] {
+        let mut tbuf = vec![[0.3f32, 0.6, 0.9, 0.5]; (tw * th) as usize];
+        apply_style_stages_rgba_f32(
+            tw,
+            th,
+            &mut tbuf,
+            &LookStageApply {
+                raw_edit: &fit.raw_edit,
+                color_grade: &fit.color_grade,
+                residual_lut: Some(&fit.residual_lut),
+                default_mode: AdaptiveApplyMode::Static,
+                options: StyleApplyOptions::default(),
+            },
+            &spatial,
+            &budget,
+        )
+        .unwrap();
+        assert!(
+            tbuf.iter()
+                .all(|p| p[3] == 0.5 && p[..3].iter().all(|v| v.is_finite()))
+        );
+    }
+}
+
+#[test]
+fn spatial_fit_pure_color_tiny_textured_denoised_softness_and_large_proxy() {
+    let budget = ResourceBudget::default();
+    let fast_opts = LookFitOptions {
+        lut_size: 17,
+        ..LookFitOptions::single_pair()
+    };
+
+    // 1. Tiny 4x4 pair returns all-None spatial stages.
+    let tiny_s: Vec<[f32; 4]> = (0..16)
+        .map(|i| {
+            let v = (i as f32) / 15.0;
+            [v, v, v, 1.0]
+        })
+        .collect();
+    let tiny_fit = fit_look_from_pairs(
+        &[AlignedImagePair {
+            width: 4,
+            height: 4,
+            source_linear: &tiny_s,
+            target: &tiny_s,
+            target_color_space: LutColorSpace::LinearSrgb,
+        }],
+        &fast_opts,
+        &budget,
+    )
+    .unwrap();
+    assert!(tiny_fit.spatial.is_identity());
+
+    // 2. All-edges checkerboard with softening (amount = -0.5) and NO grain:
+    // recovers negative sharpen and NEVER hallucinates grain from edges.
+    let (cw, ch) = (64usize, 64usize);
+    let mut chk = vec![[0.0f32; 4]; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let v = if ((x / 4) + (y / 4)) % 2 == 0 {
+                0.15
+            } else {
+                0.55
+            };
+            chk[y * cw + x] = [v, v, v, 1.0];
+        }
+    }
+    let mut chk_soft = chk.clone();
+    apply_sharpen_rgba_f32(
+        cw as u32,
+        ch as u32,
+        &mut chk_soft,
+        &SharpenStage {
+            amount: -0.5,
+            radius: 1.0,
+            threshold: 0.0,
+        },
+        &budget,
+    )
+    .unwrap();
+    let soft_fit = fit_look_from_pairs(
+        &[AlignedImagePair {
+            width: cw as u32,
+            height: ch as u32,
+            source_linear: &chk,
+            target: &chk_soft,
+            target_color_space: LutColorSpace::LinearSrgb,
+        }],
+        &fast_opts,
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        soft_fit.spatial.grain.is_none(),
+        "{:?}",
+        soft_fit.spatial.grain
+    );
+    let sh = soft_fit
+        .spatial
+        .sharpen
+        .expect("expected softness recovery");
+    assert!(sh.amount < -0.25 && sh.amount > -0.8, "got {sh:?}");
+
+    // 3. Denoised target (noisy source, clean flat target) -> no grain added.
+    let clean = vec![[0.25f32, 0.25, 0.25, 1.0]; cw * ch];
+    let mut noisy = clean.clone();
+    apply_grain_rgba_f32(
+        cw as u32,
+        ch as u32,
+        &mut noisy,
+        &GrainStage {
+            strength: 0.01,
+            size: 1.0,
+            seed: 7,
+            ..GrainStage::default()
+        },
+        None,
+        &budget,
+    )
+    .unwrap();
+    let den_fit = fit_look_from_pairs(
+        &[AlignedImagePair {
+            width: cw as u32,
+            height: ch as u32,
+            source_linear: &noisy,
+            target: &clean,
+            target_color_space: LutColorSpace::LinearSrgb,
+        }],
+        &fast_opts,
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        den_fit.spatial.grain.is_none(),
+        "{:?}",
+        den_fit.spatial.grain
+    );
+
+    // 4. >256 (320x288) proxy/ROI path + fit_spatial = false opt-out.
+    let (lw, lh) = (320usize, 288usize);
+    let mut lsrc = vec![[0.30f32, 0.30, 0.30, 1.0]; lw * lh];
+    // Add flat shadow & highlight bands in corners/edges outside center 256x256.
+    for y in 0..lh {
+        for x in 0..lw {
+            if x < 28 && (64..224).contains(&y) {
+                lsrc[y * lw + x] = [0.05, 0.05, 0.05, 1.0];
+            } else if x >= lw - 28 && (64..224).contains(&y) {
+                lsrc[y * lw + x] = [0.55, 0.55, 0.55, 1.0];
+            }
+        }
+    }
+    let mut ltgt = lsrc.clone();
+    apply_vignette_rgba_f32(
+        lw as u32,
+        lh as u32,
+        &mut ltgt,
+        &VignetteStage {
+            k2: -0.40,
+            k4: 0.0,
+            center: [0.5, 0.5],
+        },
+        &budget,
+    )
+    .unwrap();
+    apply_grain_rgba_f32(
+        lw as u32,
+        lh as u32,
+        &mut ltgt,
+        &GrainStage {
+            strength: 0.03,
+            size: 1.0,
+            seed: 123,
+            ..GrainStage::default()
+        },
+        None,
+        &budget,
+    )
+    .unwrap();
+    let lpair = AlignedImagePair {
+        width: lw as u32,
+        height: lh as u32,
+        source_linear: &lsrc,
+        target: &ltgt,
+        target_color_space: LutColorSpace::LinearSrgb,
+    };
+    let lfit_off = fit_look_from_pairs(
+        &[lpair],
+        &LookFitOptions {
+            fit_spatial: false,
+            ..fast_opts
+        },
+        &budget,
+    )
+    .unwrap();
+    assert!(lfit_off.spatial.is_identity());
+    let lfit = fit_look_from_pairs(
+        &[lpair],
+        &LookFitOptions {
+            grain_seed: 555,
+            ..fast_opts
+        },
+        &budget,
+    )
+    .unwrap();
+    let v = lfit.spatial.vignette.expect("expected vignette on 320x288");
+    let corner_gain = 1.0 + v.k2 + v.k4;
+    assert!(
+        (corner_gain - 0.60).abs() < 0.08,
+        "v={v:?} corner={corner_gain}"
+    );
+    let g = lfit.spatial.grain.expect("expected grain on 320x288");
+    assert_eq!(g.seed, 555);
+    assert!((g.strength - 0.03).abs() < 0.01, "g={g:?}");
 }

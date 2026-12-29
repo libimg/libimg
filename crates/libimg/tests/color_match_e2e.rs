@@ -3,14 +3,18 @@
 use libimg::ops::color::{linear_to_srgb_channel, srgb_to_linear_channel};
 use libimg::raw::{
     DemosaicAlgorithm, DevelopParams, DngCameraProfile, RawMosaicBuffer, bayer_channel_at,
+    develop_raw_pixels_with_simd,
 };
 use libimg::{
     AdaptiveApplyMode, BitDepth, CIE_D50_XYZ, COLORCHECKER_CLASSIC_24, CalibrationIlluminant,
-    CfaPattern, ChartGeometry, ChartSampleOptions, ColorMatchOptions, CubeLut, CubeWriteOptions,
-    HighlightCompression, IlluminantCalibration, ImgContext, LookFitOptions, LutColorSpace,
-    PixelFormat, RawStyleApply, RawStylePair, ResourceBudget, SensorDcpOptions, SensorFitOptions,
-    SensorPatchPair, StyleApplyOptions, StyleProfile, TransferFn, evaluate_color_match,
-    fit_sensor_dcp, linear_srgb_to_xyz_d50, parse_cube_lut, sample_chart_patches,
+    CfaPattern, ChartGeometry, ChartSampleOptions, ClarityStage, ColorMatchOptions, CubeLut,
+    CubeWriteOptions, GrainStage, HalationStage, HighlightCompression, IlluminantCalibration,
+    ImgContext, LookFitOptions, LutColorSpace, PixelFormat, RawStyleApply, RawStylePair,
+    ResourceBudget, SensorDcpOptions, SensorFitOptions, SensorPatchPair, SharpenStage,
+    StyleApplyOptions, StyleProfile, TransferFn, VignetteStage, apply_clarity_rgba_f32,
+    apply_grain_rgba_f32, apply_halation_rgba_f32, apply_sharpen_rgba_f32, apply_vignette_rgba_f32,
+    evaluate_color_match, evaluate_color_match_rgba_f32, fit_sensor_dcp, linear_srgb_to_xyz_d50,
+    parse_cube_lut, sample_chart_patches,
 };
 
 fn lcg_next(state: &mut u64) -> f32 {
@@ -304,6 +308,11 @@ fn e2e_camera_a_dual_illuminant_cfa_raw_to_camera_b_film_sim_jpeg() {
         .fit_style_from_raw_pairs(&raw_pairs, Some(&dcp_b), &LookFitOptions::multi_pair())
         .unwrap();
     assert_eq!(fitted.profile.default_apply_mode, AdaptiveApplyMode::Static);
+    assert!(
+        fitted.profile.spatial_stages().is_identity(),
+        "pure-color E2E sweep hallucinated spatial stages: {:?}",
+        fitted.profile.spatial_stages()
+    );
 
     // Serialize & reload StyleProfile (TOML) and residual 3D LUT (.cube).
     let recipe_toml = fitted.profile.to_toml_string().unwrap();
@@ -455,4 +464,698 @@ fn e2e_camera_a_dual_illuminant_cfa_raw_to_camera_b_film_sim_jpeg() {
         .unwrap();
     assert_eq!(rep.look.output_headroom.clipped_fraction, 0.0);
     assert!(rep.look.output_headroom.peak_max <= profile.raw_edit.target_highlight_ceiling + 0.03);
+}
+
+fn build_six_stage_scene(w: usize, h: usize, held_out: bool) -> Vec<[f32; 3]> {
+    // Neutral/warm midtone backdrop covering center and all 4 corners so radial
+    // vignette is observable across r in [0, 1].
+    let bg = if held_out { 0.24f32 } else { 0.22f32 };
+    let mut img = vec![[bg, bg, bg]; w * h];
+
+    let fill_rect = |buf: &mut [[f32; 3]], rect: (usize, usize, usize, usize), rgb: [f32; 3]| {
+        let (x0, y0, x1, y1) = rect;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                buf[y * w + x] = rgb;
+            }
+        }
+    };
+
+    // Flat shadow, midtone, and highlight patches for luminance-keyed grain
+    // (placed away from corners and bright halation spot).
+    let (sh_x, hi_x) = if held_out { (112, 36) } else { (36, 112) };
+    fill_rect(&mut img, (sh_x, 28, sh_x + 40, 68), [0.035, 0.035, 0.035]);
+    fill_rect(&mut img, (hi_x, 28, hi_x + 40, 68), [0.52, 0.52, 0.52]);
+
+    // Dark surround with a bright highlight core (for linear bloom + halation).
+    let (hx, hy) = if held_out {
+        (132usize, 132usize)
+    } else {
+        (60usize, 132usize)
+    };
+    fill_rect(
+        &mut img,
+        (hx - 28, hy - 28, hx + 28, hy + 28),
+        [0.03, 0.03, 0.03],
+    );
+    fill_rect(
+        &mut img,
+        (hx - 8, hy - 8, hx + 8, hy + 8),
+        [0.98, 0.98, 0.98],
+    );
+
+    // Mid-frequency sinusoidal texture patch (period ~ 20 px, for Stage 5a clarity).
+    let (cx0, cy0) = if held_out {
+        (28usize, 96usize)
+    } else {
+        (104usize, 96usize)
+    };
+    let period = if held_out { 18.0f32 } else { 20.0f32 };
+    for y in cy0..cy0 + 44 {
+        for x in cx0..cx0 + 56 {
+            let phase_x = core::f32::consts::TAU * ((x - cx0) as f32) / period;
+            let phase_y = core::f32::consts::TAU * ((y - cy0) as f32) / period;
+            let v = (0.28 + 0.09 * phase_x.sin() * phase_y.cos()).clamp(0.08, 0.55);
+            img[y * w + x] = [v, v, v];
+        }
+    }
+
+    // High-frequency crisp bar grating (period 6 px, for Stage 5b sharpen).
+    let (sx0, sy0) = if held_out {
+        (28usize, 144usize)
+    } else {
+        (104usize, 144usize)
+    };
+    for y in sy0..sy0 + 24 {
+        for x in sx0..sx0 + 56 {
+            let v = if ((x - sx0) / 3) % 2 == 0 { 0.14 } else { 0.42 };
+            img[y * w + x] = [v, v, v];
+        }
+    }
+
+    // Smooth tonal & color ramp strip (for Stage 2/4 tone + color transfer).
+    for y in 74..90 {
+        let v = ((y - 74) as f32) / 15.0;
+        for x in 36..156 {
+            let u = ((x - 36) as f32) / 119.0;
+            let base = 0.02 + 0.72 * u;
+            let rgb = [
+                (base * (1.0 + 0.25 * (v - 0.5))).clamp(0.01, 0.85),
+                base,
+                (base * (1.0 - 0.25 * (v - 0.5))).clamp(0.01, 0.85),
+            ];
+            img[y * w + x] = rgb;
+        }
+    }
+    img
+}
+
+fn apply_target_six_stage_look(
+    w: u32,
+    h: u32,
+    src_lin: &[[f32; 4]],
+    with_grain: bool,
+    grain_seed: u32,
+    budget: &ResourceBudget,
+) -> Vec<[f32; 4]> {
+    let mut buf = src_lin.to_vec();
+    // Stage 2: mild warm balance + soft highlight shoulder.
+    let hc = HighlightCompression {
+        knee: 0.65,
+        ceiling: 0.92,
+        rolloff: 1.5,
+        chroma_preserve: 0.75,
+    };
+    for px in &mut buf {
+        let c = hc.apply_rgb([px[0] * 1.04, px[1], px[2] * 0.96]);
+        px[0] = c[0];
+        px[1] = c[1];
+        px[2] = c[2];
+        px[3] = 1.0;
+    }
+    // Stage 3a: radial optical vignette.
+    apply_vignette_rgba_f32(
+        w,
+        h,
+        &mut buf,
+        &VignetteStage {
+            k2: -0.45,
+            k4: 0.05,
+            center: [0.5, 0.5],
+        },
+        budget,
+    )
+    .unwrap();
+    // Stage 3b: linear-light bloom + warm red-orange halation.
+    apply_halation_rgba_f32(
+        w,
+        h,
+        &mut buf,
+        &HalationStage {
+            threshold: 0.60,
+            bloom_strength: 0.35,
+            bloom_radius: 10.0,
+            halation_strength: 0.70,
+            halation_radius: 4.0,
+            tint: [1.0, 0.25, 0.05],
+        },
+        budget,
+    )
+    .unwrap();
+    // Stage 4: gentle film S-curve + warm-highlight/cool-shadow grade in sRGB.
+    for px in &mut buf {
+        let mut s = [
+            linear_to_srgb_channel(px[0].clamp(0.0, 1.0)),
+            linear_to_srgb_channel(px[1].clamp(0.0, 1.0)),
+            linear_to_srgb_channel(px[2].clamp(0.0, 1.0)),
+        ];
+        for v in &mut s {
+            let sm = *v * *v * (3.0 - 2.0 * *v);
+            *v = (0.015 + 0.95 * (0.78 * *v + 0.22 * sm)).clamp(0.0, 1.0);
+        }
+        let y = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
+        let warm = (y - 0.5).clamp(-0.5, 0.5);
+        px[0] = srgb_to_linear_channel((s[0] + 0.03 * warm).clamp(0.0, 1.0));
+        px[1] = srgb_to_linear_channel(s[1]);
+        px[2] = srgb_to_linear_channel((s[2] - 0.03 * warm).clamp(0.0, 1.0));
+    }
+    // Stage 5a: edge-preserving clarity.
+    apply_clarity_rgba_f32(
+        w,
+        h,
+        &mut buf,
+        &ClarityStage {
+            amount: 0.55,
+            radius: 8.0,
+            edge_eps: 0.04,
+        },
+        budget,
+    )
+    .unwrap();
+    // Stage 5b: high-frequency acutance / sharpening.
+    apply_sharpen_rgba_f32(
+        w,
+        h,
+        &mut buf,
+        &SharpenStage {
+            amount: 0.65,
+            radius: 1.0,
+            threshold: 0.01,
+        },
+        budget,
+    )
+    .unwrap();
+    // Stage 6: luminance-keyed spatially correlated film grain.
+    if with_grain {
+        apply_grain_rgba_f32(
+            w,
+            h,
+            &mut buf,
+            &GrainStage {
+                strength: 0.038,
+                size: 1.5,
+                shadow_weight: 1.7,
+                midtone_weight: 1.0,
+                highlight_weight: 0.3,
+                chroma_ratio: 0.35,
+                seed: grain_seed,
+            },
+            None,
+            budget,
+        )
+        .unwrap();
+    }
+    buf
+}
+
+fn rect_mean_rgb(img: &[[f32; 4]], w: usize, rect: (usize, usize, usize, usize)) -> [f64; 3] {
+    let (x0, y0, x1, y1) = rect;
+    let mut sum = [0.0f64; 3];
+    let mut n = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img[y * w + x];
+            sum[0] += f64::from(p[0]);
+            sum[1] += f64::from(p[1]);
+            sum[2] += f64::from(p[2]);
+            n += 1;
+        }
+    }
+    let inv = 1.0 / (n as f64);
+    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+}
+
+fn rect_srgb_std(img: &[[f32; 4]], w: usize, rect: (usize, usize, usize, usize)) -> f64 {
+    let (x0, y0, x1, y1) = rect;
+    let mut sum = 0.0f64;
+    let mut sum2 = 0.0f64;
+    let mut n = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let s = f64::from(linear_to_srgb_channel(img[y * w + x][1]));
+            sum += s;
+            sum2 += s * s;
+            n += 1;
+        }
+    }
+    let m = sum / (n as f64);
+    (sum2 / (n as f64) - m * m).max(0.0).sqrt()
+}
+
+fn rect_srgb_diff_std(
+    a: &[[f32; 4]],
+    b: &[[f32; 4]],
+    w: usize,
+    rect: (usize, usize, usize, usize),
+) -> f64 {
+    let (x0, y0, x1, y1) = rect;
+    let mut sum = 0.0f64;
+    let mut sum2 = 0.0f64;
+    let mut n = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x;
+            for c in 0..3 {
+                let d = f64::from(linear_to_srgb_channel(a[i][c]))
+                    - f64::from(linear_to_srgb_channel(b[i][c]));
+                sum += d;
+                sum2 += d * d;
+                n += 1;
+            }
+        }
+    }
+    let m = sum / (n as f64);
+    (sum2 / (n as f64) - m * m).max(0.0).sqrt()
+}
+
+fn halo_ring_mean(
+    img: &[[f32; 4]],
+    w: usize,
+    cx: usize,
+    cy: usize,
+    r_in: usize,
+    r_out: usize,
+) -> [f64; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut n = 0usize;
+    for y in (cy - r_out)..=(cy + r_out) {
+        for x in (cx - r_out)..=(cx + r_out) {
+            let d = x.abs_diff(cx).max(y.abs_diff(cy));
+            if d >= r_in && d <= r_out {
+                let p = img[y * w + x];
+                sum[0] += f64::from(p[0]);
+                sum[1] += f64::from(p[1]);
+                sum[2] += f64::from(p[2]);
+                n += 1;
+            }
+        }
+    }
+    let inv = 1.0 / (n as f64);
+    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+}
+
+#[test]
+fn e2e_single_pair_six_stage_raw_to_jpeg_style_recovery() {
+    let budget = ResourceBudget::default();
+    let ctx = ImgContext::new(budget.clone()).unwrap();
+
+    // Stage 1 (T1): synthetic 16-bit CFA camera calibrated via CC24 -> .dcp.
+    let fm = [
+        [0.6600, 0.2100, CIE_D50_XYZ[0] - 0.8700],
+        [0.2400, 0.7400, CIE_D50_XYZ[1] - 0.9800],
+        [0.0030, 0.0120, CIE_D50_XYZ[2] - 0.0150],
+    ];
+    let neutral = [0.52, 1.0, 0.61];
+    let patches = synth_cc24_patches(fm, neutral);
+    let dcp = fit_sensor_dcp(
+        &IlluminantCalibration {
+            illuminant: CalibrationIlluminant::D65,
+            patches: &patches,
+            camera_neutral: Some([neutral[0] as f32, neutral[1] as f32, neutral[2] as f32]),
+        },
+        None,
+        &SensorDcpOptions {
+            name: Some("SixStageCam"),
+            baseline_exposure: 1.0,
+            matrix: SensorFitOptions {
+                ridge: 1.0e-6,
+                ..SensorFitOptions::default()
+            },
+            ..SensorDcpOptions::default()
+        },
+    )
+    .unwrap()
+    .profile;
+
+    let dev = DevelopParams {
+        algorithm: DemosaicAlgorithm::MalvarHeCutler,
+        black_level: [1024.0; 4],
+        white_level: [65_535.0; 4],
+        as_shot_neutral: [neutral[0] as f32, neutral[1] as f32, neutral[2] as f32],
+        color_matrix_1: dcp.color_matrix_1,
+        clamp_output: false,
+        ..DevelopParams::default()
+    };
+    let mut dev_dcp = dev.clone();
+    dev_dcp.smart_raw.dcp_profile = Some(Box::new(dcp.clone()));
+
+    let (w, h) = (192usize, 192usize);
+    let (wu, hu) = (w as u32, h as u32);
+
+    // Synthesize ONE (RAW, JPEG) training pair with all 6 stages active.
+    let train_scene = build_six_stage_scene(w, h, false);
+    let train_mosaic = render_bayer_16(wu, hu, &train_scene, fm, neutral, 0.5);
+    let train_dev = develop_raw_pixels_with_simd(&train_mosaic, &dev_dcp, &budget, false).unwrap();
+    let train_tgt_lin = apply_target_six_stage_look(wu, hu, &train_dev, true, 777, &budget);
+    let train_tgt_srgb: Vec<[f32; 4]> = train_tgt_lin
+        .iter()
+        .map(|p| {
+            [
+                linear_to_srgb_channel(p[0]).clamp(0.0, 1.0),
+                linear_to_srgb_channel(p[1]).clamp(0.0, 1.0),
+                linear_to_srgb_channel(p[2]).clamp(0.0, 1.0),
+                1.0,
+            ]
+        })
+        .collect();
+    let train_jpeg = roundtrip_jpeg_if_enabled(&ctx, wu, hu, &train_tgt_srgb);
+
+    let pair = RawStylePair {
+        mosaic: &train_mosaic,
+        develop: &dev,
+        target_rgba: &train_jpeg,
+        target_color_space: LutColorSpace::Srgb,
+    };
+    let fitted = ctx
+        .fit_style_from_raw_pairs(
+            &[pair],
+            Some(&dcp),
+            &LookFitOptions {
+                grain_seed: 2026,
+                ..LookFitOptions::single_pair()
+            },
+        )
+        .unwrap();
+    let color_only = ctx
+        .fit_style_from_raw_pairs(
+            &[pair],
+            Some(&dcp),
+            &LookFitOptions {
+                fit_spatial: false,
+                ..LookFitOptions::single_pair()
+            },
+        )
+        .unwrap();
+
+    // Roundtrip StyleProfile (TOML) and residual 3D LUT (.cube).
+    let profile = StyleProfile::from_toml_str(&fitted.profile.to_toml_string().unwrap()).unwrap();
+    let lut = parse_cube_lut(
+        &fitted.residual_lut.to_cube_bytes(&budget).unwrap(),
+        &budget,
+    )
+    .unwrap();
+
+    eprintln!(
+        "E2E_6STAGE_FIT vig={:?} hal={:?} cl={:?} sh={:?} gr={:?}",
+        profile.vignette, profile.halation, profile.clarity, profile.sharpen, profile.grain
+    );
+    let fv = profile.vignette.expect("expected fitted vignette");
+    let fh = profile.halation.expect("expected fitted halation");
+    let fc = profile.clarity.expect("expected fitted clarity");
+    let fs = profile.sharpen.expect("expected fitted sharpen");
+    let fg = profile.grain.expect("expected fitted grain");
+    assert_eq!(fg.seed, 2026);
+    assert!(fv.k2 < -0.2, "vig={fv:?}");
+    assert!(
+        fh.halation_strength > 0.05 || fh.bloom_strength > 0.05,
+        "hal={fh:?}"
+    );
+    assert!(fc.amount > 0.15, "cl={fc:?}");
+    assert!(fs.amount > 0.15, "sh={fs:?}");
+    assert!(fg.size > 1.15 && fg.size < 2.5, "gr={fg:?}");
+    assert!(
+        fg.chroma_ratio > 0.15 && fg.chroma_ratio < 0.65,
+        "gr={fg:?}"
+    );
+
+    // Evaluate on a HELD-OUT 192x192 CFA RAW scene (different layout & frequencies).
+    let hold_scene = build_six_stage_scene(w, h, true);
+    let hold_mosaic = render_bayer_16(wu, hu, &hold_scene, fm, neutral, 0.5);
+    let hold_dev = develop_raw_pixels_with_simd(&hold_mosaic, &dev_dcp, &budget, false).unwrap();
+    let hold_tgt_clean = apply_target_six_stage_look(wu, hu, &hold_dev, false, 0, &budget);
+    let hold_tgt_grain = apply_target_six_stage_look(wu, hu, &hold_dev, true, 999, &budget);
+
+    let mut profile_no_grain = profile.clone();
+    profile_no_grain.grain = None;
+    let (pred_clean_img, _) = ctx
+        .develop_raw_with_style(
+            &hold_mosaic,
+            &dev,
+            &RawStyleApply {
+                profile: &profile_no_grain,
+                residual_lut: Some(&lut),
+                dcp_override: None,
+                options: StyleApplyOptions::with_mode(AdaptiveApplyMode::Static),
+            },
+        )
+        .unwrap();
+    let pred_clean = pred_clean_img.to_rgba_f32().unwrap();
+
+    let (co_img, _) = ctx
+        .develop_raw_with_style(
+            &hold_mosaic,
+            &dev,
+            &RawStyleApply {
+                profile: &color_only.profile,
+                residual_lut: Some(&color_only.residual_lut),
+                dcp_override: None,
+                options: StyleApplyOptions::with_mode(AdaptiveApplyMode::Static),
+            },
+        )
+        .unwrap();
+    let co_clean = co_img.to_rgba_f32().unwrap();
+
+    // Determinism across fixed grain seeds + distinct output on seed override.
+    let (pred_g1_img, _) = ctx
+        .develop_raw_with_style(
+            &hold_mosaic,
+            &dev,
+            &RawStyleApply {
+                profile: &profile,
+                residual_lut: Some(&lut),
+                dcp_override: None,
+                options: StyleApplyOptions::with_mode(AdaptiveApplyMode::Static),
+            },
+        )
+        .unwrap();
+    let (pred_g2_img, _) = ctx
+        .develop_raw_with_style(
+            &hold_mosaic,
+            &dev,
+            &RawStyleApply {
+                profile: &profile,
+                residual_lut: Some(&lut),
+                dcp_override: None,
+                options: StyleApplyOptions {
+                    mode: Some(AdaptiveApplyMode::Static),
+                    grain_seed: Some(2026),
+                    ..StyleApplyOptions::default()
+                },
+            },
+        )
+        .unwrap();
+    let (pred_g3_img, _) = ctx
+        .develop_raw_with_style(
+            &hold_mosaic,
+            &dev,
+            &RawStyleApply {
+                profile: &profile,
+                residual_lut: Some(&lut),
+                dcp_override: None,
+                options: StyleApplyOptions {
+                    mode: Some(AdaptiveApplyMode::Static),
+                    grain_seed: Some(4242),
+                    ..StyleApplyOptions::default()
+                },
+            },
+        )
+        .unwrap();
+    let pred_g1 = pred_g1_img.to_rgba_f32().unwrap();
+    let pred_g2 = pred_g2_img.to_rgba_f32().unwrap();
+    let pred_g3 = pred_g3_img.to_rgba_f32().unwrap();
+    assert_eq!(pred_g1, pred_g2, "fixed grain seed must be bit-exact");
+    assert_ne!(pred_g1, pred_g3, "grain_seed override must change grain");
+
+    // 1. Corner falloff (Stage 3a vignette) on held-out midtone backdrop.
+    let corner_ratio = |im: &[[f32; 4]]| {
+        let ctr = rect_mean_rgb(im, w, (84, 36, 108, 60))[1];
+        let c0 = rect_mean_rgb(im, w, (4, 4, 20, 20))[1];
+        let c1 = rect_mean_rgb(im, w, (172, 4, 188, 20))[1];
+        let c2 = rect_mean_rgb(im, w, (4, 172, 20, 188))[1];
+        let c3 = rect_mean_rgb(im, w, (172, 172, 188, 188))[1];
+        0.25 * (c0 + c1 + c2 + c3) / ctr
+    };
+    let (vr_tgt, vr_pred, vr_co) = (
+        corner_ratio(&hold_tgt_clean),
+        corner_ratio(&pred_clean),
+        corner_ratio(&co_clean),
+    );
+
+    // 2. Bloom/halation halo (Stage 3b) around held-out bright core at (132, 132).
+    let halo_excess = |im: &[[f32; 4]]| {
+        let near = halo_ring_mean(im, w, 132, 132, 10, 14);
+        let far = halo_ring_mean(im, w, 132, 132, 22, 25);
+        [near[0] - far[0], near[1] - far[1], near[2] - far[2]]
+    };
+    let (he_tgt, he_pred, he_co) = (
+        halo_excess(&hold_tgt_clean),
+        halo_excess(&pred_clean),
+        halo_excess(&co_clean),
+    );
+
+    // 3 & 4. Stage 5a clarity (mid-frequency) and Stage 5b sharpen (high-frequency)
+    // measured both against the Stage-5-ablated profile (so a pointwise LUT
+    // cannot mask the comparison by over-steepening the global tone curve) and
+    // on a held-out crisp step edge whose overshoot a pointwise color-only
+    // transform cannot boost beyond the demosaiced baseline.
+    let mut profile_no_s5 = profile_no_grain.clone();
+    profile_no_s5.clarity = None;
+    profile_no_s5.sharpen = None;
+    let mut pred_no_s5 = hold_dev.clone();
+    ctx.apply_style_profile_rgba_f32(
+        wu,
+        hu,
+        &mut pred_no_s5,
+        &RawStyleApply {
+            profile: &profile_no_s5,
+            residual_lut: Some(&lut),
+            dcp_override: None,
+            options: StyleApplyOptions::with_mode(AdaptiveApplyMode::Static),
+        },
+    )
+    .unwrap();
+    let cl_rect = (36, 104, 76, 132);
+    let (cl_tgt, cl_pred, cl_no_s5) = (
+        rect_srgb_std(&hold_tgt_clean, w, cl_rect),
+        rect_srgb_std(&pred_clean, w, cl_rect),
+        rect_srgb_std(&pred_no_s5, w, cl_rect),
+    );
+    let sh_rect = (36, 148, 76, 164);
+    let (sh_tgt, sh_pred, sh_no_s5) = (
+        rect_srgb_std(&hold_tgt_clean, w, sh_rect),
+        rect_srgb_std(&pred_clean, w, sh_rect),
+        rect_srgb_std(&pred_no_s5, w, sh_rect),
+    );
+    // Held-out step-edge overshoot on the flat highlight patch boundary (x = 76,
+    // 0.52 -> 0.24): compare bright edge column x=75 minus interior x=60 (sRGB).
+    let edge_overshoot = |im: &[[f32; 4]]| {
+        let edge = linear_to_srgb_channel(rect_mean_rgb(im, w, (74, 38, 76, 58))[1] as f32);
+        let inner = linear_to_srgb_channel(rect_mean_rgb(im, w, (56, 38, 64, 58))[1] as f32);
+        f64::from(edge - inner)
+    };
+    let (eo_tgt, eo_pred, eo_co) = (
+        edge_overshoot(&hold_tgt_clean),
+        edge_overshoot(&pred_clean),
+        edge_overshoot(&co_clean),
+    );
+
+    // 5. Luminance-stratified flat-patch film grain (Stage 6).
+    let (r_sh, r_mid, r_hi) = ((118, 34, 146, 62), (82, 34, 106, 62), (42, 34, 70, 62));
+    let gt = (
+        rect_srgb_diff_std(&hold_tgt_grain, &hold_tgt_clean, w, r_sh),
+        rect_srgb_diff_std(&hold_tgt_grain, &hold_tgt_clean, w, r_mid),
+        rect_srgb_diff_std(&hold_tgt_grain, &hold_tgt_clean, w, r_hi),
+    );
+    let gp = (
+        rect_srgb_diff_std(&pred_g1, &pred_clean, w, r_sh),
+        rect_srgb_diff_std(&pred_g1, &pred_clean, w, r_mid),
+        rect_srgb_diff_std(&pred_g1, &pred_clean, w, r_hi),
+    );
+
+    // 6. Held-out overall quality (grain-free 6-stage vs color-only).
+    let rep_6 = evaluate_color_match_rgba_f32(
+        wu,
+        hu,
+        &pred_clean,
+        &hold_tgt_clean,
+        ColorMatchOptions::default(),
+        &budget,
+    )
+    .unwrap();
+    let rep_co = evaluate_color_match_rgba_f32(
+        wu,
+        hu,
+        &co_clean,
+        &hold_tgt_clean,
+        ColorMatchOptions::default(),
+        &budget,
+    )
+    .unwrap();
+
+    eprintln!(
+        "E2E_6STAGE_HOLDOUT vig=({vr_tgt:.3}/{vr_pred:.3}/co={vr_co:.3}) halo_r=({:.4}/{:.4}/co={:.4}) halo_b=({:.4}/{:.4}) cl=({cl_tgt:.4}/{cl_pred:.4}/no_s5={cl_no_s5:.4}) sh=({sh_tgt:.4}/{sh_pred:.4}/no_s5={sh_no_s5:.4}) edge_ov=({eo_tgt:.4}/{eo_pred:.4}/co={eo_co:.4}) grain_tgt=({:.4},{:.4},{:.4}) grain_pred=({:.4},{:.4},{:.4}) de=({:.3} vs co={:.3}) psnr=({:?} vs co={:?})",
+        he_tgt[0],
+        he_pred[0],
+        he_co[0],
+        he_tgt[2],
+        he_pred[2],
+        gt.0,
+        gt.1,
+        gt.2,
+        gp.0,
+        gp.1,
+        gp.2,
+        rep_6.mean_de2000,
+        rep_co.mean_de2000,
+        rep_6.psnr_db,
+        rep_co.psnr_db,
+    );
+
+    assert!(
+        (vr_pred - vr_tgt).abs() < 0.08 && (vr_pred - vr_tgt).abs() < 0.4 * (vr_co - vr_tgt).abs()
+    );
+    assert!(he_pred[0] > 0.015 && he_pred[0] > he_pred[2] * 1.3 && he_pred[2] > 0.003);
+    assert!((he_pred[0] - he_tgt[0]).abs() < 0.6 * (he_co[0] - he_tgt[0]).abs());
+    assert!(cl_pred > cl_no_s5 * 1.15 && (cl_pred - cl_tgt).abs() < 0.015);
+    assert!(
+        sh_pred > sh_no_s5 * 1.15 && (sh_pred - sh_tgt).abs() < 0.5 * (sh_no_s5 - sh_tgt).abs()
+    );
+    assert!(eo_pred > eo_co + 0.02 && (eo_pred - eo_tgt).abs() < 0.6 * (eo_co - eo_tgt).abs());
+    assert!(
+        gp.0 > gp.1 * 1.15 && gp.1 > gp.2 * 1.15,
+        "grain not luma-stratified: {gp:?}"
+    );
+    assert!(
+        (gp.1 - gt.1).abs() < 0.015,
+        "mid grain mismatch: pred={gp:?} tgt={gt:?}"
+    );
+    assert!(rep_6.mean_de2000 < 0.5 * rep_co.mean_de2000);
+
+    // 7. ImgContext::apply_style_profile_rgba_f32 matches develop_raw_with_style
+    // and safe-vs-SIMD parity holds when `simd` is enabled.
+    let mut direct = hold_dev.clone();
+    ctx.apply_style_profile_rgba_f32(
+        wu,
+        hu,
+        &mut direct,
+        &RawStyleApply {
+            profile: &profile,
+            residual_lut: Some(&lut),
+            dcp_override: None,
+            options: StyleApplyOptions::with_mode(AdaptiveApplyMode::Static),
+        },
+    )
+    .unwrap();
+    let direct_diff = direct
+        .iter()
+        .zip(pred_g1.iter())
+        .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        direct_diff <= 1.0e-5,
+        "direct vs develop diff {direct_diff}"
+    );
+
+    let ctx_simd = ImgContext::new(budget.clone())
+        .unwrap()
+        .with_simd_enabled(true);
+    let (simd_img, _) = ctx_simd
+        .develop_raw_with_style(
+            &hold_mosaic,
+            &dev,
+            &RawStyleApply {
+                profile: &profile,
+                residual_lut: Some(&lut),
+                dcp_override: None,
+                options: StyleApplyOptions::with_mode(AdaptiveApplyMode::Static),
+            },
+        )
+        .unwrap();
+    let simd_rgba = simd_img.to_rgba_f32().unwrap();
+    let simd_diff = simd_rgba
+        .iter()
+        .zip(pred_g1.iter())
+        .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(simd_diff <= 1.0e-5, "6-stage safe vs SIMD diff {simd_diff}");
 }

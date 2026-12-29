@@ -1939,7 +1939,7 @@ impl ImgContext {
         )
     }
 
-    /// Fit a 6-stage [`libimg_raw::StyleProfile`] (Stages 2 & 4, plus optional
+    /// Fit a 6-stage [`libimg_raw::StyleProfile`] (Stages 2–6, plus optional
     /// embedded Stage 1 `.dcp`) from `1` or more aligned `(RAW, target)` pairs
     /// under `self.budget`, honoring [`Self::simd_enabled`].
     #[cfg(not(target_arch = "wasm32"))]
@@ -1960,9 +1960,11 @@ impl ImgContext {
 
     /// Develop a CFA [`libimg_raw::RawMosaicBuffer`] through Stage 1 (`T1`
     /// `.dcp` + WB + RAW highlight recovery), Stage 2 (scene-adaptive edit +
-    /// highlight compression), and Stage 4 (1D tone curve + residual 3D
-    /// [`libimg_ops::CubeLut`]) into a linear sRGB `RGBA_F32` [`DecodedImage`]
-    /// under `self.budget`, honoring [`Self::simd_enabled`].
+    /// highlight compression), Stage 3 (optional vignette + bloom/halation),
+    /// Stage 4 (1D tone curve + residual 3D [`libimg_ops::CubeLut`]), Stage 5
+    /// (optional clarity + sharpen), and Stage 6 (optional deterministic film
+    /// grain) into a linear sRGB `RGBA_F32` [`DecodedImage`] under
+    /// `self.budget`, honoring [`Self::simd_enabled`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn develop_raw_with_style(
         &self,
@@ -1999,7 +2001,7 @@ impl ImgContext {
         Ok((image, report))
     }
 
-    /// Apply a [`libimg_raw::StyleProfile`] (Stages 2 & 4) in place to a linear
+    /// Apply a [`libimg_raw::StyleProfile`] (Stages 2–6) in place to a linear
     /// sRGB `RGBA_F32` buffer under `self.budget`, preserving alpha.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn apply_style_profile_rgba_f32(

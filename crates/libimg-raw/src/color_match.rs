@@ -9,28 +9,27 @@
 //!    [`SmartRawOptions`] with `clamp_output = false`) + [`RawEditStage`]
 //!    (exposure, WB/tint, blacks/shadows/highlights/contrast/chroma, and smooth
 //!    `C1` adaptive highlight compression).
-//! 3. **Optical character** *(schema hook, reserved for spatial pass)*:
-//!    optional [`VignetteStage`] and [`HalationStage`].
+//! 3. **Optical character:** optional radial [`VignetteStage`] and thresholded
+//!    linear-light bloom / [`HalationStage`].
 //! 4. **Global color & tone grade (`T2`):** [`ColorGradeStage`] (monotonic
 //!    [`ToneCurve1D`] + smoothly identity-regularized residual 3D [`CubeLut`]).
-//! 5. **Local contrast & acutance** *(schema hook, reserved for spatial pass)*:
-//!    optional [`ClarityStage`] and [`SharpenStage`].
-//! 6. **Film grain / texture** *(schema hook, reserved for spatial pass)*:
-//!    optional [`GrainStage`].
-//!
-//! Non-identity Stage 3, 5, or 6 entries validate and roundtrip through
-//! TOML/JSON, and fail closed with [`ImgError::UnsupportedFeature`] when passed
-//! to [`StyleProfile::apply_rgba_f32`] or [`develop_raw_with_style`] until the
-//! spatial transfer stages are wired in.
+//! 5. **Local contrast & acutance:** optional edge-preserving `OKLab`-`L`
+//!    [`ClarityStage`] and thresholded [`SharpenStage`].
+//! 6. **Film grain / texture:** optional deterministic luminance-keyed
+//!    [`GrainStage`] (seed overridable via [`StyleApplyOptions::grain_seed`]).
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, ResourceBudget};
 use libimg_ops::color::srgb_to_linear_channel;
 use libimg_ops::color_match::{
     AdaptiveApplyMode, AlignedImagePair, CIE_D50_XYZ, CIE_D65_XYZ, ColorGradeStage, FittedLook,
     LookApplyReport, LookFitOptions, LookStageApply, MAX_TOTAL_FIT_SAMPLES, RawEditStage,
-    SensorFitOptions, SensorMatrixFit, SensorPatchPair, StyleApplyOptions, ToneCurve1D,
-    apply_look_stages_rgba_f32, bake_combined_look_lut, fit_look_from_pairs, fit_look_from_patches,
-    fit_sensor_matrix,
+    SensorFitOptions, SensorMatrixFit, SensorPatchPair, SpatialStages, StyleApplyOptions,
+    ToneCurve1D, apply_halation_rgba_f32, apply_style_stages_rgba_f32, apply_vignette_rgba_f32,
+    bake_combined_look_lut, fit_detail_stages_from_pair, fit_look_from_pairs,
+    fit_look_from_patches, fit_sensor_matrix, fit_spatial_stages_from_pair,
+};
+pub use libimg_ops::color_match::{
+    ClarityStage, GrainStage, HalationStage, SharpenStage, VignetteStage,
 };
 use libimg_ops::lut::{CubeLut, LutColorSpace};
 use libimg_ops::point::validate_exposure;
@@ -343,295 +342,6 @@ pub fn tone_curve_to_profile_tone_curve(curve: &ToneCurve1D) -> ImgResult<Profil
 }
 
 // ============================================================================
-// Reserved Stage 3, 5 & 6 Schema Hooks (6-Stage Sequential-Peel StyleProfile)
-// ============================================================================
-
-const fn default_center_f32() -> [f32; 2] {
-    [0.5, 0.5]
-}
-
-const fn default_halation_tint() -> [f32; 3] {
-    [1.0, 0.25, 0.05]
-}
-
-const fn default_one_f32() -> f32 {
-    1.0
-}
-
-const fn default_clarity_radius() -> f32 {
-    8.0
-}
-
-const fn default_clarity_eps() -> f32 {
-    0.04
-}
-
-const fn default_bloom_threshold() -> f32 {
-    0.85
-}
-
-/// Stage 3a: radial optical vignette parameters (`1 + k2 * r^2 + k4 * r^4`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct VignetteStage {
-    #[serde(default)]
-    pub k2: f32,
-    #[serde(default)]
-    pub k4: f32,
-    #[serde(default = "default_center_f32")]
-    pub center: [f32; 2],
-}
-
-impl Default for VignetteStage {
-    fn default() -> Self {
-        Self {
-            k2: 0.0,
-            k4: 0.0,
-            center: default_center_f32(),
-        }
-    }
-}
-
-impl VignetteStage {
-    #[inline]
-    pub const fn is_identity(&self) -> bool {
-        self.k2 == 0.0 && self.k4 == 0.0
-    }
-
-    pub fn validate(&self) -> ImgResult<()> {
-        if !self.k2.is_finite()
-            || !self.k4.is_finite()
-            || !self.center[0].is_finite()
-            || !self.center[1].is_finite()
-            || !(-2.0..=2.0).contains(&self.k2)
-            || !(-2.0..=2.0).contains(&self.k4)
-            || !(0.0..=1.0).contains(&self.center[0])
-            || !(0.0..=1.0).contains(&self.center[1])
-        {
-            return Err(ImgError::malformed(
-                "VignetteStage parameters must be finite (k2/k4 in [-2, 2], center in [0, 1])",
-                None,
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Stage 3b: thresholded linear-light highlight bloom and halation parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct HalationStage {
-    #[serde(default = "default_bloom_threshold")]
-    pub threshold: f32,
-    #[serde(default)]
-    pub bloom_strength: f32,
-    #[serde(default)]
-    pub bloom_radius: f32,
-    #[serde(default)]
-    pub halation_strength: f32,
-    #[serde(default)]
-    pub halation_radius: f32,
-    #[serde(default = "default_halation_tint")]
-    pub tint: [f32; 3],
-}
-
-impl Default for HalationStage {
-    fn default() -> Self {
-        Self {
-            threshold: default_bloom_threshold(),
-            bloom_strength: 0.0,
-            bloom_radius: 0.0,
-            halation_strength: 0.0,
-            halation_radius: 0.0,
-            tint: default_halation_tint(),
-        }
-    }
-}
-
-impl HalationStage {
-    #[inline]
-    pub const fn is_identity(&self) -> bool {
-        (self.bloom_strength == 0.0 || self.bloom_radius == 0.0)
-            && (self.halation_strength == 0.0 || self.halation_radius == 0.0)
-    }
-
-    pub fn validate(&self) -> ImgResult<()> {
-        let vals = [
-            self.threshold,
-            self.bloom_strength,
-            self.bloom_radius,
-            self.halation_strength,
-            self.halation_radius,
-            self.tint[0],
-            self.tint[1],
-            self.tint[2],
-        ];
-        if vals.iter().any(|&v| !v.is_finite() || v < 0.0)
-            || self.bloom_strength > 2.0
-            || self.halation_strength > 2.0
-            || self.tint.iter().any(|&v| v > 4.0)
-        {
-            return Err(ImgError::malformed(
-                "HalationStage parameters must be finite and within valid non-negative bounds",
-                None,
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Stage 5a: edge-preserving mid-frequency local contrast (Clarity) parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ClarityStage {
-    #[serde(default)]
-    pub amount: f32,
-    #[serde(default = "default_clarity_radius")]
-    pub radius: f32,
-    #[serde(default = "default_clarity_eps")]
-    pub edge_eps: f32,
-}
-
-impl Default for ClarityStage {
-    fn default() -> Self {
-        Self {
-            amount: 0.0,
-            radius: default_clarity_radius(),
-            edge_eps: default_clarity_eps(),
-        }
-    }
-}
-
-impl ClarityStage {
-    #[inline]
-    pub const fn is_identity(&self) -> bool {
-        self.amount == 0.0
-    }
-
-    pub fn validate(&self) -> ImgResult<()> {
-        if !self.amount.is_finite()
-            || !(-1.0..=2.0).contains(&self.amount)
-            || !self.radius.is_finite()
-            || self.radius < 0.0
-            || !self.edge_eps.is_finite()
-            || self.edge_eps <= 0.0
-        {
-            return Err(ImgError::malformed(
-                "ClarityStage requires amount in [-1, 2], radius >= 0, and edge_eps > 0",
-                None,
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Stage 5b: high-frequency acutance / sharpening (or softness) parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SharpenStage {
-    #[serde(default)]
-    pub amount: f32,
-    #[serde(default = "default_one_f32")]
-    pub radius: f32,
-    #[serde(default)]
-    pub threshold: f32,
-}
-
-impl Default for SharpenStage {
-    fn default() -> Self {
-        Self {
-            amount: 0.0,
-            radius: 1.0,
-            threshold: 0.0,
-        }
-    }
-}
-
-impl SharpenStage {
-    #[inline]
-    pub const fn is_identity(&self) -> bool {
-        self.amount == 0.0
-    }
-
-    pub fn validate(&self) -> ImgResult<()> {
-        if !self.amount.is_finite()
-            || !(-1.0..=3.0).contains(&self.amount)
-            || !self.radius.is_finite()
-            || self.radius < 0.0
-            || !self.threshold.is_finite()
-            || !(0.0..=1.0).contains(&self.threshold)
-        {
-            return Err(ImgError::malformed(
-                "SharpenStage requires amount in [-1, 3], radius >= 0, and threshold in [0, 1]",
-                None,
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Stage 6: luminance-keyed film grain / texture parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct GrainStage {
-    #[serde(default)]
-    pub strength: f32,
-    #[serde(default = "default_one_f32")]
-    pub size: f32,
-    #[serde(default = "default_one_f32")]
-    pub shadow_weight: f32,
-    #[serde(default = "default_one_f32")]
-    pub midtone_weight: f32,
-    #[serde(default = "default_one_f32")]
-    pub highlight_weight: f32,
-    #[serde(default)]
-    pub chroma_ratio: f32,
-    /// Deterministic PRNG seed (`u32` for lossless TOML `i64` and JSON parity).
-    #[serde(default)]
-    pub seed: u32,
-}
-
-impl Default for GrainStage {
-    fn default() -> Self {
-        Self {
-            strength: 0.0,
-            size: 1.0,
-            shadow_weight: 1.0,
-            midtone_weight: 1.0,
-            highlight_weight: 1.0,
-            chroma_ratio: 0.0,
-            seed: 0,
-        }
-    }
-}
-
-impl GrainStage {
-    #[inline]
-    pub const fn is_identity(&self) -> bool {
-        self.strength == 0.0
-    }
-
-    pub fn validate(&self) -> ImgResult<()> {
-        let weights = [
-            self.shadow_weight,
-            self.midtone_weight,
-            self.highlight_weight,
-        ];
-        if !self.strength.is_finite()
-            || !(0.0..=1.0).contains(&self.strength)
-            || !self.size.is_finite()
-            || !(0.25..=16.0).contains(&self.size)
-            || !self.chroma_ratio.is_finite()
-            || !(0.0..=1.0).contains(&self.chroma_ratio)
-            || weights
-                .iter()
-                .any(|&w| !w.is_finite() || !(0.0..=4.0).contains(&w))
-        {
-            return Err(ImgError::malformed(
-                "GrainStage parameters must be finite and within valid bounds",
-                None,
-            ));
-        }
-        Ok(())
-    }
-}
-
-// ============================================================================
 // 6-Stage StyleProfile Container & RAW-Domain Fit / Apply
 // ============================================================================
 
@@ -659,27 +369,27 @@ pub struct StyleProfile {
     pub sensor_dcp: Option<DngCameraProfile>,
     /// Stage 2: parametric scene-linear edit, highlight shoulder & envelopes.
     pub raw_edit: RawEditStage,
-    /// Stage 3a: optional radial optical vignette (reserved for spatial pass).
+    /// Stage 3a: optional radial optical vignette.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vignette: Option<VignetteStage>,
-    /// Stage 3b: optional linear bloom / halation (reserved for spatial pass).
+    /// Stage 3b: optional linear bloom / halation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halation: Option<HalationStage>,
     /// Stage 4: monotonic 1D tone curve & residual 3D LUT reference.
     pub color_grade: ColorGradeStage,
-    /// Stage 5a: optional edge-preserving Clarity (reserved for spatial pass).
+    /// Stage 5a: optional edge-preserving Clarity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clarity: Option<ClarityStage>,
-    /// Stage 5b: optional acutance / sharpening (reserved for spatial pass).
+    /// Stage 5b: optional acutance / sharpening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharpen: Option<SharpenStage>,
-    /// Stage 6: optional luminance-keyed film grain (reserved for spatial pass).
+    /// Stage 6: optional deterministic luminance-keyed film grain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grain: Option<GrainStage>,
 }
 
 impl StyleProfile {
-    /// Construct a [`StyleProfile`] from a [`FittedLook`] (Stages 2 & 4).
+    /// Construct a [`StyleProfile`] from a [`FittedLook`] (Stages 2–6).
     pub fn from_fitted_look(
         fitted: &FittedLook,
         highlight_recovery: HighlightRecoveryParams,
@@ -694,12 +404,24 @@ impl StyleProfile {
             highlight_recovery,
             sensor_dcp: None,
             raw_edit: fitted.raw_edit,
-            vignette: None,
-            halation: None,
+            vignette: fitted.spatial.vignette,
+            halation: fitted.spatial.halation,
             color_grade: fitted.color_grade.clone(),
-            clarity: None,
-            sharpen: None,
-            grain: None,
+            clarity: fitted.spatial.clarity,
+            sharpen: fitted.spatial.sharpen,
+            grain: fitted.spatial.grain,
+        }
+    }
+
+    /// Return this profile's optional Stage 3, 5 & 6 spatial stages.
+    #[inline]
+    pub const fn spatial_stages(&self) -> SpatialStages {
+        SpatialStages {
+            vignette: self.vignette,
+            halation: self.halation,
+            clarity: self.clarity,
+            sharpen: self.sharpen,
+            grain: self.grain,
         }
     }
 
@@ -716,57 +438,8 @@ impl StyleProfile {
             dcp.validate()?;
         }
         self.raw_edit.validate()?;
-        if let Some(ref v) = self.vignette {
-            v.validate()?;
-        }
-        if let Some(ref h) = self.halation {
-            h.validate()?;
-        }
         self.color_grade.validate()?;
-        if let Some(ref c) = self.clarity {
-            c.validate()?;
-        }
-        if let Some(ref s) = self.sharpen {
-            s.validate()?;
-        }
-        if let Some(ref g) = self.grain {
-            g.validate()?;
-        }
-        Ok(())
-    }
-
-    fn check_supported_apply_stages(&self) -> ImgResult<()> {
-        if self.vignette.is_some_and(|v| !v.is_identity()) {
-            return Err(ImgError::unsupported(
-                "StyleProfile Stage 3 vignette execution is not yet supported",
-                None,
-            ));
-        }
-        if self.halation.is_some_and(|h| !h.is_identity()) {
-            return Err(ImgError::unsupported(
-                "StyleProfile Stage 3 halation/bloom execution is not yet supported",
-                None,
-            ));
-        }
-        if self.clarity.is_some_and(|c| !c.is_identity()) {
-            return Err(ImgError::unsupported(
-                "StyleProfile Stage 5 clarity execution is not yet supported",
-                None,
-            ));
-        }
-        if self.sharpen.is_some_and(|s| !s.is_identity()) {
-            return Err(ImgError::unsupported(
-                "StyleProfile Stage 5 sharpen execution is not yet supported",
-                None,
-            ));
-        }
-        if self.grain.is_some_and(|g| !g.is_identity()) {
-            return Err(ImgError::unsupported(
-                "StyleProfile Stage 6 grain execution is not yet supported",
-                None,
-            ));
-        }
-        Ok(())
+        self.spatial_stages().validate()
     }
 
     /// Serialize this [`StyleProfile`] to pretty-printed TOML after validation.
@@ -808,11 +481,11 @@ impl StyleProfile {
         }
     }
 
-    /// Apply this profile (Stages 2 & 4) in place to a linear sRGB `RGBA_F32`
+    /// Apply this profile (Stages 2–6) in place to a linear sRGB `RGBA_F32`
     /// image under `budget`, preserving alpha.
     ///
-    /// Fails closed with [`ImgError::UnsupportedFeature`] if any reserved
-    /// Stage 3, 5, or 6 field is non-identity, before mutating `rgba`.
+    /// Validates all stages, LUT presence, and peak spatial scratch budget
+    /// before mutating `rgba`.
     pub fn apply_rgba_f32(
         &self,
         width: u32,
@@ -823,8 +496,7 @@ impl StyleProfile {
         budget: &ResourceBudget,
     ) -> ImgResult<StyleApplyReport> {
         self.validate()?;
-        self.check_supported_apply_stages()?;
-        let look = apply_look_stages_rgba_f32(
+        let look = apply_style_stages_rgba_f32(
             width,
             height,
             rgba,
@@ -835,6 +507,7 @@ impl StyleProfile {
                 default_mode: self.default_apply_mode,
                 options: *opts,
             },
+            &self.spatial_stages(),
             budget,
         )?;
         Ok(StyleApplyReport {
@@ -854,7 +527,7 @@ pub struct StyleApplyReport {
     pub raw_clipped_fraction: f32,
     /// RAW-domain [`HighlightRecoveryMode`] executed during demosaicing.
     pub highlight_recovery_used: HighlightRecoveryMode,
-    /// Stage 2 + Stage 4 headroom and adaptation diagnostics.
+    /// Stage 2–6 headroom and adaptation diagnostics.
     pub look: LookApplyReport,
 }
 
@@ -989,8 +662,255 @@ fn prepare_raw_develop_params(
     p
 }
 
-/// Fit a 6-stage [`StyleProfile`] (Stages 2 & 4, plus optional embedded Stage 1
-/// `.dcp`) from `1` or more aligned `(RAW mosaic, target image)` pairs.
+fn append_strided_samples(
+    src_lin: &[[f32; 4]],
+    pair: &RawStylePair<'_>,
+    per_pair_cap: usize,
+    total_cap: usize,
+    src_samples: &mut Vec<[f32; 3]>,
+    tgt_samples: &mut Vec<[f32; 3]>,
+) {
+    let stride = src_lin.len().div_ceil(per_pair_cap).max(1);
+    for (s, t) in src_lin.iter().zip(pair.target_rgba.iter()).step_by(stride) {
+        if src_samples.len() >= total_cap {
+            break;
+        }
+        if !s[0].is_finite()
+            || !s[1].is_finite()
+            || !s[2].is_finite()
+            || !t[0].is_finite()
+            || !t[1].is_finite()
+            || !t[2].is_finite()
+        {
+            continue;
+        }
+        let tl = match pair.target_color_space {
+            LutColorSpace::LinearSrgb => [t[0], t[1], t[2]],
+            LutColorSpace::Srgb => [
+                srgb_to_linear_channel(t[0].clamp(0.0, 1.0)),
+                srgb_to_linear_channel(t[1].clamp(0.0, 1.0)),
+                srgb_to_linear_channel(t[2].clamp(0.0, 1.0)),
+            ],
+        };
+        src_samples.push([s[0], s[1], s[2]]);
+        tgt_samples.push(tl);
+    }
+}
+
+struct MultiPairStreamCtx<'a> {
+    pairs: &'a [RawStylePair<'a>],
+    dcp: Option<&'a DngCameraProfile>,
+    hr: HighlightRecoveryParams,
+    opts: &'a LookFitOptions,
+    per_pair_cap: usize,
+    total_cap: usize,
+    max_frame_bytes: u64,
+    simd_enabled: bool,
+}
+
+fn fit_multi_pair_streaming(
+    ctx: &MultiPairStreamCtx<'_>,
+    budget: &ResourceBudget,
+) -> ImgResult<FittedLook> {
+    // Stream one RAW frame at a time so multi-EV sweeps stay O(1 frame) in RAM.
+    let sample_bytes = (ctx.total_cap as u64)
+        .checked_mul(24)
+        .ok_or_else(|| ImgError::overflow("fit_style_sample_bytes", None, None))?;
+    budget.check_alloc_bytes(sample_bytes.saturating_add(ctx.max_frame_bytes))?;
+    let mut fitted = {
+        let mut src_samples = try_alloc_vec_cap::<[f32; 3]>(ctx.total_cap, budget)?;
+        let mut tgt_samples = try_alloc_vec_cap::<[f32; 3]>(ctx.total_cap, budget)?;
+        let rem_budget = remaining_budget(budget, sample_bytes)?;
+        for pair in ctx.pairs {
+            if src_samples.len() >= ctx.total_cap {
+                break;
+            }
+            let dev = prepare_raw_develop_params(pair.develop, ctx.dcp, ctx.hr);
+            let src_lin =
+                develop_raw_pixels_with_simd(pair.mosaic, &dev, &rem_budget, ctx.simd_enabled)?;
+            append_strided_samples(
+                &src_lin,
+                pair,
+                ctx.per_pair_cap,
+                ctx.total_cap,
+                &mut src_samples,
+                &mut tgt_samples,
+            );
+        }
+        fit_look_from_patches(
+            &src_samples,
+            &tgt_samples,
+            LutColorSpace::LinearSrgb,
+            ctx.opts,
+            &rem_budget,
+        )?
+    };
+    if !ctx.opts.fit_spatial {
+        return Ok(fitted);
+    }
+
+    let lut_bytes = (fitted.residual_lut.entries().len() as u64) * 12;
+    let est_bytes = (ctx.pairs.len() as u64)
+        .checked_mul(core::mem::size_of::<SpatialStages>() as u64)
+        .ok_or_else(|| ImgError::overflow("fit_style_est_bytes", None, None))?;
+    let after_lut = remaining_budget(budget, lut_bytes)?;
+    let mut ests = try_alloc_vec_cap::<SpatialStages>(ctx.pairs.len(), &after_lut)?;
+    let work_budget = remaining_budget(&after_lut, est_bytes)?;
+
+    for pair in ctx.pairs {
+        let dev = prepare_raw_develop_params(pair.develop, ctx.dcp, ctx.hr);
+        let src_lin =
+            develop_raw_pixels_with_simd(pair.mosaic, &dev, &work_budget, ctx.simd_enabled)?;
+        let fb = (src_lin.len() as u64) * 16;
+        let frame_rem = remaining_budget(&work_budget, fb)?;
+        let aligned = AlignedImagePair {
+            width: pair.mosaic.width(),
+            height: pair.mosaic.height(),
+            source_linear: &src_lin,
+            target: pair.target_rgba,
+            target_color_space: pair.target_color_space,
+        };
+        ests.push(fit_spatial_stages_from_pair(
+            &aligned,
+            &fitted,
+            ctx.opts.grain_seed,
+            &frame_rem,
+        )?);
+    }
+    let merged = SpatialStages::merge_estimates(&ests, ctx.opts.grain_seed);
+    if merged.vignette.is_none() && merged.halation.is_none() {
+        fitted.spatial = merged;
+        return Ok(fitted);
+    }
+
+    // Re-fit Stage 2 (if vignetted & parametric) and Stage 4 on Stage-3-peeled
+    // samples while keeping O(1 frame) RAM.
+    fitted.spatial.vignette = merged.vignette;
+    fitted.spatial.halation = merged.halation;
+    work_budget.check_alloc_bytes(sample_bytes.saturating_add(ctx.max_frame_bytes))?;
+    if let Some(ref vig) = fitted.spatial.vignette
+        && ctx.opts.fit_parametric
+    {
+        let mut src_samples = try_alloc_vec_cap::<[f32; 3]>(ctx.total_cap, &work_budget)?;
+        let mut tgt_samples = try_alloc_vec_cap::<[f32; 3]>(ctx.total_cap, &work_budget)?;
+        let rem_budget = remaining_budget(&work_budget, sample_bytes)?;
+        for pair in ctx.pairs {
+            if src_samples.len() >= ctx.total_cap {
+                break;
+            }
+            let dev = prepare_raw_develop_params(pair.develop, ctx.dcp, ctx.hr);
+            let mut src_lin =
+                develop_raw_pixels_with_simd(pair.mosaic, &dev, &rem_budget, ctx.simd_enabled)?;
+            let fb = (src_lin.len() as u64) * 16;
+            let frame_rem = remaining_budget(&rem_budget, fb)?;
+            apply_vignette_rgba_f32(
+                pair.mosaic.width(),
+                pair.mosaic.height(),
+                &mut src_lin,
+                vig,
+                &frame_rem,
+            )?;
+            append_strided_samples(
+                &src_lin,
+                pair,
+                ctx.per_pair_cap,
+                ctx.total_cap,
+                &mut src_samples,
+                &mut tgt_samples,
+            );
+        }
+        let refit_p = fit_look_from_patches(
+            &src_samples,
+            &tgt_samples,
+            LutColorSpace::LinearSrgb,
+            &LookFitOptions {
+                lut_size: ctx.opts.lut_size.min(17),
+                fit_spatial: false,
+                ..*ctx.opts
+            },
+            &rem_budget,
+        )?;
+        fitted.raw_edit.edit_delta = refit_p.raw_edit.edit_delta;
+        fitted.raw_edit.highlight_compression = refit_p.raw_edit.highlight_compression;
+    }
+
+    {
+        let mut src_samples = try_alloc_vec_cap::<[f32; 3]>(ctx.total_cap, &work_budget)?;
+        let mut tgt_samples = try_alloc_vec_cap::<[f32; 3]>(ctx.total_cap, &work_budget)?;
+        let rem_budget = remaining_budget(&work_budget, sample_bytes)?;
+        for pair in ctx.pairs {
+            if src_samples.len() >= ctx.total_cap {
+                break;
+            }
+            let dev = prepare_raw_develop_params(pair.develop, ctx.dcp, ctx.hr);
+            let mut s3 =
+                develop_raw_pixels_with_simd(pair.mosaic, &dev, &rem_budget, ctx.simd_enabled)?;
+            let fb = (s3.len() as u64) * 16;
+            let frame_rem = remaining_budget(&rem_budget, fb)?;
+            fitted.raw_edit.apply_static_rgba_f32(&mut s3)?;
+            let (w, h) = (pair.mosaic.width(), pair.mosaic.height());
+            if let Some(ref vig) = fitted.spatial.vignette {
+                apply_vignette_rgba_f32(w, h, &mut s3, vig, &frame_rem)?;
+            }
+            if let Some(ref hal) = fitted.spatial.halation {
+                apply_halation_rgba_f32(w, h, &mut s3, hal, &frame_rem)?;
+            }
+            append_strided_samples(
+                &s3,
+                pair,
+                ctx.per_pair_cap,
+                ctx.total_cap,
+                &mut src_samples,
+                &mut tgt_samples,
+            );
+        }
+        let s4_fit = fit_look_from_patches(
+            &src_samples,
+            &tgt_samples,
+            LutColorSpace::LinearSrgb,
+            &LookFitOptions {
+                fit_parametric: false,
+                fit_spatial: false,
+                ..*ctx.opts
+            },
+            &rem_budget,
+        )?;
+        fitted.color_grade = s4_fit.color_grade;
+        fitted.residual_lut = s4_fit.residual_lut;
+    }
+
+    ests.clear();
+    for pair in ctx.pairs {
+        let dev = prepare_raw_develop_params(pair.develop, ctx.dcp, ctx.hr);
+        let src_lin =
+            develop_raw_pixels_with_simd(pair.mosaic, &dev, &work_budget, ctx.simd_enabled)?;
+        let fb = (src_lin.len() as u64) * 16;
+        let frame_rem = remaining_budget(&work_budget, fb)?;
+        let aligned = AlignedImagePair {
+            width: pair.mosaic.width(),
+            height: pair.mosaic.height(),
+            source_linear: &src_lin,
+            target: pair.target_rgba,
+            target_color_space: pair.target_color_space,
+        };
+        ests.push(fit_detail_stages_from_pair(
+            &aligned,
+            &fitted,
+            ctx.opts.grain_seed,
+            &frame_rem,
+        )?);
+    }
+    let detail = SpatialStages::merge_estimates(&ests, ctx.opts.grain_seed);
+    fitted.spatial.clarity = detail.clarity;
+    fitted.spatial.sharpen = detail.sharpen;
+    fitted.spatial.grain = detail.grain;
+    Ok(fitted)
+}
+
+/// Fit a 6-stage [`StyleProfile`] (Stages 2–6 when
+/// [`LookFitOptions::fit_spatial`] is enabled, or Stages 2 & 4 when disabled,
+/// plus optional embedded Stage 1 `.dcp`) from `1` or more aligned
+/// `(RAW mosaic, target image)` pairs.
 ///
 /// Defaults `default_apply_mode` to [`AdaptiveApplyMode::SceneAdaptive`] for a
 /// single reference pair and [`AdaptiveApplyMode::Static`] for multi-pair
@@ -1067,53 +987,18 @@ pub fn fit_style_from_raw_pairs_with_simd(
         let rem_budget = remaining_budget(budget, max_frame_bytes)?;
         fit_look_from_pairs(&[aligned], opts, &rem_budget)?
     } else {
-        // Stream one RAW frame at a time so multi-EV sweeps stay O(1 frame) in RAM.
-        let sample_bytes = (total_cap as u64)
-            .checked_mul(24)
-            .ok_or_else(|| ImgError::overflow("fit_style_sample_bytes", None, None))?;
-        budget.check_alloc_bytes(sample_bytes.saturating_add(max_frame_bytes))?;
-        let mut src_samples = try_alloc_vec_cap::<[f32; 3]>(total_cap, budget)?;
-        let mut tgt_samples = try_alloc_vec_cap::<[f32; 3]>(total_cap, budget)?;
-        let rem_budget = remaining_budget(budget, sample_bytes)?;
-        for pair in pairs {
-            if src_samples.len() >= total_cap {
-                break;
-            }
-            let dev = prepare_raw_develop_params(pair.develop, dcp, hr);
-            let src_lin =
-                develop_raw_pixels_with_simd(pair.mosaic, &dev, &rem_budget, simd_enabled)?;
-            let stride = src_lin.len().div_ceil(per_pair_cap).max(1);
-            for (s, t) in src_lin.iter().zip(pair.target_rgba.iter()).step_by(stride) {
-                if src_samples.len() >= total_cap {
-                    break;
-                }
-                if !s[0].is_finite()
-                    || !s[1].is_finite()
-                    || !s[2].is_finite()
-                    || !t[0].is_finite()
-                    || !t[1].is_finite()
-                    || !t[2].is_finite()
-                {
-                    continue;
-                }
-                let tl = match pair.target_color_space {
-                    LutColorSpace::LinearSrgb => [t[0], t[1], t[2]],
-                    LutColorSpace::Srgb => [
-                        srgb_to_linear_channel(t[0].clamp(0.0, 1.0)),
-                        srgb_to_linear_channel(t[1].clamp(0.0, 1.0)),
-                        srgb_to_linear_channel(t[2].clamp(0.0, 1.0)),
-                    ],
-                };
-                src_samples.push([s[0], s[1], s[2]]);
-                tgt_samples.push(tl);
-            }
-        }
-        fit_look_from_patches(
-            &src_samples,
-            &tgt_samples,
-            LutColorSpace::LinearSrgb,
-            opts,
-            &rem_budget,
+        fit_multi_pair_streaming(
+            &MultiPairStreamCtx {
+                pairs,
+                dcp,
+                hr,
+                opts,
+                per_pair_cap,
+                total_cap,
+                max_frame_bytes,
+                simd_enabled,
+            },
+            budget,
         )?
     };
 
@@ -1134,8 +1019,10 @@ pub fn fit_style_from_raw_pairs_with_simd(
 
 /// Develop a CFA [`RawMosaicBuffer`] through Stage 1 (`T1` `.dcp` + WB +
 /// RAW-domain highlight reconstruction with `clamp_output = false`), Stage 2
-/// (scene-adaptive parametric edit + active highlight compression), and Stage 4
-/// (monotonic 1D tone curve + residual 3D [`CubeLut`]) into linear sRGB
+/// (scene-adaptive parametric edit + active highlight compression), Stage 3
+/// (optional vignette + linear bloom/halation), Stage 4 (monotonic 1D tone
+/// curve + residual 3D [`CubeLut`]), Stage 5 (optional clarity + sharpen), and
+/// Stage 6 (optional deterministic luminance-keyed film grain) into linear sRGB
 /// `RGBA_F32` pixels.
 pub fn develop_raw_with_style(
     mosaic: &RawMosaicBuffer,
@@ -1157,7 +1044,6 @@ pub fn develop_raw_with_style_with_simd(
 ) -> ImgResult<(Vec<[f32; 4]>, StyleApplyReport)> {
     budget.validate()?;
     apply.profile.validate()?;
-    apply.profile.check_supported_apply_stages()?;
     apply.options.validate()?;
     if apply.profile.color_grade.residual_lut.is_some() && apply.residual_lut.is_none() {
         return Err(ImgError::malformed(

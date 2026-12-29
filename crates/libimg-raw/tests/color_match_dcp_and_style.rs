@@ -4,8 +4,9 @@ use libimg_core::{BitDepth, BudgetKind, CfaPattern, ImgError, ResourceBudget};
 use libimg_ops::color::{linear_to_srgb_channel, srgb_to_linear_channel};
 use libimg_ops::{
     AdaptiveApplyMode, CIE_D50_XYZ, COLORCHECKER_CLASSIC_24, ClutInterpolation,
-    HighlightCompression, LookFitOptions, LutColorSpace, SensorFitOptions, SensorPatchPair,
-    StyleApplyOptions, fit_look_from_patches, linear_srgb_to_xyz_d50,
+    HighlightCompression, LookFitOptions, LutColorSpace, MAX_CLARITY_RADIUS, MAX_HALATION_RADIUS,
+    MAX_SHARPEN_RADIUS, SensorFitOptions, SensorPatchPair, StyleApplyOptions, apply_grain_rgba_f32,
+    apply_vignette_rgba_f32, fit_look_from_patches, linear_srgb_to_xyz_d50,
 };
 use libimg_raw::{
     CalibrationIlluminant, ClarityStage, DemosaicAlgorithm, DevelopParams, DngCameraProfile,
@@ -208,7 +209,7 @@ fn fit_sensor_dcp_single_dual_custom_cct_and_roundtrip() {
 }
 
 #[test]
-fn style_profile_toml_roundtrip_tone_curve_dcp_and_fail_closed_hooks() {
+fn style_profile_toml_roundtrip_tone_curve_dcp_and_spatial_bounds() {
     let budget = ResourceBudget::default();
     let mut src = Vec::new();
     let mut tgt = Vec::new();
@@ -320,8 +321,52 @@ fn style_profile_toml_roundtrip_tone_curve_dcp_and_fail_closed_hooks() {
     let full_toml = full.to_toml_string().unwrap();
     assert_eq!(StyleProfile::from_toml_str(&full_toml).unwrap(), full);
 
-    // Each non-identity reserved stage fails closed with UnsupportedFeature without mutating rgba.
-    let check_fail_closed = |mutate: fn(&mut StyleProfile)| {
+    // Full populated Stage 3/5/6 profile executes deterministically and preserves alpha.
+    let mut run_a = vec![[0.25f32, 0.5, 0.75, 0.6]; 8 * 8];
+    run_a[3 * 8 + 3] = [0.95, 0.95, 0.95, 0.6];
+    let mut run_b = run_a.clone();
+    let mut run_c = run_a.clone();
+    full.apply_rgba_f32(
+        8,
+        8,
+        &mut run_a,
+        Some(&fitted.residual_lut),
+        &StyleApplyOptions::default(),
+        &budget,
+    )
+    .unwrap();
+    full.apply_rgba_f32(
+        8,
+        8,
+        &mut run_b,
+        Some(&fitted.residual_lut),
+        &StyleApplyOptions::default(),
+        &budget,
+    )
+    .unwrap();
+    full.apply_rgba_f32(
+        8,
+        8,
+        &mut run_c,
+        Some(&fitted.residual_lut),
+        &StyleApplyOptions {
+            grain_seed: Some(1234),
+            ..StyleApplyOptions::default()
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(run_a, run_b);
+    assert_ne!(run_a, run_c);
+    assert!(run_a.iter().all(|p| {
+        p[3] == 0.6
+            && p[..3]
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    }));
+
+    // Out-of-bounds Stage 3/5/6 parameters fail closed without mutating rgba.
+    let check_invalid_bounds = |mutate: fn(&mut StyleProfile)| {
         let mut p = profile.clone();
         mutate(&mut p);
         let mut buf = [[0.25f32, 0.5, 0.75, 1.0]];
@@ -336,20 +381,19 @@ fn style_profile_toml_roundtrip_tone_curve_dcp_and_fail_closed_hooks() {
             )
             .unwrap_err();
         assert!(
-            matches!(err, ImgError::UnsupportedFeature { .. }),
+            matches!(err, ImgError::MalformedContainer { .. }),
             "{err:?}"
         );
         assert_eq!(buf, [[0.25, 0.5, 0.75, 1.0]]);
     };
-    check_fail_closed(|p| p.vignette.as_mut().unwrap().k2 = -0.2);
-    check_fail_closed(|p| {
-        let h = p.halation.as_mut().unwrap();
-        h.bloom_strength = 0.1;
-        h.bloom_radius = 4.0;
+    check_invalid_bounds(|p| p.vignette.as_mut().unwrap().k2 = -2.5);
+    check_invalid_bounds(|p| p.halation.as_mut().unwrap().bloom_radius = MAX_HALATION_RADIUS + 1.0);
+    check_invalid_bounds(|p| {
+        p.halation.as_mut().unwrap().halation_radius = MAX_HALATION_RADIUS + 1.0
     });
-    check_fail_closed(|p| p.clarity.as_mut().unwrap().amount = 0.2);
-    check_fail_closed(|p| p.sharpen.as_mut().unwrap().amount = 0.3);
-    check_fail_closed(|p| p.grain.as_mut().unwrap().strength = 0.05);
+    check_invalid_bounds(|p| p.clarity.as_mut().unwrap().radius = MAX_CLARITY_RADIUS + 1.0);
+    check_invalid_bounds(|p| p.sharpen.as_mut().unwrap().radius = MAX_SHARPEN_RADIUS + 1.0);
+    check_invalid_bounds(|p| p.grain.as_mut().unwrap().size = 17.0);
 
     // Bad version rejected.
     let mut bad_ver = profile.clone();
@@ -455,6 +499,11 @@ fn single_pair_fit_actively_recovers_hot_highlights_and_preserves_unseen_hues() 
     assert_eq!(
         fitted.profile.default_apply_mode,
         AdaptiveApplyMode::SceneAdaptive
+    );
+    assert!(
+        fitted.profile.spatial_stages().is_identity(),
+        "pure-color pair hallucinated spatial stages: {:?}",
+        fitted.profile.spatial_stages()
     );
     let learned_ceiling = fitted.profile.raw_edit.target_highlight_ceiling;
     assert!(
@@ -630,4 +679,101 @@ fn single_pair_fit_actively_recovers_hot_highlights_and_preserves_unseen_hues() 
         .kind(),
         Some(BudgetKind::LiveBytes)
     );
+}
+
+#[test]
+fn multi_pair_raw_streaming_recovers_spatial_stages() {
+    let budget = ResourceBudget::default();
+    let fm = [
+        [0.5000, 0.3300, CIE_D50_XYZ[0] - 0.8300],
+        [0.2300, 0.7100, CIE_D50_XYZ[1] - 0.9400],
+        [0.0100, 0.0900, CIE_D50_XYZ[2] - 0.1000],
+    ];
+    let neutral = [0.50, 1.0, 0.60];
+    let patches = synth_chart_patches(fm, neutral, 0.7);
+    let dcp = fit_sensor_dcp(
+        &IlluminantCalibration {
+            illuminant: CalibrationIlluminant::D65,
+            patches: &patches,
+            camera_neutral: Some([0.50, 1.0, 0.60]),
+        },
+        None,
+        &SensorDcpOptions {
+            baseline_exposure: 1.0,
+            matrix: SensorFitOptions {
+                ridge: 1.0e-6,
+                ..SensorFitOptions::default()
+            },
+            ..SensorDcpOptions::default()
+        },
+    )
+    .unwrap()
+    .profile;
+    let dev = DevelopParams {
+        algorithm: DemosaicAlgorithm::MalvarHeCutler,
+        black_level: [512.0; 4],
+        white_level: [16_383.0; 4],
+        as_shot_neutral: [0.50, 1.0, 0.60],
+        color_matrix_1: dcp.color_matrix_1,
+        clamp_output: false,
+        ..DevelopParams::default()
+    };
+
+    let (w, h) = (64u32, 64u32);
+    let vig = VignetteStage {
+        k2: -0.42,
+        k4: 0.0,
+        center: [0.5, 0.5],
+    };
+    let grain = GrainStage {
+        strength: 0.03,
+        size: 1.0,
+        chroma_ratio: 0.0,
+        seed: 11,
+        ..GrainStage::default()
+    };
+    let mut mosaics = Vec::new();
+    let mut targets = Vec::new();
+    for (idx, base_l) in [0.18f32, 0.45f32].into_iter().enumerate() {
+        let lin = vec![[base_l, base_l, base_l]; (w * h) as usize];
+        mosaics.push(render_bayer_14(w, h, &lin, fm, neutral, 0.5));
+        let mut tgt = vec![[base_l, base_l, base_l, 1.0]; (w * h) as usize];
+        apply_vignette_rgba_f32(w, h, &mut tgt, &vig, &budget).unwrap();
+        apply_grain_rgba_f32(w, h, &mut tgt, &grain, Some(100 + idx as u32), &budget).unwrap();
+        targets.push(tgt);
+    }
+    let pairs = [
+        RawStylePair {
+            mosaic: &mosaics[0],
+            develop: &dev,
+            target_rgba: &targets[0],
+            target_color_space: LutColorSpace::LinearSrgb,
+        },
+        RawStylePair {
+            mosaic: &mosaics[1],
+            develop: &dev,
+            target_rgba: &targets[1],
+            target_color_space: LutColorSpace::LinearSrgb,
+        },
+    ];
+    let fitted = fit_style_from_raw_pairs(
+        &pairs,
+        Some(&dcp),
+        &LookFitOptions {
+            lut_size: 17,
+            grain_seed: 9001,
+            ..LookFitOptions::multi_pair()
+        },
+        &budget,
+    )
+    .unwrap();
+    let fv = fitted
+        .profile
+        .vignette
+        .expect("expected multi-pair vignette");
+    let corner = 1.0 + fv.k2 + fv.k4;
+    assert!((corner - 0.58).abs() < 0.08, "fv={fv:?} corner={corner}");
+    let fg = fitted.profile.grain.expect("expected multi-pair grain");
+    assert_eq!(fg.seed, 9001);
+    assert!((fg.strength - 0.03).abs() < 0.01, "fg={fg:?}");
 }
