@@ -180,7 +180,7 @@ quality, determinism, or binary size). Keep **mechanisms** and
 
 ### Agent-Native Ergonomics
 
-- **Discoverability:** Keep `libimg-agent ops --json-schema` (Draft 2020-12),
+- **Discoverability:** Keep `libimg ops --json-schema` (`libimg-agent` crate, Draft 2020-12),
   capability flags, codec/format tables, and `docs/api.md` synchronized with
   every added or changed operator, format, or parameter.
 - **Safe preflight:** Preserve zero-pixel `probe` and `--dry-run` planning that

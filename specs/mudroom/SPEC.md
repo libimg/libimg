@@ -19,7 +19,7 @@ Mudroom**:
 
 | Responsibility | Owner | Notes |
 | :--- | :--- | :--- |
-| Bounded I/O traits (`ByteSource`, planned `ByteSink`/`MultiSink` tee), header probing, embedded RAW preview extraction | `libimg` | Zero cloud SDKs, zero network auth, zero catalog logic. |
+| Bounded I/O traits (`ByteSource`, `ByteSink`/`MultiSink` tee), ZIP/`.eip` span inspection, header probing, embedded RAW preview extraction | `libimg` | Zero cloud SDKs, zero network auth, zero catalog logic. |
 | Codecs, RAW unpack/demosaic, `SmartRAW`, `ImageStore` tile/mip pyramids, `libimg-wgpu` tiled GPU compute | `libimg` | Pure-image, `ResourceBudget`-enforced, Safe/SIMD/GPU parity. |
 | EXIF/IPTC/XMP packet parsing & lossless-passthrough serialization | `libimg` | Pure byte/DOM transform; no filesystem watcher or DB. |
 | Programmatic cull metrics (sharpness, clipping, blur, perceptual hash), `LookProfile` math solver & outlier score | `libimg` | Deterministic, pure-image, zero ML weights or LLM calls. |
@@ -43,7 +43,7 @@ simultaneously, reading each source byte **at most once**.
     and a `ConcurrencyHint` (e.g., `Sequential` for single-channel SD cards or
     spinning HDDs; `Parallel(k)` for NVMe, SMB/NFS, or high-latency object
     stores).
-  - `IngestDest` wraps a planned `ByteSink` trait (open staging target, write
+  - `IngestDest` wraps `libimg-io`'s `ByteSink` trait (open staging target, write
     chunk, `fsync`/commit, atomic rename/finalize, abort/cleanup, optional
     same-filesystem `reflink` / `copy_file_range` fast path). Adding a new
     backend (local FS, NAS/SMB, S3, GCS, SFTP) requires implementing only one
@@ -245,8 +245,8 @@ lossy intermediate round-trips).
 ## 4. Pure-Image `libimg` Primitives Contract
 
 This table maps every Mudroom requirement to the exact `libimg` crate and
-primitive, distinguishing what **already exists** from what is **planned** (so
-`libimg` waves can land them modularly without pulling Mudroom into `libimg`):
+primitive. All 14 pure-image primitive rows below are now **Existing** (landed
+modularly through M22 without pulling Mudroom catalog/DB state into `libimg`):
 
 | Primitive | Crate | Status | Contract & Target |
 | :--- | :--- | :---: | :--- |
@@ -263,7 +263,7 @@ primitive, distinguishing what **already exists** from what is **planned** (so
 | Contact-sheet / grid tiling & fast shrink-on-load thumbnails | `libimg-ops`, `libimg-codec`, `libimg` | Existing | Clean-room JPEG DCT shrink-on-load `decode_jpeg_scaled` (`JpegScale::{Full, Half, Quarter, Eighth}`: `4×4`/`2×2`/`1×1` DC scaled IDCT, zero full-frame intermediate pixel buffer, optional EXIF orientation) + deterministic `compose_contact_sheet` (`ContactSheetSpec`, `Fit` thumbnails or 1:1 `FocusCrop`, optional border & frame-index badges, per-cell `cell_roi`/`image_roi`/`source_roi` layout metadata); `ResourceBudget`-bounded (non-`wasm32`). |
 | `LookProfile` statistics, deterministic solver & outlier scorer | `libimg-ops`, `libimg` | Existing | `extract_look_profile` / `solve_look_profile` (`OKLab` 9-quantile/chroma/skin-corridor stats, bounded damped Gauss-Newton `EditDelta` solver `< 3 ms` on `256–512 px` proxy, `Matched \| Clamped \| Outlier` + `OutlierReason` codes, `smooth_edit_deltas`) + bounded 1D/3D `.cube` LUT parser (`parse_cube_lut` / `CubeLut`, `LUT_1D_SIZE <= 65536`, `LUT_3D_SIZE <= 128`, `DOMAIN_MIN`/`DOMAIN_MAX`, `NaN`/`Inf` rejection) with tetrahedral/trilinear `apply_cube_lut_rgba_f32` wired into `LookProfile::creative_lut` (`CreativeLutRef`, `apply_look_profile_rgba_f32`, `solve_look_profile_with_lut`). |
 | ICC v2/v4 soft-proofing, BPC, gamut mask & PPI-tuned sharpening | `libimg-ops`, `libimg-codec`, `libimg` | Existing | `SoftProofTransform` (Perceptual/RelCol/Saturation/AbsCol intents, ISO 18619 BPC, paper-white simulation, RGB/Gray/CMYK-LUT proof profiles, out-of-gamut mask/% & `ΔE*ab`, `convert_to_cmyk_u8`/`convert_to_cmyk_u16` + `proof_icc_profile`) + `sharpen_for_output_rgba_f32` (`Matte`/`Glossy`, PPI & viewing distance) + 8-bit & 16-bit CMYK TIFF encode (`encode_tiff_cmyk_with_budget` / `encode_tiff_with_budget`, `PhotometricInterpretation = 5`, `SamplesPerPixel = 4`, optional `TiffInkSet` tag `332`, PPI resolution, ICC embed, `Uncompressed`/`Lzw`/`Deflate`/`PackBits`). |
-| Multi-format web/HDR export (`JPEG`, `WebP`, `AVIF`, `JXL`, `PNG`, `TIFF`, `EXR`, `ISO 21496-1` gain maps) | `libimg-core`, `libimg-codec`, `libimg`, `libimg-agent` | Existing | Single-decode multi-branch `srcset` DAG fan-out (`libimg.dag@v1` `sinks`/`srcset`, `libimg export`, `export_srcset_path`, `run_dag_source`, `sRGB`/`DisplayP3`/UltraHDR across `JXL`/`AVIF`/`WebP`/`JPEG`, deterministic `libimg.manifest@v1` JSON/NDJSON manifests with paths, dims, bytes, SHA-256, color space); clean-room `ISO 21496-1` UltraHDR gain-map encode/decode & linear HDR reconstruction (`JPEG` `APP2`/MPF + `hdrgm:` XMP, `AVIF` `tmap`/`auxl`, `JXL` `jhgm`), OpenEXR `DWAA`/`DWAB` & JXL VarDCT, plus typed `MetadataPolicy` (`KeepAll`, `WebSafe`, `StripAllExceptColor`), `scrub_exif{,_with_report}`, `scrub_xmp{,_preserving_gain_map}`, `scrub_gain_map`, `apply_metadata_policy`, and `encode_{format,slice}_with_policy` / `ImgContext::{encode_bytes,save,save_as}_with_policy` across JPEG, PNG, WebP, AVIF, JXL, and TIFF (non-`wasm32`). |
+| Multi-format web/HDR export (`JPEG`, `WebP`, `AVIF`, `JXL`, `PNG`, `TIFF`, `EXR`, `ISO 21496-1` gain maps) | `libimg-core`, `libimg-codec`, `libimg`, `libimg-agent` | Existing | Single-decode multi-branch `srcset` DAG fan-out (`libimg.dag@v1` `sinks`/`srcset`, `libimg export`, `export_srcset_path`, `run_dag_source`, `sRGB`/`DisplayP3`/UltraHDR across `JXL`/`AVIF`/`WebP`/`JPEG`, optional 3-channel `multichannel_gain_map` / `--multichannel-gain-map` on `DagExportSink`/`DagSrcsetSpec`/`libimg export`, deterministic `libimg.manifest@v1` JSON/NDJSON manifests with paths, dims, bytes, SHA-256, color space); clean-room `ISO 21496-1` UltraHDR gain-map encode/decode & linear HDR reconstruction (`JPEG` `APP2`/MPF + `hdrgm:` XMP, `AVIF` `ftyp tmap`/`tmap`/`auxl`/`pixi` + ISO/IEC 23008-12 `grpl`/`altr` entity group, `JXL` `jhgm`), OpenEXR `DWAA`/`DWAB`, and SIMD + `ResourceBudget`-capped parallel `PassGroup` JXL VarDCT (`decode_jxl_with_{simd,bands}`, `ImgContext::decode_jxl_with`), plus typed `MetadataPolicy` (`KeepAll`, `WebSafe`, `StripAllExceptColor`), `scrub_exif{,_with_report}`, `scrub_xmp{,_preserving_gain_map}`, `scrub_gain_map`, `apply_metadata_policy`, and `encode_{format,slice}_with_policy` / `ImgContext::{encode_bytes,save,save_as}_with_policy` across JPEG, PNG, WebP, AVIF, JXL, and TIFF (non-`wasm32`). |
 
 ## 5. Non-Goals (For This Spec & `libimg`)
 

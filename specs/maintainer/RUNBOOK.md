@@ -126,7 +126,7 @@ To avoid tunnel vision on single bugs, pause and run a high-level scan whenever
 6. **Fuzzing & coverage:** Review `fuzz/` targets and recent `fuzz-replay`
    coverage; ensure every newly added codec/RAW parser or metadata reader has a
    fuzz target and `B1–B10` adversarial budget tests.
-7. **Agent-native surface:** Verify `libimg-agent ops --json-schema`, `probe`,
+7. **Agent-native surface:** Verify `libimg ops --json-schema` (`libimg-agent`), `probe` (incl. `--agent`),
    `--dry-run`, MCP tools, and `docs/api.md` cover all recently shipped codecs,
    ops, and error remediations.
 8. **Publish scan outcome:** Open (or append to) a concise `scan-report` issue

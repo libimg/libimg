@@ -1753,17 +1753,55 @@ fn apply_pq_from_opsin(v: f32) -> f32 {
     ((c1 + c2 * y) / (1.0 + c3 * y)).powf(2523.0 / 32.0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OetfKind {
+    Gamma(f32),
+    Linear,
+    Gamma22,
+    Gamma24,
+    Bt709,
+    Dci,
+    Hlg,
+    Pq,
+    Srgb,
+}
+
+/// Classify the XYB output transfer function once so [`apply_oetf`] and the
+/// 8-bit sRGB fast path in [`pack_output`] share one exhaustive dispatch.
+#[inline]
+fn classify_oetf(tf: TransferFn, gamma_exp: Option<f32>) -> OetfKind {
+    if tf == TransferFn::Pq {
+        return OetfKind::Pq;
+    }
+    if let Some(g) = gamma_exp {
+        return OetfKind::Gamma(g);
+    }
+    match tf {
+        TransferFn::Linear => OetfKind::Linear,
+        TransferFn::Gamma22 => OetfKind::Gamma22,
+        TransferFn::Gamma24 => OetfKind::Gamma24,
+        TransferFn::Custom(1) => OetfKind::Bt709,
+        TransferFn::Custom(17) => OetfKind::Dci,
+        TransferFn::Hlg => OetfKind::Hlg,
+        TransferFn::Pq => OetfKind::Pq,
+        TransferFn::Srgb | TransferFn::Unspecified | TransferFn::Custom(_) => OetfKind::Srgb,
+    }
+}
+
+#[inline]
+fn is_srgb_oetf(tf: TransferFn, gamma_exp: Option<f32>) -> bool {
+    matches!(classify_oetf(tf, gamma_exp), OetfKind::Srgb)
+}
+
 #[inline]
 fn apply_oetf(v: f32, tf: TransferFn, gamma_exp: Option<f32>) -> f32 {
     let x = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
-    if let Some(g) = gamma_exp {
-        return x.powf(g);
-    }
-    match tf {
-        TransferFn::Linear => x,
-        TransferFn::Gamma22 => x.powf(1.0 / 2.2),
-        TransferFn::Gamma24 => x.powf(1.0 / 2.4),
-        TransferFn::Custom(1) => {
+    match classify_oetf(tf, gamma_exp) {
+        OetfKind::Gamma(g) => x.powf(g),
+        OetfKind::Linear => x,
+        OetfKind::Gamma22 => x.powf(1.0 / 2.2),
+        OetfKind::Gamma24 => x.powf(1.0 / 2.4),
+        OetfKind::Bt709 => {
             // ITU-R BT.709-6 OETF.
             if x < 0.018 {
                 4.5 * x
@@ -1771,11 +1809,11 @@ fn apply_oetf(v: f32, tf: TransferFn, gamma_exp: Option<f32>) -> f32 {
                 1.099 * x.powf(0.45) - 0.099
             }
         }
-        TransferFn::Custom(17) => {
+        OetfKind::Dci => {
             // ISO/IEC 18181-1 §B.3.4 DCI transfer (gamma 2.6).
             x.powf(1.0 / 2.6)
         }
-        TransferFn::Hlg => {
+        OetfKind::Hlg => {
             const A: f32 = 0.178_832_77;
             const B: f32 = 1.0 - 4.0 * A;
             const C: f32 = 0.559_910_7;
@@ -1785,7 +1823,8 @@ fn apply_oetf(v: f32, tf: TransferFn, gamma_exp: Option<f32>) -> f32 {
                 A * (12.0 * x - B).ln() + C
             }
         }
-        _ => {
+        OetfKind::Pq => apply_pq_from_opsin(v),
+        OetfKind::Srgb => {
             // IEC 61966-2-1 sRGB OETF (FMA-free degree-7 Remez polynomial, max err < 6e-7).
             fast_linear_to_srgb(x)
         }
@@ -1941,18 +1980,12 @@ fn pack_output(
     let out_ch = num_color + usize::from(alpha.is_some());
     let target = XybTarget::from_header(hdr);
 
-    let is_srgb_oetf = target.gamma_exp.is_none()
-        && !matches!(
-            target.tf,
-            TransferFn::Linear
-                | TransferFn::Gamma22
-                | TransferFn::Gamma24
-                | TransferFn::Custom(1)
-                | TransferFn::Custom(17)
-                | TransferFn::Hlg
-                | TransferFn::Pq
-        );
-    if hdr.xyb_encoded && !is_u16 && !hdr.is_gray && alpha.is_none() && is_srgb_oetf {
+    if hdr.xyb_encoded
+        && !is_u16
+        && !hdr.is_gray
+        && alpha.is_none()
+        && is_srgb_oetf(target.tf, target.gamma_exp)
+    {
         let mat = fused_xyb_matrix(&hdr.opsin, &target);
         #[cfg(feature = "simd")]
         if simd {
@@ -2703,4 +2736,53 @@ fn run_restoration_seq(
         core::mem::swap(planes, &mut tmp);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_srgb_oetf_matches_apply_oetf_dispatch() {
+        let probe = 0.25_f32;
+        let srgb_bits = fast_linear_to_srgb(probe).to_bits();
+
+        for tf in [TransferFn::Srgb, TransferFn::Unspecified] {
+            assert!(is_srgb_oetf(tf, None));
+            assert_eq!(apply_oetf(probe, tf, None).to_bits(), srgb_bits);
+            assert!(!is_srgb_oetf(tf, Some(0.5)));
+            assert_eq!(
+                apply_oetf(probe, tf, Some(0.5)).to_bits(),
+                probe.powf(0.5).to_bits()
+            );
+        }
+
+        for tf in [
+            TransferFn::Linear,
+            TransferFn::Gamma22,
+            TransferFn::Gamma24,
+            TransferFn::Hlg,
+            TransferFn::Pq,
+            TransferFn::Custom(1),
+            TransferFn::Custom(17),
+        ] {
+            assert!(!is_srgb_oetf(tf, None), "{tf:?} must bypass sRGB fast path");
+            assert!(!is_srgb_oetf(tf, Some(1.0)));
+            assert_ne!(apply_oetf(probe, tf, None).to_bits(), srgb_bits);
+        }
+        assert_eq!(classify_oetf(TransferFn::Pq, Some(0.5)), OetfKind::Pq);
+        assert_eq!(
+            apply_oetf(probe, TransferFn::Pq, None).to_bits(),
+            apply_pq_from_opsin(probe).to_bits()
+        );
+
+        for code in 0u8..=255 {
+            let tf = TransferFn::Custom(code);
+            let expect_srgb = !matches!(code, 1 | 17);
+            assert_eq!(is_srgb_oetf(tf, None), expect_srgb);
+            if expect_srgb {
+                assert_eq!(apply_oetf(probe, tf, None).to_bits(), srgb_bits);
+            }
+        }
+    }
 }
