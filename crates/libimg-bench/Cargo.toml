@@ -20,6 +20,7 @@ path = "src/main.rs"
 default = ["simd", "wgpu"]
 simd = ["libimg/simd"]
 wgpu = ["libimg/wgpu"]
+ai = ["libimg/ai"]
 
 [dependencies]
 anyhow.workspace = true

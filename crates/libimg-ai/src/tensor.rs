@@ -12,6 +12,42 @@ pub const MAX_TENSOR_RANK: usize = 8;
 /// Expected byte length of a lowercase hexadecimal SHA-256 digest.
 pub const SHA256_HEX_LEN: usize = 64;
 
+/// Exclusive upper bound (`2^24 = 16,777,216`) on non-negative integer row
+/// indices decoded from IEEE-754 `f32` tensors by `EmbeddingLookup` (every
+/// integer in `0..=MAX_EXACT_F32_INDEX` is exactly representable in `f32`, and
+/// `EmbeddingLookup` accepts table row counts in `1..=MAX_EXACT_F32_INDEX` so
+/// valid indices lie strictly in `0..MAX_EXACT_F32_INDEX`).
+pub const MAX_EXACT_F32_INDEX: u32 = 1 << 24;
+
+/// Decode an IEEE-754 `f32` as an exact integer index in `0..table_rows`
+/// (`table_rows <= MAX_EXACT_F32_INDEX`) using pure bit inspection.
+///
+/// Accepts `-0.0` as `0` and rejects negative, fractional, subnormal,
+/// non-finite (`NaN`/`±Inf`), `>= 2^24`, and `>= table_rows` values.
+#[inline]
+pub(crate) fn decode_exact_f32_index(value: f32, table_rows: usize) -> Option<usize> {
+    let bits = value.to_bits();
+    let idx = if bits == 0 || bits == 0x8000_0000 {
+        0u32
+    } else if (bits & 0x8000_0000) != 0 {
+        return None;
+    } else {
+        let exp = bits >> 23;
+        if !(127..=150).contains(&exp) {
+            return None;
+        }
+        let shift = 150 - exp;
+        let frac_mask = (1u32 << shift) - 1;
+        let mant = bits & 0x007f_ffff;
+        if (mant & frac_mask) != 0 {
+            return None;
+        }
+        (0x0080_0000 | mant) >> shift
+    };
+    let idx_usize = idx as usize;
+    (idx_usize < table_rows).then_some(idx_usize)
+}
+
 /// Convert a 16-bit bfloat16 bit pattern to IEEE-754 `f32`, preserving sign,
 /// exponent, `-0.0`, `±Inf`, and `NaN` payload bits.
 #[inline]
@@ -586,6 +622,76 @@ impl ModelManifest {
         let observed = sha256_hex(weights_bytes);
         self.verify_digest_hex(&observed)
     }
+
+    /// Check `budget.max_bytes_read`, hash `weights_bytes` with SHA-256, and
+    /// verify against `self.weights_sha256`.
+    pub fn verify_weights_budgeted(
+        &self,
+        weights_bytes: &[u8],
+        budget: &ResourceBudget,
+    ) -> ImgResult<()> {
+        budget.validate()?;
+        budget.check_bytes_read(weights_bytes.len() as u64)?;
+        self.verify_weights(weights_bytes)
+    }
+
+    /// Validate this manifest and verify that `input_shapes` and `output_shapes`
+    /// match the declared `inputs` and `outputs` port counts and shapes in order.
+    pub fn validate_io_shapes(
+        &self,
+        input_shapes: &[TensorShape],
+        output_shapes: &[TensorShape],
+    ) -> ImgResult<()> {
+        self.validate()?;
+        check_manifest_shapes(&self.name, "input", &self.inputs, input_shapes)?;
+        check_manifest_shapes(&self.name, "output", &self.outputs, output_shapes)?;
+        Ok(())
+    }
+
+    /// Compute the checked `(total_f32_bytes, max_single_f32_bytes)` required
+    /// to materialize all declared input and output ports as `f32` tensors.
+    pub(crate) fn io_f32_footprint(&self) -> ImgResult<(u64, u64)> {
+        let mut total = 0u64;
+        let mut max_single = 0u64;
+        for spec in self.inputs.iter().chain(self.outputs.iter()) {
+            let bytes = spec.shape.byte_len(TensorDType::F32)?;
+            total = total.checked_add(bytes).ok_or_else(|| {
+                ImgError::overflow("manifest_io_f32_bytes", Some(total), Some(bytes))
+            })?;
+            max_single = max_single.max(bytes);
+        }
+        Ok((total, max_single))
+    }
+}
+
+fn check_manifest_shapes(
+    manifest_name: &str,
+    role: &str,
+    specs: &[TensorSpec],
+    observed: &[TensorShape],
+) -> ImgResult<()> {
+    if specs.len() != observed.len() {
+        return Err(ImgError::malformed_bounds(
+            format!("model manifest '{manifest_name}' {role} port count mismatch"),
+            None,
+            specs.len() as u64,
+            observed.len() as u64,
+        ));
+    }
+    for (idx, (spec, got)) in specs.iter().zip(observed.iter()).enumerate() {
+        if &spec.shape != got {
+            return Err(ImgError::malformed(
+                format!(
+                    "model manifest '{manifest_name}' {role}[{idx}] ('{}') expects shape {:?}, got {:?}",
+                    spec.name,
+                    spec.shape.dims(),
+                    got.dims()
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_port_specs(specs: &[TensorSpec], role: &str) -> ImgResult<()> {

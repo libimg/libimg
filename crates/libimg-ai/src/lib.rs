@@ -21,9 +21,15 @@
 //! - [`graph`]: pure-Rust [`TensorOp`] / [`VisionGraph`] DAG, BatchNorm
 //!   folding, [`WeightStore`], [`VisionModelBackend`], and `<= 12`-worker
 //!   [`CpuVisionBackend`].
+//! - [`tokenizer`]: pure-Rust, `ResourceBudget`-bounded CLIP-compatible
+//!   byte-level BPE [`ClipBpeTokenizer`] and [`TokenizedBatch`].
 //! - [`model`]: stateless [`FaceDetector`], [`FaceEmbedder`],
-//!   [`ImageEmbedder`], and [`Segmenter`] traits plus graph-backed
-//!   implementations.
+//!   [`ImageEmbedder`], [`TextEmbedder`], and [`Segmenter`] traits plus
+//!   graph-backed implementations.
+//! - [`provider`]: modular [`BackendSelector`], [`ProviderPolicy`], and
+//!   FFI-free [`ExecutionProvider`] / [`ExternalBackendRegistry`] negotiation
+//!   seam driven by `libimg_hal::TargetCapabilities` (`Wgpu -> CpuSimd ->
+//!   CpuScalar` fallback).
 //! - `wgpu_backend` *(opt-in `feature = "wgpu"`)*: portable `WgpuVisionBackend`
 //!   implementing [`VisionModelBackend`] over `libimg-wgpu` WGSL tensor/warp
 //!   compute kernels, plus explicit `WgpuWeightCache` and `WgpuWarpNorm`.
@@ -38,8 +44,10 @@ pub mod model;
 pub mod nms;
 mod parallel;
 pub mod preprocess;
+pub mod provider;
 pub mod safetensors;
 pub mod tensor;
+pub mod tokenizer;
 pub mod vector;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
@@ -75,20 +83,32 @@ pub use graph::{
 };
 pub use model::{
     FACE_CANDIDATE_FIELDS, FaceDetector, FaceDetectorConfig, FaceEmbedder, FaceHeadLayout,
-    GraphFaceDetector, GraphFaceEmbedder, GraphImageEmbedder, GraphSegmenter, ImageEmbedder,
-    SegmentationMask, Segmenter, SegmenterConfig,
+    GraphFaceDetector, GraphFaceEmbedder, GraphImageEmbedder, GraphSegmenter, GraphTextEmbedder,
+    ImageEmbedder, SegmentationMask, Segmenter, SegmenterConfig, TextEmbedder, TextEmbedderConfig,
+    TextPooling,
 };
 pub use nms::{Detection, NmsConfig, SoftNmsMethod, nms_detections, soft_nms_detections};
 pub use parallel::default_ai_workers;
 pub use preprocess::{ImageInput, ImagePreprocess, PreprocessTransform, ResizeMode};
+pub use provider::{
+    BackendSelector, ExecutionProvider, ExternalBackendRegistry, MAX_EXTERNAL_PROVIDERS,
+    PowerPreference, ProviderCandidate, ProviderDescriptor, ProviderKind, ProviderPolicy,
+    ProviderRejection, ProviderSelection, SelectedBackend,
+};
 pub use safetensors::{
     MAX_SAFETENSORS_HEADER_BYTES, MAX_SAFETENSORS_METADATA_ENTRIES, MAX_SAFETENSORS_TENSORS,
     SafeTensorEntry, SafeTensorsFile, TensorInfo, TensorView, serialize_safetensors,
 };
 pub use tensor::{
-    AiTensor, ColorEncoding, MAX_TENSOR_RANK, ModelManifest, SHA256_HEX_LEN, TensorDType,
-    TensorShape, TensorSpec, bf16_to_f32, f16_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
-    sha256_hex,
+    AiTensor, ColorEncoding, MAX_EXACT_F32_INDEX, MAX_TENSOR_RANK, ModelManifest, SHA256_HEX_LEN,
+    TensorDType, TensorShape, TensorSpec, bf16_to_f32, f16_to_f32, f32_to_bf16_bits,
+    f32_to_f16_bits, sha256_hex,
+};
+pub use tokenizer::{
+    CLIP_END_OF_WORD, CLIP_EOT_TOKEN, CLIP_SOT_TOKEN, ClipBpeTokenizer, ClipTokenizerConfig,
+    DEFAULT_CLIP_CONTEXT_LENGTH, MAX_CLIP_CONTEXT_LENGTH, MAX_TOKEN_BYTES,
+    MAX_TOKENIZER_INPUT_BYTES, MAX_TOKENIZER_MERGES, MAX_TOKENIZER_VOCAB_SIZE,
+    MIN_CLIP_CONTEXT_LENGTH, TokenizedBatch, clip_bytes_to_unicode, clip_unicode_to_byte,
 };
 pub use vector::{
     CosineMatch, CosineTopKOptions, VectorNorm, cosine_dot_f32_batch, cosine_dot_f32_batch_safe,

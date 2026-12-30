@@ -1,4 +1,6 @@
 pub mod adapters;
+#[cfg(feature = "ai")]
+pub mod ai_bench;
 pub mod dashboard;
 pub mod doctor;
 pub mod energy;

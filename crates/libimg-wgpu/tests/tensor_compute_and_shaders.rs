@@ -10,11 +10,12 @@ use libimg_core::{BudgetKind, ImgError, ResourceBudget};
 use libimg_ops::BorderMode;
 use libimg_ops::spatial::resolve_border_coord;
 use libimg_wgpu::{
-    ALL_TENSOR_SHADERS, GpuActivation, GpuAdapterInfo, GpuConv2dParams, GpuCosineMode,
-    GpuCosineParams, GpuDepthwiseConv2dParams, GpuMatMulParams, GpuMemoryArchitecture,
-    GpuStagingMode, GpuTensorDispatch, GpuTensorRunner, GpuTuning, GpuWarpFilter,
-    GpuWarpRgbToNchwParams, MAX_WORKGROUP_STORAGE_BYTES, TENSOR_DEPTHWISE_CONV2D_WGSL,
-    TENSOR_MAX_POOL2D_WGSL, TENSOR_MAX_WORKGROUP_STORAGE_BYTES, TENSOR_UPSAMPLE_NEAREST_2X_WGSL,
+    ALL_TENSOR_SHADERS, GpuActivation, GpuAdapterInfo, GpuAttentionParams, GpuConv2dParams,
+    GpuCosineMode, GpuCosineParams, GpuDepthwiseConv2dParams, GpuEmbeddingLookupParams,
+    GpuMatMulParams, GpuMemoryArchitecture, GpuStagingMode, GpuTensorDispatch, GpuTensorRunner,
+    GpuTuning, GpuWarpFilter, GpuWarpRgbToNchwParams, MAX_WORKGROUP_STORAGE_BYTES,
+    TENSOR_DEPTHWISE_CONV2D_WGSL, TENSOR_MAX_EXACT_F32_INDEX, TENSOR_MAX_POOL2D_WGSL,
+    TENSOR_MAX_WORKGROUP_STORAGE_BYTES, TENSOR_UPSAMPLE_NEAREST_2X_WGSL,
     TENSOR_WARP_RGB_TO_NCHW_WGSL, WgpuBackend, validate_all_tensor_shaders, validate_wgsl,
 };
 
@@ -134,7 +135,7 @@ fn validate_and_translate_msl(name: &str, entry: &str, source: &str, lang_versio
 
 #[test]
 fn all_tensor_shaders_validate_wgsl_and_translate_to_metal_msl() {
-    let expected: [(&str, usize, u32); 14] = [
+    let expected: [(&str, usize, u32); 16] = [
         ("tensor_conv2d", 5, 2_048),
         ("tensor_depthwise_conv2d", 5, 0),
         ("tensor_matmul", 5, 2_048),
@@ -149,6 +150,8 @@ fn all_tensor_shaders_validate_wgsl_and_translate_to_metal_msl() {
         ("tensor_concat", 3, 0),
         ("tensor_cosine_similarity", 4, 1_024),
         ("tensor_warp_rgb_to_nchw", 3, 0),
+        ("tensor_embedding_lookup", 6, 0),
+        ("tensor_scaled_dot_product_attention", 5, 2_048),
     ];
     assert_eq!(ALL_TENSOR_SHADERS.len(), expected.len());
     let validated = validate_all_tensor_shaders().expect("all tensor shaders must validate");
@@ -1036,4 +1039,290 @@ fn tight_live_reclaims_oversized_pool_buffer_and_prevalidates_helpers() {
         matches!(warp_err, ImgError::MalformedContainer { .. }),
         "expected Malformed before upload, got {warp_err:?}"
     );
+}
+
+#[test]
+fn embedding_lookup_and_sdpa_direct_session_and_oob() {
+    let backend = Arc::new(WgpuBackend::new().expect("wgpu backend (Vulkan/Lavapipe)"));
+    let budget = ResourceBudget::default();
+    let table = vec![
+        1.0f32, 2.0, 3.0, // row 0
+        10.0, 20.0, 30.0, // row 1
+        -4.0, -5.0, -6.0, // row 2
+        0.5, 1.5, 2.5, // row 3
+    ];
+    let pos = vec![
+        0.1f32, 0.2, 0.3, // pos 0
+        100.0, 200.0, 300.0, // pos 1
+        7.0, 8.0, 9.0, // pos 2
+    ];
+
+    for mode in [GpuStagingMode::Staged, GpuStagingMode::ZeroCopy] {
+        let tuning = GpuTuning {
+            staging_mode: mode,
+            ..GpuTuning::for_adapter(backend.adapter_info())
+        };
+        let runner = GpuTensorRunner::with_tuning(Arc::clone(&backend), tuning).unwrap();
+
+        // Valid gather with -0.0, batch=2, seq_len=2, fused positional table.
+        let mut sess = runner.begin_session(&budget).unwrap();
+        let idx_s = sess.upload_f32(&[-0.0, 3.0, 2.0, 1.0]).unwrap();
+        let tbl_s = sess.upload_f32(&table).unwrap();
+        let pos_s = sess.upload_f32(&pos).unwrap();
+        let out_s = sess
+            .dispatch(&GpuTensorDispatch::EmbeddingLookup {
+                indices: idx_s.into(),
+                table: tbl_s.into(),
+                pos_table: Some(pos_s.into()),
+                params: GpuEmbeddingLookupParams {
+                    num_indices: 4,
+                    seq_len: 2,
+                    table_rows: 4,
+                    row_dim: 3,
+                    pos_rows: Some(3),
+                },
+            })
+            .unwrap();
+        let (outs, st) = sess.finish_and_read(&[out_s]).unwrap();
+        assert_eq!(st.transfer.vram_live_bytes, 0);
+        let expected = [
+            1.1, 2.2, 3.3, 100.5, 201.5, 302.5, -3.9, -4.8, -5.7, 110.0, 220.0, 330.0,
+        ];
+        assert!(max_abs_diff(&outs[0], &expected, "emb_pos") <= 1e-6);
+
+        // Every invalid index fails closed via the atomic status word (even if
+        // the lookup output is dropped / unrequested).
+        for bad in [
+            4.0f32,
+            100.0,
+            -1.0,
+            -0.5,
+            0.5,
+            1.5,
+            f32::from_bits(1),
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            TENSOR_MAX_EXACT_F32_INDEX as f32,
+        ] {
+            for drop_out in [false, true] {
+                let mut s = runner.begin_session(&budget).unwrap();
+                let is = s.upload_f32(&[0.0, bad, 1.0]).unwrap();
+                let ts = s.upload_f32(&table).unwrap();
+                let os = s
+                    .dispatch(&GpuTensorDispatch::EmbeddingLookup {
+                        indices: is.into(),
+                        table: ts.into(),
+                        pos_table: None,
+                        params: GpuEmbeddingLookupParams {
+                            num_indices: 3,
+                            seq_len: 3,
+                            table_rows: 4,
+                            row_dim: 3,
+                            pos_rows: None,
+                        },
+                    })
+                    .unwrap();
+                let res = if drop_out {
+                    s.release(os).unwrap();
+                    s.finish_and_read(&[])
+                } else {
+                    s.finish_and_read(&[os])
+                };
+                assert!(
+                    matches!(res, Err(ImgError::MalformedContainer { .. })),
+                    "mode={mode:?} bad={bad} drop_out={drop_out}: expected Malformed, got {res:?}"
+                );
+            }
+        }
+
+        // Empty lookup allocates 0 output bytes and 0 status bytes.
+        let mut s = runner.begin_session(&budget).unwrap();
+        let is = s.upload_f32(&[]).unwrap();
+        let ts = s.upload_f32(&table).unwrap();
+        let os = s
+            .dispatch(&GpuTensorDispatch::EmbeddingLookup {
+                indices: is.into(),
+                table: ts.into(),
+                pos_table: None,
+                params: GpuEmbeddingLookupParams {
+                    num_indices: 0,
+                    seq_len: 0,
+                    table_rows: 4,
+                    row_dim: 3,
+                    pos_rows: None,
+                },
+            })
+            .unwrap();
+        let (outs, st) = s.finish_and_read(&[os]).unwrap();
+        assert!(outs[0].is_empty());
+        assert_eq!(st.transfer.vram_live_bytes, 0);
+
+        // Parameter validation: mismatched pos_table/pos_rows and seq_len > pos_rows.
+        let mut s = runner.begin_session(&budget).unwrap();
+        let is = s.upload_f32(&[0.0, 1.0, 2.0, 3.0]).unwrap();
+        let ts = s.upload_f32(&table).unwrap();
+        let ps = s.upload_f32(&pos).unwrap();
+        assert!(
+            s.dispatch(&GpuTensorDispatch::EmbeddingLookup {
+                indices: is.into(),
+                table: ts.into(),
+                pos_table: Some(ps.into()),
+                params: GpuEmbeddingLookupParams {
+                    num_indices: 4,
+                    seq_len: 4,
+                    table_rows: 4,
+                    row_dim: 3,
+                    pos_rows: Some(3),
+                },
+            })
+            .is_err()
+        );
+        assert!(
+            s.dispatch(&GpuTensorDispatch::EmbeddingLookup {
+                indices: is.into(),
+                table: ts.into(),
+                pos_table: None,
+                params: GpuEmbeddingLookupParams {
+                    num_indices: 4,
+                    seq_len: 2,
+                    table_rows: 4,
+                    row_dim: 3,
+                    pos_rows: Some(3),
+                },
+            })
+            .is_err()
+        );
+
+        // SDPA: exact zero-length Ok vs seq_q > 0 && seq_k == 0 Err, invalid scale,
+        // and tight budget rejection before create_buffer.
+        let mut s = runner.begin_session(&budget).unwrap();
+        let empty = s.upload_f32(&[]).unwrap();
+        let o0 = s
+            .dispatch(&GpuTensorDispatch::ScaledDotProductAttention {
+                q: empty.into(),
+                k: empty.into(),
+                v: empty.into(),
+                params: GpuAttentionParams {
+                    batch: 1,
+                    num_heads: 2,
+                    seq_q: 0,
+                    seq_k: 0,
+                    head_dim_k: 3,
+                    head_dim_v: 5,
+                    causal: true,
+                    head_major: false,
+                    scale: None,
+                },
+            })
+            .unwrap();
+        let (outs, st) = s.finish_and_read(&[o0]).unwrap();
+        assert!(outs[0].is_empty());
+        assert_eq!(st.buffers_created, 0);
+
+        let mut s = runner.begin_session(&budget).unwrap();
+        let q1 = s.upload_f32(&[1.0, 0.0, 0.0]).unwrap();
+        let empty = s.upload_f32(&[]).unwrap();
+        assert!(
+            s.dispatch(&GpuTensorDispatch::ScaledDotProductAttention {
+                q: q1.into(),
+                k: empty.into(),
+                v: empty.into(),
+                params: GpuAttentionParams {
+                    batch: 1,
+                    num_heads: 1,
+                    seq_q: 1,
+                    seq_k: 0,
+                    head_dim_k: 3,
+                    head_dim_v: 3,
+                    causal: false,
+                    head_major: false,
+                    scale: None,
+                },
+            })
+            .is_err()
+        );
+        for bad_scale in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                s.dispatch(&GpuTensorDispatch::ScaledDotProductAttention {
+                    q: q1.into(),
+                    k: q1.into(),
+                    v: q1.into(),
+                    params: GpuAttentionParams {
+                        batch: 1,
+                        num_heads: 1,
+                        seq_q: 1,
+                        seq_k: 1,
+                        head_dim_k: 3,
+                        head_dim_v: 3,
+                        causal: false,
+                        head_major: false,
+                        scale: Some(bad_scale),
+                    },
+                })
+                .is_err()
+            );
+        }
+
+        // Causal SDPA ignores NaN in future K/V positions.
+        let mut s = runner.begin_session(&budget).unwrap();
+        let q = s.upload_f32(&[0.0, 0.0, 0.0, 0.0]).unwrap();
+        let k = s.upload_f32(&[0.0, 0.0, f32::NAN, 1.0]).unwrap();
+        let v = s
+            .upload_f32(&[3.0, -7.0, 5.0, f32::NAN, 9.0, 11.0])
+            .unwrap();
+        let o = s
+            .dispatch(&GpuTensorDispatch::ScaledDotProductAttention {
+                q: q.into(),
+                k: k.into(),
+                v: v.into(),
+                params: GpuAttentionParams {
+                    batch: 1,
+                    num_heads: 1,
+                    seq_q: 2,
+                    seq_k: 2,
+                    head_dim_k: 2,
+                    head_dim_v: 3,
+                    causal: true,
+                    head_major: false,
+                    scale: None,
+                },
+            })
+            .unwrap();
+        let (outs, st) = s.finish_and_read(&[o]).unwrap();
+        assert_eq!(st.transfer.vram_live_bytes, 0);
+        assert!(max_abs_diff(&outs[0][..3], &[3.0, -7.0, 5.0], "causal_q0") <= 1e-6);
+        assert!(outs[0][3..6].iter().all(|x| x.is_nan()));
+
+        // Tight live-byte budget rejects SDPA output allocation before create_buffer.
+        let tight = ResourceBudget {
+            max_live_bytes: 64,
+            max_total_bytes: 64,
+            ..ResourceBudget::default()
+        };
+        let mut s = runner.begin_session(&tight).unwrap();
+        let q = s.upload_f32(&[1.0; 12]).unwrap(); // 48 B; 48 B output cannot fit in 64 B.
+        let err = s
+            .dispatch(&GpuTensorDispatch::ScaledDotProductAttention {
+                q: q.into(),
+                k: q.into(),
+                v: q.into(),
+                params: GpuAttentionParams {
+                    batch: 1,
+                    num_heads: 1,
+                    seq_q: 3,
+                    seq_k: 3,
+                    head_dim_k: 4,
+                    head_dim_v: 4,
+                    causal: false,
+                    head_major: false,
+                    scale: None,
+                },
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, ImgError::BudgetExceeded { .. }),
+            "expected BudgetExceeded, got {err:?}"
+        );
+    }
 }

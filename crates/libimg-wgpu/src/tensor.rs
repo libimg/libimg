@@ -4,10 +4,11 @@
 //! This module contains strictly domain-agnostic `f32` array/tensor primitives
 //! (convolutions, `16×16` tiled shared-memory matrix multiply, normalization,
 //! activations, pooling, upsampling, softmax, elementwise add, strided concat,
-//! batched cosine similarity, and inverse-affine RGB/RGBA-to-NCHW warp) with no
+//! batched cosine similarity, inverse-affine RGB/RGBA-to-NCHW warp, indexed
+//! row-table lookup, and scaled dot-product attention) with no
 //! higher-level model, graph-format, or application policy.
 //!
-//! All 14 shaders in [`ALL_TENSOR_SHADERS`] validate under baseline WebGPU
+//! All 16 shaders in [`ALL_TENSOR_SHADERS`] validate under baseline WebGPU
 //! (`naga::valid::Capabilities::empty()`, `ValidationFlags::all()`) and keep
 //! `var<workgroup>` storage at or below [`TENSOR_MAX_WORKGROUP_STORAGE_BYTES`]
 //! (`2,048 B`, well under WebGPU's `16,384 B` limit). They are intentionally
@@ -1479,7 +1480,487 @@ fn tensor_warp_rgb_to_nchw(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// All 14 static generic tensor/linear-algebra/warp WGSL compute shaders.
+/// Maximum `table_rows` (`2^24 = 16,777,216`) accepted by
+/// [`GpuTensorDispatch::EmbeddingLookup`] so every valid row index in
+/// `0..table_rows` is an exact IEEE-754 `f32` integer.
+pub const TENSOR_MAX_EXACT_F32_INDEX: u32 = 1 << 24;
+
+/// Indexed 2D row gather (`indices[i] -> table[idx, :]`) with optional fused
+/// positional row addition (`pos_table[i % seq_len, :]`) and bit-exact
+/// IEEE-754 integer validation.
+///
+/// Any negative (other than `-0.0`), fractional, subnormal, non-finite,
+/// `>= 2^24`, or `>= table_rows` index writes quiet `NaN` to `dst` (never
+/// reading `table` out of bounds) and sets `status[0]` atomically so
+/// [`GpuTensorSession::finish_and_read`] fails closed.
+pub const TENSOR_EMBEDDING_LOOKUP_WGSL: &str = r#"
+struct EmbeddingLookupParams {
+    total_out: u32,
+    table_rows: u32,
+    row_dim: u32,
+    seq_len: u32,
+    has_pos: u32,
+    base_idx: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: EmbeddingLookupParams;
+@group(0) @binding(1) var<storage, read> indices: array<f32>;
+@group(0) @binding(2) var<storage, read> table: array<f32>;
+@group(0) @binding(3) var<storage, read> pos_table: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(5) var<storage, read_write> status: array<atomic<u32>>;
+
+fn quiet_nan_f32() -> f32 {
+    var bits: u32 = 0x7fc00000u;
+    return bitcast<f32>(bits);
+}
+
+// Pure IEEE-754 bit-exact decode of an integer in [0, table_rows), immune to
+// fast-math optimizations. Returns 0xffffffffu on any invalid/OOB value.
+fn decode_exact_index(raw: f32, table_rows: u32) -> u32 {
+    let bits = bitcast<u32>(raw);
+    var idx: u32 = 0u;
+    if (bits == 0u || bits == 0x80000000u) {
+        idx = 0u;
+    } else if ((bits & 0x80000000u) != 0u) {
+        return 0xffffffffu;
+    } else {
+        let exp_bits = bits >> 23u;
+        if (exp_bits < 127u || exp_bits > 150u) {
+            return 0xffffffffu;
+        }
+        let shift = 150u - exp_bits;
+        let frac_mask = (1u << shift) - 1u;
+        let mant = bits & 0x007fffffu;
+        if ((mant & frac_mask) != 0u) {
+            return 0xffffffffu;
+        }
+        idx = (0x00800000u | mant) >> shift;
+    }
+    if (idx >= table_rows) {
+        return 0xffffffffu;
+    }
+    return idx;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn tensor_embedding_lookup(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= (params.total_out - params.base_idx)) {
+        return;
+    }
+    let out_idx = params.base_idx + gid.x;
+    let item = out_idx / params.row_dim;
+    let d = out_idx % params.row_dim;
+    let row = decode_exact_index(indices[item], params.table_rows);
+    if (row == 0xffffffffu) {
+        if (d == 0u) {
+            atomicStore(&status[0u], 0x3f800000u);
+        }
+        dst[out_idx] = quiet_nan_f32();
+        return;
+    }
+    var val = table[row * params.row_dim + d];
+    if (params.has_pos != 0u) {
+        let pos = item % params.seq_len;
+        val = val + pos_table[pos * params.row_dim + d];
+    }
+    dst[out_idx] = val;
+}
+"#;
+
+/// Single- or multi-head scaled dot-product attention
+/// `softmax(Q @ K^T * scale + mask) @ V` (one 256-thread workgroup per
+/// `(batch, head, query)` row, `2,048 B` `var<workgroup>`, zero `O(L^2)`
+/// global scratch buffer).
+///
+/// Supports both packed `[B, L, H * D]` (`flags & 2 == 0`) and head-major
+/// `[B, H, L, D]` (`flags & 2 != 0`) layouts, optional causal masking
+/// (`flags & 1 != 0`, skipping `ki > qi` without reading masked `K`/`V`),
+/// arbitrary `Lk` (register-cached single-pass `Q·K` when `active_k <= 256`,
+/// 256-key tiled recomputation when `active_k > 256`), and arbitrary `Dk`/`Dv`
+/// including non-powers-of-two and `Dv > 256`.
+pub const TENSOR_SCALED_DOT_PRODUCT_ATTENTION_WGSL: &str = r#"
+struct AttentionParams {
+    total_rows: u32,
+    base_row: u32,
+    num_heads: u32,
+    lq: u32,
+    lk: u32,
+    dk: u32,
+    dv: u32,
+    flags: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: AttentionParams;
+@group(0) @binding(1) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> k_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> v_buf: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dst: array<f32>;
+
+var<workgroup> shared_f: array<f32, 256>;
+var<workgroup> shared_u: array<u32, 256>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn is_nan_bits(bits: u32) -> bool {
+    return (bits & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn is_inf_bits(bits: u32) -> bool {
+    return (bits & 0x7fffffffu) == 0x7f800000u;
+}
+
+fn canon_zero_f32(x: f32) -> f32 {
+    if (bitcast<u32>(x) == 0x80000000u) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn quiet_nan_f32() -> f32 {
+    var bits: u32 = 0x7fc00000u;
+    return bitcast<f32>(bits);
+}
+
+fn safe_shifted_exp(v: f32, max_v: f32) -> f32 {
+    let bits = bitcast<u32>(v);
+    if (bits == 0xff800000u) {
+        return 0.0;
+    }
+    let diff = v - max_v;
+    if (!is_finite_f32(diff) || diff < -104.0) {
+        return 0.0;
+    }
+    return exp(diff);
+}
+
+fn dot_qk_scaled(q_base: u32, k_base: u32, dk: u32, scale: f32) -> f32 {
+    var acc: f32 = 0.0;
+    var saw_nan: bool = false;
+    var saw_pos_inf: bool = false;
+    var saw_neg_inf: bool = false;
+    var i: u32 = 0u;
+    loop {
+        if (i >= dk) {
+            break;
+        }
+        let qv = q_buf[q_base + i];
+        let kv = k_buf[k_base + i];
+        let qb = bitcast<u32>(qv);
+        let kb = bitcast<u32>(kv);
+        if ((qb & 0x7f800000u) != 0x7f800000u && (kb & 0x7f800000u) != 0x7f800000u) {
+            acc = acc + qv * kv;
+        } else {
+            let q_zero = (qb & 0x7fffffffu) == 0u;
+            let k_zero = (kb & 0x7fffffffu) == 0u;
+            if (is_nan_bits(qb) || is_nan_bits(kb) || (is_inf_bits(qb) && k_zero) || (is_inf_bits(kb) && q_zero)) {
+                saw_nan = true;
+            } else if (((qb ^ kb) & 0x80000000u) != 0u) {
+                saw_neg_inf = true;
+            } else {
+                saw_pos_inf = true;
+            }
+        }
+        i = i + 1u;
+    }
+    let ab = bitcast<u32>(acc);
+    if (is_nan_bits(ab)) {
+        saw_nan = true;
+    } else if (ab == 0x7f800000u) {
+        saw_pos_inf = true;
+    } else if (ab == 0xff800000u) {
+        saw_neg_inf = true;
+    }
+    if (saw_nan || (saw_pos_inf && saw_neg_inf)) {
+        return quiet_nan_f32();
+    }
+    if (saw_pos_inf) {
+        var bits: u32 = 0x7f800000u;
+        return bitcast<f32>(bits);
+    }
+    if (saw_neg_inf) {
+        var bits: u32 = 0xff800000u;
+        return bitcast<f32>(bits);
+    }
+    return acc * scale;
+}
+
+fn accum_weighted_v(acc: f32, w: f32, vv: f32, qnan: f32) -> f32 {
+    let ab = bitcast<u32>(acc);
+    let vb = bitcast<u32>(vv);
+    if ((ab & 0x7f800000u) != 0x7f800000u && (vb & 0x7f800000u) != 0x7f800000u) {
+        return acc + w * vv;
+    }
+    if (is_nan_bits(ab) || is_nan_bits(vb)) {
+        return qnan;
+    }
+    if (is_inf_bits(vb)) {
+        if ((bitcast<u32>(w) & 0x7fffffffu) == 0u) {
+            return qnan;
+        }
+        if (is_inf_bits(ab) && ab != vb) {
+            return qnan;
+        }
+        return vv;
+    }
+    return acc;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn tensor_scaled_dot_product_attention(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let lid = lid_v.x;
+    let valid = wid.x < (params.total_rows - params.base_row);
+    let causal = (params.flags & 1u) != 0u;
+    let head_major = (params.flags & 2u) != 0u;
+
+    var q_base: u32 = 0u;
+    var k_base: u32 = 0u;
+    var v_base: u32 = 0u;
+    var o_base: u32 = 0u;
+    var k_seq_stride: u32 = 0u;
+    var v_seq_stride: u32 = 0u;
+    var active_k: u32 = 0u;
+
+    if (valid) {
+        let row = params.base_row + wid.x;
+        var qi: u32 = 0u;
+        if (head_major) {
+            qi = row % params.lq;
+            let bh = row / params.lq;
+            q_base = row * params.dk;
+            k_base = bh * (params.lk * params.dk);
+            v_base = bh * (params.lk * params.dv);
+            k_seq_stride = params.dk;
+            v_seq_stride = params.dv;
+        } else {
+            let h = row % params.num_heads;
+            let bq = row / params.num_heads;
+            qi = bq % params.lq;
+            let b = bq / params.lq;
+            k_seq_stride = params.num_heads * params.dk;
+            v_seq_stride = params.num_heads * params.dv;
+            q_base = bq * k_seq_stride + h * params.dk;
+            k_base = b * (params.lk * k_seq_stride) + h * params.dk;
+            v_base = b * (params.lk * v_seq_stride) + h * params.dv;
+        }
+        o_base = row * params.dv;
+        if (causal) {
+            active_k = min(qi, params.lk - 1u) + 1u;
+        } else {
+            active_k = params.lk;
+        }
+    }
+
+    let single_tile = active_k <= 256u;
+    var cached_score: f32 = 0.0;
+
+    // Pass 1: row-wise max score (flag bits: 1u = has_finite, 2u = saw_nan_or_pos_inf).
+    var local_max: f32 = 0.0;
+    var local_flags: u32 = 0u;
+    if (valid) {
+        var ki: u32 = lid;
+        loop {
+            if (ki >= active_k) {
+                break;
+            }
+            let sc = dot_qk_scaled(q_base, k_base + ki * k_seq_stride, params.dk, params.scale);
+            if (ki == lid) {
+                cached_score = sc;
+            }
+            let bits = bitcast<u32>(sc);
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                if (bits != 0xff800000u) {
+                    local_flags = local_flags | 2u;
+                }
+            } else {
+                if ((local_flags & 1u) == 0u || sc > local_max) {
+                    local_max = sc;
+                }
+                local_flags = local_flags | 1u;
+            }
+            if (active_k - ki <= 256u) {
+                break;
+            }
+            ki = ki + 256u;
+        }
+    }
+    shared_f[lid] = local_max;
+    shared_u[lid] = local_flags;
+    workgroupBarrier();
+
+    var s: u32 = 128u;
+    loop {
+        if (s == 0u) {
+            break;
+        }
+        if (lid < s) {
+            let fa = shared_u[lid];
+            let fb = shared_u[lid + s];
+            if ((fb & 1u) != 0u) {
+                let vb = shared_f[lid + s];
+                if ((fa & 1u) == 0u || vb > shared_f[lid]) {
+                    shared_f[lid] = vb;
+                }
+            }
+            shared_u[lid] = fa | fb;
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+
+    let max_v = shared_f[0u];
+    let flags = shared_u[0u];
+    let bad = ((flags & 2u) != 0u) || ((flags & 1u) == 0u);
+    workgroupBarrier();
+
+    // Pass 2: sum of max-shifted exponentials.
+    var local_sum: f32 = 0.0;
+    if (valid && !bad) {
+        if (single_tile) {
+            if (lid < active_k) {
+                local_sum = safe_shifted_exp(cached_score, max_v);
+            }
+        } else {
+            var ki: u32 = lid;
+            loop {
+                if (ki >= active_k) {
+                    break;
+                }
+                var sc: f32 = cached_score;
+                if (ki != lid) {
+                    sc = dot_qk_scaled(q_base, k_base + ki * k_seq_stride, params.dk, params.scale);
+                }
+                local_sum = local_sum + safe_shifted_exp(sc, max_v);
+                if (active_k - ki <= 256u) {
+                    break;
+                }
+                ki = ki + 256u;
+            }
+        }
+    }
+    shared_f[lid] = local_sum;
+    workgroupBarrier();
+
+    s = 128u;
+    loop {
+        if (s == 0u) {
+            break;
+        }
+        if (lid < s) {
+            shared_f[lid] = shared_f[lid] + shared_f[lid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let total_sum = shared_f[0u];
+    let bad_row = bad || !is_finite_f32(total_sum) || total_sum <= 0.0;
+    workgroupBarrier();
+
+    // Pass 3: tiled weighted sum over V (loop bound `active_k` is workgroup-uniform).
+    let qnan = quiet_nan_f32();
+    let dv_in_reg = params.dv <= 256u;
+    var reg_acc: f32 = 0.0;
+    var k0: u32 = 0u;
+    loop {
+        if (k0 >= active_k) {
+            break;
+        }
+        let tile_len = min(256u, active_k - k0);
+        let is_last = (active_k - k0) <= 256u;
+        var w_val: f32 = 0.0;
+        if (valid && !bad_row && lid < tile_len) {
+            var sc: f32 = cached_score;
+            if (k0 != 0u) {
+                sc = dot_qk_scaled(q_base, k_base + (k0 + lid) * k_seq_stride, params.dk, params.scale);
+            }
+            w_val = safe_shifted_exp(sc, max_v) / total_sum;
+        }
+        shared_f[lid] = w_val;
+        workgroupBarrier();
+
+        if (valid && !bad_row) {
+            if (dv_in_reg) {
+                if (lid < params.dv) {
+                    var t: u32 = 0u;
+                    loop {
+                        if (t >= tile_len) {
+                            break;
+                        }
+                        let vv = v_buf[v_base + (k0 + t) * v_seq_stride + lid];
+                        reg_acc = accum_weighted_v(reg_acc, shared_f[t], vv, qnan);
+                        t = t + 1u;
+                    }
+                }
+            } else {
+                var d: u32 = lid;
+                loop {
+                    if (d >= params.dv) {
+                        break;
+                    }
+                    var acc: f32 = 0.0;
+                    if (k0 != 0u) {
+                        acc = dst[o_base + d];
+                    }
+                    var t: u32 = 0u;
+                    loop {
+                        if (t >= tile_len) {
+                            break;
+                        }
+                        let vv = v_buf[v_base + (k0 + t) * v_seq_stride + d];
+                        acc = accum_weighted_v(acc, shared_f[t], vv, qnan);
+                        t = t + 1u;
+                    }
+                    if (is_last) {
+                        dst[o_base + d] = canon_zero_f32(acc);
+                    } else {
+                        dst[o_base + d] = acc;
+                    }
+                    if (params.dv - d <= 256u) {
+                        break;
+                    }
+                    d = d + 256u;
+                }
+            }
+        }
+        workgroupBarrier();
+        if (is_last) {
+            break;
+        }
+        k0 = k0 + 256u;
+    }
+
+    if (valid) {
+        if (bad_row) {
+            var d: u32 = lid;
+            loop {
+                if (d >= params.dv) {
+                    break;
+                }
+                dst[o_base + d] = qnan;
+                if (params.dv - d <= 256u) {
+                    break;
+                }
+                d = d + 256u;
+            }
+        } else if (dv_in_reg && lid < params.dv) {
+            dst[o_base + lid] = canon_zero_f32(reg_acc);
+        }
+    }
+}
+"#;
+
+/// All 16 static generic tensor/linear-algebra/warp WGSL compute shaders.
 pub const ALL_TENSOR_SHADERS: &[ShaderDescriptor] = &[
     ShaderDescriptor {
         name: "tensor_conv2d",
@@ -1564,6 +2045,18 @@ pub const ALL_TENSOR_SHADERS: &[ShaderDescriptor] = &[
         entry_point: "tensor_warp_rgb_to_nchw",
         source: TENSOR_WARP_RGB_TO_NCHW_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "tensor_embedding_lookup",
+        entry_point: "tensor_embedding_lookup",
+        source: TENSOR_EMBEDDING_LOOKUP_WGSL,
+        workgroup_size: [TENSOR_WORKGROUP_1D, 1, 1],
+    },
+    ShaderDescriptor {
+        name: "tensor_scaled_dot_product_attention",
+        entry_point: "tensor_scaled_dot_product_attention",
+        source: TENSOR_SCALED_DOT_PRODUCT_ATTENTION_WGSL,
+        workgroup_size: [TENSOR_WORKGROUP_1D, 1, 1],
     },
 ];
 
@@ -1831,6 +2324,48 @@ impl GpuWarpRgbToNchwParams {
     }
 }
 
+/// Parameters for [`GpuTensorDispatch::EmbeddingLookup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuEmbeddingLookupParams {
+    /// Total number of indices to gather (must be a multiple of `seq_len` when
+    /// `num_indices > 0`).
+    pub num_indices: usize,
+    /// Trailing sequence-axis length used to index optional `pos_table`
+    /// (`pos = item % seq_len`).
+    pub seq_len: usize,
+    /// Number of rows in `table` (`1..=TENSOR_MAX_EXACT_F32_INDEX`).
+    pub table_rows: usize,
+    /// Number of columns per row in `table` (and optional `pos_table`, `>= 1`).
+    pub row_dim: usize,
+    /// Number of rows in `pos_table` when supplied (`>= seq_len` and `>= 1`).
+    pub pos_rows: Option<usize>,
+}
+
+/// Parameters for [`GpuTensorDispatch::ScaledDotProductAttention`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuAttentionParams {
+    /// Batch dimension `B`.
+    pub batch: usize,
+    /// Number of attention heads `H` (`>= 1`).
+    pub num_heads: usize,
+    /// Query sequence length `Lq`.
+    pub seq_q: usize,
+    /// Key/value sequence length `Lk` (must be `>= 1` whenever `seq_q > 0`).
+    pub seq_k: usize,
+    /// Per-head query/key dimension `Dk` (`>= 1`).
+    pub head_dim_k: usize,
+    /// Per-head value/output dimension `Dv` (`>= 1`).
+    pub head_dim_v: usize,
+    /// Mask out key positions `ki > qi` when `true`.
+    pub causal: bool,
+    /// Layout selector: `false` for packed `[B, L, H * D]`, `true` for
+    /// head-major `[B, H, L, D]`.
+    pub head_major: bool,
+    /// Optional explicit finite strictly positive scale (`None` uses
+    /// `1.0 / sqrt(head_dim_k)`).
+    pub scale: Option<f32>,
+}
+
 /// Persistent GPU-resident `f32` storage buffer (e.g. reusable weights or a
 /// candidate matrix) allocated via [`GpuTensorRunner::upload_f32`].
 ///
@@ -2058,6 +2593,33 @@ pub enum GpuTensorDispatch<'a, 's> {
         /// Warp, border, and normalization parameters.
         params: GpuWarpRgbToNchwParams,
     },
+    /// Indexed 2D row gather (`indices -> table[idx, :]`) with optional fused
+    /// positional row addition (`pos_table[item % seq_len, :]`).
+    ///
+    /// Invalid or out-of-bounds indices are flagged atomically on the GPU and
+    /// cause [`GpuTensorSession::finish_and_read`] to fail closed.
+    EmbeddingLookup {
+        /// Exact non-negative integer indices encoded as `f32` (`[num_indices]`).
+        indices: GpuTensorRef<'a>,
+        /// Row-major lookup table `[table_rows, row_dim]`.
+        table: GpuTensorRef<'a>,
+        /// Optional row-major positional table `[pos_rows, row_dim]`.
+        pos_table: Option<GpuTensorRef<'a>>,
+        /// Lookup dimensions.
+        params: GpuEmbeddingLookupParams,
+    },
+    /// Single- or multi-head scaled dot-product attention
+    /// `softmax(Q @ K^T * scale + mask) @ V`.
+    ScaledDotProductAttention {
+        /// Query tensor (`[B, Lq, H * Dk]` or `[B, H, Lq, Dk]`).
+        q: GpuTensorRef<'a>,
+        /// Key tensor (`[B, Lk, H * Dk]` or `[B, H, Lk, Dk]`).
+        k: GpuTensorRef<'a>,
+        /// Value tensor (`[B, Lk, H * Dv]` or `[B, H, Lk, Dv]`).
+        v: GpuTensorRef<'a>,
+        /// Attention dimensions, layout, causal mask, and optional scale.
+        params: GpuAttentionParams,
+    },
 }
 
 /// Execution, VRAM, and buffer-pool telemetry returned by
@@ -2102,6 +2664,8 @@ struct TensorPipelines {
     concat: OnceLock<CompiledPipeline>,
     cosine: OnceLock<CompiledPipeline>,
     warp: OnceLock<CompiledPipeline>,
+    embedding_lookup: OnceLock<CompiledPipeline>,
+    sdpa: OnceLock<CompiledPipeline>,
 }
 
 struct SpecializedSpatialWgsl {
@@ -2338,6 +2902,7 @@ impl GpuTensorRunner {
             pool_reuses: 0,
             flushes: 0,
             has_pending_writes: false,
+            status_slot: None,
             runner: self,
         })
     }
@@ -2621,6 +3186,35 @@ impl GpuTensorRunner {
             "tensor_warp_rgb_to_nchw",
         )
     }
+
+    fn embedding_lookup_pipe(&self) -> &CompiledPipeline {
+        self.pipelines.embedding_lookup.get_or_init(|| {
+            let bgl = [
+                bgl_uniform(0),
+                bgl_storage(1, true),
+                bgl_storage(2, true),
+                bgl_storage(3, true),
+                bgl_storage(4, false),
+                bgl_storage(5, false),
+            ];
+            compile_pipeline(
+                &self.backend.device,
+                "libimg-tensor-embedding-lookup",
+                TENSOR_EMBEDDING_LOOKUP_WGSL,
+                "tensor_embedding_lookup",
+                &bgl,
+            )
+        })
+    }
+
+    fn sdpa_pipe(&self) -> &CompiledPipeline {
+        self.pipe_3ro(
+            &self.pipelines.sdpa,
+            "libimg-tensor-sdpa",
+            TENSOR_SCALED_DOT_PRODUCT_ATTENTION_WGSL,
+            "tensor_scaled_dot_product_attention",
+        )
+    }
 }
 
 struct SlotEntry {
@@ -2659,6 +3253,7 @@ pub struct GpuTensorSession<'a> {
     pool_reuses: u32,
     flushes: u32,
     has_pending_writes: bool,
+    status_slot: Option<GpuTensorSlot>,
     runner: &'a GpuTensorRunner,
 }
 
@@ -2812,6 +3407,15 @@ impl<'a> GpuTensorSession<'a> {
                 params,
             } => self.dispatch_cosine(queries, matrix, params),
             GpuTensorDispatch::WarpRgbToNchw { src, params } => self.dispatch_warp(src, params),
+            GpuTensorDispatch::EmbeddingLookup {
+                indices,
+                table,
+                pos_table,
+                params,
+            } => self.dispatch_embedding_lookup(indices, table, pos_table, params),
+            GpuTensorDispatch::ScaledDotProductAttention { q, k, v, params } => {
+                self.dispatch_sdpa(q, k, v, params)
+            }
         }
     }
 
@@ -2837,6 +3441,21 @@ impl<'a> GpuTensorSession<'a> {
                 ref_counts.push(1);
             }
         }
+
+        // Piggyback the internal 4-byte EmbeddingLookup bounds-status slot onto
+        // the same submit/readback pass when any non-empty lookup ran.
+        let status_pos = if let Some(status) = self.status_slot {
+            if let Some(pos) = unique.iter().position(|&u| u == status) {
+                Some(pos)
+            } else {
+                let pos = unique.len();
+                unique.push(status);
+                ref_counts.push(0);
+                Some(pos)
+            }
+        } else {
+            None
+        };
 
         // Release any unrequested live slots so their VRAM can be reclaimed
         // before staged readback if needed.
@@ -2898,6 +3517,23 @@ impl<'a> GpuTensorSession<'a> {
         if self.reserved_live_bytes > 0 {
             self.ledger.record_free(self.reserved_live_bytes);
             self.reserved_live_bytes = 0;
+        }
+        self.status_slot = None;
+
+        if let Some(pos) = status_pos {
+            let status_bits = unique_data[pos]
+                .as_ref()
+                .and_then(|v| v.first())
+                .map(|v| v.to_bits())
+                .ok_or_else(|| {
+                    ImgError::malformed("internal error: missing EmbeddingLookup status word", None)
+                })?;
+            if status_bits != 0 {
+                return Err(ImgError::malformed(
+                    "EmbeddingLookup index is out of bounds, negative, fractional, or non-finite",
+                    None,
+                ));
+            }
         }
 
         let mut result = Vec::with_capacity(outputs.len());
@@ -3346,12 +3982,24 @@ impl<'a> GpuTensorSession<'a> {
         dst: GpuTensorSlot,
         wg: [u32; 3],
     ) -> ImgResult<()> {
+        self.encode_pass_rw(pipe, label, words, ro, &[dst], wg)
+    }
+
+    fn encode_pass_rw(
+        &mut self,
+        pipe: &CompiledPipeline,
+        label: &str,
+        words: &[u32],
+        ro: &[GpuTensorRef<'a>],
+        rw: &[GpuTensorSlot],
+        wg: [u32; 3],
+    ) -> ImgResult<()> {
         let uniform = self.upload_uniform_words(label, words)?;
         // Track immediately so an early error below cannot drop `uniform` before
         // its pending `queue.write_buffer` is flushed by `Drop` / `ensure_headroom`.
         let uniform_idx = self.uniforms.len();
         self.uniforms.push(uniform);
-        let mut entries = Vec::with_capacity(ro.len() + 2);
+        let mut entries = Vec::with_capacity(ro.len() + rw.len() + 1);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
             resource: self.uniforms[uniform_idx].buffer.as_entire_binding(),
@@ -3363,11 +4011,13 @@ impl<'a> GpuTensorSession<'a> {
                 resource: wgpu::BindingResource::Buffer(binding),
             });
         }
-        let dst_binding = resolve_binding(&self.slots, GpuTensorRef::Slot(dst), label)?;
-        entries.push(wgpu::BindGroupEntry {
-            binding: (ro.len() + 1) as u32,
-            resource: wgpu::BindingResource::Buffer(dst_binding),
-        });
+        for (j, &slot) in rw.iter().enumerate() {
+            let dst_binding = resolve_binding(&self.slots, GpuTensorRef::Slot(slot), label)?;
+            entries.push(wgpu::BindGroupEntry {
+                binding: (ro.len() + 1 + j) as u32,
+                resource: wgpu::BindingResource::Buffer(dst_binding),
+            });
+        }
         let bg = self
             .runner
             .backend
@@ -4201,6 +4851,192 @@ impl<'a> GpuTensorSession<'a> {
                     [wg_x, wg_y, 1],
                 )?;
             }
+        }
+        Ok(dst)
+    }
+
+    fn dispatch_embedding_lookup(
+        &mut self,
+        indices: GpuTensorRef<'a>,
+        table: GpuTensorRef<'a>,
+        pos_table: Option<GpuTensorRef<'a>>,
+        p: GpuEmbeddingLookupParams,
+    ) -> ImgResult<GpuTensorSlot> {
+        if p.table_rows == 0 || p.row_dim == 0 || p.table_rows > TENSOR_MAX_EXACT_F32_INDEX as usize
+        {
+            return Err(ImgError::malformed(
+                format!(
+                    "EmbeddingLookup requires table_rows in 1..={TENSOR_MAX_EXACT_F32_INDEX} and row_dim >= 1, got [{}, {}]",
+                    p.table_rows, p.row_dim
+                ),
+                None,
+            ));
+        }
+        if p.num_indices > 0 && (p.seq_len == 0 || !p.num_indices.is_multiple_of(p.seq_len)) {
+            return Err(ImgError::malformed(
+                format!(
+                    "EmbeddingLookup num_indices ({}) must be a multiple of non-zero seq_len ({})",
+                    p.num_indices, p.seq_len
+                ),
+                None,
+            ));
+        }
+        let table_numel = checked_prod_u32(&[p.table_rows, p.row_dim], "embedding_table")?;
+        let out_numel = checked_prod_u32(&[p.num_indices, p.row_dim], "embedding_out")?;
+        self.expect_numel(indices, p.num_indices, "EmbeddingLookup indices")?;
+        self.expect_numel(table, table_numel, "EmbeddingLookup table")?;
+
+        match (pos_table, p.pos_rows) {
+            (Some(pt), Some(pos_rows)) => {
+                if pos_rows == 0 {
+                    return Err(ImgError::malformed(
+                        "EmbeddingLookup pos_rows must be strictly positive",
+                        None,
+                    ));
+                }
+                if p.seq_len > pos_rows {
+                    return Err(ImgError::malformed_bounds(
+                        format!(
+                            "EmbeddingLookup sequence length ({}) exceeds positional table rows ({pos_rows})",
+                            p.seq_len
+                        ),
+                        None,
+                        pos_rows as u64,
+                        p.seq_len as u64,
+                    ));
+                }
+                let pos_numel = checked_prod_u32(&[pos_rows, p.row_dim], "embedding_pos_table")?;
+                self.expect_numel(pt, pos_numel, "EmbeddingLookup pos_table")?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(ImgError::malformed(
+                    "EmbeddingLookup pos_table and params.pos_rows must both be Some or both None",
+                    None,
+                ));
+            }
+        }
+
+        if out_numel == 0 {
+            return self.alloc_activation(0, "libimg-tensor-embedding-out");
+        }
+
+        let status = match self.status_slot {
+            Some(s) => s,
+            None => {
+                let s = self.alloc_activation(1, "libimg-tensor-embedding-status")?;
+                self.clear_slot(s)?;
+                self.status_slot = Some(s);
+                s
+            }
+        };
+        let dst = self.alloc_activation(out_numel, "libimg-tensor-embedding-out")?;
+        let pipe = self.runner.embedding_lookup_pipe();
+        let pos_ref = pos_table.unwrap_or(table);
+        let has_pos = u32::from(pos_table.is_some());
+        let total_out_u = to_u32(out_numel, "embedding_total_out")?;
+        let table_rows_u = to_u32(p.table_rows, "embedding_table_rows")?;
+        let row_dim_u = to_u32(p.row_dim, "embedding_row_dim")?;
+        let seq_len_u = to_u32(p.seq_len, "embedding_seq_len")?;
+        let max_wg = self.max_wg_per_dim();
+
+        for (base_idx, wg_x) in axis_chunks(total_out_u, TENSOR_WORKGROUP_1D, max_wg) {
+            let words = [
+                total_out_u,
+                table_rows_u,
+                row_dim_u,
+                seq_len_u,
+                has_pos,
+                base_idx,
+                0,
+                0,
+            ];
+            self.encode_pass_rw(
+                pipe,
+                "libimg-tensor-embedding-lookup",
+                &words,
+                &[indices, table, pos_ref],
+                &[dst, status],
+                [wg_x, 1, 1],
+            )?;
+        }
+        Ok(dst)
+    }
+
+    fn dispatch_sdpa(
+        &mut self,
+        q: GpuTensorRef<'a>,
+        k: GpuTensorRef<'a>,
+        v: GpuTensorRef<'a>,
+        p: GpuAttentionParams,
+    ) -> ImgResult<GpuTensorSlot> {
+        if p.num_heads == 0 || p.head_dim_k == 0 || p.head_dim_v == 0 {
+            return Err(ImgError::malformed(
+                "ScaledDotProductAttention num_heads, head_dim_k, and head_dim_v must be strictly positive",
+                None,
+            ));
+        }
+        if p.seq_q > 0 && p.seq_k == 0 {
+            return Err(ImgError::malformed(
+                "ScaledDotProductAttention key/value sequence length must be > 0 when query length > 0",
+                None,
+            ));
+        }
+        let scale = match p.scale {
+            Some(s) => {
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(ImgError::malformed(
+                        format!("ScaledDotProductAttention scale must be finite and > 0, got {s}"),
+                        None,
+                    ));
+                }
+                s
+            }
+            None => (1.0 / (p.head_dim_k as f64).sqrt()) as f32,
+        };
+
+        let q_numel = checked_prod_u32(&[p.batch, p.num_heads, p.seq_q, p.head_dim_k], "sdpa_q")?;
+        let k_numel = checked_prod_u32(&[p.batch, p.num_heads, p.seq_k, p.head_dim_k], "sdpa_k")?;
+        let v_numel = checked_prod_u32(&[p.batch, p.num_heads, p.seq_k, p.head_dim_v], "sdpa_v")?;
+        let out_numel =
+            checked_prod_u32(&[p.batch, p.num_heads, p.seq_q, p.head_dim_v], "sdpa_out")?;
+        self.expect_numel(q, q_numel, "ScaledDotProductAttention Q")?;
+        self.expect_numel(k, k_numel, "ScaledDotProductAttention K")?;
+        self.expect_numel(v, v_numel, "ScaledDotProductAttention V")?;
+
+        let dst = self.alloc_activation(out_numel, "libimg-tensor-sdpa-out")?;
+        if out_numel == 0 {
+            return Ok(dst);
+        }
+
+        let total_rows = checked_prod_u32(&[p.batch, p.num_heads, p.seq_q], "sdpa_rows")?;
+        let total_rows_u = to_u32(total_rows, "sdpa_rows")?;
+        let flags = u32::from(p.causal) | (u32::from(p.head_major) << 1);
+        let pipe = self.runner.sdpa_pipe();
+        let max_wg = self.max_wg_per_dim();
+        for (base_row, wg_x) in axis_chunks(total_rows_u, 1, max_wg) {
+            let words = [
+                total_rows_u,
+                base_row,
+                p.num_heads as u32,
+                p.seq_q as u32,
+                p.seq_k as u32,
+                p.head_dim_k as u32,
+                p.head_dim_v as u32,
+                flags,
+                scale.to_bits(),
+                0,
+                0,
+                0,
+            ];
+            self.encode_pass(
+                pipe,
+                "libimg-tensor-sdpa",
+                &words,
+                &[q, k, v],
+                dst,
+                [wg_x, 1, 1],
+            )?;
         }
         Ok(dst)
     }

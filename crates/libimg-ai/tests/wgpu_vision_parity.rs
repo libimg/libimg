@@ -1779,3 +1779,589 @@ fn e2e_face_detect_align_embed_image_embed_and_segmenter_parity() {
         "E2E PARITY face={d_face:.3e} face_warp_cached={d_face_direct:.3e} img0={d_ie0:.3e} img1={d_ie1:.3e} seg={d_seg:.3e}"
     );
 }
+
+#[test]
+fn embedding_lookup_and_sdpa_cpu_vs_wgpu_parity() {
+    let Some(raw) = acquire_wgpu_backend() else {
+        return;
+    };
+    let budget = ResourceBudget::default();
+    let cpu = CpuVisionBackend::new_simd()
+        .with_max_workers(Some(4))
+        .unwrap();
+    let mut rng = 0x2703_9901_abcd_ef01u64;
+
+    for (mode_label, mode) in [
+        ("staged", GpuStagingMode::Staged),
+        ("zerocopy", GpuStagingMode::ZeroCopy),
+    ] {
+        let tuning = GpuTuning {
+            staging_mode: mode,
+            ..GpuTuning::for_adapter(raw.adapter_info())
+        };
+        let gpu = WgpuVisionBackend::with_tuning(Arc::clone(&raw), tuning).unwrap();
+        let mut worst = 0.0f32;
+
+        // 1. EmbeddingLookup (with and without position_weight, -0.0, cached, rank-1/2/3).
+        let mut emb_ws = WeightStore::new();
+        emb_ws
+            .insert("tok", rand_tensor(&[37, 19], &mut rng, 0.5))
+            .unwrap();
+        emb_ws
+            .insert("pos", rand_tensor(&[16, 19], &mut rng, 0.3))
+            .unwrap();
+        let emb_ws = Arc::new(emb_ws);
+
+        for use_pos in [false, true] {
+            let mut g = VisionGraph::new();
+            let inp = g.add_input("ids").unwrap();
+            let out = g
+                .add_node(
+                    "emb",
+                    TensorOp::EmbeddingLookup {
+                        weight: "tok".into(),
+                        position_weight: use_pos.then(|| "pos".into()),
+                    },
+                    vec![inp],
+                )
+                .unwrap();
+            g.set_outputs(vec![out]).unwrap();
+
+            let cache = gpu
+                .upload_graph_weights(&g, Arc::clone(&emb_ws), &budget)
+                .unwrap();
+            assert_eq!(cache.len(), if use_pos { 2 } else { 1 });
+
+            for (shape, vals) in [
+                (vec![5], vec![-0.0, 0.0, 1.0, 36.0, 17.0]),
+                (
+                    vec![2, 6],
+                    vec![
+                        0.0, 3.0, 36.0, 12.0, 7.0, 1.0, -0.0, 5.0, 9.0, 19.0, 22.0, 35.0,
+                    ],
+                ),
+                (
+                    vec![2, 2, 3],
+                    vec![
+                        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 36.0,
+                    ],
+                ),
+                (vec![1, 0], vec![]),
+                (vec![0, 8], vec![]),
+            ] {
+                let x = tensor(&shape, vals);
+                let (co, _) = cpu
+                    .execute(&g, &emb_ws, std::slice::from_ref(&x), &budget)
+                    .unwrap();
+                let (go, _, gst) = gpu
+                    .execute_with_stats(&g, &emb_ws, std::slice::from_ref(&x), &budget)
+                    .unwrap();
+                assert_eq!(gst.transfer.vram_live_bytes, 0);
+                assert_eq!(go[0].shape(), co[0].shape());
+                let d = assert_slice_parity(
+                    go[0].as_slice(),
+                    co[0].as_slice(),
+                    TOL,
+                    &format!("{mode_label}/emb/pos={use_pos}/{shape:?}"),
+                );
+                worst = worst.max(d);
+
+                let (gco, _, gcst) = gpu
+                    .execute_cached(&g, &cache, std::slice::from_ref(&x), &budget)
+                    .unwrap();
+                assert_eq!(gcst.transfer.vram_live_bytes, 0);
+                let dc = assert_slice_parity(
+                    gco[0].as_slice(),
+                    co[0].as_slice(),
+                    TOL,
+                    &format!("{mode_label}/emb_cached/pos={use_pos}/{shape:?}"),
+                );
+                worst = worst.max(dc);
+            }
+
+            // Direct-input OOB/negative/fractional/NaN fails closed on both CPU and GPU.
+            for bad in [37.0f32, -1.0, 2.25, f32::NAN, f32::INFINITY, 16_777_216.0] {
+                let x = tensor(&[1, 2], vec![0.0, bad]);
+                assert!(
+                    cpu.execute(&g, &emb_ws, std::slice::from_ref(&x), &budget)
+                        .is_err()
+                );
+                assert!(
+                    gpu.execute(&g, &emb_ws, std::slice::from_ref(&x), &budget)
+                        .is_err()
+                );
+            }
+            if use_pos {
+                let too_long = tensor(&[1, 17], vec![0.0; 17]);
+                assert!(
+                    cpu.execute(&g, &emb_ws, std::slice::from_ref(&too_long), &budget)
+                        .is_err()
+                );
+                assert!(
+                    gpu.execute(&g, &emb_ws, std::slice::from_ref(&too_long), &budget)
+                        .is_err()
+                );
+            }
+        }
+
+        // Computed-intermediate GPU indices (`Add -> EmbeddingLookup`) also fail
+        // closed via the on-GPU atomic status word.
+        {
+            let mut g = VisionGraph::new();
+            let a = g.add_input("a").unwrap();
+            let b = g.add_input("b").unwrap();
+            let sum = g.add_node("sum", TensorOp::Add, vec![a, b]).unwrap();
+            let emb = g
+                .add_node(
+                    "emb",
+                    TensorOp::EmbeddingLookup {
+                        weight: "tok".into(),
+                        position_weight: None,
+                    },
+                    vec![sum],
+                )
+                .unwrap();
+            g.set_outputs(vec![emb]).unwrap();
+
+            let ok_ins = [
+                tensor(&[1, 2], vec![10.0, 20.0]),
+                tensor(&[1, 2], vec![5.0, 16.0]),
+            ];
+            let (co, _) = cpu.execute(&g, &emb_ws, &ok_ins, &budget).unwrap();
+            let (go, _) = gpu.execute(&g, &emb_ws, &ok_ins, &budget).unwrap();
+            worst = worst.max(assert_slice_parity(
+                go[0].as_slice(),
+                co[0].as_slice(),
+                TOL,
+                &format!("{mode_label}/emb_computed_ok"),
+            ));
+
+            for delta in [17.0f32, -25.0, 0.5, f32::NAN] {
+                let bad_ins = [
+                    tensor(&[1, 2], vec![10.0, 20.0]),
+                    tensor(&[1, 2], vec![0.0, delta]),
+                ];
+                assert!(cpu.execute(&g, &emb_ws, &bad_ins, &budget).is_err());
+                let g_err = gpu.execute(&g, &emb_ws, &bad_ins, &budget).unwrap_err();
+                assert!(
+                    matches!(g_err, ImgError::MalformedContainer { .. }),
+                    "{mode_label} computed delta={delta}: got {g_err:?}"
+                );
+            }
+        }
+
+        // 2. ScaledDotProductAttention: rank-3 & rank-4, causal & bidirectional,
+        // non-power-of-2 d_head (1, 3, 7, 13, 17, 33, 64, 300), Lk > 256, Dv > 256,
+        // Lq != Lk, Dk != Dv, explicit scale, and 0-length.
+        let empty_ws = WeightStore::new();
+        type SdpaCase = (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            bool,
+            bool,
+            Option<f32>,
+        );
+        let cases: [SdpaCase; 15] = [
+            // (b, h, lq, lk, dk, dv, causal, head_major, scale)
+            (1, 1, 5, 5, 1, 1, false, false, None),
+            (1, 1, 5, 5, 3, 7, true, false, None),
+            (2, 3, 7, 7, 7, 7, true, false, None),
+            (2, 3, 7, 11, 13, 17, false, false, Some(0.25)),
+            (1, 4, 11, 6, 17, 13, true, false, None),
+            (1, 2, 9, 9, 33, 33, true, true, None),
+            (2, 4, 12, 12, 64, 64, false, true, None),
+            (1, 4, 77, 77, 32, 32, true, false, None),
+            (1, 2, 3, 300, 17, 13, false, false, None), // Lk > 256
+            (1, 1, 260, 270, 7, 5, true, true, None),   // causal crossing 256
+            (1, 1, 4, 9, 13, 300, false, false, None),  // Dv > 256, single tile
+            (1, 1, 2, 280, 11, 300, false, true, None), // Lk > 256 AND Dv > 256
+            (1, 2, 0, 0, 7, 5, true, false, None),      // 0-length self-attn
+            (1, 2, 0, 4, 7, 5, false, true, None),      // 0-length query
+            (0, 2, 4, 4, 7, 5, true, false, None),      // 0-batch
+        ];
+        for (b, h, lq, lk, dk, dv, causal, head_major, scale) in cases {
+            let mut g = VisionGraph::new();
+            let qi = g.add_input("q").unwrap();
+            let ki = g.add_input("k").unwrap();
+            let vi = g.add_input("v").unwrap();
+            let o = g
+                .add_node(
+                    "sdpa",
+                    TensorOp::ScaledDotProductAttention {
+                        num_heads: h,
+                        causal,
+                        scale,
+                    },
+                    vec![qi, ki, vi],
+                )
+                .unwrap();
+            g.set_outputs(vec![o]).unwrap();
+
+            let (qs, ks, vs) = if head_major {
+                (vec![b, h, lq, dk], vec![b, h, lk, dk], vec![b, h, lk, dv])
+            } else {
+                (
+                    vec![b, lq, h * dk],
+                    vec![b, lk, h * dk],
+                    vec![b, lk, h * dv],
+                )
+            };
+            let ins = [
+                rand_tensor(&qs, &mut rng, 0.8),
+                rand_tensor(&ks, &mut rng, 0.8),
+                rand_tensor(&vs, &mut rng, 0.8),
+            ];
+            let (co, _) = cpu.execute(&g, &empty_ws, &ins, &budget).unwrap();
+            let (go, _, gst) = gpu
+                .execute_with_stats(&g, &empty_ws, &ins, &budget)
+                .unwrap();
+            assert_eq!(gst.transfer.vram_live_bytes, 0);
+            assert_eq!(go[0].shape(), co[0].shape());
+            let d = assert_slice_parity(
+                go[0].as_slice(),
+                co[0].as_slice(),
+                TOL,
+                &format!(
+                    "{mode_label}/sdpa/b={b},h={h},lq={lq},lk={lk},dk={dk},dv={dv},c={causal},hm={head_major}"
+                ),
+            );
+            worst = worst.max(d);
+        }
+
+        // Aliased [x, x, x] self-attention + non-finite score parity + Lq>0,Lk=0 error.
+        {
+            let mut g = VisionGraph::new();
+            let xi = g.add_input("x").unwrap();
+            let o = g
+                .add_node(
+                    "sdpa",
+                    TensorOp::ScaledDotProductAttention {
+                        num_heads: 2,
+                        causal: true,
+                        scale: None,
+                    },
+                    vec![xi, xi, xi],
+                )
+                .unwrap();
+            g.set_outputs(vec![o]).unwrap();
+            let x = rand_tensor(&[1, 6, 10], &mut rng, 0.7);
+            let (co, _) = cpu
+                .execute(&g, &empty_ws, std::slice::from_ref(&x), &budget)
+                .unwrap();
+            let (go, _) = gpu
+                .execute(&g, &empty_ws, std::slice::from_ref(&x), &budget)
+                .unwrap();
+            worst = worst.max(assert_slice_parity(
+                go[0].as_slice(),
+                co[0].as_slice(),
+                TOL,
+                &format!("{mode_label}/sdpa_aliased"),
+            ));
+        }
+        {
+            let mut g = VisionGraph::new();
+            let qi = g.add_input("q").unwrap();
+            let ki = g.add_input("k").unwrap();
+            let vi = g.add_input("v").unwrap();
+            let o = g
+                .add_node(
+                    "sdpa",
+                    TensorOp::ScaledDotProductAttention {
+                        num_heads: 1,
+                        causal: false,
+                        scale: Some(1.0),
+                    },
+                    vec![qi, ki, vi],
+                )
+                .unwrap();
+            g.set_outputs(vec![o]).unwrap();
+
+            // Single -inf score -> weight 0; +inf / NaN / all -inf -> NaN.
+            for (k_vals, tag) in [
+                (vec![f32::NEG_INFINITY, 0.0], "one_neginf"),
+                (vec![f32::NEG_INFINITY, f32::NEG_INFINITY], "all_neginf"),
+                (vec![f32::INFINITY, 0.0], "posinf"),
+                (vec![f32::NAN, 0.0], "nan"),
+            ] {
+                let ins = [
+                    tensor(&[1, 1, 1], vec![1.0]),
+                    tensor(&[1, 2, 1], k_vals),
+                    tensor(&[1, 2, 2], vec![10.0, 20.0, 3.0, -4.0]),
+                ];
+                let (co, _) = cpu.execute(&g, &empty_ws, &ins, &budget).unwrap();
+                let (go, _) = gpu.execute(&g, &empty_ws, &ins, &budget).unwrap();
+                assert_slice_parity(
+                    go[0].as_slice(),
+                    co[0].as_slice(),
+                    TOL,
+                    &format!("{mode_label}/sdpa_{tag}"),
+                );
+            }
+
+            let bad_ins = [
+                tensor(&[1, 2, 3], vec![0.0; 6]),
+                tensor(&[1, 0, 3], vec![]),
+                tensor(&[1, 0, 3], vec![]),
+            ];
+            assert!(cpu.execute(&g, &empty_ws, &bad_ins, &budget).is_err());
+            assert!(gpu.execute(&g, &empty_ws, &bad_ins, &budget).is_err());
+        }
+
+        eprintln!("PARITY [{mode_label}] EmbeddingLookup+SDPA worst max_abs_diff = {worst:.3e}");
+    }
+}
+
+#[test]
+fn clip_text_embedder_and_provider_wgpu_e2e_parity() {
+    use libimg_ai::{
+        BackendSelector, ClipBpeTokenizer, ClipTokenizerConfig, GraphTextEmbedder, ProviderKind,
+        ProviderPolicy, TextEmbedder, TextEmbedderConfig, TextPooling, cosine_top_k,
+    };
+    use libimg_hal::{GpuCapabilities, MemoryArchitecture, TargetCapabilities};
+
+    let Some(raw) = acquire_wgpu_backend() else {
+        return;
+    };
+    let budget = ResourceBudget::default();
+    let ctx = 24usize;
+    let d = 24usize; // 3 heads * d_head=8
+    let emb_d = 16usize;
+    let tok = ClipBpeTokenizer::from_byte_level_merges(
+        [
+            ("c", "a"),
+            ("ca", "t</w>"),
+            ("d", "o"),
+            ("do", "g</w>"),
+            ("s", "u"),
+            ("su", "n</w>"),
+        ],
+        ClipTokenizerConfig::default().with_context_length(ctx),
+        &budget,
+    )
+    .unwrap();
+
+    let mut rng = 0x2703_c11b_5566_7788u64;
+    let mut ws = WeightStore::new();
+    let ones = |n: usize| tensor(&[n], vec![1.0; n]);
+    ws.insert("tok", rand_tensor(&[tok.vocab_size(), d], &mut rng, 0.25))
+        .unwrap();
+    ws.insert("pos", rand_tensor(&[ctx, d], &mut rng, 0.1))
+        .unwrap();
+    ws.insert("ln1", ones(d)).unwrap();
+    ws.insert("qw", rand_tensor(&[d, d], &mut rng, 0.12))
+        .unwrap();
+    ws.insert("kw", rand_tensor(&[d, d], &mut rng, 0.12))
+        .unwrap();
+    ws.insert("vw", rand_tensor(&[d, d], &mut rng, 0.12))
+        .unwrap();
+    ws.insert("ow", rand_tensor(&[d, d], &mut rng, 0.12))
+        .unwrap();
+    ws.insert("ln2", ones(d)).unwrap();
+    ws.insert("fc1", rand_tensor(&[d * 2, d], &mut rng, 0.12))
+        .unwrap();
+    ws.insert("fc2", rand_tensor(&[d, d * 2], &mut rng, 0.12))
+        .unwrap();
+    ws.insert("lnf", ones(d)).unwrap();
+    ws.insert("proj", rand_tensor(&[emb_d, d], &mut rng, 0.2))
+        .unwrap();
+
+    let mut g = VisionGraph::new();
+    let ids = g.add_input("input_ids").unwrap();
+    let x0 = g
+        .add_node(
+            "emb",
+            TensorOp::EmbeddingLookup {
+                weight: "tok".into(),
+                position_weight: Some("pos".into()),
+            },
+            vec![ids],
+        )
+        .unwrap();
+    let h1 = g
+        .add_node(
+            "ln1",
+            TensorOp::LayerNorm {
+                weight: Some("ln1".into()),
+                bias: None,
+                eps: 1e-5,
+            },
+            vec![x0],
+        )
+        .unwrap();
+    let q = g
+        .add_node(
+            "q",
+            TensorOp::Linear {
+                weight: "qw".into(),
+                bias: None,
+            },
+            vec![h1],
+        )
+        .unwrap();
+    let k = g
+        .add_node(
+            "k",
+            TensorOp::Linear {
+                weight: "kw".into(),
+                bias: None,
+            },
+            vec![h1],
+        )
+        .unwrap();
+    let v = g
+        .add_node(
+            "v",
+            TensorOp::Linear {
+                weight: "vw".into(),
+                bias: None,
+            },
+            vec![h1],
+        )
+        .unwrap();
+    let a = g
+        .add_node(
+            "sdpa",
+            TensorOp::ScaledDotProductAttention {
+                num_heads: 3,
+                causal: true,
+                scale: None,
+            },
+            vec![q, k, v],
+        )
+        .unwrap();
+    let ao = g
+        .add_node(
+            "o",
+            TensorOp::Linear {
+                weight: "ow".into(),
+                bias: None,
+            },
+            vec![a],
+        )
+        .unwrap();
+    let x1 = g.add_node("r1", TensorOp::Add, vec![x0, ao]).unwrap();
+    let h2 = g
+        .add_node(
+            "ln2",
+            TensorOp::LayerNorm {
+                weight: Some("ln2".into()),
+                bias: None,
+                eps: 1e-5,
+            },
+            vec![x1],
+        )
+        .unwrap();
+    let m1 = g
+        .add_node(
+            "fc1",
+            TensorOp::Linear {
+                weight: "fc1".into(),
+                bias: None,
+            },
+            vec![h2],
+        )
+        .unwrap();
+    let mg = g.add_node("gelu", TensorOp::GELU, vec![m1]).unwrap();
+    let m2 = g
+        .add_node(
+            "fc2",
+            TensorOp::Linear {
+                weight: "fc2".into(),
+                bias: None,
+            },
+            vec![mg],
+        )
+        .unwrap();
+    let x2 = g.add_node("r2", TensorOp::Add, vec![x1, m2]).unwrap();
+    let lnf = g
+        .add_node(
+            "lnf",
+            TensorOp::LayerNorm {
+                weight: Some("lnf".into()),
+                bias: None,
+                eps: 1e-5,
+            },
+            vec![x2],
+        )
+        .unwrap();
+    g.set_outputs(vec![lnf]).unwrap();
+
+    let cfg = TextEmbedderConfig {
+        embedding_dim: emb_d,
+        pooling: TextPooling::Eos,
+        projection_weight: Some("proj".into()),
+    };
+    let cpu_te = GraphTextEmbedder::new(
+        CpuVisionBackend::new_simd(),
+        g.clone(),
+        ws.clone(),
+        tok.clone(),
+        cfg.clone(),
+        None,
+    )
+    .unwrap();
+    let gpu_be = WgpuVisionBackend::from_backend_tuned(Arc::clone(&raw)).unwrap();
+    let gpu_te = GraphTextEmbedder::new(gpu_be, g, ws, tok, cfg, None).unwrap();
+
+    let queries = ["a cat in the sun", "dog!", "   ", "café 📷"];
+    let c_vecs = cpu_te.embed_texts(&queries, &budget).unwrap();
+    let g_vecs = gpu_te.embed_texts(&queries, &budget).unwrap();
+    let mut worst = 0.0f32;
+    let mut gallery = Vec::new();
+    for (i, (cv, gv)) in c_vecs.iter().zip(&g_vecs).enumerate() {
+        worst = worst.max(assert_slice_parity(gv, cv, TOL, &format!("clip_e2e/q{i}")));
+        gallery.extend_from_slice(cv);
+    }
+    for (i, gv) in g_vecs.iter().enumerate() {
+        let top = cosine_top_k(gv, &gallery, 2).unwrap();
+        assert_eq!(
+            top[0].index, i,
+            "query {i} should rank its aligned image first"
+        );
+        assert!((top[0].score - 1.0).abs() <= TOL);
+    }
+
+    // BackendSelector live build: allow_software_gpu=true selects Wgpu;
+    // on a software-only host, allow_software_gpu=false falls back to CPU.
+    let info = raw.adapter_info();
+    let gpu_caps = GpuCapabilities {
+        memory_architecture: if info.is_software_fallback {
+            MemoryArchitecture::Software
+        } else {
+            MemoryArchitecture::Discrete
+        },
+        max_workgroup_size: info.max_workgroup_size,
+        max_workgroup_invocations: info.max_workgroup_invocations,
+        max_workgroup_storage_bytes: info.max_workgroup_storage_bytes,
+        max_buffer_bytes: (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes),
+        ..GpuCapabilities::default()
+    };
+    let caps = TargetCapabilities::detect().with_gpu(gpu_caps);
+    let built_gpu = BackendSelector::new()
+        .with_policy(
+            ProviderPolicy::prefer_gpu()
+                .with_allow_software_gpu(true)
+                .with_max_vram_bytes(Some(64 * 1024 * 1024)),
+        )
+        .build(&caps)
+        .unwrap();
+    assert_eq!(built_gpu.kind(), ProviderKind::Wgpu);
+
+    if info.is_software_fallback {
+        // Even if caller advertises Discrete in caps, runtime build rejects the
+        // live software adapter and falls back cleanly to CpuSimd/CpuScalar.
+        let spoofed = TargetCapabilities::detect().with_gpu(GpuCapabilities::default());
+        let fb = BackendSelector::new().build(&spoofed).unwrap();
+        assert!(matches!(
+            fb.kind(),
+            ProviderKind::CpuSimd | ProviderKind::CpuScalar
+        ));
+        assert_eq!(fb.fallback_from(), Some(ProviderKind::Wgpu));
+    }
+
+    eprintln!("E2E PARITY clip_text_embedder worst max_abs_diff = {worst:.3e}");
+}

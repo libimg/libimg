@@ -1,6 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use libimg::SimulationTarget;
+#[cfg(feature = "ai")]
+use libimg_bench::ai_bench::{
+    AiBenchFormat, AiBenchOptions, AiBenchProfile, DEFAULT_AI_BENCH_SEED, render_ai_bench,
+    run_ai_bench,
+};
 use libimg_bench::dashboard::{
     DashboardExportOptions, export_dashboard_bundle, serve_dashboard_blocking,
 };
@@ -60,6 +65,9 @@ enum TopCommand {
     Simulate(SimulateArgs),
     /// Run unified M20 SOTA comparative benchmarks (codecs, JXL, 37-RAW, color science, wgpu, burst HDR)
     Sota(SotaArgs),
+    /// Run deterministic stateless `libimg-ai` micro-benchmarks (no SQLite writes)
+    #[cfg(feature = "ai")]
+    Ai(AiArgs),
     /// Headless stdio worker endpoint invoked over SSH
     Worker(WorkerArgs),
 }
@@ -75,6 +83,8 @@ enum BenchCommand {
     Dashboard(DashboardArgs),
     Simulate(SimulateArgs),
     Sota(SotaArgs),
+    #[cfg(feature = "ai")]
+    Ai(AiArgs),
     Worker(WorkerArgs),
 }
 
@@ -365,6 +375,38 @@ struct SotaArgs {
     notes: Option<String>,
 }
 
+#[cfg(feature = "ai")]
+#[derive(Args, Debug)]
+struct AiArgs {
+    /// Workload size profile (`full` or `smoke`)
+    #[arg(long, default_value = "full")]
+    profile: String,
+    /// Timed iterations per benchmark row (`>= 1`)
+    #[arg(long, default_value_t = 3)]
+    runs: usize,
+    /// Warmup iterations before timing each row
+    #[arg(long, default_value_t = 1)]
+    warmup: usize,
+    /// Multi-threaded CPU worker count (`1..=12`)
+    #[arg(long, default_value_t = 12)]
+    mt_threads: usize,
+    /// Deterministic PRNG seed for synthetic inputs and weights
+    #[arg(long, default_value_t = DEFAULT_AI_BENCH_SEED)]
+    seed: u64,
+    /// Output format (`both`, `json`, or `md`)
+    #[arg(long, default_value = "both")]
+    format: String,
+    /// Skip `wgpu` benchmark rows even when compiled with `feature = "wgpu"`
+    #[arg(long)]
+    skip_wgpu: bool,
+    /// Optional substring filter applied to workload names
+    #[arg(long)]
+    filter: Option<String>,
+    /// Write rendered output to a file instead of stdout
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 #[derive(Args, Debug)]
 struct WorkerArgs {
     /// Run newline-delimited JSONL WorkerRequest/WorkerEvent protocol over stdin/stdout
@@ -404,6 +446,8 @@ fn run() -> Result<ExitCode> {
         TopCommand::Dashboard(a) => BenchCommand::Dashboard(a),
         TopCommand::Simulate(a) => BenchCommand::Simulate(a),
         TopCommand::Sota(a) => BenchCommand::Sota(a),
+        #[cfg(feature = "ai")]
+        TopCommand::Ai(a) => BenchCommand::Ai(a),
         TopCommand::Worker(a) => BenchCommand::Worker(a),
     };
 
@@ -663,6 +707,23 @@ fn run() -> Result<ExitCode> {
                 notes: args.notes,
             })?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "ai")]
+        BenchCommand::Ai(args) => {
+            let profile = AiBenchProfile::parse(&args.profile)?;
+            let format = AiBenchFormat::parse(&args.format)?;
+            let report = run_ai_bench(&AiBenchOptions {
+                profile,
+                runs: args.runs,
+                warmup: args.warmup,
+                mt_threads: args.mt_threads,
+                seed: args.seed,
+                skip_wgpu: args.skip_wgpu,
+                filter: args.filter,
+            })?;
+            let rendered = render_ai_bench(&report, format)?;
+            emit_output(&rendered, args.out.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
         BenchCommand::Worker(args) => {

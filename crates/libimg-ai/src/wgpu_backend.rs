@@ -21,17 +21,21 @@ use std::sync::Arc;
 use libimg_core::{BudgetTracker, ImgError, ImgResult, ResourceBudget};
 use libimg_ir::ImageViewF32;
 use libimg_wgpu::{
-    GpuActivation, GpuAdapterInfo, GpuConcatInput, GpuConv2dParams, GpuCosineMode, GpuCosineParams,
-    GpuDepthwiseConv2dParams, GpuMatMulParams, GpuPool2dParams, GpuTensorBuffer, GpuTensorDispatch,
-    GpuTensorRef, GpuTensorRunner, GpuTensorSession, GpuTensorSlot, GpuTensorStats, GpuTuning,
-    GpuWarpFilter, GpuWarpRgbToNchwParams, WgpuBackend,
+    GpuActivation, GpuAdapterInfo, GpuAttentionParams, GpuConcatInput, GpuConv2dParams,
+    GpuCosineMode, GpuCosineParams, GpuDepthwiseConv2dParams, GpuEmbeddingLookupParams,
+    GpuMatMulParams, GpuPool2dParams, GpuTensorBuffer, GpuTensorDispatch, GpuTensorRef,
+    GpuTensorRunner, GpuTensorSession, GpuTensorSlot, GpuTensorStats, GpuTuning, GpuWarpFilter,
+    GpuWarpRgbToNchwParams, WgpuBackend,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::align::{FaceLandmarks5, SimilarityAlign, SimilarityTransform2D};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::graph::VisionModelBackend;
-use crate::graph::{GraphNode, GraphRunStats, TensorOp, VisionGraph, WeightStore};
+use crate::graph::{
+    GraphNode, GraphRunStats, TensorOp, VisionGraph, WeightStore, infer_node_output_shape,
+    resolve_attention_layout, resolve_embedding_shape, validate_embedding_indices,
+};
 use crate::tensor::{AiTensor, TensorDType, TensorShape};
 use crate::vector::{CosineMatch, VectorNorm, l2_norm_f32, select_top_k_scores};
 
@@ -550,6 +554,19 @@ impl WgpuVisionBackend {
             }
 
             let out_shape = infer_node_output_shape(node, &in_shapes, weights)?;
+            // Fail closed on the host before uploading/allocating when an
+            // EmbeddingLookup reads a direct graph input; computed intermediate
+            // indices are additionally checked on-GPU via the session's atomic
+            // status word in `finish_and_read`.
+            if let TensorOp::EmbeddingLookup { weight, .. } = &node.op
+                && node.inputs[0].0 < num_inputs
+            {
+                let [table_rows, _] = weights
+                    .require(weight)?
+                    .shape()
+                    .as_2d("EmbeddingLookup weight")?;
+                validate_embedding_indices(inputs[node.inputs[0].0].as_slice(), table_rows)?;
+            }
             let out_bytes = out_shape.check_budget(TensorDType::F32, &eff)?;
             tracker.try_alloc(out_bytes)?;
 
@@ -753,6 +770,10 @@ fn op_weight_names(op: &TensorOp) -> [Option<&str>; 2] {
         | TensorOp::Linear { weight, bias } => [Some(weight.as_str()), bias.as_deref()],
         TensorOp::FoldedBatchNorm { scale, shift } => [Some(scale.as_str()), Some(shift.as_str())],
         TensorOp::LayerNorm { weight, bias, .. } => [weight.as_deref(), bias.as_deref()],
+        TensorOp::EmbeddingLookup {
+            weight,
+            position_weight,
+        } => [Some(weight.as_str()), position_weight.as_deref()],
         TensorOp::MatMul
         | TensorOp::ReLU
         | TensorOp::SiLU
@@ -762,7 +783,8 @@ fn op_weight_names(op: &TensorOp) -> [Option<&str>; 2] {
         | TensorOp::GlobalAvgPool { .. }
         | TensorOp::Softmax { .. }
         | TensorOp::Add
-        | TensorOp::Concat { .. } => [None, None],
+        | TensorOp::Concat { .. }
+        | TensorOp::ScaledDotProductAttention { .. } => [None, None],
     }
 }
 
@@ -789,257 +811,6 @@ fn resolve_weight_ref<'a, 'g>(
     let slot = session.upload_f32(tensor.as_slice())?;
     weight_slots.insert(name, slot);
     Ok(GpuTensorRef::Slot(slot))
-}
-
-fn infer_node_output_shape(
-    node: &GraphNode,
-    in_shapes: &[TensorShape],
-    weights: &WeightStore,
-) -> ImgResult<TensorShape> {
-    match &node.op {
-        TensorOp::Conv2d { weight, params, .. } => {
-            let [n, cin, in_h, in_w] = in_shapes[0].as_nchw("Conv2d input")?;
-            let [cout, w_cin, kh, kw] =
-                weights.require(weight)?.shape().as_nchw("Conv2d weight")?;
-            if n == 0 {
-                return Err(ImgError::malformed("Conv2d batch size must be > 0", None));
-            }
-            if cin != w_cin {
-                return Err(ImgError::malformed_bounds(
-                    "Conv2d input channel mismatch",
-                    None,
-                    w_cin as u64,
-                    cin as u64,
-                ));
-            }
-            let [out_h, out_w] = params.output_hw(in_h, in_w, kh, kw)?;
-            TensorShape::new(vec![n, cout, out_h, out_w])
-        }
-        TensorOp::DepthwiseConv2d { weight, params, .. } => {
-            let [n, c, in_h, in_w] = in_shapes[0].as_nchw("DepthwiseConv2d input")?;
-            let [wc, _, kh, kw] = weights
-                .require(weight)?
-                .shape()
-                .as_nchw("DepthwiseConv2d weight")?;
-            if n == 0 {
-                return Err(ImgError::malformed(
-                    "DepthwiseConv2d batch size must be > 0",
-                    None,
-                ));
-            }
-            if c != wc {
-                return Err(ImgError::malformed_bounds(
-                    "DepthwiseConv2d channel mismatch",
-                    None,
-                    wc as u64,
-                    c as u64,
-                ));
-            }
-            let [out_h, out_w] = params.output_hw(in_h, in_w, kh, kw)?;
-            TensorShape::new(vec![n, c, out_h, out_w])
-        }
-        TensorOp::Linear { weight, .. } => {
-            let Some((&in_k, prefix)) = in_shapes[0].dims().split_last() else {
-                return Err(ImgError::malformed(
-                    "Linear input must have rank >= 1",
-                    None,
-                ));
-            };
-            let [m, k] = weights.require(weight)?.shape().as_2d("Linear weight")?;
-            if in_k != k {
-                return Err(ImgError::malformed_bounds(
-                    "Linear input last dimension does not match weight columns",
-                    None,
-                    k as u64,
-                    in_k as u64,
-                ));
-            }
-            let mut out_dims = prefix.to_vec();
-            out_dims.push(m);
-            TensorShape::new(out_dims)
-        }
-        TensorOp::MatMul => match (in_shapes[0].dims(), in_shapes[1].dims()) {
-            (&[m, k1], &[k2, n]) if k1 == k2 => TensorShape::new(vec![m, n]),
-            (&[b1, m, k1], &[b2, k2, n]) if b1 == b2 && k1 == k2 => {
-                TensorShape::new(vec![b1, m, n])
-            }
-            (ad, bd) => Err(ImgError::malformed(
-                format!("incompatible MatMul shapes {ad:?} and {bd:?}"),
-                None,
-            )),
-        },
-        TensorOp::FoldedBatchNorm { scale, .. } => {
-            let c = match in_shapes[0].dims() {
-                &[_, c, _, _] | &[_, c] => c,
-                other => {
-                    return Err(ImgError::malformed(
-                        format!("FoldedBatchNorm expects [N, C, H, W] or [N, C], got {other:?}"),
-                        None,
-                    ));
-                }
-            };
-            let sl = weights.require(scale)?.shape().as_1d(scale)?;
-            if c != sl {
-                return Err(ImgError::malformed_bounds(
-                    "FoldedBatchNorm channel mismatch",
-                    None,
-                    sl as u64,
-                    c as u64,
-                ));
-            }
-            Ok(in_shapes[0].clone())
-        }
-        TensorOp::LayerNorm { weight, bias, .. } => {
-            let Some(&d) = in_shapes[0].dims().last() else {
-                return Err(ImgError::malformed(
-                    "LayerNorm input must have rank >= 1",
-                    None,
-                ));
-            };
-            if d == 0 {
-                return Err(ImgError::malformed(
-                    "LayerNorm normalized axis must be non-zero",
-                    None,
-                ));
-            }
-            if let Some(wn) = weight {
-                let wl = weights.require(wn)?.shape().as_1d(wn)?;
-                if wl != d {
-                    return Err(ImgError::malformed_bounds(
-                        "LayerNorm weight length mismatch",
-                        None,
-                        d as u64,
-                        wl as u64,
-                    ));
-                }
-            }
-            if let Some(bn) = bias {
-                let bl = weights.require(bn)?.shape().as_1d(bn)?;
-                if bl != d {
-                    return Err(ImgError::malformed_bounds(
-                        "LayerNorm bias length mismatch",
-                        None,
-                        d as u64,
-                        bl as u64,
-                    ));
-                }
-            }
-            Ok(in_shapes[0].clone())
-        }
-        TensorOp::ReLU | TensorOp::SiLU | TensorOp::GELU => Ok(in_shapes[0].clone()),
-        TensorOp::MaxPool2d { params } => {
-            let [n, c, in_h, in_w] = in_shapes[0].as_nchw("MaxPool2d input")?;
-            let [out_h, out_w] = params.output_hw(in_h, in_w)?;
-            TensorShape::new(vec![n, c, out_h, out_w])
-        }
-        TensorOp::UpsampleNearest2x => {
-            let [n, c, in_h, in_w] = in_shapes[0].as_nchw("UpsampleNearest2x input")?;
-            let out_h = in_h
-                .checked_mul(2)
-                .ok_or_else(|| ImgError::overflow("upsample2x_h", Some(in_h as u64), Some(2)))?;
-            let out_w = in_w
-                .checked_mul(2)
-                .ok_or_else(|| ImgError::overflow("upsample2x_w", Some(in_w as u64), Some(2)))?;
-            TensorShape::new(vec![n, c, out_h, out_w])
-        }
-        TensorOp::GlobalAvgPool { keepdims } => {
-            let [n, c, h, w] = in_shapes[0].as_nchw("GlobalAvgPool input")?;
-            if h == 0 || w == 0 {
-                return Err(ImgError::malformed(
-                    "GlobalAvgPool spatial dimensions must be strictly positive",
-                    None,
-                ));
-            }
-            if *keepdims {
-                TensorShape::new(vec![n, c, 1, 1])
-            } else {
-                TensorShape::new(vec![n, c])
-            }
-        }
-        TensorOp::Softmax { axis } => {
-            let dims = in_shapes[0].dims();
-            if *axis >= dims.len() {
-                return Err(ImgError::malformed_bounds(
-                    format!("Softmax axis {axis} out of range for rank {}", dims.len()),
-                    None,
-                    dims.len() as u64,
-                    *axis as u64,
-                ));
-            }
-            if dims[*axis] == 0 {
-                return Err(ImgError::malformed(
-                    "Softmax axis length must be strictly positive",
-                    None,
-                ));
-            }
-            Ok(in_shapes[0].clone())
-        }
-        TensorOp::Add => {
-            if in_shapes[0] != in_shapes[1] {
-                return Err(ImgError::malformed(
-                    format!(
-                        "Add shape mismatch: {:?} vs {:?}",
-                        in_shapes[0].dims(),
-                        in_shapes[1].dims()
-                    ),
-                    None,
-                ));
-            }
-            Ok(in_shapes[0].clone())
-        }
-        TensorOp::Concat { axis } => {
-            let Some(first) = in_shapes.first() else {
-                return Err(ImgError::malformed(
-                    "Concat requires at least one input tensor",
-                    None,
-                ));
-            };
-            let ref_dims = first.dims();
-            if *axis >= ref_dims.len() {
-                return Err(ImgError::malformed_bounds(
-                    format!(
-                        "Concat axis {axis} out of range for rank {}",
-                        ref_dims.len()
-                    ),
-                    None,
-                    ref_dims.len() as u64,
-                    *axis as u64,
-                ));
-            }
-            let mut out_axis = 0usize;
-            for (idx, s) in in_shapes.iter().enumerate() {
-                let d = s.dims();
-                if d.len() != ref_dims.len() {
-                    return Err(ImgError::malformed(
-                        format!(
-                            "Concat input {idx} rank {} does not match {}",
-                            d.len(),
-                            ref_dims.len()
-                        ),
-                        None,
-                    ));
-                }
-                for (ax, (&a, &b)) in d.iter().zip(ref_dims.iter()).enumerate() {
-                    if ax != *axis && a != b {
-                        return Err(ImgError::malformed(
-                            format!("Concat input {idx} dim {ax} mismatch: expected {b}, got {a}"),
-                            None,
-                        ));
-                    }
-                }
-                out_axis = out_axis.checked_add(d[*axis]).ok_or_else(|| {
-                    ImgError::overflow(
-                        "concat_axis_len",
-                        Some(out_axis as u64),
-                        Some(d[*axis] as u64),
-                    )
-                })?;
-            }
-            let mut out_dims = ref_dims.to_vec();
-            out_dims[*axis] = out_axis;
-            TensorShape::new(out_dims)
-        }
-    }
 }
 
 fn require_wref<'a>(r: Option<GpuTensorRef<'a>>, label: &str) -> ImgResult<GpuTensorRef<'a>> {
@@ -1239,6 +1010,59 @@ fn dispatch_graph_node<'a>(
                 inputs: &items,
                 outer,
                 inner,
+            })
+        }
+        TensorOp::EmbeddingLookup {
+            weight,
+            position_weight,
+        } => {
+            let ws = weights.require(weight)?.shape();
+            let ps = match position_weight {
+                Some(pn) => Some(weights.require(pn)?.shape()),
+                None => None,
+            };
+            let (seq_len, table_rows, row_dim, pos_rows, _) =
+                resolve_embedding_shape(&in_shapes[0], ws, ps)?;
+            session.dispatch(&GpuTensorDispatch::EmbeddingLookup {
+                indices: in_refs[0],
+                table: require_wref(w_refs[0], "EmbeddingLookup weight")?,
+                pos_table: w_refs[1],
+                params: GpuEmbeddingLookupParams {
+                    num_indices: in_shapes[0].numel(),
+                    seq_len,
+                    table_rows,
+                    row_dim,
+                    pos_rows,
+                },
+            })
+        }
+        TensorOp::ScaledDotProductAttention {
+            num_heads,
+            causal,
+            scale,
+        } => {
+            let (layout, _) = resolve_attention_layout(
+                &in_shapes[0],
+                &in_shapes[1],
+                &in_shapes[2],
+                *num_heads,
+                *scale,
+            )?;
+            session.dispatch(&GpuTensorDispatch::ScaledDotProductAttention {
+                q: in_refs[0],
+                k: in_refs[1],
+                v: in_refs[2],
+                params: GpuAttentionParams {
+                    batch: layout.batch,
+                    num_heads: layout.num_heads,
+                    seq_q: layout.seq_q,
+                    seq_k: layout.seq_k,
+                    head_dim_k: layout.head_dim_k,
+                    head_dim_v: layout.head_dim_v,
+                    causal: *causal,
+                    head_major: layout.head_major,
+                    scale: *scale,
+                },
             })
         }
     }

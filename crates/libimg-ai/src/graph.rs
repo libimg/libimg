@@ -15,10 +15,13 @@ use libimg_hal::CpuBackend;
 use serde::{Deserialize, Serialize};
 
 use crate::align::canon_zero_f32;
-use crate::parallel::{for_each_row_group_parallel, resolve_workers};
+use crate::parallel::{DEFAULT_AI_PARALLEL_WORK, for_each_row_group_parallel, resolve_workers};
 use crate::safetensors::SafeTensorsFile;
-use crate::tensor::{AiTensor, ModelManifest, TensorDType, TensorShape};
-use crate::vector::{cosine_dot_f32_batch, simd_compiled};
+use crate::tensor::{
+    AiTensor, MAX_EXACT_F32_INDEX, MAX_TENSOR_RANK, ModelManifest, TensorDType, TensorShape,
+    decode_exact_f32_index,
+};
+use crate::vector::{cosine_dot_f32_batch, dot_f32, simd_compiled};
 
 /// Maximum number of compute nodes allowed in a single [`VisionGraph`].
 pub const MAX_GRAPH_NODES: usize = 4_096;
@@ -436,6 +439,42 @@ pub enum TensorOp {
         /// Zero-based axis index (`< rank`).
         axis: usize,
     },
+    /// Gather rows from a 2D embedding table `weight` (`[V, D]`) using exact
+    /// non-negative integer indices stored in `f32` (`[..., L]`, rank
+    /// `1..MAX_TENSOR_RANK`), producing `[..., L, D]`.
+    ///
+    /// When `position_weight` (`[P, D]`) is provided, adds
+    /// `position_weight[pos]` along the trailing input axis (`pos in 0..L`,
+    /// requiring `L <= P`). Any negative (other than `-0.0`), fractional,
+    /// non-finite, `>= 2^24`, or `>= V` index fails closed.
+    EmbeddingLookup {
+        /// Lookup table tensor name in [`WeightStore`] (`[V, D]`,
+        /// `1 <= V <= MAX_EXACT_F32_INDEX`, `D >= 1`).
+        weight: String,
+        /// Optional positional embedding table name in [`WeightStore`]
+        /// (`[P, D]`, `P >= 1`, matching `D`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position_weight: Option<String>,
+    },
+    /// Single- or multi-head scaled dot-product attention over three inputs
+    /// `[Q, K, V]`: `softmax(Q @ K^T * scale + mask) @ V`, where `scale`
+    /// defaults to `1 / sqrt(d_k)` when `None`.
+    ///
+    /// Accepts either packed rank-3 `[B, Lq, H * Dk]`, `[B, Lk, H * Dk]`,
+    /// `[B, Lk, H * Dv] -> [B, Lq, H * Dv]` (directly composable with
+    /// [`TensorOp::Linear`]) or head-major rank-4 `[B, H, Lq, Dk]`,
+    /// `[B, H, Lk, Dk]`, `[B, H, Lk, Dv] -> [B, H, Lq, Dv]`.
+    ScaledDotProductAttention {
+        /// Number of attention heads `H` (`>= 1`).
+        num_heads: usize,
+        /// When `true`, query position `qi` attends only to keys `ki <= qi`
+        /// (masked positions `ki > qi` are skipped without reading `K`/`V`).
+        causal: bool,
+        /// Optional explicit finite strictly positive score scale (`None` uses
+        /// `1.0 / sqrt(d_k)`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f32>,
+    },
 }
 
 /// One topologically ordered node in a [`VisionGraph`].
@@ -642,6 +681,65 @@ impl VisionGraph {
         }
         Ok(())
     }
+
+    /// Validate `self` against `weights` and statically infer the ordered
+    /// output [`TensorShape`]s for `input_shapes` without allocating
+    /// activation buffers.
+    pub fn infer_output_shapes(
+        &self,
+        weights: &WeightStore,
+        input_shapes: &[TensorShape],
+    ) -> ImgResult<Vec<TensorShape>> {
+        self.validate(weights)?;
+        let num_inputs = self.inputs.len();
+        if input_shapes.len() != num_inputs {
+            return Err(ImgError::malformed_bounds(
+                "VisionGraph input shape count mismatch",
+                None,
+                num_inputs as u64,
+                input_shapes.len() as u64,
+            ));
+        }
+        let mut node_shapes: Vec<TensorShape> = Vec::with_capacity(self.nodes.len());
+        let mut in_buf: Vec<TensorShape> = Vec::new();
+        for node in &self.nodes {
+            in_buf.clear();
+            for &tid in &node.inputs {
+                let shape = if tid.0 < num_inputs {
+                    &input_shapes[tid.0]
+                } else {
+                    &node_shapes[tid.0 - num_inputs]
+                };
+                in_buf.push(shape.clone());
+            }
+            node_shapes.push(infer_node_output_shape(node, &in_buf, weights)?);
+        }
+        let mut out = Vec::with_capacity(self.outputs.len());
+        for &tid in &self.outputs {
+            let shape = if tid.0 < num_inputs {
+                &input_shapes[tid.0]
+            } else {
+                &node_shapes[tid.0 - num_inputs]
+            };
+            out.push(shape.clone());
+        }
+        Ok(out)
+    }
+
+    /// Validate `manifest`, verify `weights`'s recorded `.safetensors` SHA-256
+    /// digest against `manifest`, and confirm that statically inferred graph
+    /// output shapes match `manifest.outputs` for `manifest.inputs`.
+    pub fn validate_against_manifest(
+        &self,
+        weights: &WeightStore,
+        manifest: &ModelManifest,
+    ) -> ImgResult<()> {
+        manifest.validate()?;
+        weights.verify_manifest(manifest)?;
+        let in_shapes: Vec<TensorShape> = manifest.inputs.iter().map(|s| s.shape.clone()).collect();
+        let out_shapes = self.infer_output_shapes(weights, &in_shapes)?;
+        manifest.validate_io_shapes(&in_shapes, &out_shapes)
+    }
 }
 
 impl Default for VisionGraph {
@@ -804,6 +902,65 @@ fn validate_node_op(node: &GraphNode, weights: &WeightStore) -> ImgResult<()> {
                 ));
             }
         }
+        TensorOp::EmbeddingLookup {
+            weight,
+            position_weight,
+        } => {
+            check_arity(node, 1)?;
+            let [rows, dim] = weights.require(weight)?.shape().as_2d(weight)?;
+            if rows == 0 || dim == 0 || rows > MAX_EXACT_F32_INDEX as usize {
+                return Err(ImgError::malformed(
+                    format!(
+                        "EmbeddingLookup weight '{weight}' must have shape [V, D] with 1 <= V <= {MAX_EXACT_F32_INDEX} and D >= 1, got [{rows}, {dim}]"
+                    ),
+                    None,
+                ));
+            }
+            if let Some(pn) = position_weight {
+                let [pos_rows, pos_dim] = weights.require(pn)?.shape().as_2d(pn)?;
+                if pos_rows == 0 {
+                    return Err(ImgError::malformed(
+                        format!(
+                            "EmbeddingLookup position_weight '{pn}' row count must be non-zero"
+                        ),
+                        None,
+                    ));
+                }
+                if pos_dim != dim {
+                    return Err(ImgError::malformed_bounds(
+                        format!("EmbeddingLookup position_weight '{pn}' dimension mismatch"),
+                        None,
+                        dim as u64,
+                        pos_dim as u64,
+                    ));
+                }
+            }
+        }
+        TensorOp::ScaledDotProductAttention {
+            num_heads, scale, ..
+        } => {
+            check_arity(node, 3)?;
+            if *num_heads == 0 {
+                return Err(ImgError::malformed(
+                    format!(
+                        "ScaledDotProductAttention num_heads must be >= 1 in node '{}'",
+                        node.name
+                    ),
+                    None,
+                ));
+            }
+            if let Some(s) = *scale
+                && (!s.is_finite() || s <= 0.0)
+            {
+                return Err(ImgError::malformed(
+                    format!(
+                        "ScaledDotProductAttention scale must be finite and > 0 in node '{}', got {s}",
+                        node.name
+                    ),
+                    None,
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -814,21 +971,33 @@ fn validate_node_op(node: &GraphNode, weights: &WeightStore) -> ImgResult<()> {
 pub struct WeightStore {
     tensors: BTreeMap<String, AiTensor>,
     total_bytes: u64,
+    source_sha256: Option<String>,
 }
 
 impl WeightStore {
-    /// Create an empty [`WeightStore`].
+    /// Create an empty [`WeightStore`] with no recorded `.safetensors` digest.
     pub const fn new() -> Self {
         Self {
             tensors: BTreeMap::new(),
             total_bytes: 0,
+            source_sha256: None,
         }
     }
 
     /// Load and decode all tensors from a validated [`SafeTensorsFile`] into
     /// finite `f32` weights, enforcing cumulative `max_live_bytes` and
-    /// `max_total_bytes` via [`BudgetTracker`].
+    /// `max_total_bytes` via [`BudgetTracker`], and recording the container's
+    /// SHA-256 digest for [`Self::verify_manifest`].
     pub fn from_safetensors(sf: &SafeTensorsFile<'_>, budget: &ResourceBudget) -> ImgResult<Self> {
+        let mut store = Self::from_safetensors_inner(sf, budget)?;
+        store.source_sha256 = Some(sf.sha256_hex());
+        Ok(store)
+    }
+
+    fn from_safetensors_inner(
+        sf: &SafeTensorsFile<'_>,
+        budget: &ResourceBudget,
+    ) -> ImgResult<Self> {
         budget.validate()?;
         let tracker = BudgetTracker::new(budget.clone());
         let mut store = Self::new();
@@ -844,17 +1013,22 @@ impl WeightStore {
     }
 
     /// Verify raw `.safetensors` bytes against `manifest`, parse, and decode
-    /// into a finite [`WeightStore`].
+    /// into a finite [`WeightStore`] carrying the verified SHA-256 digest.
     pub fn from_safetensors_bytes_verified(
         bytes: &[u8],
         manifest: &ModelManifest,
         budget: &ResourceBudget,
     ) -> ImgResult<Self> {
         let sf = SafeTensorsFile::from_bytes_verified(bytes, manifest, budget)?;
-        Self::from_safetensors(&sf, budget)
+        let mut store = Self::from_safetensors_inner(&sf, budget)?;
+        store.source_sha256 = Some(manifest.weights_sha256.clone());
+        Ok(store)
     }
 
     /// Insert a finite weight tensor under `name` (replacing any prior entry).
+    ///
+    /// Clears any previously recorded [`Self::source_sha256`] digest because
+    /// the store no longer matches the original `.safetensors` byte buffer.
     pub fn insert(&mut self, name: impl Into<String>, tensor: AiTensor) -> ImgResult<()> {
         let name = name.into();
         if name.is_empty() {
@@ -866,6 +1040,7 @@ impl WeightStore {
             self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len());
         }
         self.total_bytes = self.total_bytes.saturating_add(add);
+        self.source_sha256 = None;
         Ok(())
     }
 
@@ -897,6 +1072,41 @@ impl WeightStore {
     #[inline]
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Largest single resident `f32` weight tensor size in bytes (`0` if empty).
+    pub fn max_tensor_bytes(&self) -> u64 {
+        self.tensors
+            .values()
+            .map(AiTensor::byte_len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Lowercase 64-hex SHA-256 digest of the source `.safetensors` container,
+    /// if loaded via [`Self::from_safetensors`] or
+    /// [`Self::from_safetensors_bytes_verified`] and not subsequently mutated
+    /// via [`Self::insert`].
+    #[inline]
+    pub fn source_sha256(&self) -> Option<&str> {
+        self.source_sha256.as_deref()
+    }
+
+    /// Validate `manifest` and verify that this store carries a matching
+    /// `.safetensors` SHA-256 digest (failing closed when the store was built
+    /// or mutated in memory without a recorded digest, or when digests differ).
+    pub fn verify_manifest(&self, manifest: &ModelManifest) -> ImgResult<()> {
+        manifest.validate()?;
+        let observed = self.source_sha256.as_deref().ok_or_else(|| {
+            ImgError::malformed(
+                format!(
+                    "WeightStore has no recorded SafeTensors SHA-256 digest to verify against manifest '{}' (load via from_safetensors_bytes_verified or pass manifest = None)",
+                    manifest.name
+                ),
+                None,
+            )
+        })?;
+        manifest.verify_digest_hex(observed)
     }
 
     /// Iterate over stored `(name, tensor)` pairs in deterministic sorted order.
@@ -933,6 +1143,22 @@ pub trait VisionModelBackend: Send + Sync {
         inputs: &[AiTensor],
         budget: &ResourceBudget,
     ) -> ImgResult<(Vec<AiTensor>, GraphRunStats)>;
+}
+
+impl<B: VisionModelBackend + ?Sized> VisionModelBackend for std::sync::Arc<B> {
+    fn backend_name(&self) -> &'static str {
+        (**self).backend_name()
+    }
+
+    fn execute(
+        &self,
+        graph: &VisionGraph,
+        weights: &WeightStore,
+        inputs: &[AiTensor],
+        budget: &ResourceBudget,
+    ) -> ImgResult<(Vec<AiTensor>, GraphRunStats)> {
+        (**self).execute(graph, weights, inputs, budget)
+    }
 }
 
 /// Pure-Rust, stateless, FMA-free CPU executor for [`VisionGraph`] with capped
@@ -1263,6 +1489,22 @@ fn eval_node(
         TensorOp::Softmax { axis } => op_softmax(ins[0], *axis, ctx),
         TensorOp::Add => op_add(ins[0], ins[1], ctx),
         TensorOp::Concat { axis } => op_concat(ins, *axis, ctx),
+        TensorOp::EmbeddingLookup {
+            weight,
+            position_weight,
+        } => {
+            let w = weights.require(weight)?;
+            let pw = match position_weight {
+                Some(pn) => Some(weights.require(pn)?),
+                None => None,
+            };
+            op_embedding_lookup(ins[0], w, pw, ctx)
+        }
+        TensorOp::ScaledDotProductAttention {
+            num_heads,
+            causal,
+            scale,
+        } => op_sdpa(ins[0], ins[1], ins[2], *num_heads, *causal, *scale, ctx),
     }
 }
 
@@ -2091,4 +2333,672 @@ fn op_concat(ins: &[&AiTensor], axis: usize, ctx: ExecCtx<'_>) -> ImgResult<(AiT
         }
     }
     Ok((out, 1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttentionLayout {
+    pub(crate) batch: usize,
+    pub(crate) num_heads: usize,
+    pub(crate) seq_q: usize,
+    pub(crate) seq_k: usize,
+    pub(crate) head_dim_k: usize,
+    pub(crate) head_dim_v: usize,
+    pub(crate) head_major: bool,
+}
+
+pub(crate) fn validate_embedding_indices(indices: &[f32], table_rows: usize) -> ImgResult<()> {
+    for (pos, &raw) in indices.iter().enumerate() {
+        if decode_exact_f32_index(raw, table_rows).is_none() {
+            return Err(ImgError::malformed(
+                format!(
+                    "EmbeddingLookup index {raw} at position {pos} is not an exact integer in 0..{table_rows}"
+                ),
+                Some(pos as u64),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_embedding_shape(
+    in_shape: &TensorShape,
+    weight_shape: &TensorShape,
+    pos_shape: Option<&TensorShape>,
+) -> ImgResult<(usize, usize, usize, Option<usize>, TensorShape)> {
+    let dims = in_shape.dims();
+    if dims.is_empty() || dims.len() >= MAX_TENSOR_RANK {
+        return Err(ImgError::malformed(
+            format!(
+                "EmbeddingLookup input rank must be in 1..{MAX_TENSOR_RANK}, got {}",
+                dims.len()
+            ),
+            None,
+        ));
+    }
+    let seq_len = dims[dims.len() - 1];
+    let [table_rows, row_dim] = weight_shape.as_2d("EmbeddingLookup weight")?;
+    if table_rows == 0 || row_dim == 0 || table_rows > MAX_EXACT_F32_INDEX as usize {
+        return Err(ImgError::malformed(
+            format!(
+                "EmbeddingLookup weight must have 1 <= rows <= {MAX_EXACT_F32_INDEX} and dim >= 1, got [{table_rows}, {row_dim}]"
+            ),
+            None,
+        ));
+    }
+    let pos_rows = if let Some(ps) = pos_shape {
+        let [pr, pd] = ps.as_2d("EmbeddingLookup position_weight")?;
+        if pr == 0 {
+            return Err(ImgError::malformed(
+                "EmbeddingLookup position_weight row count must be non-zero",
+                None,
+            ));
+        }
+        if pd != row_dim {
+            return Err(ImgError::malformed_bounds(
+                "EmbeddingLookup position_weight dimension mismatch",
+                None,
+                row_dim as u64,
+                pd as u64,
+            ));
+        }
+        if seq_len > pr {
+            return Err(ImgError::malformed_bounds(
+                format!(
+                    "EmbeddingLookup sequence length ({seq_len}) exceeds positional table rows ({pr})"
+                ),
+                None,
+                pr as u64,
+                seq_len as u64,
+            ));
+        }
+        Some(pr)
+    } else {
+        None
+    };
+    let mut out_dims = dims.to_vec();
+    out_dims.push(row_dim);
+    let out_shape = TensorShape::new(out_dims)?;
+    Ok((seq_len, table_rows, row_dim, pos_rows, out_shape))
+}
+
+pub(crate) fn resolve_attention_layout(
+    q_shape: &TensorShape,
+    k_shape: &TensorShape,
+    v_shape: &TensorShape,
+    num_heads: usize,
+    scale: Option<f32>,
+) -> ImgResult<(AttentionLayout, TensorShape)> {
+    if num_heads == 0 {
+        return Err(ImgError::malformed(
+            "ScaledDotProductAttention num_heads must be strictly positive",
+            None,
+        ));
+    }
+    if let Some(s) = scale
+        && (!s.is_finite() || s <= 0.0)
+    {
+        return Err(ImgError::malformed(
+            format!("ScaledDotProductAttention scale must be finite and > 0, got {s}"),
+            None,
+        ));
+    }
+    let (layout, out_dims) = match (q_shape.dims(), k_shape.dims(), v_shape.dims()) {
+        (&[bq, lq, qd], &[bk, lk, kd], &[bv, lv, vd]) => {
+            if bq != bk || bq != bv || lk != lv || qd != kd {
+                return Err(ImgError::malformed(
+                    format!(
+                        "incompatible rank-3 ScaledDotProductAttention shapes Q={:?}, K={:?}, V={:?}",
+                        q_shape.dims(),
+                        k_shape.dims(),
+                        v_shape.dims()
+                    ),
+                    None,
+                ));
+            }
+            if qd == 0 || vd == 0 || !qd.is_multiple_of(num_heads) || !vd.is_multiple_of(num_heads)
+            {
+                return Err(ImgError::malformed(
+                    format!(
+                        "ScaledDotProductAttention dims (qk={qd}, v={vd}) must be positive multiples of num_heads ({num_heads})"
+                    ),
+                    None,
+                ));
+            }
+            (
+                AttentionLayout {
+                    batch: bq,
+                    num_heads,
+                    seq_q: lq,
+                    seq_k: lk,
+                    head_dim_k: qd / num_heads,
+                    head_dim_v: vd / num_heads,
+                    head_major: false,
+                },
+                vec![bq, lq, vd],
+            )
+        }
+        (&[bq, hq, lq, dk], &[bk, hk, lk, kdk], &[bv, hv, lv, dv]) => {
+            if bq != bk
+                || bq != bv
+                || hq != num_heads
+                || hk != num_heads
+                || hv != num_heads
+                || lk != lv
+                || dk != kdk
+            {
+                return Err(ImgError::malformed(
+                    format!(
+                        "incompatible rank-4 ScaledDotProductAttention shapes Q={:?}, K={:?}, V={:?} for num_heads={num_heads}",
+                        q_shape.dims(),
+                        k_shape.dims(),
+                        v_shape.dims()
+                    ),
+                    None,
+                ));
+            }
+            if dk == 0 || dv == 0 {
+                return Err(ImgError::malformed(
+                    "ScaledDotProductAttention head dimensions must be strictly positive",
+                    None,
+                ));
+            }
+            (
+                AttentionLayout {
+                    batch: bq,
+                    num_heads,
+                    seq_q: lq,
+                    seq_k: lk,
+                    head_dim_k: dk,
+                    head_dim_v: dv,
+                    head_major: true,
+                },
+                vec![bq, num_heads, lq, dv],
+            )
+        }
+        (qd, kd, vd) => {
+            return Err(ImgError::malformed(
+                format!(
+                    "ScaledDotProductAttention expects matching rank-3 [B, L, H*D] or rank-4 [B, H, L, D] shapes, got Q={qd:?}, K={kd:?}, V={vd:?}"
+                ),
+                None,
+            ));
+        }
+    };
+    if layout.seq_q > 0 && layout.seq_k == 0 {
+        return Err(ImgError::malformed(
+            "ScaledDotProductAttention key/value sequence length must be > 0 when query length > 0",
+            None,
+        ));
+    }
+    Ok((layout, TensorShape::new(out_dims)?))
+}
+
+pub(crate) fn infer_node_output_shape(
+    node: &GraphNode,
+    in_shapes: &[TensorShape],
+    weights: &WeightStore,
+) -> ImgResult<TensorShape> {
+    match &node.op {
+        TensorOp::Conv2d { weight, params, .. } => {
+            let [n, cin, in_h, in_w] = in_shapes[0].as_nchw("Conv2d input")?;
+            let [cout, w_cin, kh, kw] =
+                weights.require(weight)?.shape().as_nchw("Conv2d weight")?;
+            if n == 0 {
+                return Err(ImgError::malformed("Conv2d batch size must be > 0", None));
+            }
+            if cin != w_cin {
+                return Err(ImgError::malformed_bounds(
+                    "Conv2d input channel mismatch",
+                    None,
+                    w_cin as u64,
+                    cin as u64,
+                ));
+            }
+            let [out_h, out_w] = params.output_hw(in_h, in_w, kh, kw)?;
+            TensorShape::new(vec![n, cout, out_h, out_w])
+        }
+        TensorOp::DepthwiseConv2d { weight, params, .. } => {
+            let [n, c, in_h, in_w] = in_shapes[0].as_nchw("DepthwiseConv2d input")?;
+            let [wc, _, kh, kw] = weights
+                .require(weight)?
+                .shape()
+                .as_nchw("DepthwiseConv2d weight")?;
+            if n == 0 {
+                return Err(ImgError::malformed(
+                    "DepthwiseConv2d batch size must be > 0",
+                    None,
+                ));
+            }
+            if c != wc {
+                return Err(ImgError::malformed_bounds(
+                    "DepthwiseConv2d channel mismatch",
+                    None,
+                    wc as u64,
+                    c as u64,
+                ));
+            }
+            let [out_h, out_w] = params.output_hw(in_h, in_w, kh, kw)?;
+            TensorShape::new(vec![n, c, out_h, out_w])
+        }
+        TensorOp::Linear { weight, .. } => {
+            let Some((&in_k, prefix)) = in_shapes[0].dims().split_last() else {
+                return Err(ImgError::malformed(
+                    "Linear input must have rank >= 1",
+                    None,
+                ));
+            };
+            let [m, k] = weights.require(weight)?.shape().as_2d("Linear weight")?;
+            if in_k != k {
+                return Err(ImgError::malformed_bounds(
+                    "Linear input last dimension does not match weight columns",
+                    None,
+                    k as u64,
+                    in_k as u64,
+                ));
+            }
+            let mut out_dims = prefix.to_vec();
+            out_dims.push(m);
+            TensorShape::new(out_dims)
+        }
+        TensorOp::MatMul => match (in_shapes[0].dims(), in_shapes[1].dims()) {
+            (&[m, k1], &[k2, n]) if k1 == k2 => TensorShape::new(vec![m, n]),
+            (&[b1, m, k1], &[b2, k2, n]) if b1 == b2 && k1 == k2 => {
+                TensorShape::new(vec![b1, m, n])
+            }
+            (ad, bd) => Err(ImgError::malformed(
+                format!("incompatible MatMul shapes {ad:?} and {bd:?}"),
+                None,
+            )),
+        },
+        TensorOp::FoldedBatchNorm { scale, .. } => {
+            let c = match in_shapes[0].dims() {
+                &[_, c, _, _] | &[_, c] => c,
+                other => {
+                    return Err(ImgError::malformed(
+                        format!("FoldedBatchNorm expects [N, C, H, W] or [N, C], got {other:?}"),
+                        None,
+                    ));
+                }
+            };
+            let sl = weights.require(scale)?.shape().as_1d(scale)?;
+            if c != sl {
+                return Err(ImgError::malformed_bounds(
+                    "FoldedBatchNorm channel mismatch",
+                    None,
+                    sl as u64,
+                    c as u64,
+                ));
+            }
+            Ok(in_shapes[0].clone())
+        }
+        TensorOp::LayerNorm { weight, bias, .. } => {
+            let Some(&d) = in_shapes[0].dims().last() else {
+                return Err(ImgError::malformed(
+                    "LayerNorm input must have rank >= 1",
+                    None,
+                ));
+            };
+            if d == 0 {
+                return Err(ImgError::malformed(
+                    "LayerNorm normalized axis must be non-zero",
+                    None,
+                ));
+            }
+            if let Some(wn) = weight {
+                let wl = weights.require(wn)?.shape().as_1d(wn)?;
+                if wl != d {
+                    return Err(ImgError::malformed_bounds(
+                        "LayerNorm weight length mismatch",
+                        None,
+                        d as u64,
+                        wl as u64,
+                    ));
+                }
+            }
+            if let Some(bn) = bias {
+                let bl = weights.require(bn)?.shape().as_1d(bn)?;
+                if bl != d {
+                    return Err(ImgError::malformed_bounds(
+                        "LayerNorm bias length mismatch",
+                        None,
+                        d as u64,
+                        bl as u64,
+                    ));
+                }
+            }
+            Ok(in_shapes[0].clone())
+        }
+        TensorOp::ReLU | TensorOp::SiLU | TensorOp::GELU => Ok(in_shapes[0].clone()),
+        TensorOp::MaxPool2d { params } => {
+            let [n, c, in_h, in_w] = in_shapes[0].as_nchw("MaxPool2d input")?;
+            let [out_h, out_w] = params.output_hw(in_h, in_w)?;
+            TensorShape::new(vec![n, c, out_h, out_w])
+        }
+        TensorOp::UpsampleNearest2x => {
+            let [n, c, in_h, in_w] = in_shapes[0].as_nchw("UpsampleNearest2x input")?;
+            let out_h = in_h
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("upsample2x_h", Some(in_h as u64), Some(2)))?;
+            let out_w = in_w
+                .checked_mul(2)
+                .ok_or_else(|| ImgError::overflow("upsample2x_w", Some(in_w as u64), Some(2)))?;
+            TensorShape::new(vec![n, c, out_h, out_w])
+        }
+        TensorOp::GlobalAvgPool { keepdims } => {
+            let [n, c, h, w] = in_shapes[0].as_nchw("GlobalAvgPool input")?;
+            if h == 0 || w == 0 {
+                return Err(ImgError::malformed(
+                    "GlobalAvgPool spatial dimensions must be strictly positive",
+                    None,
+                ));
+            }
+            if *keepdims {
+                TensorShape::new(vec![n, c, 1, 1])
+            } else {
+                TensorShape::new(vec![n, c])
+            }
+        }
+        TensorOp::Softmax { axis } => {
+            let dims = in_shapes[0].dims();
+            if *axis >= dims.len() {
+                return Err(ImgError::malformed_bounds(
+                    format!("Softmax axis {axis} out of range for rank {}", dims.len()),
+                    None,
+                    dims.len() as u64,
+                    *axis as u64,
+                ));
+            }
+            if dims[*axis] == 0 {
+                return Err(ImgError::malformed(
+                    "Softmax axis length must be strictly positive",
+                    None,
+                ));
+            }
+            Ok(in_shapes[0].clone())
+        }
+        TensorOp::Add => {
+            if in_shapes[0] != in_shapes[1] {
+                return Err(ImgError::malformed(
+                    format!(
+                        "Add shape mismatch: {:?} vs {:?}",
+                        in_shapes[0].dims(),
+                        in_shapes[1].dims()
+                    ),
+                    None,
+                ));
+            }
+            Ok(in_shapes[0].clone())
+        }
+        TensorOp::Concat { axis } => {
+            let Some(first) = in_shapes.first() else {
+                return Err(ImgError::malformed(
+                    "Concat requires at least one input tensor",
+                    None,
+                ));
+            };
+            let ref_dims = first.dims();
+            if *axis >= ref_dims.len() {
+                return Err(ImgError::malformed_bounds(
+                    format!(
+                        "Concat axis {axis} out of range for rank {}",
+                        ref_dims.len()
+                    ),
+                    None,
+                    ref_dims.len() as u64,
+                    *axis as u64,
+                ));
+            }
+            let mut out_axis = 0usize;
+            for (idx, s) in in_shapes.iter().enumerate() {
+                let d = s.dims();
+                if d.len() != ref_dims.len() {
+                    return Err(ImgError::malformed(
+                        format!(
+                            "Concat input {idx} rank {} does not match {}",
+                            d.len(),
+                            ref_dims.len()
+                        ),
+                        None,
+                    ));
+                }
+                for (ax, (&a, &b)) in d.iter().zip(ref_dims.iter()).enumerate() {
+                    if ax != *axis && a != b {
+                        return Err(ImgError::malformed(
+                            format!("Concat input {idx} dim {ax} mismatch: expected {b}, got {a}"),
+                            None,
+                        ));
+                    }
+                }
+                out_axis = out_axis.checked_add(d[*axis]).ok_or_else(|| {
+                    ImgError::overflow(
+                        "concat_axis_len",
+                        Some(out_axis as u64),
+                        Some(d[*axis] as u64),
+                    )
+                })?;
+            }
+            let mut out_dims = ref_dims.to_vec();
+            out_dims[*axis] = out_axis;
+            TensorShape::new(out_dims)
+        }
+        TensorOp::EmbeddingLookup {
+            weight,
+            position_weight,
+        } => {
+            let ws = weights.require(weight)?.shape();
+            let ps = match position_weight {
+                Some(pn) => Some(weights.require(pn)?.shape()),
+                None => None,
+            };
+            let (_, _, _, _, out_shape) = resolve_embedding_shape(&in_shapes[0], ws, ps)?;
+            Ok(out_shape)
+        }
+        TensorOp::ScaledDotProductAttention {
+            num_heads, scale, ..
+        } => {
+            let (_, out_shape) = resolve_attention_layout(
+                &in_shapes[0],
+                &in_shapes[1],
+                &in_shapes[2],
+                *num_heads,
+                *scale,
+            )?;
+            Ok(out_shape)
+        }
+    }
+}
+
+fn op_embedding_lookup(
+    indices: &AiTensor,
+    weight: &AiTensor,
+    position_weight: Option<&AiTensor>,
+    ctx: ExecCtx<'_>,
+) -> ImgResult<(AiTensor, usize)> {
+    let (seq_len, table_rows, row_dim, _, out_shape) = resolve_embedding_shape(
+        indices.shape(),
+        weight.shape(),
+        position_weight.map(AiTensor::shape),
+    )?;
+    let idx_slice = indices.as_slice();
+    // Validate every index before allocating the output buffer so OOB,
+    // negative, fractional, and non-finite inputs fail closed without panic.
+    validate_embedding_indices(idx_slice, table_rows)?;
+
+    let mut out = ctx.alloc_tensor(out_shape)?;
+    if out.numel() == 0 {
+        return Ok((out, 1));
+    }
+
+    let table = weight.as_slice();
+    let pos_table = position_weight.map(AiTensor::as_slice);
+    let work = out.numel() as u64;
+    let used = for_each_row_group_parallel(
+        out.as_mut_slice(),
+        row_dim,
+        work,
+        ctx.max_workers,
+        |start_item, slice| {
+            for (off, dst_row) in slice.chunks_exact_mut(row_dim).enumerate() {
+                let item = start_item + off;
+                let row = decode_exact_f32_index(idx_slice[item], table_rows).unwrap_or(0);
+                let src_row = &table[row * row_dim..(row + 1) * row_dim];
+                if let Some(pt) = pos_table {
+                    let pos = item % seq_len;
+                    let pos_row = &pt[pos * row_dim..(pos + 1) * row_dim];
+                    for ((d, &tv), &pv) in dst_row.iter_mut().zip(src_row).zip(pos_row) {
+                        *d = tv + pv;
+                    }
+                } else {
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+        },
+    )?;
+    Ok((out, used))
+}
+
+fn op_sdpa(
+    q: &AiTensor,
+    k: &AiTensor,
+    v: &AiTensor,
+    num_heads: usize,
+    causal: bool,
+    scale: Option<f32>,
+    ctx: ExecCtx<'_>,
+) -> ImgResult<(AiTensor, usize)> {
+    let (layout, out_shape) =
+        resolve_attention_layout(q.shape(), k.shape(), v.shape(), num_heads, scale)?;
+    let mut out = ctx.alloc_tensor(out_shape)?;
+    if layout.batch == 0 || out.numel() == 0 {
+        return Ok((out, 1));
+    }
+
+    let h_count = layout.num_heads;
+    let lq = layout.seq_q;
+    let lk = layout.seq_k;
+    let dk = layout.head_dim_k;
+    let dv = layout.head_dim_v;
+    let total_rows = out.numel() / dv;
+    let scale_f64 = scale.map_or_else(|| 1.0 / (dk as f64).sqrt(), f64::from);
+
+    let work = (total_rows as u64)
+        .saturating_mul(lk as u64)
+        .saturating_mul((dk as u64).saturating_add(dv as u64));
+    let requested = resolve_workers(ctx.max_workers)?;
+    let planned_workers = if cfg!(target_arch = "wasm32")
+        || requested <= 1
+        || total_rows <= 1
+        || work < DEFAULT_AI_PARALLEL_WORK
+    {
+        1usize
+    } else {
+        requested.min(total_rows).min(crate::MAX_AI_WORKERS)
+    };
+
+    // Reserve per-worker `f64` score (`lk`) + accumulator (`dv`) scratch under
+    // `BudgetTracker` before launching workers.
+    let scratch_elems = (lk as u64).checked_add(dv as u64).ok_or_else(|| {
+        ImgError::overflow("sdpa_scratch_elems", Some(lk as u64), Some(dv as u64))
+    })?;
+    let per_worker_bytes = scratch_elems.checked_mul(8).ok_or_else(|| {
+        ImgError::overflow("sdpa_scratch_worker_bytes", Some(scratch_elems), Some(8))
+    })?;
+    let total_scratch_bytes = per_worker_bytes
+        .checked_mul(planned_workers as u64)
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "sdpa_scratch_total_bytes",
+                Some(per_worker_bytes),
+                Some(planned_workers as u64),
+            )
+        })?;
+    let budget = ctx.tracker.budget();
+    budget.check_chunk_bytes(per_worker_bytes)?;
+    budget.check_alloc_bytes(total_scratch_bytes)?;
+    ctx.tracker.try_alloc(total_scratch_bytes)?;
+
+    let qs = q.as_slice();
+    let ks = k.as_slice();
+    let vs = v.as_slice();
+    let simd = ctx.simd;
+    let head_major = layout.head_major;
+    let k_seq_stride = if head_major { dk } else { h_count * dk };
+    let v_seq_stride = if head_major { dv } else { h_count * dv };
+
+    let run_res = for_each_row_group_parallel(
+        out.as_mut_slice(),
+        dv,
+        work,
+        Some(planned_workers),
+        |start_row, slice| {
+            let mut scores = vec![0.0f64; lk];
+            let mut acc = vec![0.0f64; dv];
+            for (ri, dst_row) in slice.chunks_exact_mut(dv).enumerate() {
+                let row = start_row + ri;
+                let (qi, q_base, k_base, v_base) = if head_major {
+                    let qi = row % lq;
+                    let bh = row / lq;
+                    (qi, row * dk, bh * lk * dk, bh * lk * dv)
+                } else {
+                    let h = row % h_count;
+                    let bq = row / h_count;
+                    let qi = bq % lq;
+                    let b = bq / lq;
+                    (
+                        qi,
+                        bq * k_seq_stride + h * dk,
+                        b * lk * k_seq_stride + h * dk,
+                        b * lk * v_seq_stride + h * dv,
+                    )
+                };
+                let active_k = if causal { qi.min(lk - 1) + 1 } else { lk };
+                let q_slice = &qs[q_base..q_base + dk];
+
+                let mut max_v = f64::NEG_INFINITY;
+                let mut saw_nan = false;
+                for (ki, slot) in scores[..active_k].iter_mut().enumerate() {
+                    let k_off = k_base + ki * k_seq_stride;
+                    let sc = f64::from(dot_f32(q_slice, &ks[k_off..k_off + dk], simd)) * scale_f64;
+                    *slot = sc;
+                    if sc.is_nan() {
+                        saw_nan = true;
+                    } else if sc > max_v {
+                        max_v = sc;
+                    }
+                }
+                if saw_nan || !max_v.is_finite() {
+                    dst_row.fill(f32::NAN);
+                    continue;
+                }
+
+                let mut sum = 0.0f64;
+                for slot in &mut scores[..active_k] {
+                    let e = (*slot - max_v).exp();
+                    *slot = e;
+                    sum += e;
+                }
+                if !sum.is_finite() || sum <= 0.0 {
+                    dst_row.fill(f32::NAN);
+                    continue;
+                }
+                let inv = 1.0 / sum;
+
+                acc.fill(0.0);
+                for (ki, &e) in scores[..active_k].iter().enumerate() {
+                    let w = e * inv;
+                    let v_off = v_base + ki * v_seq_stride;
+                    let v_slice = &vs[v_off..v_off + dv];
+                    for (a, &vv) in acc.iter_mut().zip(v_slice) {
+                        *a += w * f64::from(vv);
+                    }
+                }
+                for (d, &a) in dst_row.iter_mut().zip(&acc) {
+                    *d = canon_zero_f32(a as f32);
+                }
+            }
+        },
+    );
+    ctx.tracker.free(total_scratch_bytes);
+    let used = run_res?;
+    Ok((out, used))
 }
