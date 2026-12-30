@@ -20876,3 +20876,263 @@ pub(crate) mod grade_kernels {
         }
     }
 }
+
+/// Strictly FMA-free AVX2 spatial row kernels (0-ULP bit-exact with `scalar`).
+pub(crate) mod spatial_fx_kernels {
+    use core::arch::x86_64::{
+        __m256, _mm256_add_ps, _mm256_and_si256, _mm256_andnot_si256, _mm256_blend_ps,
+        _mm256_castps_si256, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
+        _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_si256,
+        _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_si256, _mm256_storeu_ps,
+    };
+
+    use crate::scalar;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_px2(pair: &[[f32; 4]; 2]) -> __m256 {
+        // SAFETY: `pair` is a valid reference to 8 contiguous `f32`s (32 bytes);
+        // `_mm256_loadu_ps` permits arbitrary alignment.
+        unsafe { _mm256_loadu_ps(pair.as_ptr().cast::<f32>()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn store_px2(pair: &mut [[f32; 4]; 2], v: __m256) {
+        // SAFETY: `pair` is a valid exclusive reference to 8 contiguous `f32`s
+        // (32 bytes); `_mm256_storeu_ps` permits arbitrary alignment.
+        unsafe { _mm256_storeu_ps(pair.as_mut_ptr().cast::<f32>(), v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn canon_finite_x8(v: __m256) -> __m256 {
+        let bits = _mm256_castps_si256(v);
+        let abs = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fff_ffff));
+        let non_fin = _mm256_cmpgt_epi32(abs, _mm256_set1_epi32(0x7f7f_ffff));
+        let is_zero = _mm256_cmpeq_epi32(abs, _mm256_setzero_si256());
+        let bad = _mm256_or_si256(non_fin, is_zero);
+        _mm256_castsi256_ps(_mm256_andnot_si256(bad, bits))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn cs_x8(a: __m256, b: __m256) -> (__m256, __m256) {
+        (_mm256_min_ps(a, b), _mm256_max_ps(a, b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn accum_sym_x8(acc: __m256, lo: __m256, hi: __m256, w: __m256) -> __m256 {
+        _mm256_add_ps(acc, _mm256_mul_ps(_mm256_add_ps(lo, hi), w))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn convolve_sym_h_rgba_f32(
+        padded_src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        half_weights: &[f32],
+    ) {
+        let Some((&w0, tail_w)) = half_weights.split_first() else {
+            dst.fill([0.0; 4]);
+            return;
+        };
+        let r = tail_w.len();
+        let Some(span) = r.checked_mul(2) else {
+            return;
+        };
+        let Some(avail) = padded_src.len().checked_sub(span) else {
+            return;
+        };
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return;
+        }
+        let vw0 = _mm256_set1_ps(w0);
+        let (dst_pairs, dst_tail) = dst[..n].as_chunks_mut::<2>();
+        let (dst_quads, rem_pairs) = dst_pairs.as_chunks_mut::<4>();
+        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
+            let x = qi * 8;
+            let (cq, _) = padded_src[x + r..x + r + 8].as_chunks::<2>();
+            let mut a0 = _mm256_mul_ps(load_px2(&cq[0]), vw0);
+            let mut a1 = _mm256_mul_ps(load_px2(&cq[1]), vw0);
+            let mut a2 = _mm256_mul_ps(load_px2(&cq[2]), vw0);
+            let mut a3 = _mm256_mul_ps(load_px2(&cq[3]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = _mm256_set1_ps(w);
+                let (lq, _) = padded_src[x + r - d..x + r - d + 8].as_chunks::<2>();
+                let (hq, _) = padded_src[x + r + d..x + r + d + 8].as_chunks::<2>();
+                a0 = accum_sym_x8(a0, load_px2(&lq[0]), load_px2(&hq[0]), vw);
+                a1 = accum_sym_x8(a1, load_px2(&lq[1]), load_px2(&hq[1]), vw);
+                a2 = accum_sym_x8(a2, load_px2(&lq[2]), load_px2(&hq[2]), vw);
+                a3 = accum_sym_x8(a3, load_px2(&lq[3]), load_px2(&hq[3]), vw);
+            }
+            store_px2(&mut out_q[0], a0);
+            store_px2(&mut out_q[1], a1);
+            store_px2(&mut out_q[2], a2);
+            store_px2(&mut out_q[3], a3);
+        }
+        let base_rem = dst_quads.len() * 8;
+        for (pi, out_p) in rem_pairs.iter_mut().enumerate() {
+            let x = base_rem + pi * 2;
+            let (cp, _) = padded_src[x + r..x + r + 2].as_chunks::<2>();
+            let mut acc = _mm256_mul_ps(load_px2(&cp[0]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = _mm256_set1_ps(w);
+                let (lp, _) = padded_src[x + r - d..x + r - d + 2].as_chunks::<2>();
+                let (hp, _) = padded_src[x + r + d..x + r + d + 2].as_chunks::<2>();
+                acc = accum_sym_x8(acc, load_px2(&lp[0]), load_px2(&hp[0]), vw);
+            }
+            store_px2(out_p, acc);
+        }
+        if !dst_tail.is_empty() {
+            let done = n - dst_tail.len();
+            scalar::convolve_sym_h_rgba_f32(&padded_src[done..], dst_tail, half_weights);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn convolve_sym_v_rgba_f32(
+        rows: &[[f32; 4]],
+        stride: usize,
+        dst: &mut [[f32; 4]],
+        half_weights: &[f32],
+    ) {
+        let Some((&w0, tail_w)) = half_weights.split_first() else {
+            dst.fill([0.0; 4]);
+            return;
+        };
+        let r = tail_w.len();
+        let n0 = dst.len().min(stride);
+        if n0 == 0 {
+            return;
+        }
+        let Some(last_off) = r.checked_mul(2).and_then(|t| t.checked_mul(stride)) else {
+            return;
+        };
+        let Some(rem) = rows.len().checked_sub(last_off) else {
+            return;
+        };
+        let n = n0.min(rem);
+        if n == 0 {
+            return;
+        }
+        let vw0 = _mm256_set1_ps(w0);
+        let (dst_pairs, dst_tail) = dst[..n].as_chunks_mut::<2>();
+        let (dst_quads, rem_pairs) = dst_pairs.as_chunks_mut::<4>();
+        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
+            let x = qi * 8;
+            let co = r * stride + x;
+            let (cq, _) = rows[co..co + 8].as_chunks::<2>();
+            let mut a0 = _mm256_mul_ps(load_px2(&cq[0]), vw0);
+            let mut a1 = _mm256_mul_ps(load_px2(&cq[1]), vw0);
+            let mut a2 = _mm256_mul_ps(load_px2(&cq[2]), vw0);
+            let mut a3 = _mm256_mul_ps(load_px2(&cq[3]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = _mm256_set1_ps(w);
+                let lo_o = (r - d) * stride + x;
+                let hi_o = (r + d) * stride + x;
+                let (lq, _) = rows[lo_o..lo_o + 8].as_chunks::<2>();
+                let (hq, _) = rows[hi_o..hi_o + 8].as_chunks::<2>();
+                a0 = accum_sym_x8(a0, load_px2(&lq[0]), load_px2(&hq[0]), vw);
+                a1 = accum_sym_x8(a1, load_px2(&lq[1]), load_px2(&hq[1]), vw);
+                a2 = accum_sym_x8(a2, load_px2(&lq[2]), load_px2(&hq[2]), vw);
+                a3 = accum_sym_x8(a3, load_px2(&lq[3]), load_px2(&hq[3]), vw);
+            }
+            store_px2(&mut out_q[0], a0);
+            store_px2(&mut out_q[1], a1);
+            store_px2(&mut out_q[2], a2);
+            store_px2(&mut out_q[3], a3);
+        }
+        let base_rem = dst_quads.len() * 8;
+        for (pi, out_p) in rem_pairs.iter_mut().enumerate() {
+            let x = base_rem + pi * 2;
+            let co = r * stride + x;
+            let (cp, _) = rows[co..co + 2].as_chunks::<2>();
+            let mut acc = _mm256_mul_ps(load_px2(&cp[0]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = _mm256_set1_ps(w);
+                let lo_o = (r - d) * stride + x;
+                let hi_o = (r + d) * stride + x;
+                let (lp, _) = rows[lo_o..lo_o + 2].as_chunks::<2>();
+                let (hp, _) = rows[hi_o..hi_o + 2].as_chunks::<2>();
+                acc = accum_sym_x8(acc, load_px2(&lp[0]), load_px2(&hp[0]), vw);
+            }
+            store_px2(out_p, acc);
+        }
+        if !dst_tail.is_empty() {
+            let done = n - dst_tail.len();
+            scalar::convolve_sym_v_rgba_f32(&rows[done..], stride, dst_tail, half_weights);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn median3x3_row_rgba_f32(
+        r0: &[[f32; 4]],
+        r1: &[[f32; 4]],
+        r2: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+    ) {
+        let min_len = r0.len().min(r1.len()).min(r2.len());
+        let Some(avail) = min_len.checked_sub(2) else {
+            return;
+        };
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return;
+        }
+        let (dst_pairs, dst_tail) = dst[..n].as_chunks_mut::<2>();
+        let np = dst_pairs.len() * 2;
+        let (p00, _) = r0[..np].as_chunks::<2>();
+        let (p01, _) = r0[1..1 + np].as_chunks::<2>();
+        let (p02, _) = r0[2..2 + np].as_chunks::<2>();
+        let (p10, _) = r1[..np].as_chunks::<2>();
+        let (p11, _) = r1[1..1 + np].as_chunks::<2>();
+        let (p12, _) = r1[2..2 + np].as_chunks::<2>();
+        let (p20, _) = r2[..np].as_chunks::<2>();
+        let (p21, _) = r2[1..1 + np].as_chunks::<2>();
+        let (p22, _) = r2[2..2 + np].as_chunks::<2>();
+
+        for (i, out_p) in dst_pairs.iter_mut().enumerate() {
+            let center_raw = load_px2(&p11[i]);
+            let (a0, a1) = cs_x8(
+                canon_finite_x8(load_px2(&p00[i])),
+                canon_finite_x8(load_px2(&p01[i])),
+            );
+            let (a1, a2) = cs_x8(a1, canon_finite_x8(load_px2(&p02[i])));
+            let (a0, a1) = cs_x8(a0, a1);
+
+            let (b0, b1) = cs_x8(
+                canon_finite_x8(load_px2(&p10[i])),
+                canon_finite_x8(center_raw),
+            );
+            let (b1, b2) = cs_x8(b1, canon_finite_x8(load_px2(&p12[i])));
+            let (b0, b1) = cs_x8(b0, b1);
+
+            let (c0, c1) = cs_x8(
+                canon_finite_x8(load_px2(&p20[i])),
+                canon_finite_x8(load_px2(&p21[i])),
+            );
+            let (c1, c2) = cs_x8(c1, canon_finite_x8(load_px2(&p22[i])));
+            let (c0, c1) = cs_x8(c0, c1);
+
+            let m0 = _mm256_max_ps(_mm256_max_ps(a0, b0), c0);
+            let m2 = _mm256_min_ps(_mm256_min_ps(a2, b2), c2);
+            let (d0, d1) = cs_x8(a1, b1);
+            let d1 = _mm256_min_ps(d1, c1);
+            let m1 = _mm256_max_ps(d0, d1);
+
+            let (e0, e1) = cs_x8(m0, m1);
+            let e1 = _mm256_min_ps(e1, m2);
+            let med = _mm256_max_ps(e0, e1);
+            store_px2(out_p, _mm256_blend_ps::<0b1000_1000>(med, center_raw));
+        }
+        if !dst_tail.is_empty() {
+            scalar::median3x3_row_rgba_f32(&r0[np..], &r1[np..], &r2[np..], dst_tail);
+        }
+    }
+}

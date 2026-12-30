@@ -5386,6 +5386,155 @@ pub fn mask_eval_f32(out: &mut [f32], params: &SimdMaskParams<'_>) {
     scalar::mask_eval_f32(out, params);
 }
 
+/// Apply strictly FMA-free symmetric-odd 1D horizontal convolution over a
+/// pre-padded RGBA `f32` row using `half_weights = [w_0, w_1, ..., w_r]`
+/// (`r = half_weights.len() - 1`), processing
+/// `min(dst.len(), padded_src.len() - 2 * r)` pixels with zero heap allocation.
+///
+/// Empty `half_weights` fills `dst` with `[0.0; 4]`; if
+/// `padded_src.len() < 2 * r`, `dst` is left unchanged. Bit-exact (0 ULP) with
+/// [`scalar::convolve_sym_h_rgba_f32`] across `x86_64` AVX2, `aarch64` NEON,
+/// and `wasm32` `simd128`.
+#[inline]
+pub fn convolve_sym_h_rgba_f32(
+    padded_src: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+    half_weights: &[f32],
+) {
+    if dst.is_empty() {
+        return;
+    }
+    if half_weights.is_empty() {
+        dst.fill([0.0; 4]);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::spatial_fx_kernels::convolve_sym_h_rgba_f32(padded_src, dst, half_weights)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::spatial_fx_kernels::convolve_sym_h_rgba_f32(padded_src, dst, half_weights)
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::spatial_fx_kernels::convolve_sym_h_rgba_f32(padded_src, dst, half_weights);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::convolve_sym_h_rgba_f32(padded_src, dst, half_weights);
+}
+
+/// Apply strictly FMA-free symmetric-odd 1D vertical convolution over
+/// `2 * r + 1` contiguous strided RGBA `f32` rows using
+/// `half_weights = [w_0, w_1, ..., w_r]`, processing
+/// `min(dst.len(), stride, rows.len() - 2 * r * stride)` pixels with zero heap
+/// allocation.
+///
+/// Empty `half_weights` fills `dst` with `[0.0; 4]`. Bit-exact (0 ULP) with
+/// [`scalar::convolve_sym_v_rgba_f32`] across `x86_64` AVX2, `aarch64` NEON,
+/// and `wasm32` `simd128`.
+#[inline]
+pub fn convolve_sym_v_rgba_f32(
+    rows: &[[f32; 4]],
+    stride: usize,
+    dst: &mut [[f32; 4]],
+    half_weights: &[f32],
+) {
+    if dst.is_empty() {
+        return;
+    }
+    if half_weights.is_empty() {
+        dst.fill([0.0; 4]);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe {
+                x86_64::spatial_fx_kernels::convolve_sym_v_rgba_f32(rows, stride, dst, half_weights)
+            };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe {
+                aarch64::spatial_fx_kernels::convolve_sym_v_rgba_f32(
+                    rows,
+                    stride,
+                    dst,
+                    half_weights,
+                )
+            };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::spatial_fx_kernels::convolve_sym_v_rgba_f32(rows, stride, dst, half_weights);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::convolve_sym_v_rgba_f32(rows, stride, dst, half_weights);
+}
+
+/// Compute the exact `3×3` per-channel RGB median over three pre-padded RGBA
+/// `f32` rows (`r0`, `r1`, `r2`) using a 19-comparator sorting network,
+/// processing `min(dst.len(), min(r0.len(), r1.len(), r2.len()) - 2)` pixels
+/// with zero heap allocation.
+///
+/// Non-finite (`NaN`/`±Inf`) and `-0.0` RGB inputs canonicalize to `+0.0`;
+/// center alpha `r1[x + 1][3]` is preserved bit-identically. Strictly FMA-free
+/// and bit-exact (0 ULP) with [`scalar::median3x3_row_rgba_f32`] across
+/// `x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`.
+#[inline]
+pub fn median3x3_row_rgba_f32(
+    r0: &[[f32; 4]],
+    r1: &[[f32; 4]],
+    r2: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+) {
+    if dst.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::spatial_fx_kernels::median3x3_row_rgba_f32(r0, r1, r2, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::spatial_fx_kernels::median3x3_row_rgba_f32(r0, r1, r2, dst) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::spatial_fx_kernels::median3x3_row_rgba_f32(r0, r1, r2, dst);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::median3x3_row_rgba_f32(r0, r1, r2, dst);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

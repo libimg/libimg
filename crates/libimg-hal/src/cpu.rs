@@ -2588,6 +2588,9 @@ impl CpuBackend {
     /// `out`, dispatching to `libimg_simd::mask_eval_f32` when
     /// [`Self::simd_enabled`] is active (0-ULP bit-exact with
     /// [`libimg_ops::PreparedMask::eval_row`]).
+    ///
+    /// Matching [`Self::eval_mask_f32_into`], any provided `Some(rgba_row)`
+    /// must have length equal to `out.len()`, including for analytical masks.
     pub fn eval_mask_row_f32(
         &self,
         mask: &libimg_ops::PreparedMask,
@@ -2611,6 +2614,15 @@ impl CpuBackend {
                     src.len() as u64,
                 ));
             }
+        } else if let Some(src) = rgba_row
+            && src.len() != out.len()
+        {
+            return Err(ImgError::malformed_bounds(
+                "mask input RGBA row length does not match output row length",
+                None,
+                out.len() as u64,
+                src.len() as u64,
+            ));
         }
         self.eval_mask_row_dispatch(mask, x0, y, rgba_row, out);
         Ok(())
@@ -2707,5 +2719,65 @@ impl CpuBackend {
         max_workers: Option<usize>,
     ) -> ImgResult<(Vec<f32>, libimg_ops::SparseTileStats)> {
         params.refine_rgba_f32_sparse_parallel(guide, mask, summary, budget, max_workers)
+    }
+
+    #[inline]
+    fn spatial_fx_kernels(&self) -> libimg_ops::SpatialFxKernels {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            return libimg_ops::SpatialFxKernels {
+                convolve_sym_h: libimg_simd::convolve_sym_h_rgba_f32,
+                convolve_sym_v: libimg_simd::convolve_sym_v_rgba_f32,
+                median3x3_row: libimg_simd::median3x3_row_rgba_f32,
+            };
+        }
+        libimg_ops::SpatialFxKernels::SAFE
+    }
+
+    /// Apply a [`libimg_ops::SpatialFx`] primitive over `dims = (width, height)`
+    /// into a newly allocated buffer using halo-padded `256×256` tiles
+    /// (`<= libimg_ops::MAX_GRADE_WORKERS` workers, optional
+    /// [`libimg_ops::MaskTileSummary`] skip), honoring [`Self::simd_enabled`]
+    /// (0-ULP bit-exact with [`libimg_ops::apply_spatial_fx_rgba_f32`]).
+    pub fn apply_spatial_fx_rgba_f32(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        fx: libimg_ops::SpatialFx,
+        options: libimg_ops::SpatialFxOptions<'_>,
+        budget: &libimg_core::ResourceBudget,
+    ) -> ImgResult<(Vec<[f32; 4]>, libimg_ops::SparseTileStats)> {
+        libimg_ops::apply_spatial_fx_rgba_f32_with_kernels(
+            dims,
+            src,
+            fx,
+            options,
+            self.spatial_fx_kernels(),
+            budget,
+        )
+    }
+
+    /// Apply a [`libimg_ops::SpatialFx`] primitive over `dims = (width, height)`
+    /// into caller-provided `out` (leaving `Empty` mask tiles untouched),
+    /// honoring [`Self::simd_enabled`] (0-ULP bit-exact with
+    /// [`libimg_ops::apply_spatial_fx_rgba_f32_into`]).
+    pub fn apply_spatial_fx_rgba_f32_into(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        out: &mut [[f32; 4]],
+        fx: libimg_ops::SpatialFx,
+        options: libimg_ops::SpatialFxOptions<'_>,
+        budget: &libimg_core::ResourceBudget,
+    ) -> ImgResult<libimg_ops::SparseTileStats> {
+        libimg_ops::apply_spatial_fx_rgba_f32_into_with_kernels(
+            dims,
+            src,
+            out,
+            fx,
+            options,
+            self.spatial_fx_kernels(),
+            budget,
+        )
     }
 }

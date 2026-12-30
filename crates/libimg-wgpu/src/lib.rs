@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Safe, portable WebGPU/Vulkan/Metal/DX12 compute backend for `libimg`, combining:
-//! - [`shaders`]: 38 static WGSL compute shaders (`rgba_u8_to_f32`, fused `opchain`, sparse
+//! - [`shaders`]: 41 static WGSL compute shaders (`rgba_u8_to_f32`, fused `opchain`, sparse
 //!   active-tile `masked_lerp_rgba_f32`, `var<workgroup>`-tiled separable `convolve_h`/`convolve_v`,
 //!   `rgba_f32_to_u8`, `tonemap`, separable `resample_h`/`resample_v`, `mipmap_2x2`, SmartRAW
 //!   `hot_pixel`/`bayer_demosaic`/`bayer_rcd`/`bayer_amaze`/`highlight_recover`/
@@ -10,8 +10,9 @@
 //!   `ltm_prep`/`ltm_box_h`/`ltm_box_v`/`ltm_apply`, Burst HDR `burst_align`/`burst_merge`,
 //!   1D/3D `.cube` LUT `cube_lut`, exact ICC v2/v4 `icc_softproof`,
 //!   `var<workgroup>`-tiled separable `sharpen`, fused `rgba_mega`/`sharpen_mega`,
-//!   `StyleProfile` `style_pointwise`/`style_spatial`, single-pass `geometry_warp`, and
-//!   zero-readback `display_export`)
+//!   `StyleProfile` `style_pointwise`/`style_spatial`, single-pass `geometry_warp`,
+//!   zero-readback `display_export`, and M26 fused `m26_pointwise_grade`, `m26_blend_mask`, and
+//!   `var<workgroup>`-tiled/separable `m26_spatial_fx`)
 //!   validated at compile/init boundaries via `naga::front::wgsl::parse_str` +
 //!   `naga::valid::Validator` (and verified for Metal MSL translation in tests).
 //! - [`backend`]: [`WgpuBackend`] executing GPU-resident [`GpuImageHandle`] / [`GpuGraph`] and
@@ -25,6 +26,12 @@ pub mod shaders;
 
 pub use ::wgpu as raw_wgpu;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::{
+    BatchDoubleBuffer, BatchGpuOp, BatchMode, BatchReport, GpuBlendMask, GpuBlendMaskRequest,
+    GpuBlendOutput, GpuCubeLutParams, GpuMaskImageSource, GpuPointwiseGradeParams,
+    GpuSoftProofOutput, GpuSoftProofParams, GpuSpatialFx, GpuStyleProfileParams,
+};
 pub use backend::{
     DEFAULT_GPU_FRAME_LAG, GpuAdapterInfo, GpuBackendSelection, GpuBayerAlgorithm,
     GpuBayerDemosaicParams, GpuBenchmarkReport, GpuBenchmarkRequest, GpuBurstFrameF32,
@@ -43,16 +50,13 @@ pub use backend::{
     WgpuConfig, lower_compiled_opchain, lower_opchain_unfused, probe_adapter,
     probe_default_adapter,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use backend::{
-    GpuCubeLutParams, GpuSoftProofOutput, GpuSoftProofParams, GpuStyleProfileParams,
-};
 pub use shaders::{
     ALL_SHADERS, BAYER_AMAZE_WGSL, BAYER_DEMOSAIC_WGSL, BAYER_RCD_WGSL, BURST_ALIGN_WGSL,
     BURST_MERGE_WGSL, CFA_DENOISE_WGSL, CONVOLVE_H_WGSL, CONVOLVE_V_WGSL, CUBE_LUT_WGSL,
     DCP_TRANSFORM_WGSL, DEFRINGE_WGSL, DISPLAY_EXPORT_WGSL, GEOMETRY_WARP_WGSL,
     GUIDED_HIGHLIGHT_WGSL, HIGHLIGHT_RECOVER_WGSL, HOT_PIXEL_WGSL, ICC_SOFTPROOF_WGSL,
-    LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL, MASKED_LERP_RGBA_F32_WGSL,
+    LTM_APPLY_WGSL, LTM_BOX_H_WGSL, LTM_BOX_V_WGSL, LTM_PREP_WGSL, M26_BLEND_MASK_WGSL,
+    M26_POINTWISE_GRADE_WGSL, M26_SPATIAL_FX_WGSL, MASKED_LERP_RGBA_F32_WGSL,
     MAX_SHARED_BOX_RADIUS, MAX_SHARED_CONVOLVE_RADIUS, MAX_WORKGROUP_STORAGE_BYTES,
     MIPMAP_2X2_WGSL, OPCHAIN_WGSL, RAW_DENOISE_WGSL, RESAMPLE_H_WGSL, RESAMPLE_V_WGSL,
     RGBA_F32_TO_U8_WGSL, RGBA_MEGA_WGSL, RGBA_U8_TO_F32_WGSL, SHARPEN_MEGA_WGSL, SHARPEN_WGSL,

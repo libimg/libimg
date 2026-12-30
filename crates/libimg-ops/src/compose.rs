@@ -353,8 +353,8 @@ mod blend_ext {
     /// - Non-finite (`NaN`, `±Inf`) and non-positive (`<= 0.0`, including
     ///   `-0.0`) channels, alphas, and mask coverages sanitize to `+0.0`;
     ///   finite values `>= 1.0` clamp to `1.0`.
-    /// - When effective source alpha `as_eff = as_raw * opacity * coverage` is
-    ///   `<= 0.0` (including `opacity == 0.0`, `coverage == 0.0`, or
+    /// - When effective source alpha `as_eff = as_raw * (opacity * coverage)`
+    ///   is `<= 0.0` (including `opacity == 0.0`, `coverage == 0.0`, or
     ///   `src.a == 0.0` in non-opaque modes), `dst` is returned bit-unchanged.
     ///   This guarantees `O(1)` skipping of [`TileMaskCoverage::Empty`] tiles
     ///   and folding of [`TileMaskCoverage::Uniform`] tiles into
@@ -532,7 +532,7 @@ mod blend_ext {
         /// `alpha_mode`, `opacity`, and scalar mask `coverage`.
         ///
         /// `opacity` and `coverage` are sanitized into `[+0.0, 1.0]`. When
-        /// `opacity * coverage <= 0.0` (or `as_raw * opacity * coverage <= 0.0`
+        /// `opacity * coverage <= 0.0` (or `as_raw * (opacity * coverage) <= 0.0`
         /// for `Straight` / `Premultiplied`), `dst` is returned bit-unchanged.
         #[inline]
         pub fn blend_pixel(

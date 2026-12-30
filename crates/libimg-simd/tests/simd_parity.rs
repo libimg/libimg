@@ -3571,3 +3571,178 @@ fn m26_mask_eval_f32_bit_exact_parity() {
     m26_assert_f32_bits_eq(&got, &exp, "mask mismatched");
     assert!(got[11..].iter().all(|&v| v == -123.0));
 }
+
+fn m26_w3_rgba_sample(rng: &mut u64, n: usize, include_nonfinite: bool) -> Vec<[f32; 4]> {
+    let mut next = || {
+        let mut x = *rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *rng = x;
+        x
+    };
+    let specials = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        65_504.0,
+        -65_504.0,
+        1.0e9,
+        -1.0e9,
+    ];
+    let nf = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x7fc0_4321),
+    ];
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut px = [0.0f32; 4];
+        for (c, slot) in px.iter_mut().enumerate() {
+            let r = next();
+            if include_nonfinite && (i + c) % 13 == 0 {
+                *slot = nf[(r as usize) % nf.len()];
+            } else if (i + c) % 7 == 0 {
+                *slot = specials[(r as usize) % specials.len()];
+            } else {
+                *slot = ((r >> 40) as f32) / ((1u32 << 24) as f32) * 4.0 - 1.5;
+            }
+        }
+        out.push(px);
+    }
+    out
+}
+
+#[test]
+fn convolve_sym_h_rgba_f32_bit_exact_with_scalar() {
+    let mut rng = 0x7583_0001u64;
+    let sentinel = [-321.0f32, 654.0, -987.0, 123.0];
+    for r in [0usize, 1, 2, 3, 7, 15, 25] {
+        let mut hw = Vec::with_capacity(r + 1);
+        for k in 0..=r {
+            hw.push(1.0 / ((k + 1) as f32 * 3.125));
+        }
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33, 67] {
+            let src = m26_w3_rgba_sample(&mut rng, len + 2 * r, false);
+            let mut got = vec![sentinel; len];
+            let mut exp = got.clone();
+            libimg_simd::convolve_sym_h_rgba_f32(&src, &mut got, &hw);
+            scalar::convolve_sym_h_rgba_f32(&src, &mut exp, &hw);
+            m26_assert_bits_eq(&got, &exp, &format!("sym_h r={r} len={len}"));
+        }
+    }
+    // Empty weights, under-padded src, and trailing sentinel preservation.
+    let src = m26_w3_rgba_sample(&mut rng, 10, false);
+    let mut got = vec![sentinel; 12];
+    let mut exp = got.clone();
+    libimg_simd::convolve_sym_h_rgba_f32(&src, &mut got, &[0.5, 0.25, 0.125]);
+    scalar::convolve_sym_h_rgba_f32(&src, &mut exp, &[0.5, 0.25, 0.125]);
+    m26_assert_bits_eq(&got, &exp, "sym_h short");
+    assert!(got[6..].iter().all(|&p| p == sentinel));
+
+    let mut got_u = vec![sentinel; 5];
+    let mut exp_u = got_u.clone();
+    libimg_simd::convolve_sym_h_rgba_f32(&src[..3], &mut got_u, &[0.5, 0.25, 0.125]);
+    scalar::convolve_sym_h_rgba_f32(&src[..3], &mut exp_u, &[0.5, 0.25, 0.125]);
+    m26_assert_bits_eq(&got_u, &exp_u, "sym_h underpadded");
+    assert!(got_u.iter().all(|&p| p == sentinel));
+
+    libimg_simd::convolve_sym_h_rgba_f32(&src, &mut got_u, &[]);
+    scalar::convolve_sym_h_rgba_f32(&src, &mut exp_u, &[]);
+    m26_assert_bits_eq(&got_u, &exp_u, "sym_h empty_w");
+    assert!(got_u.iter().all(|&p| p == [0.0; 4]));
+}
+
+#[test]
+fn convolve_sym_v_rgba_f32_bit_exact_with_scalar() {
+    let mut rng = 0x7583_0002u64;
+    let sentinel = [-111.0f32, 222.0, -333.0, 444.0];
+    for r in [0usize, 1, 2, 3, 7, 15] {
+        let mut hw = Vec::with_capacity(r + 1);
+        for k in 0..=r {
+            hw.push(1.0 / ((k + 1) as f32 * 2.75));
+        }
+        let nrows = 2 * r + 1;
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 33, 67] {
+            let stride = len + (r % 3);
+            let rows = m26_w3_rgba_sample(&mut rng, nrows * stride, false);
+            let mut got = vec![sentinel; len];
+            let mut exp = got.clone();
+            libimg_simd::convolve_sym_v_rgba_f32(&rows, stride, &mut got, &hw);
+            scalar::convolve_sym_v_rgba_f32(&rows, stride, &mut exp, &hw);
+            m26_assert_bits_eq(&got, &exp, &format!("sym_v r={r} len={len}"));
+        }
+    }
+    let rows = m26_w3_rgba_sample(&mut rng, 15, false);
+    let mut got = vec![sentinel; 9];
+    let mut exp = got.clone();
+    libimg_simd::convolve_sym_v_rgba_f32(&rows, 5, &mut got, &[0.5, 0.25]);
+    scalar::convolve_sym_v_rgba_f32(&rows, 5, &mut exp, &[0.5, 0.25]);
+    m26_assert_bits_eq(&got, &exp, "sym_v dst>stride");
+    assert!(got[5..].iter().all(|&p| p == sentinel));
+
+    let mut got_s = vec![sentinel; 5];
+    let mut exp_s = got_s.clone();
+    libimg_simd::convolve_sym_v_rgba_f32(&rows[..10], 5, &mut got_s, &[0.5, 0.25]);
+    scalar::convolve_sym_v_rgba_f32(&rows[..10], 5, &mut exp_s, &[0.5, 0.25]);
+    m26_assert_bits_eq(&got_s, &exp_s, "sym_v short_rows");
+    libimg_simd::convolve_sym_v_rgba_f32(&rows, 5, &mut got_s, &[]);
+    scalar::convolve_sym_v_rgba_f32(&rows, 5, &mut exp_s, &[]);
+    m26_assert_bits_eq(&got_s, &exp_s, "sym_v empty_w");
+}
+
+#[test]
+fn median3x3_row_rgba_f32_bit_exact_with_scalar() {
+    let mut rng = 0x7583_0003u64;
+    let sentinel = [-42.0f32, 42.0, -84.0, 84.0];
+    for len in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33, 67] {
+        let r0 = m26_w3_rgba_sample(&mut rng, len + 2, true);
+        let r1 = m26_w3_rgba_sample(&mut rng, len + 2, true);
+        let r2 = m26_w3_rgba_sample(&mut rng, len + 2, true);
+        let mut got = vec![sentinel; len];
+        let mut exp = got.clone();
+        libimg_simd::median3x3_row_rgba_f32(&r0, &r1, &r2, &mut got);
+        scalar::median3x3_row_rgba_f32(&r0, &r1, &r2, &mut exp);
+        m26_assert_bits_eq(&got, &exp, &format!("med3 len={len}"));
+    }
+    // Mismatched row lengths & under-padded inputs preserve trailing sentinel.
+    let r0 = m26_w3_rgba_sample(&mut rng, 10, true);
+    let r1 = m26_w3_rgba_sample(&mut rng, 7, true);
+    let r2 = m26_w3_rgba_sample(&mut rng, 9, true);
+    let mut got = vec![sentinel; 10];
+    let mut exp = got.clone();
+    libimg_simd::median3x3_row_rgba_f32(&r0, &r1, &r2, &mut got);
+    scalar::median3x3_row_rgba_f32(&r0, &r1, &r2, &mut exp);
+    m26_assert_bits_eq(&got, &exp, "med3 short");
+    assert!(got[5..].iter().all(|&p| p == sentinel));
+
+    // All 512 0-1 masks packed in one row (every 3rd slot checked).
+    let mut p0 = vec![[0.0f32; 4]; 512 * 3];
+    let mut p1 = vec![[0.0f32; 4]; 512 * 3];
+    let mut p2 = vec![[0.0f32; 4]; 512 * 3];
+    for bits in 0u32..512 {
+        let b = (bits as usize) * 3;
+        for k in 0..3usize {
+            let f0 = ((bits >> k) & 1) as f32;
+            let f1 = ((bits >> (3 + k)) & 1) as f32;
+            let f2 = ((bits >> (6 + k)) & 1) as f32;
+            p0[b + k] = [f0, f0, f0, 0.1];
+            p1[b + k] = [f1, f1, f1, 0.5 + (k as f32) * 0.1];
+            p2[b + k] = [f2, f2, f2, 0.9];
+        }
+    }
+    let mut go = vec![sentinel; 512 * 3 - 2];
+    let mut eo = go.clone();
+    libimg_simd::median3x3_row_rgba_f32(&p0, &p1, &p2, &mut go);
+    scalar::median3x3_row_rgba_f32(&p0, &p1, &p2, &mut eo);
+    m26_assert_bits_eq(&go, &eo, "med3 0-1");
+    for bits in 0u32..512 {
+        let want = if bits.count_ones() >= 5 { 1.0 } else { 0.0 };
+        assert_eq!(go[(bits as usize) * 3][0], want);
+    }
+}

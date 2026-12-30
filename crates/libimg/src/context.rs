@@ -2444,4 +2444,39 @@ impl ImgContext {
             max_workers,
         )
     }
+
+    /// Apply a [`libimg_ops::SpatialFx`] primitive over `dims = (width, height)`
+    /// into a newly allocated buffer using halo-padded `256×256` tiles
+    /// (`<= libimg_ops::MAX_GRADE_WORKERS` workers, optional
+    /// [`libimg_ops::MaskTileSummary`] skip), enforcing `budget` and honoring
+    /// [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_spatial_fx_rgba_f32(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        fx: libimg_ops::SpatialFx,
+        options: libimg_ops::SpatialFxOptions<'_>,
+        budget: &libimg_core::ResourceBudget,
+    ) -> ImgResult<(Vec<[f32; 4]>, libimg_ops::SparseTileStats)> {
+        self.backend
+            .apply_spatial_fx_rgba_f32(dims, src, fx, options, budget)
+    }
+
+    /// Apply a [`libimg_ops::SpatialFx`] primitive over `dims = (width, height)`
+    /// into caller-provided `out` (leaving `Empty` mask tiles untouched),
+    /// enforcing `budget` and honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_spatial_fx_rgba_f32_into(
+        &self,
+        dims: (u32, u32),
+        src: &[[f32; 4]],
+        out: &mut [[f32; 4]],
+        fx: libimg_ops::SpatialFx,
+        options: libimg_ops::SpatialFxOptions<'_>,
+        budget: &libimg_core::ResourceBudget,
+    ) -> ImgResult<libimg_ops::SparseTileStats> {
+        self.backend
+            .apply_spatial_fx_rgba_f32_into(dims, src, out, fx, options, budget)
+    }
 }

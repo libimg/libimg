@@ -190,13 +190,13 @@ fn classify_ramp_interval(
     TileMaskCoverage::Partial
 }
 
-fn checked_bytes(count: usize, elem_size: usize, label: &'static str) -> ImgResult<u64> {
+pub(crate) fn checked_bytes(count: usize, elem_size: usize, label: &'static str) -> ImgResult<u64> {
     (count as u64)
         .checked_mul(elem_size as u64)
         .ok_or_else(|| ImgError::overflow(label, Some(count as u64), Some(elem_size as u64)))
 }
 
-fn try_alloc_filled<T: Copy>(
+pub(crate) fn try_alloc_filled<T: Copy>(
     len: usize,
     fill: T,
     budget: &ResourceBudget,
@@ -214,7 +214,7 @@ fn try_alloc_filled<T: Copy>(
     Ok(v)
 }
 
-fn try_alloc_cap<T>(
+pub(crate) fn try_alloc_cap<T>(
     cap: usize,
     budget: &ResourceBudget,
     requested_total: u64,
@@ -243,7 +243,10 @@ fn check_mask_slice(width: u32, height: u32, len: usize, label: &str) -> ImgResu
     Ok(expected)
 }
 
-fn remaining_budget(budget: &ResourceBudget, reserved: u64) -> ImgResult<ResourceBudget> {
+pub(crate) fn remaining_budget(
+    budget: &ResourceBudget,
+    reserved: u64,
+) -> ImgResult<ResourceBudget> {
     budget.check_alloc_bytes(reserved)?;
     let mut rem = budget.clone();
     rem.max_live_bytes = rem.max_live_bytes.saturating_sub(reserved);
@@ -1135,6 +1138,9 @@ impl PreparedMask {
     }
 
     /// Evaluate a single horizontal row segment starting at `(x0, y)` into `out`.
+    ///
+    /// Matching [`Self::eval_into`], any provided `Some(rgba_row)` must have
+    /// length equal to `out.len()`, including for analytical masks.
     pub fn eval_row(
         &self,
         x0: u32,
@@ -1143,8 +1149,18 @@ impl PreparedMask {
         out: &mut [f32],
     ) -> ImgResult<()> {
         match self {
-            Self::Linear(m) => m.eval_row(x0, y, out),
-            Self::Radial(m) => m.eval_row(x0, y, out),
+            Self::Linear(m) => {
+                if rgba_row.is_some() {
+                    let _ = require_rgba_row(rgba_row, out.len())?;
+                }
+                m.eval_row(x0, y, out);
+            }
+            Self::Radial(m) => {
+                if rgba_row.is_some() {
+                    let _ = require_rgba_row(rgba_row, out.len())?;
+                }
+                m.eval_row(x0, y, out);
+            }
             Self::Luminosity(m) => {
                 let src = require_rgba_row(rgba_row, out.len())?;
                 m.eval_row(src, out);
@@ -1561,6 +1577,58 @@ fn checked_tile_grid(
     Ok((cols, rows, count))
 }
 
+#[inline]
+fn same_non_partial(a: TileMaskCoverage, b: TileMaskCoverage) -> bool {
+    match (a, b) {
+        (TileMaskCoverage::Empty, TileMaskCoverage::Empty) => true,
+        (TileMaskCoverage::Uniform(x), TileMaskCoverage::Uniform(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
+/// In-place `O(len)` 1D sliding-window `TileMaskCoverage::merge` of radius `r`
+/// over `buf[0], buf[stride], ..., buf[(len - 1) * stride]`.
+///
+/// Because `merge` forms a flat join-semilattice with top `Partial`, an entry
+/// `i` inside a maximal contiguous non-`Partial` run `[s, e)` stays equal to
+/// the run value iff its clamped window `[i - r, i + r]` stays inside `[s, e)`.
+/// Each run `[s, e)` is fully scanned before overwriting only `[s, e)`, so no
+/// auxiliary allocation is needed.
+fn dilate_coverage_1d_inplace(buf: &mut [TileMaskCoverage], len: usize, stride: usize, r: usize) {
+    if len <= 1 || r == 0 {
+        return;
+    }
+    let mut s = 0usize;
+    while s < len {
+        let cov = buf[s * stride];
+        if matches!(cov, TileMaskCoverage::Partial) {
+            s += 1;
+            continue;
+        }
+        let mut e = s + 1;
+        while e < len && same_non_partial(buf[e * stride], cov) {
+            e += 1;
+        }
+        let keep_lo = if s == 0 {
+            0
+        } else {
+            s.saturating_add(r).min(e)
+        };
+        let keep_hi = if e == len {
+            e
+        } else {
+            e.saturating_sub(r).max(keep_lo)
+        };
+        for i in s..keep_lo {
+            buf[i * stride] = TileMaskCoverage::Partial;
+        }
+        for i in keep_hi..e {
+            buf[i * stride] = TileMaskCoverage::Partial;
+        }
+        s = e;
+    }
+}
+
 /// Exact `256×256` tile-level coverage summary over a `width × height` mask.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskTileSummary {
@@ -1572,6 +1640,7 @@ pub struct MaskTileSummary {
     empty_tiles: usize,
     uniform_tiles: usize,
     partial_tiles: usize,
+    global_coverage: TileMaskCoverage,
 }
 
 impl MaskTileSummary {
@@ -1585,12 +1654,17 @@ impl MaskTileSummary {
         let mut empty_tiles = 0usize;
         let mut uniform_tiles = 0usize;
         let mut partial_tiles = 0usize;
+        let mut global: Option<TileMaskCoverage> = None;
         for &t in &tiles {
             match t {
                 TileMaskCoverage::Empty => empty_tiles += 1,
                 TileMaskCoverage::Uniform(_) => uniform_tiles += 1,
                 TileMaskCoverage::Partial => partial_tiles += 1,
             }
+            global = Some(match global {
+                None => t,
+                Some(prev) => prev.merge(t),
+            });
         }
         Self {
             width,
@@ -1601,6 +1675,7 @@ impl MaskTileSummary {
             empty_tiles,
             uniform_tiles,
             partial_tiles,
+            global_coverage: global.unwrap_or(TileMaskCoverage::Empty),
         }
     }
 
@@ -1822,17 +1897,27 @@ impl MaskTileSummary {
 
     /// Combine the coverage of all tiles overlapping the `halo`-expanded
     /// neighborhood of tile `(tx, ty)`.
+    ///
+    /// Short-circuits in `O(1)` when `halo == 0`, the center tile is `Partial`,
+    /// the whole summary is empty or globally uniform, or the expanded window
+    /// covers the entire tile grid.
     pub fn halo_coverage(&self, tx: u32, ty: u32, halo: u32) -> Option<TileMaskCoverage> {
         let center = self.get(tx, ty)?;
-        if halo == 0 || matches!(center, TileMaskCoverage::Partial) {
+        if halo == 0
+            || matches!(center, TileMaskCoverage::Partial)
+            || self.is_empty()
+            || !matches!(self.global_coverage, TileMaskCoverage::Partial)
+        {
             return Some(center);
         }
-        let rect = self.halo_rect(tx, ty, halo)?;
-        let ts = MASK_SUMMARY_TILE_SIZE;
-        let tx0 = rect.halo_x / ts;
-        let ty0 = rect.halo_y / ts;
-        let tx1 = (rect.halo_x + rect.halo_width - 1) / ts;
-        let ty1 = (rect.halo_y + rect.halo_height - 1) / ts;
+        let r_tiles = halo.div_ceil(MASK_SUMMARY_TILE_SIZE);
+        let tx0 = tx.saturating_sub(r_tiles);
+        let ty0 = ty.saturating_sub(r_tiles);
+        let tx1 = tx.saturating_add(r_tiles).min(self.cols - 1);
+        let ty1 = ty.saturating_add(r_tiles).min(self.rows - 1);
+        if tx0 == 0 && ty0 == 0 && tx1 + 1 == self.cols && ty1 + 1 == self.rows {
+            return Some(self.global_coverage);
+        }
         let mut acc = center;
         let cols = self.cols as usize;
         for ny in ty0..=ty1 {
@@ -1849,21 +1934,62 @@ impl MaskTileSummary {
 
     /// Return a new summary where each tile holds [`Self::halo_coverage`] for
     /// symmetric pixel radius `halo`.
+    ///
+    /// Runs in `O(tile_count)` time for any `halo` (including `u32::MAX`) with
+    /// zero auxiliary scratch beyond the returned summary, short-circuiting
+    /// empty, globally uniform, and full-grid-covering halos and otherwise
+    /// applying a separable 2-pass in-place run-length dilation.
     pub fn dilate_halo(&self, halo: u32, budget: &ResourceBudget) -> ImgResult<Self> {
+        let len = self.tiles.len();
         let bytes = checked_bytes(
-            self.tiles.len(),
+            len,
             core::mem::size_of::<TileMaskCoverage>(),
             "mask_dilate_bytes",
         )?;
         budget.check_alloc_bytes(bytes)?;
-        let mut out = try_alloc_cap(self.tiles.len(), budget, bytes)?;
-        for ty in 0..self.rows {
-            for tx in 0..self.cols {
-                out.push(
-                    self.halo_coverage(tx, ty, halo)
-                        .unwrap_or(TileMaskCoverage::Empty),
-                );
-            }
+        if halo == 0 {
+            let mut out = try_alloc_cap(len, budget, bytes)?;
+            out.extend_from_slice(&self.tiles);
+            return Ok(Self::from_tiles_unchecked(
+                self.width,
+                self.height,
+                self.cols,
+                self.rows,
+                out,
+            ));
+        }
+        if self.is_empty() || !matches!(self.global_coverage, TileMaskCoverage::Partial) {
+            let out = try_alloc_filled(len, self.global_coverage, budget, bytes)?;
+            return Ok(Self::from_tiles_unchecked(
+                self.width,
+                self.height,
+                self.cols,
+                self.rows,
+                out,
+            ));
+        }
+        let r_tiles = halo.div_ceil(MASK_SUMMARY_TILE_SIZE);
+        if r_tiles >= self.cols.saturating_sub(1) && r_tiles >= self.rows.saturating_sub(1) {
+            let out = try_alloc_filled(len, TileMaskCoverage::Partial, budget, bytes)?;
+            return Ok(Self::from_tiles_unchecked(
+                self.width,
+                self.height,
+                self.cols,
+                self.rows,
+                out,
+            ));
+        }
+        let mut out = try_alloc_cap(len, budget, bytes)?;
+        out.extend_from_slice(&self.tiles);
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        let r = r_tiles as usize;
+        for ty in 0..rows {
+            let off = ty * cols;
+            dilate_coverage_1d_inplace(&mut out[off..off + cols], cols, 1, r);
+        }
+        for tx in 0..cols {
+            dilate_coverage_1d_inplace(&mut out[tx..], rows, cols, r);
         }
         Ok(Self::from_tiles_unchecked(
             self.width,
@@ -1977,8 +2103,15 @@ impl<T> SparseTileMut<'_, '_, T> {
     pub fn row(&self, ly: usize) -> &[T] {
         match &self.inner {
             SparseTileMutInner::Strided {
-                buf, stride, width, ..
+                buf,
+                stride,
+                width,
+                height,
             } => {
+                assert!(
+                    ly < *height,
+                    "SparseTileMut row index {ly} out of bounds for height {height}"
+                );
                 let off = ly * *stride;
                 &buf[off..off + *width]
             }
@@ -1991,8 +2124,15 @@ impl<T> SparseTileMut<'_, '_, T> {
     pub fn row_mut(&mut self, ly: usize) -> &mut [T] {
         match &mut self.inner {
             SparseTileMutInner::Strided {
-                buf, stride, width, ..
+                buf,
+                stride,
+                width,
+                height,
             } => {
+                assert!(
+                    ly < *height,
+                    "SparseTileMut row index {ly} out of bounds for height {height}"
+                );
                 let off = ly * *stride;
                 &mut buf[off..off + *width]
             }
@@ -2102,7 +2242,7 @@ fn process_sparse_strip<T, F>(
             tx_end += 1;
         }
         let x0 = tx * ts;
-        let x1 = (tx_end * ts).min(width);
+        let x1 = tx_end.saturating_mul(ts).min(width);
         let x0_u32 = x0 as u32;
         for ly in 0..sh {
             let off = ly * width + x0;
@@ -2371,14 +2511,35 @@ where
     }
 
     let ts = MASK_SUMMARY_TILE_SIZE;
+    let r_tiles = config.halo.div_ceil(ts);
+    let dilate_bytes = (summary.tile_count() as u64)
+        .saturating_mul(core::mem::size_of::<TileMaskCoverage>() as u64);
+    let dilated = if r_tiles > 2
+        && matches!(summary.global_coverage, TileMaskCoverage::Partial)
+        && (r_tiles < summary.cols.saturating_sub(1) || r_tiles < summary.rows.saturating_sub(1))
+        && dilate_bytes
+            .checked_add(config.scratch_bytes_per_worker)
+            .is_some_and(|b| budget.check_alloc_bytes(b).is_ok())
+    {
+        summary.dilate_halo(config.halo, budget).ok()
+    } else {
+        None
+    };
+    let held_dilate_bytes = if dilated.is_some() { dilate_bytes } else { 0 };
+    let lookup_cov = |d: Option<&MaskTileSummary>, tx: u32, ty: u32| -> TileMaskCoverage {
+        match d {
+            Some(ds) => ds.get(tx, ty).unwrap_or(TileMaskCoverage::Empty),
+            None => summary
+                .halo_coverage(tx, ty, config.halo)
+                .unwrap_or(TileMaskCoverage::Empty),
+        }
+    };
     let mut active_px = 0usize;
     let mut active_row_ptrs = 0u64;
     for ty in 0..summary.rows {
         let th = (summary.height - ty * ts).min(ts) as usize;
         for tx in 0..summary.cols {
-            let cov = summary
-                .halo_coverage(tx, ty, config.halo)
-                .unwrap_or(TileMaskCoverage::Empty);
+            let cov = lookup_cov(dilated.as_ref(), tx, ty);
             match cov {
                 TileMaskCoverage::Empty => stats.empty_tiles += 1,
                 TileMaskCoverage::Uniform(_) => {
@@ -2427,7 +2588,8 @@ where
     while workers > 1 {
         let total = (workers as u64)
             .checked_mul(config.scratch_bytes_per_worker)
-            .and_then(|s| s.checked_add(queue_bytes));
+            .and_then(|s| s.checked_add(queue_bytes))
+            .and_then(|s| s.checked_add(held_dilate_bytes));
         if let Some(bytes) = total
             && budget.check_alloc_bytes(bytes).is_ok()
         {
@@ -2440,9 +2602,7 @@ where
         let mut scratch = init_scratch()?;
         for ty in 0..summary.rows {
             for tx in 0..summary.cols {
-                let cov = summary
-                    .halo_coverage(tx, ty, config.halo)
-                    .unwrap_or(TileMaskCoverage::Empty);
+                let cov = lookup_cov(dilated.as_ref(), tx, ty);
                 if !cov.is_active() {
                     continue;
                 }
@@ -2486,9 +2646,7 @@ where
         col_map.fill(None);
         let mut row_active = 0usize;
         for (tx, slot) in col_map.iter_mut().enumerate() {
-            let cov = summary
-                .halo_coverage(tx as u32, ty_u32, config.halo)
-                .unwrap_or(TileMaskCoverage::Empty);
+            let cov = lookup_cov(dilated.as_ref(), tx as u32, ty_u32);
             if cov.is_active() {
                 *slot = Some(row_active);
                 row_active += 1;
@@ -2502,9 +2660,7 @@ where
                 continue;
             }
             let tx_u32 = tx as u32;
-            let cov = summary
-                .halo_coverage(tx_u32, ty_u32, config.halo)
-                .unwrap_or(TileMaskCoverage::Empty);
+            let cov = lookup_cov(dilated.as_ref(), tx_u32, ty_u32);
             let Some(rect) = summary.halo_rect(tx_u32, ty_u32, config.halo) else {
                 continue;
             };
@@ -2531,6 +2687,7 @@ where
     }
     drop(row_works);
     drop(col_map);
+    drop(dilated);
 
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -2616,6 +2773,11 @@ where
 ///   runs) are 0-ULP bit-exact.
 /// - Tiles whose `2 * radius` halo has constant sanitized mask value `u`
 ///   (including `0.0`) output `u` directly without running the filter.
+/// - Guidance Rec.709 luminance is computed from finite-sanitized RGB
+///   (`NaN`/`±Inf` mapped to `0.0`) and clamped to `[0.0, 1.0]` (HDR guide
+///   highlights above `1.0` saturate to `1.0`).
+/// - At image borders, box means are normalized over the valid in-bounds
+///   (truncated) window pixels rather than replicating edge samples.
 /// - `radius == 0` is a sanitize-only identity pass (`[+0.0, 1.0]`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2906,11 +3068,13 @@ impl GuidedEdgeRefine {
     }
 
     fn has_partial_halo(&self, summary: &MaskTileSummary) -> bool {
-        let halo = self.halo_radius();
-        (0..summary.rows).any(|ty| {
-            (0..summary.cols)
-                .any(|tx| summary.halo_coverage(tx, ty, halo) == Some(TileMaskCoverage::Partial))
-        })
+        if !matches!(summary.global_coverage, TileMaskCoverage::Partial) {
+            return false;
+        }
+        // On a connected rectangular grid, a non-uniform summary with no
+        // `Partial` tiles has at least one adjacent differing pair, so any
+        // `halo > 0` (`r_tiles >= 1`) produces at least one `Partial` halo.
+        summary.partial_tiles > 0 || self.halo_radius() > 0
     }
 
     fn run_sparse_parallel(

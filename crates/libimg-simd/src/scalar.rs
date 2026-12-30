@@ -9217,3 +9217,164 @@ pub fn mask_eval_f32(out: &mut [f32], params: &crate::SimdMaskParams<'_>) {
         }
     }
 }
+
+#[inline(always)]
+fn sfx_canon_finite(v: f32) -> f32 {
+    let abs_bits = v.to_bits() & 0x7fff_ffff;
+    if abs_bits == 0 || abs_bits > 0x7f7f_ffff {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn sfx_cs2(a: f32, b: f32) -> (f32, f32) {
+    (blend_min2(a, b), blend_max2(a, b))
+}
+
+#[inline(always)]
+fn sfx_median9(p: [f32; 9]) -> f32 {
+    let (a0, a1) = sfx_cs2(p[0], p[1]);
+    let (a1, a2) = sfx_cs2(a1, p[2]);
+    let (a0, a1) = sfx_cs2(a0, a1);
+
+    let (b0, b1) = sfx_cs2(p[3], p[4]);
+    let (b1, b2) = sfx_cs2(b1, p[5]);
+    let (b0, b1) = sfx_cs2(b0, b1);
+
+    let (c0, c1) = sfx_cs2(p[6], p[7]);
+    let (c1, c2) = sfx_cs2(c1, p[8]);
+    let (c0, c1) = sfx_cs2(c0, c1);
+
+    let m0 = blend_max2(blend_max2(a0, b0), c0);
+    let m2 = blend_min2(blend_min2(a2, b2), c2);
+    let (d0, d1) = sfx_cs2(a1, b1);
+    let d1 = blend_min2(d1, c1);
+    let m1 = blend_max2(d0, d1);
+
+    let (e0, e1) = sfx_cs2(m0, m1);
+    let e1 = blend_min2(e1, m2);
+    blend_max2(e0, e1)
+}
+
+/// Scalar reference for [`crate::convolve_sym_h_rgba_f32`] (strictly FMA-free).
+pub fn convolve_sym_h_rgba_f32(
+    padded_src: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+    half_weights: &[f32],
+) {
+    if dst.is_empty() {
+        return;
+    }
+    let Some((&w0, tail_w)) = half_weights.split_first() else {
+        dst.fill([0.0; 4]);
+        return;
+    };
+    let r = tail_w.len();
+    let Some(span) = r.checked_mul(2) else {
+        return;
+    };
+    let Some(avail) = padded_src.len().checked_sub(span) else {
+        return;
+    };
+    let n = dst.len().min(avail);
+    for (x, out) in dst[..n].iter_mut().enumerate() {
+        let win = &padded_src[x..x + span + 1];
+        let c = win[r];
+        let mut a0 = c[0] * w0;
+        let mut a1 = c[1] * w0;
+        let mut a2 = c[2] * w0;
+        let mut a3 = c[3] * w0;
+        for (k, &w) in tail_w.iter().enumerate() {
+            let d = k + 1;
+            let lo = win[r - d];
+            let hi = win[r + d];
+            a0 += (lo[0] + hi[0]) * w;
+            a1 += (lo[1] + hi[1]) * w;
+            a2 += (lo[2] + hi[2]) * w;
+            a3 += (lo[3] + hi[3]) * w;
+        }
+        *out = [a0, a1, a2, a3];
+    }
+}
+
+/// Scalar reference for [`crate::convolve_sym_v_rgba_f32`] (strictly FMA-free).
+pub fn convolve_sym_v_rgba_f32(
+    rows: &[[f32; 4]],
+    stride: usize,
+    dst: &mut [[f32; 4]],
+    half_weights: &[f32],
+) {
+    if dst.is_empty() {
+        return;
+    }
+    let Some((&w0, tail_w)) = half_weights.split_first() else {
+        dst.fill([0.0; 4]);
+        return;
+    };
+    let r = tail_w.len();
+    let n0 = dst.len().min(stride);
+    if n0 == 0 {
+        return;
+    }
+    let Some(last_off) = r.checked_mul(2).and_then(|t| t.checked_mul(stride)) else {
+        return;
+    };
+    let Some(rem) = rows.len().checked_sub(last_off) else {
+        return;
+    };
+    let n = n0.min(rem);
+    if n == 0 {
+        return;
+    }
+    let center = &rows[r * stride..r * stride + n];
+    for (out, &c) in dst[..n].iter_mut().zip(center.iter()) {
+        *out = [c[0] * w0, c[1] * w0, c[2] * w0, c[3] * w0];
+    }
+    for (k, &w) in tail_w.iter().enumerate() {
+        let d = k + 1;
+        let lo_row = &rows[(r - d) * stride..(r - d) * stride + n];
+        let hi_row = &rows[(r + d) * stride..(r + d) * stride + n];
+        for ((out, &lo), &hi) in dst[..n].iter_mut().zip(lo_row.iter()).zip(hi_row.iter()) {
+            out[0] += (lo[0] + hi[0]) * w;
+            out[1] += (lo[1] + hi[1]) * w;
+            out[2] += (lo[2] + hi[2]) * w;
+            out[3] += (lo[3] + hi[3]) * w;
+        }
+    }
+}
+
+/// Scalar reference for [`crate::median3x3_row_rgba_f32`] (strictly FMA-free).
+pub fn median3x3_row_rgba_f32(
+    r0: &[[f32; 4]],
+    r1: &[[f32; 4]],
+    r2: &[[f32; 4]],
+    dst: &mut [[f32; 4]],
+) {
+    let min_len = r0.len().min(r1.len()).min(r2.len());
+    let Some(avail) = min_len.checked_sub(2) else {
+        return;
+    };
+    let n = dst.len().min(avail);
+    for (x, out) in dst[..n].iter_mut().enumerate() {
+        let w0 = &r0[x..x + 3];
+        let w1 = &r1[x..x + 3];
+        let w2 = &r2[x..x + 3];
+        let mut rgb = [0.0f32; 3];
+        for (c, slot) in rgb.iter_mut().enumerate() {
+            *slot = sfx_median9([
+                sfx_canon_finite(w0[0][c]),
+                sfx_canon_finite(w0[1][c]),
+                sfx_canon_finite(w0[2][c]),
+                sfx_canon_finite(w1[0][c]),
+                sfx_canon_finite(w1[1][c]),
+                sfx_canon_finite(w1[2][c]),
+                sfx_canon_finite(w2[0][c]),
+                sfx_canon_finite(w2[1][c]),
+                sfx_canon_finite(w2[2][c]),
+            ]);
+        }
+        *out = [rgb[0], rgb[1], rgb[2], w1[1][3]];
+    }
+}

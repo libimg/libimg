@@ -13619,3 +13619,235 @@ pub(crate) mod grade_kernels {
         }
     }
 }
+
+/// Strictly FMA-free NEON spatial row kernels (0-ULP bit-exact with `scalar`).
+pub(crate) mod spatial_fx_kernels {
+    use core::arch::aarch64::{
+        float32x4_t, vaddq_f32, vandq_u32, vcgtq_u32, vcleq_u32, vcopyq_laneq_f32, vdupq_n_f32,
+        vdupq_n_u32, vld1q_f32, vmaxq_f32, vminq_f32, vmulq_f32, vreinterpretq_f32_u32,
+        vreinterpretq_u32_f32, vst1q_f32,
+    };
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_px(px: &[f32; 4]) -> float32x4_t {
+        // SAFETY: `px` is a valid aligned reference to 4 contiguous `f32`s (16 bytes).
+        unsafe { vld1q_f32(px.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn store_px(px: &mut [f32; 4], v: float32x4_t) {
+        // SAFETY: `px` is a valid exclusive aligned reference to 4 contiguous `f32`s (16 bytes).
+        unsafe { vst1q_f32(px.as_mut_ptr(), v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn canon_finite_x4(v: float32x4_t) -> float32x4_t {
+        let bits = vreinterpretq_u32_f32(v);
+        let abs = vandq_u32(bits, vdupq_n_u32(0x7fff_ffff));
+        let fin = vcleq_u32(abs, vdupq_n_u32(0x7f7f_ffff));
+        let nz = vcgtq_u32(abs, vdupq_n_u32(0));
+        vreinterpretq_f32_u32(vandq_u32(bits, vandq_u32(fin, nz)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn cs_x4(a: float32x4_t, b: float32x4_t) -> (float32x4_t, float32x4_t) {
+        (vminq_f32(a, b), vmaxq_f32(a, b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn accum_sym_x4(
+        acc: float32x4_t,
+        lo: float32x4_t,
+        hi: float32x4_t,
+        w: float32x4_t,
+    ) -> float32x4_t {
+        vaddq_f32(acc, vmulq_f32(vaddq_f32(lo, hi), w))
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn convolve_sym_h_rgba_f32(
+        padded_src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        half_weights: &[f32],
+    ) {
+        let Some((&w0, tail_w)) = half_weights.split_first() else {
+            dst.fill([0.0; 4]);
+            return;
+        };
+        let r = tail_w.len();
+        let Some(span) = r.checked_mul(2) else {
+            return;
+        };
+        let Some(avail) = padded_src.len().checked_sub(span) else {
+            return;
+        };
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return;
+        }
+        let vw0 = vdupq_n_f32(w0);
+        let (dst_quads, dst_tail) = dst[..n].as_chunks_mut::<4>();
+        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
+            let x = qi * 4;
+            let cq = &padded_src[x + r..x + r + 4];
+            let mut a0 = vmulq_f32(load_px(&cq[0]), vw0);
+            let mut a1 = vmulq_f32(load_px(&cq[1]), vw0);
+            let mut a2 = vmulq_f32(load_px(&cq[2]), vw0);
+            let mut a3 = vmulq_f32(load_px(&cq[3]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = vdupq_n_f32(w);
+                let lq = &padded_src[x + r - d..x + r - d + 4];
+                let hq = &padded_src[x + r + d..x + r + d + 4];
+                a0 = accum_sym_x4(a0, load_px(&lq[0]), load_px(&hq[0]), vw);
+                a1 = accum_sym_x4(a1, load_px(&lq[1]), load_px(&hq[1]), vw);
+                a2 = accum_sym_x4(a2, load_px(&lq[2]), load_px(&hq[2]), vw);
+                a3 = accum_sym_x4(a3, load_px(&lq[3]), load_px(&hq[3]), vw);
+            }
+            store_px(&mut out_q[0], a0);
+            store_px(&mut out_q[1], a1);
+            store_px(&mut out_q[2], a2);
+            store_px(&mut out_q[3], a3);
+        }
+        let done = dst_quads.len() * 4;
+        for (i, out_p) in dst_tail.iter_mut().enumerate() {
+            let x = done + i;
+            let win = &padded_src[x..x + span + 1];
+            let mut acc = vmulq_f32(load_px(&win[r]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = vdupq_n_f32(w);
+                acc = accum_sym_x4(acc, load_px(&win[r - d]), load_px(&win[r + d]), vw);
+            }
+            store_px(out_p, acc);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn convolve_sym_v_rgba_f32(
+        rows: &[[f32; 4]],
+        stride: usize,
+        dst: &mut [[f32; 4]],
+        half_weights: &[f32],
+    ) {
+        let Some((&w0, tail_w)) = half_weights.split_first() else {
+            dst.fill([0.0; 4]);
+            return;
+        };
+        let r = tail_w.len();
+        let n0 = dst.len().min(stride);
+        if n0 == 0 {
+            return;
+        }
+        let Some(last_off) = r.checked_mul(2).and_then(|t| t.checked_mul(stride)) else {
+            return;
+        };
+        let Some(rem) = rows.len().checked_sub(last_off) else {
+            return;
+        };
+        let n = n0.min(rem);
+        if n == 0 {
+            return;
+        }
+        let vw0 = vdupq_n_f32(w0);
+        let (dst_quads, dst_tail) = dst[..n].as_chunks_mut::<4>();
+        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
+            let x = qi * 4;
+            let co = r * stride + x;
+            let cq = &rows[co..co + 4];
+            let mut a0 = vmulq_f32(load_px(&cq[0]), vw0);
+            let mut a1 = vmulq_f32(load_px(&cq[1]), vw0);
+            let mut a2 = vmulq_f32(load_px(&cq[2]), vw0);
+            let mut a3 = vmulq_f32(load_px(&cq[3]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = vdupq_n_f32(w);
+                let lo_o = (r - d) * stride + x;
+                let hi_o = (r + d) * stride + x;
+                let lq = &rows[lo_o..lo_o + 4];
+                let hq = &rows[hi_o..hi_o + 4];
+                a0 = accum_sym_x4(a0, load_px(&lq[0]), load_px(&hq[0]), vw);
+                a1 = accum_sym_x4(a1, load_px(&lq[1]), load_px(&hq[1]), vw);
+                a2 = accum_sym_x4(a2, load_px(&lq[2]), load_px(&hq[2]), vw);
+                a3 = accum_sym_x4(a3, load_px(&lq[3]), load_px(&hq[3]), vw);
+            }
+            store_px(&mut out_q[0], a0);
+            store_px(&mut out_q[1], a1);
+            store_px(&mut out_q[2], a2);
+            store_px(&mut out_q[3], a3);
+        }
+        let done = dst_quads.len() * 4;
+        for (i, out_p) in dst_tail.iter_mut().enumerate() {
+            let x = done + i;
+            let mut acc = vmulq_f32(load_px(&rows[r * stride + x]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = vdupq_n_f32(w);
+                acc = accum_sym_x4(
+                    acc,
+                    load_px(&rows[(r - d) * stride + x]),
+                    load_px(&rows[(r + d) * stride + x]),
+                    vw,
+                );
+            }
+            store_px(out_p, acc);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn median3x3_row_rgba_f32(
+        r0: &[[f32; 4]],
+        r1: &[[f32; 4]],
+        r2: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+    ) {
+        let min_len = r0.len().min(r1.len()).min(r2.len());
+        let Some(avail) = min_len.checked_sub(2) else {
+            return;
+        };
+        let n = dst.len().min(avail);
+        for (x, out_p) in dst[..n].iter_mut().enumerate() {
+            let w0 = &r0[x..x + 3];
+            let w1 = &r1[x..x + 3];
+            let w2 = &r2[x..x + 3];
+            let center_raw = load_px(&w1[1]);
+
+            let (a0, a1) = cs_x4(
+                canon_finite_x4(load_px(&w0[0])),
+                canon_finite_x4(load_px(&w0[1])),
+            );
+            let (a1, a2) = cs_x4(a1, canon_finite_x4(load_px(&w0[2])));
+            let (a0, a1) = cs_x4(a0, a1);
+
+            let (b0, b1) = cs_x4(
+                canon_finite_x4(load_px(&w1[0])),
+                canon_finite_x4(center_raw),
+            );
+            let (b1, b2) = cs_x4(b1, canon_finite_x4(load_px(&w1[2])));
+            let (b0, b1) = cs_x4(b0, b1);
+
+            let (c0, c1) = cs_x4(
+                canon_finite_x4(load_px(&w2[0])),
+                canon_finite_x4(load_px(&w2[1])),
+            );
+            let (c1, c2) = cs_x4(c1, canon_finite_x4(load_px(&w2[2])));
+            let (c0, c1) = cs_x4(c0, c1);
+
+            let m0 = vmaxq_f32(vmaxq_f32(a0, b0), c0);
+            let m2 = vminq_f32(vminq_f32(a2, b2), c2);
+            let (d0, d1) = cs_x4(a1, b1);
+            let d1 = vminq_f32(d1, c1);
+            let m1 = vmaxq_f32(d0, d1);
+
+            let (e0, e1) = cs_x4(m0, m1);
+            let e1 = vminq_f32(e1, m2);
+            let med = vmaxq_f32(e0, e1);
+            store_px(out_p, vcopyq_laneq_f32::<3, 3>(med, center_raw));
+        }
+    }
+}

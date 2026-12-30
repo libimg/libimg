@@ -5922,3 +5922,223 @@ pub(crate) mod grade_kernels {
         }
     }
 }
+
+/// Strictly FMA-free `wasm32::simd128` spatial row kernels (0-ULP bit-exact with `scalar`).
+pub(crate) mod spatial_fx_kernels {
+    use core::arch::wasm32::{
+        f32x4, f32x4_add, f32x4_extract_lane, f32x4_max, f32x4_min, f32x4_mul, f32x4_splat,
+        u32x4_gt, u32x4_le, u32x4_shuffle, u32x4_splat, v128, v128_and,
+    };
+
+    #[inline(always)]
+    fn load_px(px: &[f32; 4]) -> v128 {
+        f32x4(px[0], px[1], px[2], px[3])
+    }
+
+    #[inline(always)]
+    fn store_px(px: &mut [f32; 4], v: v128) {
+        *px = [
+            f32x4_extract_lane::<0>(v),
+            f32x4_extract_lane::<1>(v),
+            f32x4_extract_lane::<2>(v),
+            f32x4_extract_lane::<3>(v),
+        ];
+    }
+
+    #[inline(always)]
+    fn canon_finite_x4(v: v128) -> v128 {
+        let abs = v128_and(v, u32x4_splat(0x7fff_ffff));
+        let fin = u32x4_le(abs, u32x4_splat(0x7f7f_ffff));
+        let nz = u32x4_gt(abs, u32x4_splat(0));
+        v128_and(v, v128_and(fin, nz))
+    }
+
+    #[inline(always)]
+    fn cs_x4(a: v128, b: v128) -> (v128, v128) {
+        (f32x4_min(a, b), f32x4_max(a, b))
+    }
+
+    #[inline(always)]
+    fn accum_sym_x4(acc: v128, lo: v128, hi: v128, w: v128) -> v128 {
+        f32x4_add(acc, f32x4_mul(f32x4_add(lo, hi), w))
+    }
+
+    pub(crate) fn convolve_sym_h_rgba_f32(
+        padded_src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        half_weights: &[f32],
+    ) {
+        let Some((&w0, tail_w)) = half_weights.split_first() else {
+            dst.fill([0.0; 4]);
+            return;
+        };
+        let r = tail_w.len();
+        let Some(span) = r.checked_mul(2) else {
+            return;
+        };
+        let Some(avail) = padded_src.len().checked_sub(span) else {
+            return;
+        };
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return;
+        }
+        let vw0 = f32x4_splat(w0);
+        let (dst_quads, dst_tail) = dst[..n].as_chunks_mut::<4>();
+        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
+            let x = qi * 4;
+            let cq = &padded_src[x + r..x + r + 4];
+            let mut a0 = f32x4_mul(load_px(&cq[0]), vw0);
+            let mut a1 = f32x4_mul(load_px(&cq[1]), vw0);
+            let mut a2 = f32x4_mul(load_px(&cq[2]), vw0);
+            let mut a3 = f32x4_mul(load_px(&cq[3]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = f32x4_splat(w);
+                let lq = &padded_src[x + r - d..x + r - d + 4];
+                let hq = &padded_src[x + r + d..x + r + d + 4];
+                a0 = accum_sym_x4(a0, load_px(&lq[0]), load_px(&hq[0]), vw);
+                a1 = accum_sym_x4(a1, load_px(&lq[1]), load_px(&hq[1]), vw);
+                a2 = accum_sym_x4(a2, load_px(&lq[2]), load_px(&hq[2]), vw);
+                a3 = accum_sym_x4(a3, load_px(&lq[3]), load_px(&hq[3]), vw);
+            }
+            store_px(&mut out_q[0], a0);
+            store_px(&mut out_q[1], a1);
+            store_px(&mut out_q[2], a2);
+            store_px(&mut out_q[3], a3);
+        }
+        let done = dst_quads.len() * 4;
+        for (i, out_p) in dst_tail.iter_mut().enumerate() {
+            let x = done + i;
+            let win = &padded_src[x..x + span + 1];
+            let mut acc = f32x4_mul(load_px(&win[r]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = f32x4_splat(w);
+                acc = accum_sym_x4(acc, load_px(&win[r - d]), load_px(&win[r + d]), vw);
+            }
+            store_px(out_p, acc);
+        }
+    }
+
+    pub(crate) fn convolve_sym_v_rgba_f32(
+        rows: &[[f32; 4]],
+        stride: usize,
+        dst: &mut [[f32; 4]],
+        half_weights: &[f32],
+    ) {
+        let Some((&w0, tail_w)) = half_weights.split_first() else {
+            dst.fill([0.0; 4]);
+            return;
+        };
+        let r = tail_w.len();
+        let n0 = dst.len().min(stride);
+        if n0 == 0 {
+            return;
+        }
+        let Some(last_off) = r.checked_mul(2).and_then(|t| t.checked_mul(stride)) else {
+            return;
+        };
+        let Some(rem) = rows.len().checked_sub(last_off) else {
+            return;
+        };
+        let n = n0.min(rem);
+        if n == 0 {
+            return;
+        }
+        let vw0 = f32x4_splat(w0);
+        let (dst_quads, dst_tail) = dst[..n].as_chunks_mut::<4>();
+        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
+            let x = qi * 4;
+            let co = r * stride + x;
+            let cq = &rows[co..co + 4];
+            let mut a0 = f32x4_mul(load_px(&cq[0]), vw0);
+            let mut a1 = f32x4_mul(load_px(&cq[1]), vw0);
+            let mut a2 = f32x4_mul(load_px(&cq[2]), vw0);
+            let mut a3 = f32x4_mul(load_px(&cq[3]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = f32x4_splat(w);
+                let lo_o = (r - d) * stride + x;
+                let hi_o = (r + d) * stride + x;
+                let lq = &rows[lo_o..lo_o + 4];
+                let hq = &rows[hi_o..hi_o + 4];
+                a0 = accum_sym_x4(a0, load_px(&lq[0]), load_px(&hq[0]), vw);
+                a1 = accum_sym_x4(a1, load_px(&lq[1]), load_px(&hq[1]), vw);
+                a2 = accum_sym_x4(a2, load_px(&lq[2]), load_px(&hq[2]), vw);
+                a3 = accum_sym_x4(a3, load_px(&lq[3]), load_px(&hq[3]), vw);
+            }
+            store_px(&mut out_q[0], a0);
+            store_px(&mut out_q[1], a1);
+            store_px(&mut out_q[2], a2);
+            store_px(&mut out_q[3], a3);
+        }
+        let done = dst_quads.len() * 4;
+        for (i, out_p) in dst_tail.iter_mut().enumerate() {
+            let x = done + i;
+            let mut acc = f32x4_mul(load_px(&rows[r * stride + x]), vw0);
+            for (k, &w) in tail_w.iter().enumerate() {
+                let d = k + 1;
+                let vw = f32x4_splat(w);
+                acc = accum_sym_x4(
+                    acc,
+                    load_px(&rows[(r - d) * stride + x]),
+                    load_px(&rows[(r + d) * stride + x]),
+                    vw,
+                );
+            }
+            store_px(out_p, acc);
+        }
+    }
+
+    pub(crate) fn median3x3_row_rgba_f32(
+        r0: &[[f32; 4]],
+        r1: &[[f32; 4]],
+        r2: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+    ) {
+        let min_len = r0.len().min(r1.len()).min(r2.len());
+        let Some(avail) = min_len.checked_sub(2) else {
+            return;
+        };
+        let n = dst.len().min(avail);
+        for (x, out_p) in dst[..n].iter_mut().enumerate() {
+            let w0 = &r0[x..x + 3];
+            let w1 = &r1[x..x + 3];
+            let w2 = &r2[x..x + 3];
+            let center_raw = load_px(&w1[1]);
+
+            let (a0, a1) = cs_x4(
+                canon_finite_x4(load_px(&w0[0])),
+                canon_finite_x4(load_px(&w0[1])),
+            );
+            let (a1, a2) = cs_x4(a1, canon_finite_x4(load_px(&w0[2])));
+            let (a0, a1) = cs_x4(a0, a1);
+
+            let (b0, b1) = cs_x4(
+                canon_finite_x4(load_px(&w1[0])),
+                canon_finite_x4(center_raw),
+            );
+            let (b1, b2) = cs_x4(b1, canon_finite_x4(load_px(&w1[2])));
+            let (b0, b1) = cs_x4(b0, b1);
+
+            let (c0, c1) = cs_x4(
+                canon_finite_x4(load_px(&w2[0])),
+                canon_finite_x4(load_px(&w2[1])),
+            );
+            let (c1, c2) = cs_x4(c1, canon_finite_x4(load_px(&w2[2])));
+            let (c0, c1) = cs_x4(c0, c1);
+
+            let m0 = f32x4_max(f32x4_max(a0, b0), c0);
+            let m2 = f32x4_min(f32x4_min(a2, b2), c2);
+            let (d0, d1) = cs_x4(a1, b1);
+            let d1 = f32x4_min(d1, c1);
+            let m1 = f32x4_max(d0, d1);
+
+            let (e0, e1) = cs_x4(m0, m1);
+            let e1 = f32x4_min(e1, m2);
+            let med = f32x4_max(e0, e1);
+            store_px(out_p, u32x4_shuffle::<0, 1, 2, 7>(med, center_raw));
+        }
+    }
+}

@@ -1563,21 +1563,10 @@ fn horner7(x: f32, c: &[f32; 7]) -> f32 {
     acc * x + c[0]
 }
 
+/// Strictly FMA-free `2^y` for `y <= 0.0` (and bounded `y < 128.0`), returning
+/// `0.0` for `NaN` or `y < -150.0` and `f32::MAX` for `y >= 128.0`.
 #[inline(always)]
-fn fast_pow_pos(x: f32, p: f32) -> f32 {
-    if x <= 0.0 || x.is_nan() || p == 1.0 {
-        return x;
-    }
-    let sub = x < f32::MIN_POSITIVE;
-    let xn = if sub { x * TWO_POW_24 } else { x };
-    let e_bias = if sub { -24i32 } else { 0i32 };
-    let adj = xn.to_bits().wrapping_add(LOG2_BIAS_BITS);
-    let e = ((adj >> 23) as i32) - 127 + e_bias;
-    let m = f32::from_bits((adj & 0x007f_ffff) + SQRT_HALF_BITS);
-    let u = (m - 1.0) / (m + 1.0);
-    let u2 = u * u;
-    let l2 = (e as f32) + u * horner4(u2, &LOG2_POLY);
-    let y = p * l2;
+pub(crate) fn fast_exp2(y: f32) -> f32 {
     if y >= 128.0 {
         return f32::MAX;
     }
@@ -1593,6 +1582,23 @@ fn fast_pow_pos(x: f32, p: f32) -> f32 {
     let s_hi = f32::from_bits(((k_hi + 127) as u32) << 23);
     let s_lo = f32::from_bits(((k_lo + 127) as u32) << 23);
     clamp_finite((poly * s_hi) * s_lo)
+}
+
+#[inline(always)]
+fn fast_pow_pos(x: f32, p: f32) -> f32 {
+    if x <= 0.0 || x.is_nan() || p == 1.0 {
+        return x;
+    }
+    let sub = x < f32::MIN_POSITIVE;
+    let xn = if sub { x * TWO_POW_24 } else { x };
+    let e_bias = if sub { -24i32 } else { 0i32 };
+    let adj = xn.to_bits().wrapping_add(LOG2_BIAS_BITS);
+    let e = ((adj >> 23) as i32) - 127 + e_bias;
+    let m = f32::from_bits((adj & 0x007f_ffff) + SQRT_HALF_BITS);
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let l2 = (e as f32) + u * horner4(u2, &LOG2_POLY);
+    fast_exp2(p * l2)
 }
 
 #[inline(always)]

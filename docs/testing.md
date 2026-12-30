@@ -129,7 +129,7 @@ Each format family is isolated in its own feature-gated integration test binary:
   regression tests
 - `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
   tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
-  sub-pixel Burst HDR (now 38 built-in + 4 direct WGSL shaders with M25 W2), plus
+  sub-pixel Burst HDR (now 41 built-in + 4 direct WGSL shaders with M26 W3), plus
   `extract_raw_preview` (optional `LIBIMG_RAW37_DIR`), `HeaderRing`/`MultiSink`,
   and `XmpDocument` ↔ `crs:` round-trips
 - `m21_w4_ultrahdr_dwa_and_mudroom.rs` — OpenEXR `DWAA`/`DWAB` encode/decode

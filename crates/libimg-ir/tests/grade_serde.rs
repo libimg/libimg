@@ -226,3 +226,64 @@ fn blend_modes_and_masks_serde_roundtrip() {
             .is_err()
     );
 }
+
+#[test]
+fn spatial_fx_serde_roundtrip_and_validate() {
+    use libimg_ops::{
+        BandpassDetail, BilateralFilter, GuidedFilter, HighPass, MedianFilter, MotionBlur,
+        RadialBlur, SpatialFx, UnsharpMask,
+    };
+
+    let variants = [
+        SpatialFx::Guided(GuidedFilter {
+            radius: 6,
+            eps: 0.005,
+            detail_gain: 1.25,
+        }),
+        SpatialFx::Bilateral(BilateralFilter {
+            radius: 4,
+            sigma_spatial: 2.0,
+            sigma_range: 0.15,
+        }),
+        SpatialFx::Bandpass(BandpassDetail::three_band(1.0, 2.5, 6.0, 1.5, 0.8, 1.1)),
+        SpatialFx::UnsharpMask(UnsharpMask {
+            radius: 1.5,
+            amount: 1.2,
+            threshold: 0.03,
+        }),
+        SpatialFx::HighPass(HighPass {
+            radius: 2.0,
+            contrast: 1.5,
+        }),
+        SpatialFx::Median(MedianFilter { radius: 2 }),
+        SpatialFx::MotionBlur(MotionBlur {
+            angle_rad: 0.5,
+            distance: 12.0,
+        }),
+        SpatialFx::RadialBlur(RadialBlur {
+            center: [0.25, 0.75],
+            zoom: 0.3,
+            spin_rad: -0.2,
+            steps: 11,
+        }),
+    ];
+    for fx in variants {
+        fx.validate().unwrap();
+        let json = serde_json::to_string(&fx).unwrap();
+        let back: SpatialFx = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, fx);
+        back.validate().unwrap();
+    }
+    assert!(
+        serde_json::from_str::<MedianFilter>(r#"{"radius":99}"#)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<RadialBlur>(r#"{"steps":0}"#)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}

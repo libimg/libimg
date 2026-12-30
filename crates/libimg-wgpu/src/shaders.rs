@@ -9493,6 +9493,1305 @@ fn display_export(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+// ============================================================================
+// M26 Wave 3 fused WGSL mega-kernels: pointwise grade, 24-blend+mask, spatial
+// ============================================================================
+
+macro_rules! m26_base_math_wgsl {
+    () => {
+        r#"
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn m26_clamp_finite(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    if ((bits & 0x7f800000u) != 0x7f800000u) {
+        return x;
+    }
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0.0;
+    }
+    if ((bits & 0x80000000u) == 0u) {
+        return bitcast<f32>(0x7f7fffffu);
+    }
+    return bitcast<f32>(0xff7fffffu);
+}
+
+fn m26_sanitize_finite(x: f32) -> f32 {
+    if ((bitcast<u32>(x) & 0x7fffffffu) <= 0x7f7fffffu) {
+        return x;
+    }
+    return 0.0;
+}
+
+fn m26_max0_pos(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x80000000u) != 0u || b == 0u || b > 0x7f800000u) {
+        return 0.0;
+    }
+    return x;
+}
+
+fn m26_clamp01_pos(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x80000000u) != 0u || b == 0u || b > 0x7f800000u) {
+        return 0.0;
+    }
+    if (b >= 0x3f800000u) {
+        return 1.0;
+    }
+    return x;
+}
+
+fn m26_sanitize_unit(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x80000000u) != 0u || b == 0u || b >= 0x7f800000u) {
+        return 0.0;
+    }
+    if (b >= 0x3f800000u) {
+        return 1.0;
+    }
+    return x;
+}
+
+fn m26_fast_exp2(y: f32) -> f32 {
+    let b = bitcast<u32>(y);
+    let ab = b & 0x7fffffffu;
+    if (ab > 0x7f800000u) {
+        return 0.0;
+    }
+    if (b == 0x7f800000u || y >= 128.0) {
+        return bitcast<f32>(0x7f7fffffu);
+    }
+    if (b == 0xff800000u || y < -150.0) {
+        return 0.0;
+    }
+    let kf = floor(y + 0.5);
+    let r = y - kf;
+    var poly = 0.00015469718;
+    poly = poly * r + 0.0013390867;
+    poly = poly * r + 0.009618031;
+    poly = poly * r + 0.05550357;
+    poly = poly * r + 0.2402265;
+    poly = poly * r + bitcast<f32>(0x3f317218u);
+    poly = poly * r + 1.0;
+    let k = i32(kf);
+    let k_hi = k >> 1u;
+    let k_lo = k - k_hi;
+    let s_hi = bitcast<f32>(u32(k_hi + 127) << 23u);
+    let s_lo = bitcast<f32>(u32(k_lo + 127) << 23u);
+    return m26_clamp_finite((poly * s_hi) * s_lo);
+}
+"#
+    };
+}
+
+macro_rules! m26_oklab_math_wgsl {
+    () => {
+        r#"
+const M26_LUMA_R: f32 = 0.2126;
+const M26_LUMA_G: f32 = 0.7152;
+const M26_LUMA_B: f32 = 0.0722;
+const M26_HUE_NEUTRAL_EPS: f32 = 1.0e-6;
+
+fn m26_smoothstep01(t: f32) -> f32 {
+    let u = m26_clamp01_pos(t);
+    return (u * u) * (3.0 - 2.0 * u);
+}
+
+fn m26_fast_cbrt_nonneg(x: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x80000000u) != 0u || b == 0u || b > 0x7f800000u) {
+        return 0.0;
+    }
+    let small = x < 1.0e-12;
+    let xs = select(x, x * bitcast<f32>(247u << 23u), small);
+    var y = bitcast<f32>(bitcast<u32>(xs) / 3u + 0x2a517d3cu);
+    let inv3 = 1.0 / 3.0;
+    y = (2.0 * y + xs / (y * y)) * inv3;
+    y = (2.0 * y + xs / (y * y)) * inv3;
+    return select(y, y * bitcast<f32>(87u << 23u), small);
+}
+
+fn m26_atan2_octants(b: f32, a: f32) -> f32 {
+    let ax = bitcast<f32>(bitcast<u32>(a) & 0x7fffffffu);
+    let ay = bitcast<f32>(bitcast<u32>(b) & 0x7fffffffu);
+    let swap = ay > ax;
+    let mn = select(ay, ax, swap);
+    let mx = select(ax, ay, swap);
+    var z = 0.0;
+    if (mx > 0.0) {
+        z = mn / mx;
+    }
+    let z2 = z * z;
+    var p = 0.010194224;
+    p = p * z2 + (-0.04767246);
+    p = p * z2 + 0.107401386;
+    p = p * z2 + (-0.17204157);
+    p = p * z2 + 0.25321305;
+    p = p * z2 + (-0.4243327);
+    p = p * z2 + 1.2732388;
+    var t = m26_clamp01_pos(z * p);
+    if (swap) {
+        t = 2.0 - t;
+    }
+    if (a < 0.0) {
+        t = 4.0 - t;
+    }
+    if (b < 0.0) {
+        t = 8.0 - t;
+    }
+    if (t >= 8.0) {
+        return 0.0;
+    }
+    return t;
+}
+
+fn m26_linear_srgb_to_oklab(rgb: vec3<f32>) -> vec3<f32> {
+    let r = m26_max0_pos(rgb.x);
+    let g = m26_max0_pos(rgb.y);
+    let b = m26_max0_pos(rgb.z);
+    let l = m26_clamp_finite((0.41222146 * r + 0.53633255 * g) + 0.051445995 * b);
+    let m = m26_clamp_finite((0.2119035 * r + 0.6806995 * g) + 0.10739696 * b);
+    let s = m26_clamp_finite((0.08830246 * r + 0.28171885 * g) + 0.6299787 * b);
+    let lc = m26_fast_cbrt_nonneg(l);
+    let mc = m26_fast_cbrt_nonneg(m);
+    let sc = m26_fast_cbrt_nonneg(s);
+    return vec3<f32>(
+        (0.21045426 * lc + 0.7936178 * mc) - 0.004072047 * sc,
+        (1.9779985 * lc - 2.4285922 * mc) + 0.4505937 * sc,
+        (0.025904037 * lc + 0.78277177 * mc) - 0.80867577 * sc,
+    );
+}
+"#
+    };
+}
+
+/// Single-pass fused pointwise color-grading mega-kernel matching
+/// `libimg_ops::PointwiseGradeChain` / `PreparedGradeChain`:
+/// fused `ev_gain * 3×3` matrix, 3-zone (shadow/midtone/highlight) + global
+/// `ZoneGrade` (`LiftGammaGain`), 8-sector raised-cosine OKLCh `HueBandAdjust`,
+/// per-channel uniform 1D curves (linear or sRGB), and optional trailing 1D/3D
+/// `CubeLut` (tetrahedral or trilinear, linear or sRGB, arbitrary domain,
+/// convex `strength`), preserving alpha bit-identically with zero intermediate
+/// passes.
+pub const M26_POINTWISE_GRADE_WGSL: &str = concat!(
+    r#"
+const M26_PI: f32 = 3.1415927;
+const M26_FRAC_PI_2: f32 = 1.5707964;
+const M26_SQRT_HALF_BITS: u32 = 0x3f3504f3u;
+const M26_LOG2_BIAS_BITS: u32 = 0x3f800000u - 0x3f3504f3u;
+
+struct M26GradeParams {
+    // x = width, y = height, z = flags, w = lut_off (in u32 words)
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = lut_size, w = lut_flags
+    wg_offset: vec4<u32>,
+    // xyz = curve word offsets (R, G, B), w = 0
+    curve_off: vec4<u32>,
+    // xyz = curve lengths (R, G, B), w = 0
+    curve_len: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: M26GradeParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> grade_data: array<u32>;
+
+fn gd_f32(i: u32) -> f32 {
+    return bitcast<f32>(grade_data[i]);
+}
+
+fn lut_f32(i: u32) -> f32 {
+    return bitcast<f32>(grade_data[params.dims.w + i]);
+}
+"#,
+    m26_base_math_wgsl!(),
+    m26_oklab_math_wgsl!(),
+    cube_lut_core_wgsl!(),
+    r#"
+fn m26_fast_pow_pos(x: f32, p: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    if ((b & 0x80000000u) != 0u || b == 0u || b > 0x7f800000u || p == 1.0) {
+        return x;
+    }
+    let sub = b < 0x00800000u;
+    let xn = select(x, x * bitcast<f32>(151u << 23u), sub);
+    let e_bias = select(0, -24, sub);
+    let adj = bitcast<u32>(xn) + M26_LOG2_BIAS_BITS;
+    let e = i32(adj >> 23u) - 127 + e_bias;
+    let m = bitcast<f32>((adj & 0x007fffffu) + M26_SQRT_HALF_BITS);
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    var lp = 0.4317482;
+    lp = lp * u2 + 0.57671386;
+    lp = lp * u2 + 0.96179885;
+    lp = lp * u2 + 2.88539;
+    let l2 = f32(e) + u * lp;
+    return m26_fast_exp2(p * l2);
+}
+
+fn m26_sin_poly(r: f32) -> f32 {
+    let r2 = r * r;
+    var p = 2.6348746e-6;
+    p = p * r2 + (-0.00019822783);
+    p = p * r2 + 0.0083332425;
+    p = p * r2 + (-0.16666666);
+    p = p * r2 + 1.0;
+    return r * p;
+}
+
+fn m26_cos_poly(r: f32) -> f32 {
+    let r2 = r * r;
+    var p = 2.347761e-5;
+    p = p * r2 + (-0.0013868667);
+    p = p * r2 + 0.041665673;
+    p = p * r2 + (-0.4999999);
+    p = p * r2 + 1.0;
+    return p;
+}
+
+fn m26_sincos_poly(angle: f32) -> vec2<f32> {
+    let ab = bitcast<u32>(angle);
+    let abs_a = bitcast<f32>(ab & 0x7fffffffu);
+    let flip = abs_a > M26_FRAC_PI_2;
+    let signed_pi = bitcast<f32>(bitcast<u32>(M26_PI) | (ab & 0x80000000u));
+    let r = select(angle, signed_pi - angle, flip);
+    let s = m26_sin_poly(r);
+    let c0 = m26_cos_poly(r);
+    return vec2<f32>(s, select(c0, -c0, flip));
+}
+
+fn m26_apply_lgg(x: f32, lift: f32, gain: f32, offset: f32, gamma: f32, do_gamma: bool) -> f32 {
+    let lifted = x + lift * (1.0 - m26_clamp01_pos(x));
+    let x1 = m26_clamp_finite(gain * lifted + offset);
+    if (do_gamma) {
+        return m26_fast_pow_pos(x1, gamma);
+    }
+    return x1;
+}
+
+fn m26_eval_curve_1d(off: u32, len: u32, x: f32) -> f32 {
+    let u = m26_sanitize_unit(x);
+    let last = len - 1u;
+    let scaled = u * f32(last);
+    var idx = u32(floor(scaled));
+    var frac = 0.0;
+    if (idx >= last) {
+        idx = last - 1u;
+        frac = 1.0;
+    } else {
+        frac = m26_clamp01_pos(scaled - f32(idx));
+    }
+    return m26_clamp_finite(lerp_convex(gd_f32(off + idx), gd_f32(off + idx + 1u), frac));
+}
+
+fn m26_eval_curve_ch(x: f32, off: u32, len: u32, is_srgb: bool) -> f32 {
+    if (len < 2u) {
+        return x;
+    }
+    let u = m26_clamp01_pos(x);
+    if (is_srgb) {
+        let enc = lut_linear_to_srgb_ch(u);
+        let mapped = m26_eval_curve_1d(off, len, enc);
+        return m26_clamp_finite(lut_srgb_to_linear_ch(mapped));
+    }
+    return m26_eval_curve_1d(off, len, u);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn m26_pointwise_grade(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x + params.wg_offset.x;
+    let y = gid.y + params.wg_offset.y;
+    let w = params.dims.x;
+    let h = params.dims.y;
+    if (x >= w || y >= h) {
+        return;
+    }
+    let idx = y * w + x;
+    let px = src_rgba[idx];
+    let flags = params.dims.z;
+    var v = vec3<f32>(
+        m26_sanitize_finite(px.x),
+        m26_sanitize_finite(px.y),
+        m26_sanitize_finite(px.z),
+    );
+
+    if ((flags & 1u) != 0u) {
+        v = vec3<f32>(
+            m26_clamp_finite((gd_f32(0u) * v.x + gd_f32(1u) * v.y) + gd_f32(2u) * v.z),
+            m26_clamp_finite((gd_f32(3u) * v.x + gd_f32(4u) * v.y) + gd_f32(5u) * v.z),
+            m26_clamp_finite((gd_f32(6u) * v.x + gd_f32(7u) * v.y) + gd_f32(8u) * v.z),
+        );
+    }
+
+    if ((flags & 2u) != 0u) {
+        let do_zg = (flags & 4u) != 0u;
+        let luma = (M26_LUMA_R * v.x + M26_LUMA_G * v.y) + M26_LUMA_B * v.z;
+        let yc = m26_clamp01_pos(luma);
+        let yb = m26_clamp01_pos(yc + gd_f32(12u));
+        let inv_span = gd_f32(11u);
+        var ws = 1.0 - m26_smoothstep01((yb - gd_f32(9u)) * inv_span);
+        var wh = m26_smoothstep01((yb - gd_f32(10u)) * inv_span);
+        let sh = ws + wh;
+        var wm = 0.0;
+        if (sh > 1.0) {
+            let inv = 1.0 / sh;
+            ws = ws * inv;
+            wh = wh * inv;
+        } else {
+            wm = 1.0 - sh;
+        }
+        var ch = array<f32, 3>(v.x, v.y, v.z);
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            let lift = (ws * gd_f32(13u + c) + wm * gd_f32(25u + c)) + wh * gd_f32(37u + c);
+            let gain = (ws * gd_f32(16u + c) + wm * gd_f32(28u + c)) + wh * gd_f32(40u + c);
+            let off = (ws * gd_f32(19u + c) + wm * gd_f32(31u + c)) + wh * gd_f32(43u + c);
+            var gam = 1.0;
+            if (do_zg) {
+                gam = (ws * gd_f32(22u + c) + wm * gd_f32(34u + c)) + wh * gd_f32(46u + c);
+            }
+            ch[c] = m26_apply_lgg(ch[c], lift, gain, off, gam, do_zg);
+        }
+        v = vec3<f32>(ch[0], ch[1], ch[2]);
+    }
+
+    if ((flags & 8u) != 0u) {
+        let do_gg = (flags & 16u) != 0u;
+        v = vec3<f32>(
+            m26_apply_lgg(v.x, gd_f32(49u), gd_f32(52u), gd_f32(55u), gd_f32(58u), do_gg),
+            m26_apply_lgg(v.y, gd_f32(50u), gd_f32(53u), gd_f32(56u), gd_f32(59u), do_gg),
+            m26_apply_lgg(v.z, gd_f32(51u), gd_f32(54u), gd_f32(57u), gd_f32(60u), do_gg),
+        );
+    }
+
+    if ((flags & 32u) != 0u) {
+        let lab = m26_linear_srgb_to_oklab(v);
+        var nl = lab.x;
+        var na = lab.y;
+        var nb = lab.z;
+        let chroma = sqrt(lab.y * lab.y + lab.z * lab.z);
+        if (chroma > M26_HUE_NEUTRAL_EPS) {
+            let oct = m26_atan2_octants(lab.z, lab.y);
+            let kf = floor(oct);
+            let k0 = u32(kf) & 7u;
+            let k1 = (k0 + 1u) & 7u;
+            let frac = oct - kf;
+            let w1 = m26_clamp01_pos(0.5 + 0.5 * m26_sin_poly((frac - 0.5) * M26_PI));
+            let w0 = 1.0 - w1;
+            let dh = gd_f32(61u + k0) * w0 + gd_f32(61u + k1) * w1;
+            let sat = gd_f32(69u + k0) * w0 + gd_f32(69u + k1) * w1;
+            let dl = gd_f32(77u + k0) * w0 + gd_f32(77u + k1) * w1;
+            let inv_gate = gd_f32(85u);
+            var gate = 1.0;
+            if (inv_gate > 0.0) {
+                gate = m26_smoothstep01(chroma * inv_gate);
+            }
+            let sc = m26_sincos_poly(dh);
+            na = (lab.y * sc.y - lab.z * sc.x) * sat;
+            nb = (lab.y * sc.x + lab.z * sc.y) * sat;
+            nl = m26_max0_pos(lab.x + dl * gate);
+        }
+        let ilc = m26_max0_pos((nl + 0.39633778 * na) + 0.21580376 * nb);
+        let imc = m26_max0_pos((nl - 0.105561346 * na) - 0.06385417 * nb);
+        let isc = m26_max0_pos((nl - 0.08948418 * na) - 1.2914855 * nb);
+        let il = m26_clamp_finite((ilc * ilc) * ilc);
+        let im = m26_clamp_finite((imc * imc) * imc);
+        let is_v = m26_clamp_finite((isc * isc) * isc);
+        v = vec3<f32>(
+            m26_max0_pos(m26_clamp_finite((4.0767417 * il - 3.3077116 * im) + 0.23096994 * is_v)),
+            m26_max0_pos(m26_clamp_finite((-1.268438 * il + 2.6097574 * im) - 0.34131938 * is_v)),
+            m26_max0_pos(m26_clamp_finite((-0.0041960863 * il - 0.7034186 * im) + 1.7076147 * is_v)),
+        );
+    }
+
+    if (params.curve_len.x > 0u || params.curve_len.y > 0u || params.curve_len.z > 0u) {
+        let cs = (flags & 64u) != 0u;
+        v = vec3<f32>(
+            m26_eval_curve_ch(v.x, params.curve_off.x, params.curve_len.x, cs),
+            m26_eval_curve_ch(v.y, params.curve_off.y, params.curve_len.y, cs),
+            m26_eval_curve_ch(v.z, params.curve_off.z, params.curve_len.z, cs),
+        );
+    }
+
+    var out_px = vec4<f32>(v, px.w);
+    if ((flags & 128u) != 0u) {
+        let dmin = vec4<f32>(gd_f32(86u), gd_f32(87u), gd_f32(88u), gd_f32(89u));
+        let dmax = vec3<f32>(gd_f32(90u), gd_f32(91u), gd_f32(92u));
+        out_px = apply_cube_lut_px(out_px, params.wg_offset.z, params.wg_offset.w, dmin, dmax);
+    }
+    dst_rgba[idx] = out_px;
+}
+"#
+);
+
+/// Single-pass in-place 24-mode blend + mask compute shader matching
+/// `libimg_ops::{BlendMode, BlendOptions, PreparedMask}` with all 3
+/// `AlphaMode`s (`Straight`, `Premultiplied`, `Opaque`), `opacity`,
+/// analytical/range masks (`LinearGradient`, `RadialGradient`,
+/// `LuminosityRange`, `ColorRange`) or per-pixel buffer mask, and optional
+/// active-tile-only `256×256` tile-skip metadata (`Empty` skipped, `Uniform`
+/// folded without mask read/eval, `dst` preserved bit-identically whenever
+/// effective source alpha `<= 0.0`).
+pub const M26_BLEND_MASK_WGSL: &str = concat!(
+    r#"
+struct M26BlendParams {
+    // x = width, y = height, z = blend_mode (0..23), w = flags
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = tile_base, w = active_tile_count
+    wg_offset: vec4<u32>,
+    // x = opacity, yzw = unused
+    blend_f: vec4<f32>,
+    mask_p0: vec4<f32>,
+    mask_p1: vec4<f32>,
+    mask_p2: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: M26BlendParams;
+@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> dst_rgba: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> mask_buf: array<f32>;
+@group(0) @binding(4) var<storage, read> tile_meta: array<vec4<u32>>;
+"#,
+    m26_base_math_wgsl!(),
+    m26_oklab_math_wgsl!(),
+    r#"
+fn m26_eval_falloff(coord: f32, edge0: f32, inv_f: f32, smooth_on: bool, inv: bool) -> f32 {
+    var f = 0.0;
+    if (is_finite_f32(inv_f) && inv_f > 0.0) {
+        let t = (coord - edge0) * inv_f;
+        if (smooth_on) {
+            f = m26_smoothstep01(t);
+        } else {
+            f = m26_clamp01_pos(t);
+        }
+    } else if (coord <= edge0) {
+        f = 0.0;
+    } else {
+        f = 1.0;
+    }
+    return select(1.0 - f, f, inv);
+}
+
+fn m26_ramp_out(dist: f32, tol: f32, inv_s: f32) -> f32 {
+    if (is_finite_f32(inv_s) && inv_s > 0.0) {
+        return 1.0 - m26_smoothstep01((dist - tol) * inv_s);
+    }
+    return select(0.0, 1.0, dist <= tol);
+}
+
+fn m26_eval_mask(kind: u32, flags: u32, x: u32, y: u32, idx: u32) -> f32 {
+    if (kind == 0u) {
+        return 1.0;
+    }
+    if (kind == 1u) {
+        return m26_sanitize_unit(mask_buf[idx]);
+    }
+    let smooth_on = (flags & 32u) != 0u;
+    let inv = (flags & 64u) != 0u;
+    let p0 = params.mask_p0;
+    let p1 = params.mask_p1;
+    if (kind == 2u) {
+        let px = f32(x) + 0.5;
+        let py = f32(y) + 0.5;
+        let t = (px - p0.x) * p0.z + (py - p0.y) * p0.w;
+        return m26_eval_falloff(t, p1.x, p1.y, smooth_on, inv);
+    }
+    if (kind == 3u) {
+        let dx = (f32(x) + 0.5) - p0.x;
+        let dy = (f32(y) + 0.5) - p0.y;
+        let u = dx * p0.z + dy * p0.w;
+        let v = dx * p1.x + dy * p1.y;
+        let r = sqrt(u * u + v * v);
+        return m26_eval_falloff(r, p1.z, p1.w, smooth_on, inv);
+    }
+    var ref_px: vec4<f32>;
+    if ((flags & 256u) != 0u) {
+        ref_px = src_rgba[idx];
+    } else {
+        ref_px = dst_rgba[idx];
+    }
+    let srgb = vec3<f32>(
+        m26_sanitize_finite(ref_px.x),
+        m26_sanitize_finite(ref_px.y),
+        m26_sanitize_finite(ref_px.z),
+    );
+    if (kind == 4u) {
+        let lum = m26_max0_pos(m26_clamp_finite(
+            (M26_LUMA_R * srgb.x + M26_LUMA_G * srgb.y) + M26_LUMA_B * srgb.z
+        ));
+        var v = 0.0;
+        if (is_finite_f32(p0.z) && p0.z > 0.0) {
+            let w_lo = 1.0 - m26_smoothstep01((p0.x - lum) * p0.z);
+            let w_hi = 1.0 - m26_smoothstep01((lum - p0.y) * p0.z);
+            v = w_lo * w_hi;
+        } else if (lum >= p0.x && lum <= p0.y) {
+            v = 1.0;
+        }
+        return select(v, 1.0 - v, inv);
+    }
+    let p2 = params.mask_p2;
+    let lab = m26_linear_srgb_to_oklab(srgb);
+    let dl = lab.x - p0.x;
+    let da = lab.y - p0.y;
+    let db = lab.z - p0.z;
+    let dist = sqrt((dl * dl + da * da) + db * db);
+    let chroma = sqrt(lab.y * lab.y + lab.z * lab.z);
+    let dc = abs(chroma - p0.w);
+    let w_dist = m26_ramp_out(dist, p1.y, p2.x);
+    let w_chroma = m26_ramp_out(dc, p1.z, p2.x);
+    var w_hue = 1.0;
+    if ((flags & 128u) != 0u) {
+        if (chroma > M26_HUE_NEUTRAL_EPS) {
+            let oct = m26_atan2_octants(lab.z, lab.y);
+            let raw = abs(oct - p1.x);
+            let dh = select(raw, 8.0 - raw, raw > 4.0);
+            w_hue = m26_ramp_out(dh, p1.w, p2.y);
+        } else {
+            w_hue = 0.0;
+        }
+    }
+    let v = (w_dist * w_chroma) * w_hue;
+    return select(v, 1.0 - v, inv);
+}
+
+fn m26_screen(cb: f32, cs: f32) -> f32 {
+    return m26_clamp01_pos((cb + cs) - cb * cs);
+}
+
+fn m26_color_dodge(cb: f32, cs: f32) -> f32 {
+    if (cb == 0.0) { return 0.0; }
+    if (cs >= 1.0) { return 1.0; }
+    let d = 1.0 - cs;
+    if (cb >= d) { return 1.0; }
+    return m26_clamp01_pos(cb / d);
+}
+
+fn m26_color_burn(cb: f32, cs: f32) -> f32 {
+    if (cb >= 1.0) { return 1.0; }
+    if (cs == 0.0) { return 0.0; }
+    let num = 1.0 - cb;
+    if (num >= cs) { return 0.0; }
+    return m26_clamp01_pos(1.0 - m26_clamp01_pos(num / cs));
+}
+
+fn m26_hard_light(cb: f32, cs: f32) -> f32 {
+    if (cs <= 0.5) {
+        return cb * (2.0 * cs);
+    }
+    return m26_screen(cb, 2.0 * cs - 1.0);
+}
+
+fn m26_soft_light(cb: f32, cs: f32) -> f32 {
+    if (cs <= 0.5) {
+        return m26_clamp01_pos(cb - ((1.0 - 2.0 * cs) * cb) * (1.0 - cb));
+    }
+    var d: f32;
+    if (cb <= 0.25) {
+        d = ((16.0 * cb - 12.0) * cb + 4.0) * cb;
+    } else {
+        d = sqrt(cb);
+    }
+    return m26_clamp01_pos(cb + (2.0 * cs - 1.0) * (d - cb));
+}
+
+fn m26_blend_sep(mode: u32, cb: f32, cs: f32) -> f32 {
+    switch (mode) {
+        case 0u: { return cs; }
+        case 1u: { return cb * cs; }
+        case 2u: { return m26_screen(cb, cs); }
+        case 3u: { return m26_hard_light(cs, cb); }
+        case 4u: { return min(cb, cs); }
+        case 5u: { return max(cb, cs); }
+        case 6u: { return m26_color_dodge(cb, cs); }
+        case 7u: { return m26_color_burn(cb, cs); }
+        case 8u: { return m26_hard_light(cb, cs); }
+        case 9u: { return m26_soft_light(cb, cs); }
+        case 10u: { return abs(cb - cs); }
+        case 11u: { return m26_clamp01_pos((cb + cs) - (2.0 * cb) * cs); }
+        case 12u: { return m26_clamp01_pos(cb + cs); }
+        case 13u: { return m26_clamp01_pos((cb + cs) - 1.0); }
+        case 14u: {
+            if (cs <= 0.5) { return m26_color_burn(cb, 2.0 * cs); }
+            return m26_color_dodge(cb, 2.0 * cs - 1.0);
+        }
+        case 15u: { return m26_clamp01_pos(cb + (2.0 * cs - 1.0)); }
+        case 16u: {
+            if (cs <= 0.5) { return min(cb, 2.0 * cs); }
+            return max(cb, 2.0 * cs - 1.0);
+        }
+        case 17u: { return select(0.0, 1.0, cb + cs >= 1.0); }
+        case 18u: { return m26_clamp01_pos(cb - cs); }
+        case 19u: {
+            if (cb == 0.0) { return 0.0; }
+            if (cs == 0.0 || cb >= cs) { return 1.0; }
+            return m26_clamp01_pos(cb / cs);
+        }
+        default: { return cs; }
+    }
+}
+
+fn m26_w3c_lum(c: vec3<f32>) -> f32 {
+    return (0.3 * c.x + 0.59 * c.y) + 0.11 * c.z;
+}
+
+fn m26_w3c_sat(c: vec3<f32>) -> f32 {
+    return max(max(c.x, c.y), c.z) - min(min(c.x, c.y), c.z);
+}
+
+fn m26_w3c_clip(cin: vec3<f32>) -> vec3<f32> {
+    var c = cin;
+    let l = m26_w3c_lum(c);
+    let n = min(min(c.x, c.y), c.z);
+    let x = max(max(c.x, c.y), c.z);
+    if (n < 0.0) {
+        let denom = l - n;
+        if (denom > 0.0) {
+            c = vec3<f32>(
+                l + ((c.x - l) * l) / denom,
+                l + ((c.y - l) * l) / denom,
+                l + ((c.z - l) * l) / denom,
+            );
+        } else {
+            c = vec3<f32>(0.0);
+        }
+    }
+    if (x > 1.0) {
+        let denom = x - l;
+        if (denom > 0.0) {
+            let oml = 1.0 - l;
+            c = vec3<f32>(
+                l + ((c.x - l) * oml) / denom,
+                l + ((c.y - l) * oml) / denom,
+                l + ((c.z - l) * oml) / denom,
+            );
+        } else {
+            c = vec3<f32>(1.0);
+        }
+    }
+    return vec3<f32>(m26_clamp01_pos(c.x), m26_clamp01_pos(c.y), m26_clamp01_pos(c.z));
+}
+
+fn m26_w3c_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = l - m26_w3c_lum(c);
+    return m26_w3c_clip(c + vec3<f32>(d));
+}
+
+fn m26_w3c_set_sat_ch(v: f32, mn: f32, mx: f32, span: f32, s: f32) -> f32 {
+    if (v == mn) { return 0.0; }
+    if (v == mx) { return s; }
+    return ((v - mn) * s) / span;
+}
+
+fn m26_w3c_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let mn = min(min(c.x, c.y), c.z);
+    let mx = max(max(c.x, c.y), c.z);
+    if (mx > mn) {
+        let span = mx - mn;
+        return vec3<f32>(
+            m26_w3c_set_sat_ch(c.x, mn, mx, span, s),
+            m26_w3c_set_sat_ch(c.y, mn, mx, span, s),
+            m26_w3c_set_sat_ch(c.z, mn, mx, span, s),
+        );
+    }
+    return vec3<f32>(0.0);
+}
+
+fn m26_blend_rgb(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    if (mode < 20u) {
+        return vec3<f32>(
+            m26_blend_sep(mode, cb.x, cs.x),
+            m26_blend_sep(mode, cb.y, cs.y),
+            m26_blend_sep(mode, cb.z, cs.z),
+        );
+    }
+    if (mode == 20u) {
+        return m26_w3c_set_lum(m26_w3c_set_sat(cs, m26_w3c_sat(cb)), m26_w3c_lum(cb));
+    }
+    if (mode == 21u) {
+        return m26_w3c_set_lum(m26_w3c_set_sat(cb, m26_w3c_sat(cs)), m26_w3c_lum(cb));
+    }
+    if (mode == 22u) {
+        return m26_w3c_set_lum(cs, m26_w3c_lum(cb));
+    }
+    return m26_w3c_set_lum(cb, m26_w3c_lum(cs));
+}
+
+fn m26_unpremul_ch(c: f32, a: f32) -> f32 {
+    if (c >= a) { return 1.0; }
+    return m26_clamp01_pos(c / a);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn m26_blend_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = params.dims.x;
+    let h = params.dims.y;
+    let flags = params.dims.w;
+    let op = m26_sanitize_unit(params.blend_f.x);
+    if (op <= 0.0) {
+        return;
+    }
+
+    var x = 0u;
+    var y = 0u;
+    var has_uniform_cov = false;
+    var cov = 1.0;
+    if ((flags & 512u) != 0u) {
+        let ti = params.wg_offset.z + gid.z;
+        let lx = gid.x + params.wg_offset.x;
+        let ly = gid.y + params.wg_offset.y;
+        if (ti >= params.wg_offset.w || lx >= 256u || ly >= 256u) {
+            return;
+        }
+        let tm = tile_meta[ti];
+        if (tm.z == 0u || tm.x >= w || tm.y >= h || lx >= w - tm.x || ly >= h - tm.y) {
+            return;
+        }
+        x = tm.x + lx;
+        y = tm.y + ly;
+        if (tm.z == 1u) {
+            has_uniform_cov = true;
+            cov = m26_sanitize_unit(bitcast<f32>(tm.w));
+        }
+    } else {
+        x = gid.x + params.wg_offset.x;
+        y = gid.y + params.wg_offset.y;
+    }
+    if (x >= w || y >= h) {
+        return;
+    }
+
+    let idx = y * w + x;
+    if (!has_uniform_cov) {
+        let mask_kind = (flags >> 2u) & 7u;
+        cov = m26_eval_mask(mask_kind, flags, x, y, idx);
+    }
+    let eff = op * cov;
+    if (eff <= 0.0) {
+        return;
+    }
+
+    let mode = params.dims.z;
+    let alpha_mode = flags & 3u;
+    let src = src_rgba[idx];
+    if (alpha_mode == 2u) {
+        let dst = dst_rgba[idx];
+        let cb = vec3<f32>(m26_sanitize_unit(dst.x), m26_sanitize_unit(dst.y), m26_sanitize_unit(dst.z));
+        let cs = vec3<f32>(m26_sanitize_unit(src.x), m26_sanitize_unit(src.y), m26_sanitize_unit(src.z));
+        let bm = m26_blend_rgb(mode, cb, cs);
+        let inv = 1.0 - eff;
+        dst_rgba[idx] = vec4<f32>(
+            m26_clamp01_pos(inv * cb.x + eff * bm.x),
+            m26_clamp01_pos(inv * cb.y + eff * bm.y),
+            m26_clamp01_pos(inv * cb.z + eff * bm.z),
+            1.0,
+        );
+        return;
+    }
+
+    let as_raw = m26_sanitize_unit(src.w);
+    let as_eff = as_raw * eff;
+    if (as_eff <= 0.0) {
+        return;
+    }
+    let dst = dst_rgba[idx];
+    let ab = m26_sanitize_unit(dst.w);
+    var cb: vec3<f32>;
+    var cs: vec3<f32>;
+    if (alpha_mode == 1u) {
+        if (ab > 0.0) {
+            cb = vec3<f32>(
+                m26_unpremul_ch(m26_sanitize_unit(dst.x), ab),
+                m26_unpremul_ch(m26_sanitize_unit(dst.y), ab),
+                m26_unpremul_ch(m26_sanitize_unit(dst.z), ab),
+            );
+        } else {
+            cb = vec3<f32>(0.0);
+        }
+        cs = vec3<f32>(
+            m26_unpremul_ch(m26_sanitize_unit(src.x), as_raw),
+            m26_unpremul_ch(m26_sanitize_unit(src.y), as_raw),
+            m26_unpremul_ch(m26_sanitize_unit(src.z), as_raw),
+        );
+    } else {
+        cb = vec3<f32>(m26_sanitize_unit(dst.x), m26_sanitize_unit(dst.y), m26_sanitize_unit(dst.z));
+        cs = vec3<f32>(m26_sanitize_unit(src.x), m26_sanitize_unit(src.y), m26_sanitize_unit(src.z));
+    }
+
+    let bm = m26_blend_rgb(mode, cb, cs);
+    let w_b = (1.0 - as_eff) * ab;
+    let w_s = as_eff * (1.0 - ab);
+    let w_m = as_eff * ab;
+    let ao = m26_clamp01_pos(as_eff + w_b);
+    let p = (w_b * cb + w_s * cs) + w_m * bm;
+    if (alpha_mode == 1u) {
+        dst_rgba[idx] = vec4<f32>(
+            min(m26_clamp01_pos(p.x), ao),
+            min(m26_clamp01_pos(p.y), ao),
+            min(m26_clamp01_pos(p.z), ao),
+            ao,
+        );
+    } else if (ao > 0.0) {
+        dst_rgba[idx] = vec4<f32>(
+            m26_clamp01_pos(p.x / ao),
+            m26_clamp01_pos(p.y / ao),
+            m26_clamp01_pos(p.z / ao),
+            ao,
+        );
+    } else {
+        dst_rgba[idx] = vec4<f32>(0.0);
+    }
+}
+"#
+);
+
+/// Workgroup-tiled (`16 KiB` `var<workgroup>`) and separable GPU spatial
+/// compute shader matching `libimg_ops::{GuidedFilter, UnsharpMask, HighPass,
+/// BilateralFilter}` with `BorderMode::Clamp` and bit-identical alpha
+/// preservation:
+/// - `BilateralFilter`: 1 pass (2D `32×32` shared-memory tile for `r <= 8`,
+///   direct clamped global reads for `9..=16`).
+/// - `UnsharpMask` / `HighPass`: 2 passes (`GAUSS_H` + fused `GAUSS_V_USM` /
+///   `GAUSS_V_HP`, `64×16` shared-memory tile for `r <= 24`, direct for
+///   `r > 24`).
+/// - `GuidedFilter`: 4 passes (`GUIDED_H_MOM`, shared-memory tiled for
+///   `r <= 24`, + fused `GUIDED_V_AB` + `GUIDED_H_AB` + fused `GUIDED_V_APPLY`)
+///   using shifted Chan-style law of total (co)variance and shifted linear
+///   models `mean_p + a * (I - mean_i)` to eliminate catastrophic cancellation
+///   even on constant or near-constant HDR patches.
+pub const M26_SPATIAL_FX_WGSL: &str = concat!(
+    r#"
+const M26_SFX_GAUSS_H: u32 = 0u;
+const M26_SFX_GAUSS_V_USM: u32 = 1u;
+const M26_SFX_GAUSS_V_HP: u32 = 2u;
+const M26_SFX_BILATERAL: u32 = 3u;
+const M26_SFX_GUIDED_H_MOM: u32 = 4u;
+const M26_SFX_GUIDED_V_AB: u32 = 5u;
+const M26_SFX_GUIDED_H_AB: u32 = 6u;
+const M26_SFX_GUIDED_V_APPLY: u32 = 7u;
+const M26_SFX_MAX_SAMPLE: f32 = 65504.0;
+const M26_SFX_SHARED_1D_R: u32 = 24u;
+const M26_SFX_SHARED_2D_R: u32 = 8u;
+
+struct M26SpatialParams {
+    // x = width, y = height, z = mode, w = flags
+    dims: vec4<u32>,
+    // x = offset_x, y = offset_y, z = 0, w = 0
+    wg_offset: vec4<u32>,
+    // x = radius, y = side (2 * r + 1), z = 0, w = 0
+    kern: vec4<u32>,
+    // mode-specific coefficients
+    coeffs: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: M26SpatialParams;
+@group(0) @binding(1) var<storage, read> src_a: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> src_b: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> src_c: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> weights: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dst_a: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> dst_b: array<vec4<f32>>;
+
+var<workgroup> shared_tile: array<vec4<f32>, 1024>; // 16,384 B
+"#,
+    m26_base_math_wgsl!(),
+    r#"
+fn m26_san_sample(x: f32) -> f32 {
+    let ab = bitcast<u32>(x) & 0x7fffffffu;
+    if (ab == 0u || ab > 0x7f7fffffu) {
+        return 0.0;
+    }
+    return clamp(x, -M26_SFX_MAX_SAMPLE, M26_SFX_MAX_SAMPLE);
+}
+
+fn m26_san_rgb(px: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(m26_san_sample(px.x), m26_san_sample(px.y), m26_san_sample(px.z));
+}
+
+fn m26_guide_luma(rgb: vec3<f32>) -> f32 {
+    return (0.2126 * rgb.x + 0.7152 * rgb.y) + 0.0722 * rgb.z;
+}
+
+fn m26_clamp_off(base: u32, add_v: u32, sub_v: u32, max_i: u32) -> u32 {
+    var v = base;
+    if (add_v >= sub_v) {
+        let d = add_v - sub_v;
+        if (v >= max_i || d >= max_i - v) {
+            return max_i;
+        }
+        return v + d;
+    }
+    let d = sub_v - add_v;
+    if (v <= d) {
+        return 0u;
+    }
+    return min(v - d, max_i);
+}
+
+fn m26_usm_ch(s: f32, b: f32, amount: f32, thresh: f32) -> f32 {
+    let diff = s - b;
+    if (thresh == 0.0) {
+        return m26_clamp_finite(s + amount * diff);
+    }
+    let ad = abs(diff);
+    if (ad <= thresh) {
+        return s;
+    }
+    let ex = select(-(ad - thresh), ad - thresh, diff >= 0.0);
+    return m26_clamp_finite(s + amount * ex);
+}
+
+fn m26_apply_gauss_v(mode: u32, orig: vec4<f32>, blur: vec3<f32>) -> vec4<f32> {
+    let s = m26_san_rgb(orig);
+    if (mode == M26_SFX_GAUSS_V_USM) {
+        let amt = params.coeffs.x;
+        let thr = params.coeffs.y;
+        return vec4<f32>(
+            m26_usm_ch(s.x, blur.x, amt, thr),
+            m26_usm_ch(s.y, blur.y, amt, thr),
+            m26_usm_ch(s.z, blur.z, amt, thr),
+            orig.w,
+        );
+    }
+    let ct = params.coeffs.x;
+    return vec4<f32>(
+        m26_clamp01_pos(0.5 + ct * (s.x - blur.x)),
+        m26_clamp01_pos(0.5 + ct * (s.y - blur.y)),
+        m26_clamp01_pos(0.5 + ct * (s.z - blur.z)),
+        orig.w,
+    );
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn m26_spatial_fx(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let w = params.dims.x;
+    let h = params.dims.y;
+    let mode = params.dims.z;
+    let flags = params.dims.w;
+    let r = params.kern.x;
+    let side = params.kern.y;
+    let max_x = w - 1u;
+    let max_y = h - 1u;
+    let wg_x0 = wid.x * 16u + params.wg_offset.x;
+    let wg_y0 = wid.y * 16u + params.wg_offset.y;
+    let gx = gid.x + params.wg_offset.x;
+    let gy = gid.y + params.wg_offset.y;
+    let in_bounds = gx < w && gy < h;
+
+    if (mode == M26_SFX_GAUSS_H) {
+        if (r <= M26_SFX_SHARED_1D_R) {
+            let stride = 16u + 2u * r;
+            let sy = min(gy, max_y);
+            let row_base = lid.y * stride;
+            for (var lx = lid.x; lx < stride; lx = lx + 16u) {
+                let sx = m26_clamp_off(wg_x0, lx, r, max_x);
+                shared_tile[row_base + lx] = vec4<f32>(m26_san_rgb(src_a[sy * w + sx]), 0.0);
+            }
+            workgroupBarrier();
+            if (in_bounds) {
+                let cx = row_base + lid.x + r;
+                var acc = shared_tile[cx].xyz * weights[0u];
+                for (var d = 1u; d <= r; d = d + 1u) {
+                    acc = acc + (shared_tile[cx - d].xyz + shared_tile[cx + d].xyz) * weights[d];
+                }
+                dst_a[gy * w + gx] = vec4<f32>(acc, 0.0);
+            }
+        } else if (in_bounds) {
+            let ro = gy * w;
+            var acc = m26_san_rgb(src_a[ro + gx]) * weights[0u];
+            for (var d = 1u; d <= r; d = d + 1u) {
+                let xl = m26_clamp_off(gx, 0u, d, max_x);
+                let xr = m26_clamp_off(gx, d, 0u, max_x);
+                acc = acc + (m26_san_rgb(src_a[ro + xl]) + m26_san_rgb(src_a[ro + xr])) * weights[d];
+            }
+            dst_a[ro + gx] = vec4<f32>(acc, 0.0);
+        }
+        return;
+    }
+
+    if (mode == M26_SFX_GAUSS_V_USM || mode == M26_SFX_GAUSS_V_HP) {
+        if (r <= M26_SFX_SHARED_1D_R) {
+            let tile_h = 16u + 2u * r;
+            let sx = min(gx, max_x);
+            for (var ly = lid.y; ly < tile_h; ly = ly + 16u) {
+                let sy = m26_clamp_off(wg_y0, ly, r, max_y);
+                shared_tile[ly * 16u + lid.x] = src_a[sy * w + sx];
+            }
+            workgroupBarrier();
+            if (in_bounds) {
+                let cy = lid.y + r;
+                var acc = shared_tile[cy * 16u + lid.x].xyz * weights[0u];
+                for (var d = 1u; d <= r; d = d + 1u) {
+                    let lo = shared_tile[(cy - d) * 16u + lid.x].xyz;
+                    let hi = shared_tile[(cy + d) * 16u + lid.x].xyz;
+                    acc = acc + (lo + hi) * weights[d];
+                }
+                let idx = gy * w + gx;
+                dst_a[idx] = m26_apply_gauss_v(mode, src_b[idx], acc);
+            }
+        } else if (in_bounds) {
+            var acc = src_a[gy * w + gx].xyz * weights[0u];
+            for (var d = 1u; d <= r; d = d + 1u) {
+                let yl = m26_clamp_off(gy, 0u, d, max_y);
+                let yr = m26_clamp_off(gy, d, 0u, max_y);
+                acc = acc + (src_a[yl * w + gx].xyz + src_a[yr * w + gx].xyz) * weights[d];
+            }
+            let idx = gy * w + gx;
+            dst_a[idx] = m26_apply_gauss_v(mode, src_b[idx], acc);
+        }
+        return;
+    }
+
+    if (mode == M26_SFX_BILATERAL) {
+        let exact_only = (flags & 1u) != 0u;
+        let neg_k = params.coeffs.x;
+        if (r <= M26_SFX_SHARED_2D_R) {
+            let stride = 16u + 2u * r;
+            for (var ly = lid.y; ly < stride; ly = ly + 16u) {
+                let sy = m26_clamp_off(wg_y0, ly, r, max_y);
+                for (var lx = lid.x; lx < stride; lx = lx + 16u) {
+                    let sx = m26_clamp_off(wg_x0, lx, r, max_x);
+                    let raw = src_a[sy * w + sx];
+                    shared_tile[ly * stride + lx] = vec4<f32>(m26_san_rgb(raw), raw.w);
+                }
+            }
+            workgroupBarrier();
+            if (in_bounds) {
+                let cp = shared_tile[(lid.y + r) * stride + lid.x + r];
+                var acc = vec3<f32>(0.0);
+                var wsum = 0.0;
+                for (var ky = 0u; ky < side; ky = ky + 1u) {
+                    let rb = (lid.y + ky) * stride + lid.x;
+                    let wb = ky * side;
+                    for (var kx = 0u; kx < side; kx = kx + 1u) {
+                        let w_s = weights[wb + kx];
+                        if (w_s == 0.0) { continue; }
+                        let q = shared_tile[rb + kx].xyz;
+                        let df = q - cp.xyz;
+                        let d2 = (df.x * df.x + df.y * df.y) + df.z * df.z;
+                        var w_r = 0.0;
+                        if (d2 == 0.0) {
+                            w_r = 1.0;
+                        } else if (!exact_only) {
+                            w_r = m26_fast_exp2(d2 * neg_k);
+                        }
+                        let wt = w_s * w_r;
+                        acc = acc + wt * q;
+                        wsum = wsum + wt;
+                    }
+                }
+                let inv = select(0.0, 1.0 / wsum, wsum > 0.0);
+                dst_a[gy * w + gx] = vec4<f32>(
+                    m26_clamp_finite(acc.x * inv),
+                    m26_clamp_finite(acc.y * inv),
+                    m26_clamp_finite(acc.z * inv),
+                    cp.w,
+                );
+            }
+        } else if (in_bounds) {
+            let idx = gy * w + gx;
+            let raw_c = src_a[idx];
+            let cp = m26_san_rgb(raw_c);
+            var acc = vec3<f32>(0.0);
+            var wsum = 0.0;
+            for (var ky = 0u; ky < side; ky = ky + 1u) {
+                let sy = m26_clamp_off(gy, ky, r, max_y);
+                let ro = sy * w;
+                let wb = ky * side;
+                for (var kx = 0u; kx < side; kx = kx + 1u) {
+                    let w_s = weights[wb + kx];
+                    if (w_s == 0.0) { continue; }
+                    let sx = m26_clamp_off(gx, kx, r, max_x);
+                    let q = m26_san_rgb(src_a[ro + sx]);
+                    let df = q - cp;
+                    let d2 = (df.x * df.x + df.y * df.y) + df.z * df.z;
+                    var w_r = 0.0;
+                    if (d2 == 0.0) {
+                        w_r = 1.0;
+                    } else if (!exact_only) {
+                        w_r = m26_fast_exp2(d2 * neg_k);
+                    }
+                    let wt = w_s * w_r;
+                    acc = acc + wt * q;
+                    wsum = wsum + wt;
+                }
+            }
+            let inv = select(0.0, 1.0 / wsum, wsum > 0.0);
+            dst_a[idx] = vec4<f32>(
+                m26_clamp_finite(acc.x * inv),
+                m26_clamp_finite(acc.y * inv),
+                m26_clamp_finite(acc.z * inv),
+                raw_c.w,
+            );
+        }
+        return;
+    }
+
+    let inv_win = 1.0 / f32(side);
+    if (mode == M26_SFX_GUIDED_H_MOM) {
+        if (r <= M26_SFX_SHARED_1D_R) {
+            let stride = 16u + 2u * r;
+            let sy = min(gy, max_y);
+            let row_base = lid.y * stride;
+            for (var lx = lid.x; lx < stride; lx = lx + 16u) {
+                let sx = m26_clamp_off(wg_x0, lx, r, max_x);
+                let si = sy * w + sx;
+                let p = m26_san_rgb(src_a[si]);
+                let iv = m26_guide_luma(m26_san_rgb(src_b[si]));
+                shared_tile[row_base + lx] = vec4<f32>(p, iv);
+            }
+            workgroupBarrier();
+            if (in_bounds) {
+                let ref_v = shared_tile[row_base + lid.x + r];
+                var sp = vec3<f32>(0.0);
+                var si_s = 0.0;
+                var sip = vec3<f32>(0.0);
+                var sii = 0.0;
+                for (var k = 0u; k < side; k = k + 1u) {
+                    let cur = shared_tile[row_base + lid.x + k];
+                    let dp = cur.xyz - ref_v.xyz;
+                    let di = cur.w - ref_v.w;
+                    sp = sp + dp;
+                    si_s = si_s + di;
+                    sip = sip + di * dp;
+                    sii = sii + di * di;
+                }
+                let mdp = sp * inv_win;
+                let mdi = si_s * inv_win;
+                let idx = gy * w + gx;
+                dst_a[idx] = vec4<f32>(ref_v.xyz + mdp, ref_v.w + mdi);
+                dst_b[idx] = vec4<f32>(sip * inv_win - mdi * mdp, max(sii * inv_win - mdi * mdi, 0.0));
+            }
+        } else if (in_bounds) {
+            let ro = gy * w;
+            let idx = ro + gx;
+            let p0 = m26_san_rgb(src_a[idx]);
+            let i0 = m26_guide_luma(m26_san_rgb(src_b[idx]));
+            var sp = vec3<f32>(0.0);
+            var si_s = 0.0;
+            var sip = vec3<f32>(0.0);
+            var sii = 0.0;
+            for (var k = 0u; k < side; k = k + 1u) {
+                let si = ro + m26_clamp_off(gx, k, r, max_x);
+                let dp = m26_san_rgb(src_a[si]) - p0;
+                let di = m26_guide_luma(m26_san_rgb(src_b[si])) - i0;
+                sp = sp + dp;
+                si_s = si_s + di;
+                sip = sip + di * dp;
+                sii = sii + di * di;
+            }
+            let mdp = sp * inv_win;
+            let mdi = si_s * inv_win;
+            dst_a[idx] = vec4<f32>(p0 + mdp, i0 + mdi);
+            dst_b[idx] = vec4<f32>(sip * inv_win - mdi * mdp, max(sii * inv_win - mdi * mdi, 0.0));
+        }
+        return;
+    }
+
+    if (!in_bounds) {
+        return;
+    }
+    let idx = gy * w + gx;
+
+    if (mode == M26_SFX_GUIDED_V_AB) {
+        let ref_m = src_a[idx];
+        var sdp = vec3<f32>(0.0);
+        var sdi = 0.0;
+        var sdip = vec3<f32>(0.0);
+        var sdii = 0.0;
+        var sc = vec3<f32>(0.0);
+        var sv = 0.0;
+        for (var k = 0u; k < side; k = k + 1u) {
+            let si = m26_clamp_off(gy, k, r, max_y) * w + gx;
+            let mv = src_a[si];
+            let cv = src_b[si];
+            let dp = mv.xyz - ref_m.xyz;
+            let di = mv.w - ref_m.w;
+            sdp = sdp + dp;
+            sdi = sdi + di;
+            sdip = sdip + di * dp;
+            sdii = sdii + di * di;
+            sc = sc + cv.xyz;
+            sv = sv + cv.w;
+        }
+        let mdp = sdp * inv_win;
+        let mdi = sdi * inv_win;
+        let var_i = max(sv * inv_win + max(sdii * inv_win - mdi * mdi, 0.0), 0.0);
+        let cov_ip = sc * inv_win + (sdip * inv_win - mdi * mdp);
+        let a = cov_ip / (var_i + params.coeffs.x);
+        // Store shifted linear model (a, mean_i) and (mean_p, 0) to avoid
+        // catastrophic cancellation in `mean_p - a * mean_i` on HDR guides.
+        dst_a[idx] = vec4<f32>(a, ref_m.w + mdi);
+        dst_b[idx] = vec4<f32>(ref_m.xyz + mdp, 0.0);
+        return;
+    }
+
+    if (mode == M26_SFX_GUIDED_H_AB) {
+        let ro = gy * w;
+        let i_ref = src_a[idx].w;
+        let p_ref = src_b[idx].xyz;
+        var sa = vec3<f32>(0.0);
+        var sdb = vec3<f32>(0.0);
+        for (var k = 0u; k < side; k = k + 1u) {
+            let si = ro + m26_clamp_off(gx, k, r, max_x);
+            let ai = src_a[si];
+            let mp = src_b[si].xyz;
+            sa = sa + ai.xyz;
+            sdb = sdb + ((mp - p_ref) + ai.xyz * (i_ref - ai.w));
+        }
+        dst_a[idx] = vec4<f32>(sa * inv_win, i_ref);
+        dst_b[idx] = vec4<f32>(p_ref + sdb * inv_win, 0.0);
+        return;
+    }
+
+    if (mode == M26_SFX_GUIDED_V_APPLY) {
+        let orig = src_c[idx];
+        let sp = m26_san_rgb(orig);
+        var iv: f32;
+        if ((flags & 2u) != 0u) {
+            let go = idx * 4u;
+            iv = m26_guide_luma(vec3<f32>(
+                m26_san_sample(weights[go]),
+                m26_san_sample(weights[go + 1u]),
+                m26_san_sample(weights[go + 2u]),
+            ));
+        } else {
+            iv = m26_guide_luma(sp);
+        }
+        let p_ref = src_b[idx].xyz;
+        var sdb = vec3<f32>(0.0);
+        for (var k = 0u; k < side; k = k + 1u) {
+            let si = m26_clamp_off(gy, k, r, max_y) * w + gx;
+            let ai = src_a[si];
+            let bk = src_b[si].xyz;
+            sdb = sdb + ((bk - p_ref) + ai.xyz * (iv - ai.w));
+        }
+        let base = vec3<f32>(
+            m26_clamp_finite(p_ref.x + sdb.x * inv_win),
+            m26_clamp_finite(p_ref.y + sdb.y * inv_win),
+            m26_clamp_finite(p_ref.z + sdb.z * inv_win),
+        );
+        let dg = params.coeffs.x;
+        if (dg == 0.0) {
+            dst_a[idx] = vec4<f32>(base, orig.w);
+        } else {
+            dst_a[idx] = vec4<f32>(
+                m26_clamp_finite(base.x + dg * (sp.x - base.x)),
+                m26_clamp_finite(base.y + dg * (sp.y - base.y)),
+                m26_clamp_finite(base.z + dg * (sp.z - base.z)),
+                orig.w,
+            );
+        }
+    }
+}
+"#
+);
+
 /// Static metadata for a built-in WGSL compute shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderDescriptor {
@@ -9732,6 +11031,24 @@ pub const ALL_SHADERS: &[ShaderDescriptor] = &[
         source: DISPLAY_EXPORT_WGSL,
         workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
     },
+    ShaderDescriptor {
+        name: "m26_pointwise_grade",
+        entry_point: "m26_pointwise_grade",
+        source: M26_POINTWISE_GRADE_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "m26_blend_mask",
+        entry_point: "m26_blend_mask",
+        source: M26_BLEND_MASK_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
+    ShaderDescriptor {
+        name: "m26_spatial_fx",
+        entry_point: "m26_spatial_fx",
+        source: M26_SPATIAL_FX_WGSL,
+        workgroup_size: [WORKGROUP_EDGE_2D, WORKGROUP_EDGE_2D, 1],
+    },
 ];
 
 /// Summary of a WGSL compute module that passed `naga` parsing and strict WebGPU validation.
@@ -9958,7 +11275,7 @@ mod tests {
 
     #[test]
     fn every_builtin_wgsl_shader_passes_strict_naga_validation() {
-        let expected: [(&str, usize, bool); 38] = [
+        let expected: [(&str, usize, bool); 41] = [
             ("rgba_u8_to_f32", 3, false),
             ("opchain", 3, false),
             ("masked_lerp_rgba_f32", 7, false),
@@ -9997,6 +11314,9 @@ mod tests {
             ("style_spatial", 5, false),
             ("geometry_warp", 3, false),
             ("display_export", 3, false),
+            ("m26_pointwise_grade", 4, false),
+            ("m26_blend_mask", 5, false),
+            ("m26_spatial_fx", 7, true),
         ];
         assert_eq!(ALL_SHADERS.len(), expected.len());
 
@@ -10073,6 +11393,10 @@ mod tests {
             ("geometry_warp", GEOMETRY_WARP_WGSL, [8, 8]),
             ("display_export", DISPLAY_EXPORT_WGSL, [32, 16]),
             ("display_export", DISPLAY_EXPORT_WGSL, [8, 8]),
+            ("m26_pointwise_grade", M26_POINTWISE_GRADE_WGSL, [32, 16]),
+            ("m26_pointwise_grade", M26_POINTWISE_GRADE_WGSL, [8, 8]),
+            ("m26_blend_mask", M26_BLEND_MASK_WGSL, [32, 16]),
+            ("m26_blend_mask", M26_BLEND_MASK_WGSL, [8, 8]),
         ] {
             let tuned = specialize_pointwise_workgroup(name, src, wg)
                 .unwrap_or_else(|e| panic!("{name} [{}, {}]: {e}", wg[0], wg[1]));

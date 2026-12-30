@@ -39,10 +39,18 @@ use crate::shaders::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::shaders::{
-    CUBE_LUT_WGSL, GEOMETRY_WARP_WGSL, ICC_SOFTPROOF_WGSL, STYLE_POINTWISE_WGSL, STYLE_SPATIAL_WGSL,
+    CUBE_LUT_WGSL, GEOMETRY_WARP_WGSL, ICC_SOFTPROOF_WGSL, M26_BLEND_MASK_WGSL,
+    M26_POINTWISE_GRADE_WGSL, M26_SPATIAL_FX_WGSL, STYLE_POINTWISE_WGSL, STYLE_SPATIAL_WGSL,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+mod m26;
 mod style_geom;
+#[cfg(not(target_arch = "wasm32"))]
+pub use m26::{
+    BatchDoubleBuffer, BatchGpuOp, BatchMode, BatchReport, GpuBlendMask, GpuBlendMaskRequest,
+    GpuBlendOutput, GpuMaskImageSource, GpuPointwiseGradeParams, GpuSpatialFx,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use style_geom::GpuStyleProfileParams;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2286,6 +2294,10 @@ pub struct WgpuBackend {
     style_spatial_horiz_wgsl: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     geometry_warp_wgsl: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    m26_pointwise_grade_wgsl: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    m26_blend_mask_wgsl: Option<String>,
     u8_to_f32: CompiledPipeline,
     opchain: CompiledPipeline,
     f32_to_u8: CompiledPipeline,
@@ -2330,6 +2342,12 @@ pub struct WgpuBackend {
     style_spatial_horiz: OnceLock<CompiledPipeline>,
     #[cfg(not(target_arch = "wasm32"))]
     geometry_warp: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    m26_pointwise_grade: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    m26_blend_mask: OnceLock<CompiledPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    m26_spatial_fx: OnceLock<CompiledPipeline>,
     display_export: OnceLock<CompiledPipeline>,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -2559,6 +2577,10 @@ impl WgpuBackend {
             style_spatial_horiz_wgsl: None,
             #[cfg(not(target_arch = "wasm32"))]
             geometry_warp_wgsl: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            m26_pointwise_grade_wgsl: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            m26_blend_mask_wgsl: None,
             u8_to_f32,
             opchain,
             f32_to_u8,
@@ -2603,6 +2625,12 @@ impl WgpuBackend {
             style_spatial_horiz: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
             geometry_warp: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            m26_pointwise_grade: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            m26_blend_mask: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            m26_spatial_fx: OnceLock::new(),
             display_export: OnceLock::new(),
             queue,
             device,
@@ -2657,7 +2685,8 @@ impl WgpuBackend {
     /// When the adapter-clamped `workgroup_2d` (or derived horizontal-stencil /
     /// geometry-warp threadgroup) differs from the active workgroup (default
     /// `[16, 16]`), the shared-memory-free kernels (`opchain`, `tonemap`,
-    /// `rgba_mega`, `style_pointwise`, `style_spatial`, `geometry_warp`, and
+    /// `rgba_mega`, `style_pointwise`, `style_spatial`, `geometry_warp`,
+    /// `m26_pointwise_grade`, `m26_blend_mask`, and
     /// `display_export`) are specialized and re-validated through `naga` (with
     /// all non-`opchain` pipelines still compiled lazily on first use).
     pub fn with_gpu_tuning(mut self, tuning: GpuTuning) -> ImgResult<Self> {
@@ -2689,6 +2718,8 @@ impl WgpuBackend {
                 {
                     self.style_pointwise_wgsl = None;
                     self.style_spatial_wgsl = None;
+                    self.m26_pointwise_grade_wgsl = None;
+                    self.m26_blend_mask_wgsl = None;
                 }
             } else {
                 let op_src = specialize_pointwise_workgroup("opchain", OPCHAIN_WGSL, pw_wg)?;
@@ -2702,6 +2733,15 @@ impl WgpuBackend {
                 #[cfg(not(target_arch = "wasm32"))]
                 let ssp_src =
                     specialize_pointwise_workgroup("style_spatial", STYLE_SPATIAL_WGSL, pw_wg)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let m26_g_src = specialize_pointwise_workgroup(
+                    "m26_pointwise_grade",
+                    M26_POINTWISE_GRADE_WGSL,
+                    pw_wg,
+                )?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let m26_b_src =
+                    specialize_pointwise_workgroup("m26_blend_mask", M26_BLEND_MASK_WGSL, pw_wg)?;
                 self.opchain = compile_pipeline(
                     &self.device,
                     "libimg-opchain-tuned",
@@ -2716,6 +2756,8 @@ impl WgpuBackend {
                 {
                     self.style_pointwise_wgsl = Some(spw_src);
                     self.style_spatial_wgsl = Some(ssp_src);
+                    self.m26_pointwise_grade_wgsl = Some(m26_g_src);
+                    self.m26_blend_mask_wgsl = Some(m26_b_src);
                 }
             }
             self.tonemap = OnceLock::new();
@@ -2725,6 +2767,8 @@ impl WgpuBackend {
             {
                 self.style_pointwise = OnceLock::new();
                 self.style_spatial = OnceLock::new();
+                self.m26_pointwise_grade = OnceLock::new();
+                self.m26_blend_mask = OnceLock::new();
             }
             self.pointwise_wg = pw_wg;
         }
@@ -2771,7 +2815,8 @@ impl WgpuBackend {
     }
 
     /// Return the active adapter-clamped 2D workgroup used for pointwise
-    /// (`opchain`, `tonemap`, `rgba_mega`, `style_pointwise`, `display_export`)
+    /// (`opchain`, `tonemap`, `rgba_mega`, `style_pointwise`,
+    /// `m26_pointwise_grade`, `m26_blend_mask`, `display_export`)
     /// dispatches.
     #[inline]
     pub const fn effective_pointwise_workgroup_2d(&self) -> [u32; 2] {
@@ -3517,6 +3562,72 @@ impl WgpuBackend {
                 src,
                 "geometry_warp",
                 &[bgl_uniform(0), bgl_storage(1, true), bgl_storage(2, false)],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn m26_pointwise_grade_pipeline(&self) -> &CompiledPipeline {
+        self.m26_pointwise_grade.get_or_init(|| {
+            let src = self
+                .m26_pointwise_grade_wgsl
+                .as_deref()
+                .unwrap_or(M26_POINTWISE_GRADE_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-m26-pointwise-grade",
+                src,
+                "m26_pointwise_grade",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                ],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn m26_blend_mask_pipeline(&self) -> &CompiledPipeline {
+        self.m26_blend_mask.get_or_init(|| {
+            let src = self
+                .m26_blend_mask_wgsl
+                .as_deref()
+                .unwrap_or(M26_BLEND_MASK_WGSL);
+            compile_pipeline(
+                &self.device,
+                "libimg-m26-blend-mask",
+                src,
+                "m26_blend_mask",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, false),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                ],
+            )
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn m26_spatial_fx_pipeline(&self) -> &CompiledPipeline {
+        self.m26_spatial_fx.get_or_init(|| {
+            compile_pipeline(
+                &self.device,
+                "libimg-m26-spatial-fx",
+                M26_SPATIAL_FX_WGSL,
+                "m26_spatial_fx",
+                &[
+                    bgl_uniform(0),
+                    bgl_storage(1, true),
+                    bgl_storage(2, true),
+                    bgl_storage(3, true),
+                    bgl_storage(4, true),
+                    bgl_storage(5, false),
+                    bgl_storage(6, false),
+                ],
             )
         })
     }

@@ -448,7 +448,7 @@ mod wgpu_style_geom_tests {
     #[test]
     fn wgpu_style_pointwise_and_adaptive_cpu_parity() {
         let validated = validate_all_shaders().unwrap();
-        assert_eq!(validated.len(), 38);
+        assert_eq!(validated.len(), 41);
         for s in &validated {
             assert!(s.workgroup_storage_bytes <= MAX_WORKGROUP_STORAGE_BYTES);
         }

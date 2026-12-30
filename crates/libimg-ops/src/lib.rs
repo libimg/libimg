@@ -712,3 +712,19 @@ pub use mask::{
     for_each_indexed_chunk_parallel, for_each_sparse_tile_strip_parallel, sanitize_mask_coverage,
     try_for_each_sparse_halo_tile_parallel, try_for_each_sparse_halo_tile_with_scratch,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spatial_fx;
+#[cfg(not(target_arch = "wasm32"))]
+pub use spatial_fx::{
+    BandpassDetail, BilateralFilter, ConvolveSymHFn, ConvolveSymVFn, GuidedFilter,
+    GuidedSeparation, HighPass, MAX_BANDPASS_CONTRAST, MAX_BILATERAL_RADIUS,
+    MAX_BILATERAL_SIGMA_RANGE, MAX_BLUR_ANGLE_RAD, MAX_GUIDED_FILTER_EPS, MAX_GUIDED_FILTER_RADIUS,
+    MAX_MEDIAN_RADIUS, MAX_MOTION_BLUR_DISTANCE, MAX_RADIAL_BLUR_STEPS, MAX_RADIAL_CENTER,
+    MAX_RADIAL_SPIN_RAD, MAX_RADIAL_ZOOM, MAX_SPATIAL_DETAIL_GAIN, MAX_SPATIAL_SAMPLE,
+    MAX_SPATIAL_SIGMA, MIN_GUIDED_FILTER_EPS, Median3x3RowFn, MedianFilter, MotionBlur, RadialBlur,
+    SpatialFx, SpatialFxKernels, SpatialFxOptions, UnsharpMask, apply_spatial_fx_rgba_f32,
+    apply_spatial_fx_rgba_f32_into, apply_spatial_fx_rgba_f32_into_with_kernels,
+    apply_spatial_fx_rgba_f32_with_kernels, convolve_sym_h_rgba_f32_safe,
+    convolve_sym_v_rgba_f32_safe, gaussian_support_radius, median3x3_row_rgba_f32_safe,
+    sanitize_spatial_sample,
+};
