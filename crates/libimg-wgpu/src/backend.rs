@@ -645,6 +645,8 @@ pub struct GpuAdapterInfo {
     pub max_workgroup_storage_bytes: u32,
     #[serde(default)]
     pub max_buffer_bytes: u64,
+    #[serde(default)]
+    pub max_storage_buffer_binding_size: u64,
 }
 
 /// Three-number GPU core timing tuple plus `T_chain(K)` (all durations in nanoseconds).
@@ -6324,6 +6326,7 @@ fn build_adapter_info(adapter: &wgpu::Adapter, is_fallback: bool) -> GpuAdapterI
         max_workgroup_invocations: limits.max_compute_invocations_per_workgroup,
         max_workgroup_storage_bytes: limits.max_compute_workgroup_storage_size,
         max_buffer_bytes: limits.max_buffer_size,
+        max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
     }
 }
 

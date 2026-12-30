@@ -111,7 +111,7 @@ fn check_op_parity(
 }
 
 #[test]
-fn all_15_tensor_ops_cpu_vs_gpu_parity() {
+fn all_17_tensor_ops_cpu_vs_gpu_parity() {
     let Some(raw) = acquire_wgpu_backend() else {
         return;
     };
@@ -692,7 +692,101 @@ fn all_15_tensor_ops_cpu_vs_gpu_parity() {
             assert_eq!(go[1], co[1]);
         }
 
-        eprintln!("PARITY [{mode_label}] all 15 TensorOps worst max_abs_diff = {worst:.3e}");
+        // 16. EmbeddingLookup (with positional embedding)
+        {
+            let mut ws = WeightStore::new();
+            ws.insert("tok", rand_tensor(&[12, 8], &mut rng, 1.0))
+                .unwrap();
+            ws.insert("pos", rand_tensor(&[6, 8], &mut rng, 0.5))
+                .unwrap();
+            let ids = tensor(&[2, 4], vec![0.0, 3.0, 11.0, -0.0, 5.0, 2.0, 7.0, 1.0]);
+            track(check_op_parity(
+                &cpu,
+                gpu,
+                TensorOp::EmbeddingLookup {
+                    weight: "tok".into(),
+                    position_weight: Some("pos".into()),
+                },
+                &ws,
+                &[ids],
+                &format!("{mode_label}:embedding_lookup"),
+            ));
+        }
+
+        // 17. ScaledDotProductAttention (causal + extreme |dot * scale| > f32::MAX)
+        {
+            let q = rand_tensor(&[2, 5, 12], &mut rng, 1.0);
+            let k = rand_tensor(&[2, 5, 12], &mut rng, 1.0);
+            let v = rand_tensor(&[2, 5, 12], &mut rng, 1.0);
+            track(check_op_parity(
+                &cpu,
+                gpu,
+                TensorOp::ScaledDotProductAttention {
+                    num_heads: 3,
+                    causal: true,
+                    scale: None,
+                },
+                &empty_ws,
+                &[q, k, v],
+                &format!("{mode_label}:sdpa_causal"),
+            ));
+
+            // Extreme finite |dot * scale| > f32::MAX overflows to ±Inf on both CPU & GPU.
+            let mut g = VisionGraph::new();
+            let qi = g.add_input("q").unwrap();
+            let ki = g.add_input("k").unwrap();
+            let vi = g.add_input("v").unwrap();
+            let oi = g
+                .add_node(
+                    "sdpa",
+                    TensorOp::ScaledDotProductAttention {
+                        num_heads: 1,
+                        causal: false,
+                        scale: Some(16.0),
+                    },
+                    vec![qi, ki, vi],
+                )
+                .unwrap();
+            g.set_outputs(vec![oi]).unwrap();
+            let budget = ResourceBudget::strict();
+            let q_ext = tensor(&[1, 3, 1], vec![1.0e38, -1.0e38, 1.0]);
+            let k_ext = tensor(&[1, 2, 1], vec![1.0, 0.0]);
+            let v_ext = tensor(&[1, 2, 1], vec![3.0, 7.0]);
+            let (co, _) = cpu
+                .execute(
+                    &g,
+                    &empty_ws,
+                    &[q_ext.clone(), k_ext.clone(), v_ext.clone()],
+                    &budget,
+                )
+                .unwrap();
+            let (go, _) = gpu
+                .execute(&g, &empty_ws, &[q_ext, k_ext, v_ext], &budget)
+                .unwrap();
+            assert!(co[0].as_slice()[0].is_nan() && go[0].as_slice()[0].is_nan());
+            assert_eq!(co[0].as_slice()[1], 7.0);
+            assert_eq!(go[0].as_slice()[1], 7.0);
+            assert!((co[0].as_slice()[2] - go[0].as_slice()[2]).abs() <= TOL);
+
+            // All keys overflowing to -Inf produce NaN on both CPU & GPU.
+            let q_neg = tensor(&[1, 1, 1], vec![-1.0e38]);
+            let k_pos = tensor(&[1, 2, 1], vec![1.0, 2.0]);
+            let v_two = tensor(&[1, 2, 1], vec![3.0, 7.0]);
+            let (cn, _) = cpu
+                .execute(
+                    &g,
+                    &empty_ws,
+                    &[q_neg.clone(), k_pos.clone(), v_two.clone()],
+                    &budget,
+                )
+                .unwrap();
+            let (gn, _) = gpu
+                .execute(&g, &empty_ws, &[q_neg, k_pos, v_two], &budget)
+                .unwrap();
+            assert!(cn[0].as_slice()[0].is_nan() && gn[0].as_slice()[0].is_nan());
+        }
+
+        eprintln!("PARITY [{mode_label}] all 17 TensorOps worst max_abs_diff = {worst:.3e}");
         assert!(worst <= TOL);
     }
 }
@@ -2338,8 +2432,11 @@ fn clip_text_embedder_and_provider_wgpu_e2e_parity() {
         max_workgroup_invocations: info.max_workgroup_invocations,
         max_workgroup_storage_bytes: info.max_workgroup_storage_bytes,
         max_buffer_bytes: (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes),
+        max_storage_buffer_binding_size: (info.max_storage_buffer_binding_size > 0)
+            .then_some(info.max_storage_buffer_binding_size),
         ..GpuCapabilities::default()
     };
+    assert!(info.max_storage_buffer_binding_size > 0);
     let caps = TargetCapabilities::detect().with_gpu(gpu_caps);
     let built_gpu = BackendSelector::new()
         .with_policy(

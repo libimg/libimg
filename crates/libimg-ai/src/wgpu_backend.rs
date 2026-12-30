@@ -186,7 +186,8 @@ impl WgpuVisionBackend {
 
     /// Upload every tensor in `weights` to GPU memory under `budget`,
     /// enforcing cumulative `max_live_bytes` and `max_total_bytes` via
-    /// [`BudgetTracker`] before each `device.create_buffer`.
+    /// [`BudgetTracker`] before any `device.create_buffer` and batching staged
+    /// uploads into a single submit/wait.
     pub fn upload_weights(
         &self,
         weights: Arc<WeightStore>,
@@ -195,12 +196,18 @@ impl WgpuVisionBackend {
         budget.validate()?;
         let eff = self.runner.effective_budget(budget);
         let tracker = BudgetTracker::new(eff.clone());
-        let mut buffers = BTreeMap::new();
-        let mut gpu_bytes = 0u64;
+        let mut names = Vec::with_capacity(weights.len());
+        let mut slices = Vec::with_capacity(weights.len());
         for (name, tensor) in weights.iter() {
             let bytes = tensor.shape().check_budget(TensorDType::F32, &eff)?;
             tracker.try_alloc(bytes)?;
-            let buf = self.runner.upload_f32(tensor.as_slice(), &eff)?;
+            names.push(name);
+            slices.push(tensor.as_slice());
+        }
+        let uploaded = self.runner.upload_f32_batch(&slices, &eff)?;
+        let mut buffers = BTreeMap::new();
+        let mut gpu_bytes = 0u64;
+        for (name, buf) in names.into_iter().zip(uploaded) {
             gpu_bytes = gpu_bytes.saturating_add(buf.allocated_bytes());
             buffers.insert(name.to_string(), buf);
         }
@@ -214,7 +221,8 @@ impl WgpuVisionBackend {
     }
 
     /// Validate `graph` against `weights` and upload only the deduplicated
-    /// weight tensors referenced by `graph` under `budget`.
+    /// weight tensors referenced by `graph` under `budget` in a single batched
+    /// staged submit/wait.
     pub fn upload_graph_weights(
         &self,
         graph: &VisionGraph,
@@ -231,13 +239,19 @@ impl WgpuVisionBackend {
             }
         }
         let tracker = BudgetTracker::new(eff.clone());
-        let mut buffers = BTreeMap::new();
-        let mut gpu_bytes = 0u64;
+        let mut ordered_names = Vec::with_capacity(names.len());
+        let mut slices = Vec::with_capacity(names.len());
         for name in names {
             let tensor = weights.require(name)?;
             let bytes = tensor.shape().check_budget(TensorDType::F32, &eff)?;
             tracker.try_alloc(bytes)?;
-            let buf = self.runner.upload_f32(tensor.as_slice(), &eff)?;
+            ordered_names.push(name);
+            slices.push(tensor.as_slice());
+        }
+        let uploaded = self.runner.upload_f32_batch(&slices, &eff)?;
+        let mut buffers = BTreeMap::new();
+        let mut gpu_bytes = 0u64;
+        for (name, buf) in ordered_names.into_iter().zip(uploaded) {
             gpu_bytes = gpu_bytes.saturating_add(buf.allocated_bytes());
             buffers.insert(name.to_string(), buf);
         }

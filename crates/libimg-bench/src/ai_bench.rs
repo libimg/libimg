@@ -162,7 +162,8 @@ pub struct AiBenchRow {
     pub max_ms: f64,
     /// Throughput derived from `median_ns`.
     pub throughput: f64,
-    /// Unit describing [`Self::throughput`] (e.g. `"MiB/s"`, `"prompts/s"`).
+    /// Unit describing [`Self::throughput`] (e.g. `"headers/s"`,
+    /// `"MiB/s (decoded f32)"`, `"prompts/s"`).
     pub throughput_unit: String,
     /// Optional peak live activation/VRAM bytes reported by the backend.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,6 +387,15 @@ fn render_markdown(report: &AiBenchReport) -> String {
             peak,
             diff,
             r.checksum_u64,
+        );
+    }
+    if report
+        .rows
+        .iter()
+        .any(|r| r.variant == "parse_header" || r.variant == "parse_decode_f32")
+    {
+        out.push_str(
+            "\n_Note: `parse_header` measures zero-copy SafeTensors header validation only (`headers/s`, without reading tensor payload bytes); `parse_decode_f32` reports decoded output `f32` `MiB/s` (2× the packed wire size for `F16`/`BF16`)._\n",
         );
     }
     out.trim_end().to_string()
@@ -643,7 +653,6 @@ fn bench_safetensors(
             })
             .collect();
         let blob = serialize_safetensors(&entries, None, budget)?;
-        let blob_mb = blob.len() as f64 / (1024.0 * 1024.0);
 
         let (parse_ns, parse_ck) = time_runs(opts.warmup, opts.runs, || {
             let sf = SafeTensorsFile::from_bytes(black_box(&blob), budget)?;
@@ -652,12 +661,14 @@ fn bench_safetensors(
                 sf.header_len() as u32,
             ))
         })?;
+        // Zero-copy header-only parse does not scan tensor payload bytes, so
+        // report `headers/s` rather than dividing by the full blob size.
         rows.push(make_row(
             RowMeta {
                 workload,
                 variant: "parse_header",
-                units_per_iter: blob_mb,
-                unit: "MiB/s",
+                units_per_iter: 1.0,
+                unit: "headers/s",
                 peak_live_bytes: None,
                 max_abs_diff: None,
                 checksum_u64: parse_ck,
@@ -683,12 +694,13 @@ fn bench_safetensors(
                 ck = fnv1a_u32(ck, v.to_bits());
             }
         }
+        // Throughput counts decoded output `f32` bytes (2x wire size for F16/BF16).
         rows.push(make_row(
             RowMeta {
                 workload,
                 variant: "parse_decode_f32",
                 units_per_iter: total_f32_bytes as f64 / (1024.0 * 1024.0),
-                unit: "MiB/s",
+                unit: "MiB/s (decoded f32)",
                 peak_live_bytes: Some(total_f32_bytes),
                 max_abs_diff: None,
                 checksum_u64: ck,

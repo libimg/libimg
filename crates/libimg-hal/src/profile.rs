@@ -237,6 +237,9 @@ pub struct GpuCapabilities {
     pub unified_memory_bytes: Option<u64>,
     /// Optional maximum single GPU buffer allocation in bytes.
     pub max_buffer_bytes: Option<u64>,
+    /// Optional maximum single GPU storage-buffer binding size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_buffer_binding_size: Option<u64>,
 }
 
 impl Default for GpuCapabilities {
@@ -253,6 +256,7 @@ impl Default for GpuCapabilities {
             core_count: None,
             unified_memory_bytes: None,
             max_buffer_bytes: None,
+            max_storage_buffer_binding_size: None,
         }
     }
 }
@@ -853,6 +857,7 @@ const fn build_apple_sim_caps(cfg: AppleSimCapsInput) -> TargetCapabilities {
             core_count: Some(cfg.gpu_cores),
             unified_memory_bytes: Some(mem_bytes),
             max_buffer_bytes: Some(mem_bytes / 2),
+            max_storage_buffer_binding_size: None,
         }),
     }
 }
@@ -2917,6 +2922,7 @@ hw.optional.arm.FEAT_SME: 1
             core_count: Some(40),
             unified_memory_bytes: Some(32 * 1024 * 1024 * 1024),
             max_buffer_bytes: Some(24 * 1024 * 1024 * 1024),
+            max_storage_buffer_binding_size: None,
         };
         let p_dyn = TuningProfile::for_capabilities(&base_caps.with_gpu(dyn_gpu));
         p_dyn.validate().unwrap();
@@ -3667,6 +3673,7 @@ hw.perflevel1.logicalcpu: 24
             core_count: None,
             unified_memory_bytes: None,
             max_buffer_bytes: Some(256 * 1024 * 1024),
+            max_storage_buffer_binding_size: None,
         };
         let sw_caps = TargetCapabilities::portable_default().with_gpu(sw_gpu);
         let sw_disp = sw_caps.gpu_dispatch_profile(Some(8192));
@@ -3690,6 +3697,7 @@ hw.perflevel1.logicalcpu: 24
             core_count: Some(40),
             unified_memory_bytes: None,
             max_buffer_bytes: Some(4 * 1024 * 1024 * 1024),
+            max_storage_buffer_binding_size: None,
         }
         .with_metal_family(MetalGpuFamily::Apple9)
         .with_unified_memory(64 * 1024 * 1024 * 1024);

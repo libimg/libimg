@@ -311,6 +311,7 @@ mod wgpu_smartraw {
             core_count: None,
             unified_memory_bytes: None,
             max_buffer_bytes: Some(info.max_buffer_bytes),
+            max_storage_buffer_binding_size: Some(info.max_storage_buffer_binding_size),
         });
         let profile = TuningProfile::for_capabilities(&caps);
         profile.validate().unwrap();

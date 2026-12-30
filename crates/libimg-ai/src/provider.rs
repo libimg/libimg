@@ -409,12 +409,14 @@ pub enum ProviderRejection {
     ExceedsVramBudget {
         /// Effective VRAM limit in bytes.
         limit_bytes: u64,
-        /// Required `f32` bytes (weights + declared manifest I/O).
+        /// Required `f32` bytes (weights + declared manifest I/O, or peak live
+        /// graph activations for [`BackendSelector::build_for_graph`]).
         required_bytes: u64,
     },
-    /// Largest single tensor exceeds the GPU adapter's `max_buffer_bytes`.
+    /// Largest single tensor exceeds the GPU adapter's effective single-buffer
+    /// limit (`min(max_buffer_bytes, max_storage_buffer_binding_size)`).
     ExceedsMaxBufferBytes {
-        /// Adapter single-buffer limit in bytes.
+        /// Effective adapter single-buffer / storage-binding limit in bytes.
         limit_bytes: u64,
         /// Required single-tensor `f32` bytes.
         required_bytes: u64,
@@ -682,7 +684,8 @@ impl BackendSelector {
 
     /// Validate `graph`, `weights` (SHA-256 digest), and `manifest` (including
     /// statically inferred input/output shapes), then build a
-    /// [`SelectedBackend`].
+    /// [`SelectedBackend`] honoring VRAM and single-buffer / storage-binding
+    /// limits including peak live intermediate activation bytes.
     pub fn build_for_graph(
         &self,
         caps: &TargetCapabilities,
@@ -690,8 +693,15 @@ impl BackendSelector {
         weights: &WeightStore,
         manifest: &ModelManifest,
     ) -> ImgResult<SelectedBackend> {
-        graph.validate_against_manifest(weights, manifest)?;
-        let reqs = build_requirements(manifest, weights.total_bytes(), weights.max_tensor_bytes())?;
+        let (peak_act_bytes, max_act_bytes) =
+            graph.validate_and_estimate_f32_footprint(weights, manifest)?;
+        let reqs = build_requirements_with_activations(
+            manifest,
+            weights.total_bytes(),
+            weights.max_tensor_bytes(),
+            peak_act_bytes,
+            max_act_bytes,
+        )?;
         self.build_inner(caps, reqs)
     }
 
@@ -904,9 +914,18 @@ impl BackendSelector {
 }
 
 fn validate_external_name(name: &str) -> ImgResult<()> {
-    if name.trim().is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return Err(ImgError::malformed(
             "external execution provider name must be non-empty",
+            None,
+        ));
+    }
+    if trimmed != name {
+        return Err(ImgError::malformed(
+            format!(
+                "external execution provider name '{name}' must not have leading or trailing whitespace"
+            ),
             None,
         ));
     }
@@ -927,19 +946,32 @@ fn build_requirements(
     weight_bytes: u64,
     max_weight_tensor_bytes: u64,
 ) -> ImgResult<ModelRequirements<'_>> {
+    build_requirements_with_activations(manifest, weight_bytes, max_weight_tensor_bytes, 0, 0)
+}
+
+fn build_requirements_with_activations(
+    manifest: &ModelManifest,
+    weight_bytes: u64,
+    max_weight_tensor_bytes: u64,
+    peak_activation_bytes: u64,
+    max_activation_tensor_bytes: u64,
+) -> ImgResult<ModelRequirements<'_>> {
     manifest.validate()?;
     let (io_total, io_max) = manifest.io_f32_footprint()?;
-    let required_total_bytes = io_total.checked_add(weight_bytes).ok_or_else(|| {
+    let active_bytes = io_total.max(peak_activation_bytes);
+    let required_total_bytes = active_bytes.checked_add(weight_bytes).ok_or_else(|| {
         ImgError::overflow(
             "provider_required_bytes",
-            Some(io_total),
+            Some(active_bytes),
             Some(weight_bytes),
         )
     })?;
     Ok(ModelRequirements {
         manifest: Some(manifest),
         required_total_bytes,
-        max_single_bytes: io_max.max(max_weight_tensor_bytes),
+        max_single_bytes: io_max
+            .max(max_weight_tensor_bytes)
+            .max(max_activation_tensor_bytes),
     })
 }
 
@@ -1033,7 +1065,12 @@ fn check_gpu_caps(
             required_bytes: reqs.required_total_bytes,
         });
     }
-    if let Some(max_buf) = gpu.max_buffer_bytes
+    let effective_max_buf = match (gpu.max_buffer_bytes, gpu.max_storage_buffer_binding_size) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(max_buf) = effective_max_buf
         && reqs.max_single_bytes > max_buf
     {
         return Some(ProviderRejection::ExceedsMaxBufferBytes {
@@ -1080,6 +1117,17 @@ fn instantiate_wgpu(
         core_count: None,
         unified_memory_bytes: None,
         max_buffer_bytes: (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes),
+        max_storage_buffer_binding_size: {
+            let binding = (info.max_storage_buffer_binding_size > 0)
+                .then_some(info.max_storage_buffer_binding_size);
+            let dev_eff =
+                (raw.max_storage_buffer_bytes() > 0).then_some(raw.max_storage_buffer_bytes());
+            match (binding, dev_eff) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        },
     };
     if let Some(reason) = check_gpu_caps(&live_caps, policy, reqs) {
         return Err(reason);

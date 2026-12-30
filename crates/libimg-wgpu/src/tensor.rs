@@ -88,8 +88,15 @@ struct Conv2dParams {
 @group(0) @binding(3) var<storage, read> bias: array<f32>;
 @group(0) @binding(4) var<storage, read_write> dst: array<f32>;
 
+// Sentinel stored in `tile_x` (as raw u32 bits, keeping shared memory at 2,048 B)
+// for out-of-bounds zero-padded taps so non-finite weights are skipped rather
+// than multiplying 0.0 * NaN/Inf. Any in-bounds NaN with this exact payload is
+// canonicalized to 0x7fc00000u on load.
+const CONV_OOB_SENTINEL: u32 = 0x7fc00001u;
+const CONV_CANON_QNAN: u32 = 0x7fc00000u;
+
 var<workgroup> tile_w: array<f32, 256>;
-var<workgroup> tile_x: array<f32, 256>;
+var<workgroup> tile_x: array<u32, 256>;
 
 @compute @workgroup_size(16, 16, 1)
 fn tensor_conv2d(
@@ -105,15 +112,18 @@ fn tensor_conv2d(
     let spatial = params.out_h * params.out_w;
     let in_plane = params.in_h * params.in_w;
 
+    let total_bg = params.batch * params.groups;
+    let valid_bg = wid.z < total_bg - params.oz;
     let bg = params.oz + wid.z;
-    let valid_bg = bg < params.batch * params.groups;
     let bi = bg / params.groups;
     let g = bg % params.groups;
 
-    let col = params.ox + wid.x * 16u + lx;
-    let row = params.oy + wid.y * 16u + ly;
-    let valid_col = valid_bg && (col < spatial);
-    let valid_row = valid_bg && (row < cout_per_g);
+    let col_off = wid.x * 16u + lx;
+    let row_off = wid.y * 16u + ly;
+    let valid_col = valid_bg && (col_off < spatial - params.ox);
+    let valid_row = valid_bg && (row_off < cout_per_g - params.oy);
+    let col = params.ox + col_off;
+    let row = params.oy + row_off;
 
     let oc = g * cout_per_g + row;
     let oh = col / params.out_w;
@@ -143,7 +153,7 @@ fn tensor_conv2d(
         }
         tile_w[ly * 16u + lx] = wv;
 
-        var xv: f32 = 0.0;
+        var xb: u32 = CONV_OOB_SENTINEL;
         if (valid_col && ly < tile_k) {
             let xk = k0 + ly;
             let kx = xk % params.kw;
@@ -156,17 +166,21 @@ fn tensor_conv2d(
                 let ih = y_pos - params.ph;
                 let iw = x_pos - params.pw;
                 if (ih < params.in_h && iw < params.in_w) {
-                    xv = src[x_group_base + ic_in_g * in_plane + ih * params.in_w + iw];
+                    let raw = bitcast<u32>(src[x_group_base + ic_in_g * in_plane + ih * params.in_w + iw]);
+                    xb = select(raw, CONV_CANON_QNAN, raw == CONV_OOB_SENTINEL);
                 }
             }
         }
-        tile_x[ly * 16u + lx] = xv;
+        tile_x[ly * 16u + lx] = xb;
 
         workgroupBarrier();
 
         if (valid_row && valid_col) {
             for (var t: u32 = 0u; t < tile_k; t = t + 1u) {
-                acc = acc + tile_x[t * 16u + lx] * tile_w[ly * 16u + t];
+                let tb = tile_x[t * 16u + lx];
+                if (tb != CONV_OOB_SENTINEL) {
+                    acc = acc + bitcast<f32>(tb) * tile_w[ly * 16u + t];
+                }
             }
         }
 
@@ -214,13 +228,13 @@ struct DwConv2dParams {
 
 @compute @workgroup_size(16, 16, 1)
 fn tensor_depthwise_conv2d(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let total_nc = params.batch * params.channels;
+    if (gid.x >= params.out_w - params.ox || gid.y >= params.out_h - params.oy || gid.z >= total_nc - params.oz) {
+        return;
+    }
     let ow = params.ox + gid.x;
     let oh = params.oy + gid.y;
     let nc = params.oz + gid.z;
-    let total_nc = params.batch * params.channels;
-    if (ow >= params.out_w || oh >= params.out_h || nc >= total_nc) {
-        return;
-    }
 
     let ch = nc % params.channels;
     let x_base = nc * (params.in_h * params.in_w);
@@ -295,14 +309,18 @@ fn tensor_matmul(
 ) {
     let lx = lid.x;
     let ly = lid.y;
+    let valid_b = wid.z < params.batch - params.oz;
     let bi = params.oz + wid.z;
-    let valid_b = bi < params.batch;
-    let tile_col = params.ox + wid.x * 16u;
-    let tile_row = params.oy + wid.y * 16u;
-    let col = tile_col + lx;
-    let row = tile_row + ly;
-    let valid_row = valid_b && (row < params.m);
-    let valid_col = valid_b && (col < params.n);
+    let tile_col_off = wid.x * 16u;
+    let tile_row_off = wid.y * 16u;
+    let col_off = tile_col_off + lx;
+    let row_off = tile_row_off + ly;
+    let rem_m = params.m - params.oy;
+    let rem_n = params.n - params.ox;
+    let valid_row = valid_b && (row_off < rem_m);
+    let valid_col = valid_b && (col_off < rem_n);
+    let col = params.ox + col_off;
+    let row = params.oy + row_off;
 
     let a_base = bi * (params.m * params.k);
     let b_base = bi * params.b_batch_stride;
@@ -325,9 +343,10 @@ fn tensor_matmul(
 
         if (params.transpose_b != 0u) {
             // Coalesced load along K from B[N, K], stored transposed as [K, N].
-            let bc = tile_col + ly;
+            let bc_off = tile_col_off + ly;
             var bv: f32 = 0.0;
-            if (valid_b && bc < params.n && lx < tile_k) {
+            if (valid_b && bc_off < rem_n && lx < tile_k) {
+                let bc = params.ox + bc_off;
                 bv = b[b_base + bc * params.k + k0 + lx];
             }
             tile_b[lx * 16u + ly] = bv;
@@ -692,12 +711,12 @@ fn sat_sub(a: u32, b: u32) -> u32 {
 
 @compute @workgroup_size(16, 16, 1)
 fn tensor_max_pool2d(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.out_w - params.ox || gid.y >= params.out_h - params.oy || gid.z >= params.total_nc - params.oz) {
+        return;
+    }
     let ow = params.ox + gid.x;
     let oh = params.oy + gid.y;
     let nc = params.oz + gid.z;
-    if (ow >= params.out_w || oh >= params.out_h || nc >= params.total_nc) {
-        return;
-    }
 
     let y_start = oh * params.sh;
     let x_start = ow * params.sw;
@@ -760,12 +779,12 @@ struct Upsample2xParams {
 
 @compute @workgroup_size(16, 16, 1)
 fn tensor_upsample_nearest_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.out_w - params.ox || gid.y >= params.out_h - params.oy || gid.z >= params.total_nc - params.oz) {
+        return;
+    }
     let ow = params.ox + gid.x;
     let oh = params.oy + gid.y;
     let nc = params.oz + gid.z;
-    if (ow >= params.out_w || oh >= params.out_h || nc >= params.total_nc) {
-        return;
-    }
     let ih = oh >> 1u;
     let iw = ow >> 1u;
     dst[(nc * params.out_h + oh) * params.out_w + ow] =
@@ -1418,11 +1437,11 @@ fn fetch_rgb(ix: i32, iy: i32, fill: vec3<f32>) -> vec3<f32> {
 
 @compute @workgroup_size(16, 16, 1)
 fn tensor_warp_rgb_to_nchw(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dx = params.ox + gid.x;
-    let dy = params.oy + gid.y;
-    if (dx >= params.out_w || dy >= params.out_h) {
+    if (gid.x >= params.out_w - params.ox || gid.y >= params.out_h - params.oy) {
         return;
     }
+    let dx = params.ox + gid.x;
+    let dy = params.oy + gid.y;
 
     let fill = vec3<f32>(params.fill_0, params.fill_1, params.fill_2);
     let xf = f32(dx);
@@ -2841,33 +2860,73 @@ impl GpuTensorRunner {
     /// Upload a persistent `f32` buffer under `budget` (failing closed before
     /// `device.create_buffer` on overflow, adapter-limit, or budget failure).
     pub fn upload_f32(&self, data: &[f32], budget: &ResourceBudget) -> ImgResult<GpuTensorBuffer> {
+        let mut batch = self.upload_f32_batch(&[data], budget)?;
+        batch
+            .pop()
+            .ok_or_else(|| ImgError::malformed("internal error: missing uploaded buffer", None))
+    }
+
+    /// Upload a batch of persistent `f32` buffers under a single cumulative
+    /// `budget` ledger, issuing at most one staged `queue.submit` and
+    /// `poll_wait` across the entire batch.
+    ///
+    /// Fails closed before `device.create_buffer` on overflow, adapter-limit,
+    /// or budget failure, flushing any already-queued staged writes before
+    /// dropping partial buffers on error.
+    pub fn upload_f32_batch(
+        &self,
+        items: &[&[f32]],
+        budget: &ResourceBudget,
+    ) -> ImgResult<Vec<GpuTensorBuffer>> {
         budget.validate()?;
         let eff = self.effective_budget(budget);
-        let byte_len = checked_f32_bytes(data.len(), "tensor_upload_f32")?;
-        if data.is_empty() {
-            return Ok(GpuTensorBuffer {
-                owner_backend_id: self.backend.backend_id,
-                buf: None,
-                numel: 0,
-                byte_len: 0,
-                mappable_primary: self.zero_copy,
-                _device_lease: Arc::clone(&self.backend.device_lease),
-            });
+        let mut byte_lens = Vec::with_capacity(items.len());
+        for data in items {
+            byte_lens.push(checked_f32_bytes(data.len(), "tensor_upload_f32")?);
         }
         let ledger = GpuVramLedger::new();
-        let buf = self.upload_f32_with_ledger(&ledger, "libimg-tensor-ext", data, &eff)?;
-        if !self.zero_copy {
+        let mut out = Vec::with_capacity(items.len());
+        let mut pending_writes = false;
+        for (&data, byte_len) in items.iter().zip(byte_lens) {
+            if data.is_empty() {
+                out.push(GpuTensorBuffer {
+                    owner_backend_id: self.backend.backend_id,
+                    buf: None,
+                    numel: 0,
+                    byte_len: 0,
+                    mappable_primary: self.zero_copy,
+                    _device_lease: Arc::clone(&self.backend.device_lease),
+                });
+                continue;
+            }
+            match self.upload_f32_with_ledger(&ledger, "libimg-tensor-ext", data, &eff) {
+                Ok(buf) => {
+                    if !self.zero_copy {
+                        pending_writes = true;
+                    }
+                    out.push(GpuTensorBuffer {
+                        owner_backend_id: self.backend.backend_id,
+                        buf: Some(buf),
+                        numel: data.len(),
+                        byte_len,
+                        mappable_primary: self.zero_copy,
+                        _device_lease: Arc::clone(&self.backend.device_lease),
+                    });
+                }
+                Err(err) => {
+                    if pending_writes {
+                        self.backend.queue.submit([]);
+                        let _ = self.backend.poll_wait();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if pending_writes {
             self.backend.queue.submit([]);
             self.backend.poll_wait()?;
         }
-        Ok(GpuTensorBuffer {
-            owner_backend_id: self.backend.backend_id,
-            buf: Some(buf),
-            numel: data.len(),
-            byte_len,
-            mappable_primary: self.zero_copy,
-            _device_lease: Arc::clone(&self.backend.device_lease),
-        })
+        Ok(out)
     }
 
     /// Start a new `ResourceBudget`-bounded [`GpuTensorSession`].
@@ -3654,18 +3713,34 @@ impl<'a> GpuTensorSession<'a> {
 
         // Tight-budget path: flush & reclaim dead buffers, then read outputs
         // smallest-first reusing one staging buffer and dropping each output
-        // slot right after its readback completes.
+        // slot right after its readback completes. When `max_aligned` fits the
+        // current live/total budgets and adapter limit, allocate it once so a
+        // tight `max_total_bytes` does not pay to reallocate per larger output.
         self.flush_and_reclaim_all()?;
         non_empty.sort_by_key(|&(_, _, _, aligned)| aligned);
+        let max_aligned = non_empty.last().map_or(0, |&(_, _, _, a)| a);
         let mut shared_stg: Option<TrackedGpuBuffer> = None;
         for (ui, slot, numel, aligned) in non_empty {
             let needs_new = shared_stg.as_ref().is_none_or(|s| s.size < aligned);
             if needs_new {
                 drop(shared_stg.take());
+                let fits_max = max_aligned > aligned
+                    && max_aligned <= self.runner.backend.limits.max_buffer_size
+                    && self
+                        .ledger
+                        .live_bytes()
+                        .checked_add(max_aligned)
+                        .is_some_and(|v| v <= self.budget.max_live_bytes)
+                    && self
+                        .ledger
+                        .total_bytes()
+                        .checked_add(max_aligned)
+                        .is_some_and(|v| v <= self.budget.max_total_bytes);
+                let alloc_sz = if fits_max { max_aligned } else { aligned };
                 let stg = self.runner.backend.alloc_buffer(
                     &self.ledger,
                     "libimg-tensor-readback",
-                    aligned,
+                    alloc_sz,
                     wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     BufAllocOpts::HOST_OR_UNIFORM,
                     &self.budget,

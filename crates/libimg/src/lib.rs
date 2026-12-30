@@ -472,6 +472,8 @@ pub fn gpu_capabilities_from_adapter(info: &GpuAdapterInfo) -> GpuCapabilities {
         core_count: None,
         unified_memory_bytes: None,
         max_buffer_bytes: (info.max_buffer_bytes > 0).then_some(info.max_buffer_bytes),
+        max_storage_buffer_binding_size: (info.max_storage_buffer_binding_size > 0)
+            .then_some(info.max_storage_buffer_binding_size),
     }
 }
 

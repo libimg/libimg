@@ -80,7 +80,11 @@ jobs:
         run: ./scripts/check-cleanroom --check-cargo-tree
 
       - name: Run workspace clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p libimg-ai --all-features --all-targets -- -D warnings
+          cargo clippy --locked -p libimg --features ai,wgpu,simd,parallel --all-targets -- -D warnings
+          cargo clippy --locked -p libimg-bench --features ai --all-targets -- -D warnings
 
       - name: Check libimg-py extension-module feature
         run: cargo check --locked -p libimg-py --features extension-module
@@ -88,10 +92,12 @@ jobs:
       - name: Check libimg-wasm (wasm32-unknown-unknown)
         run: cargo check --locked -p libimg-wasm --target wasm32-unknown-unknown
 
-      - name: Build rustdoc (libimg, libimg-ffi, libimg-py)
+      - name: Build rustdoc (libimg, libimg-ai, libimg-ffi, libimg-py)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
+        run: |
+          cargo doc --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
+          cargo doc --locked --no-deps -p libimg-ai --all-features
 
       - name: Check and clippy standalone fuzz workspace and plugins
         run: |
@@ -103,7 +109,7 @@ jobs:
   test:
     name: Workspace tests (Lavapipe & headless Chrome WASM)
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -154,3 +160,11 @@ jobs:
 
       - name: Run full workspace test suite
         run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Run opt-in AI & wgpu feature tests (Lavapipe)
+        env:
+          LIBIMG_REQUIRE_WGPU: "1"
+        run: |
+          cargo test --locked -p libimg-ai --all-features --no-fail-fast
+          cargo test --locked -p libimg --features ai,wgpu,simd,parallel --no-fail-fast
+          cargo test --locked -p libimg-bench --features ai --no-fail-fast

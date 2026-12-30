@@ -699,6 +699,7 @@ fn hal_gpu_tile_sizing_respects_tiers_and_caps() {
         core_count: None,
         unified_memory_bytes: None,
         max_buffer_bytes: Some(16 * 512 * 512),
+        max_storage_buffer_binding_size: None,
     });
     let sw: GpuTileSizing = caps.gpu_tile_sizing(Some(4096));
     assert!(sw.preferred_inner_edge <= 512 && sw.preferred_inner_edge >= 16);

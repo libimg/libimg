@@ -431,6 +431,7 @@ fn buffer_pool_reuse_flush_reclaim_oom_and_zero_copy_parity() {
         max_workgroup_invocations: 1024,
         max_workgroup_storage_bytes: 32_768,
         max_buffer_bytes: 1 << 30,
+        max_storage_buffer_binding_size: 1 << 30,
     };
     let apple_tuning = GpuTuning::for_adapter(&apple_info);
     assert_eq!(apple_tuning.staging_mode, GpuStagingMode::ZeroCopy);
@@ -1325,4 +1326,161 @@ fn embedding_lookup_and_sdpa_direct_session_and_oob() {
             "expected BudgetExceeded, got {err:?}"
         );
     }
+}
+
+#[test]
+fn conv2d_oob_nonfinite_weight_batch_upload_and_staged_readback_reuse() {
+    let backend = Arc::new(WgpuBackend::new().expect("wgpu backend (Vulkan/Lavapipe)"));
+    assert!(backend.adapter_info().max_storage_buffer_binding_size > 0);
+    let runner = GpuTensorRunner::with_tuning(
+        backend,
+        GpuTuning {
+            staging_mode: GpuStagingMode::Staged,
+            ..GpuTuning::default()
+        },
+    )
+    .expect("staged tensor runner");
+    let budget = ResourceBudget::default();
+
+    // 1. tensor_conv2d skips OOB zero-padded taps with non-finite weights,
+    //    matching tensor_depthwise_conv2d, while preserving NaN for in-bounds
+    //    0.0 * NaN/Inf and for an in-bounds NaN matching the 0x7fc0_0001 sentinel.
+    let w_3x3 = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        2.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::INFINITY,
+    ];
+    let mut s = runner.begin_session(&budget).unwrap();
+    let x_1x1 = s.upload_f32(&[4.0]).unwrap();
+    let w_slot = s.upload_f32(&w_3x3).unwrap();
+    let b_slot = s.upload_f32(&[1.0]).unwrap();
+    let o_oob = s
+        .dispatch(&GpuTensorDispatch::Conv2d {
+            input: x_1x1.into(),
+            weight: w_slot.into(),
+            bias: Some(b_slot.into()),
+            params: GpuConv2dParams {
+                input_nchw: [1, 1, 1, 1],
+                cout: 1,
+                kernel: [3, 3],
+                stride: [1, 1],
+                padding: [1, 1],
+                dilation: [1, 1],
+                groups: 1,
+            },
+        })
+        .unwrap();
+    // 1x2 input [4.0, 0.0]: at (0, 0), right neighbor 0.0 is in-bounds and hits +Inf -> NaN.
+    let x_1x2 = s.upload_f32(&[4.0, 0.0]).unwrap();
+    let o_inb_zero = s
+        .dispatch(&GpuTensorDispatch::Conv2d {
+            input: x_1x2.into(),
+            weight: w_slot.into(),
+            bias: Some(b_slot.into()),
+            params: GpuConv2dParams {
+                input_nchw: [1, 1, 1, 2],
+                cout: 1,
+                kernel: [3, 3],
+                stride: [1, 1],
+                padding: [1, 1],
+                dilation: [1, 1],
+                groups: 1,
+            },
+        })
+        .unwrap();
+    // In-bounds sentinel-payload NaN must be canonicalized and propagate NaN (not skipped).
+    let x_sent = s.upload_f32(&[f32::from_bits(0x7fc0_0001)]).unwrap();
+    let w_one = s.upload_f32(&[1.0]).unwrap();
+    let o_sent = s
+        .dispatch(&GpuTensorDispatch::Conv2d {
+            input: x_sent.into(),
+            weight: w_one.into(),
+            bias: Some(b_slot.into()),
+            params: GpuConv2dParams {
+                input_nchw: [1, 1, 1, 1],
+                cout: 1,
+                kernel: [1, 1],
+                stride: [1, 1],
+                padding: [0, 0],
+                dilation: [1, 1],
+                groups: 1,
+            },
+        })
+        .unwrap();
+    let (outs, st) = s.finish_and_read(&[o_oob, o_inb_zero, o_sent]).unwrap();
+    assert_eq!(st.transfer.vram_live_bytes, 0);
+    assert_eq!(outs[0], [11.0]);
+    assert!(outs[1][0].is_nan(), "in-bounds 0.0 * Inf must yield NaN");
+    assert!(outs[1][1].is_nan(), "in-bounds 4.0 * NaN must yield NaN");
+    assert!(
+        outs[2][0].is_nan(),
+        "in-bounds sentinel NaN must not be skipped"
+    );
+
+    // 2. read_back_staged allocates a single max_aligned staging buffer when
+    //    max_total_bytes is tight and max_aligned fits max_live_bytes.
+    //    Uploads: 64 + 256 + 1024 = 1344 B; single staging buffer = 1024 B
+    //    (total 2368 B < 1344 + 64 + 256 + 1024 = 2688 B).
+    let d1: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    let d2: Vec<f32> = (0..64).map(|i| (i + 100) as f32).collect();
+    let d3: Vec<f32> = (0..256).map(|i| (i + 1000) as f32).collect();
+    let tight_total = ResourceBudget {
+        max_live_bytes: 1344 + 1024,
+        max_total_bytes: 1344 + 1024,
+        ..ResourceBudget::default()
+    };
+    let mut s = runner.begin_session(&tight_total).unwrap();
+    let s1 = s.upload_f32(&d1).unwrap();
+    let s2 = s.upload_f32(&d2).unwrap();
+    let s3 = s.upload_f32(&d3).unwrap();
+    let (outs, st) = s.finish_and_read(&[s1, s2, s3]).unwrap();
+    assert_eq!(st.transfer.vram_live_bytes, 0);
+    assert_eq!(st.buffers_created, 4);
+    assert_eq!(outs[0], d1);
+    assert_eq!(outs[1], d2);
+    assert_eq!(outs[2], d3);
+
+    // 3. upload_f32_batch handles empty/mixed items and flushes cleanly on a
+    //    mid-batch cumulative budget failure.
+    assert!(runner.upload_f32_batch(&[], &budget).unwrap().is_empty());
+    let batch_cap = ResourceBudget {
+        max_live_bytes: 128,
+        max_total_bytes: 128,
+        ..ResourceBudget::default()
+    };
+    let err = runner
+        .upload_f32_batch(&[&d1, &[], &d2], &batch_cap)
+        .unwrap_err();
+    assert!(matches!(err, ImgError::BudgetExceeded { .. }));
+    let ok = runner
+        .upload_f32_batch(&[&[], &[3.0, -2.0], &[2.0]], &budget)
+        .unwrap();
+    assert_eq!(ok.len(), 3);
+    assert_eq!(ok[0].allocated_bytes(), 0);
+    let mut s = runner.begin_session(&budget).unwrap();
+    let o = s
+        .dispatch(&GpuTensorDispatch::Conv2d {
+            input: (&ok[1]).into(),
+            weight: (&ok[2]).into(),
+            bias: None,
+            params: GpuConv2dParams {
+                input_nchw: [1, 1, 1, 2],
+                cout: 1,
+                kernel: [1, 1],
+                stride: [1, 1],
+                padding: [0, 0],
+                dilation: [1, 1],
+                groups: 1,
+            },
+        })
+        .unwrap();
+    let (outs, st) = s.finish_and_read(&[o]).unwrap();
+    assert_eq!(st.transfer.vram_live_bytes, 0);
+    assert_eq!(outs[0], [6.0, -4.0]);
 }

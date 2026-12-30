@@ -464,6 +464,13 @@ pub enum TensorOp {
     /// `[B, Lk, H * Dv] -> [B, Lq, H * Dv]` (directly composable with
     /// [`TensorOp::Linear`]) or head-major rank-4 `[B, H, Lq, Dk]`,
     /// `[B, H, Lk, Dk]`, `[B, H, Lk, Dv] -> [B, H, Lq, Dv]`.
+    ///
+    /// Dot products are accumulated in `f32`; on CPU, `f32`-finite scaled
+    /// scores retain `f64` precision for softmax, while extreme finite scores
+    /// whose `dot * scale` overflows `f32` (`|dot * scale|` rounding past
+    /// `f32::MAX`) are mapped to `±Inf` to match WGSL `f32` score overflow
+    /// (producing `NaN` for the row on `+Inf` or all-`-Inf`, and zero weight
+    /// for `-Inf` alongside a finite key).
     ScaledDotProductAttention {
         /// Number of attention heads `H` (`>= 1`).
         num_heads: usize,
@@ -690,6 +697,15 @@ impl VisionGraph {
         weights: &WeightStore,
         input_shapes: &[TensorShape],
     ) -> ImgResult<Vec<TensorShape>> {
+        let node_shapes = self.infer_all_node_shapes(weights, input_shapes)?;
+        Ok(self.collect_output_shapes(input_shapes, &node_shapes))
+    }
+
+    fn infer_all_node_shapes(
+        &self,
+        weights: &WeightStore,
+        input_shapes: &[TensorShape],
+    ) -> ImgResult<Vec<TensorShape>> {
         self.validate(weights)?;
         let num_inputs = self.inputs.len();
         if input_shapes.len() != num_inputs {
@@ -714,6 +730,15 @@ impl VisionGraph {
             }
             node_shapes.push(infer_node_output_shape(node, &in_buf, weights)?);
         }
+        Ok(node_shapes)
+    }
+
+    fn collect_output_shapes(
+        &self,
+        input_shapes: &[TensorShape],
+        node_shapes: &[TensorShape],
+    ) -> Vec<TensorShape> {
+        let num_inputs = self.inputs.len();
         let mut out = Vec::with_capacity(self.outputs.len());
         for &tid in &self.outputs {
             let shape = if tid.0 < num_inputs {
@@ -723,7 +748,7 @@ impl VisionGraph {
             };
             out.push(shape.clone());
         }
-        Ok(out)
+        out
     }
 
     /// Validate `manifest`, verify `weights`'s recorded `.safetensors` SHA-256
@@ -739,6 +764,100 @@ impl VisionGraph {
         let in_shapes: Vec<TensorShape> = manifest.inputs.iter().map(|s| s.shape.clone()).collect();
         let out_shapes = self.infer_output_shapes(weights, &in_shapes)?;
         manifest.validate_io_shapes(&in_shapes, &out_shapes)
+    }
+
+    /// Run [`Self::validate_against_manifest`] and return
+    /// `(peak_live_f32_bytes, max_single_f32_bytes)` across lazily-uploaded
+    /// graph inputs, intermediate activations, and retained outputs using
+    /// topological last-use liveness (matching `WgpuVisionBackend`).
+    pub(crate) fn validate_and_estimate_f32_footprint(
+        &self,
+        weights: &WeightStore,
+        manifest: &ModelManifest,
+    ) -> ImgResult<(u64, u64)> {
+        manifest.validate()?;
+        weights.verify_manifest(manifest)?;
+        let in_shapes: Vec<TensorShape> = manifest.inputs.iter().map(|s| s.shape.clone()).collect();
+        let node_shapes = self.infer_all_node_shapes(weights, &in_shapes)?;
+        let out_shapes = self.collect_output_shapes(&in_shapes, &node_shapes);
+        manifest.validate_io_shapes(&in_shapes, &out_shapes)?;
+
+        let num_inputs = self.inputs.len();
+        let num_nodes = self.nodes.len();
+        let mut input_last_use = vec![None::<usize>; num_inputs];
+        let mut node_last_use = vec![0usize; num_nodes];
+        for (ni, node) in self.nodes.iter().enumerate() {
+            for &tid in &node.inputs {
+                if tid.0 < num_inputs {
+                    input_last_use[tid.0] = Some(ni);
+                } else {
+                    node_last_use[tid.0 - num_inputs] = ni;
+                }
+            }
+        }
+        let mut is_output = vec![false; num_nodes];
+        for &tid in &self.outputs {
+            if tid.0 >= num_inputs {
+                let si = tid.0 - num_inputs;
+                is_output[si] = true;
+                node_last_use[si] = usize::MAX;
+            }
+        }
+
+        let mut input_bytes = Vec::with_capacity(num_inputs);
+        let mut max_single = 0u64;
+        for s in &in_shapes {
+            let b = s.byte_len(TensorDType::F32)?;
+            max_single = max_single.max(b);
+            input_bytes.push(b);
+        }
+        let mut input_live = vec![false; num_inputs];
+        let mut node_live_bytes = vec![None::<u64>; num_nodes];
+        let mut live = 0u64;
+        let mut peak_live = 0u64;
+
+        for (ni, node) in self.nodes.iter().enumerate() {
+            for &tid in &node.inputs {
+                if tid.0 < num_inputs && !input_live[tid.0] {
+                    let b = input_bytes[tid.0];
+                    live = live.checked_add(b).ok_or_else(|| {
+                        ImgError::overflow("graph_peak_activation_bytes", Some(live), Some(b))
+                    })?;
+                    input_live[tid.0] = true;
+                }
+            }
+            let out_b = node_shapes[ni].byte_len(TensorDType::F32)?;
+            max_single = max_single.max(out_b);
+            live = live.checked_add(out_b).ok_or_else(|| {
+                ImgError::overflow("graph_peak_activation_bytes", Some(live), Some(out_b))
+            })?;
+            peak_live = peak_live.max(live);
+
+            for &tid in &node.inputs {
+                if tid.0 < num_inputs {
+                    if input_last_use[tid.0] == Some(ni) && input_live[tid.0] {
+                        input_live[tid.0] = false;
+                        live = live.saturating_sub(input_bytes[tid.0]);
+                    }
+                } else {
+                    let si = tid.0 - num_inputs;
+                    if !is_output[si]
+                        && node_last_use[si] == ni
+                        && let Some(dead_b) = node_live_bytes[si].take()
+                    {
+                        live = live.saturating_sub(dead_b);
+                    }
+                }
+            }
+
+            if is_output[ni] || node_last_use[ni] > ni {
+                node_live_bytes[ni] = Some(out_b);
+            } else {
+                live = live.saturating_sub(out_b);
+            }
+        }
+
+        Ok((peak_live, max_single))
     }
 }
 
@@ -2958,7 +3077,15 @@ fn op_sdpa(
                 let mut saw_nan = false;
                 for (ki, slot) in scores[..active_k].iter_mut().enumerate() {
                     let k_off = k_base + ki * k_seq_stride;
-                    let sc = f64::from(dot_f32(q_slice, &ks[k_off..k_off + dk], simd)) * scale_f64;
+                    let raw_sc =
+                        f64::from(dot_f32(q_slice, &ks[k_off..k_off + dk], simd)) * scale_f64;
+                    // Align extreme |dot * scale| > f32::MAX overflow to ±Inf
+                    // (matching WGSL f32) while keeping f64 precision in range.
+                    let sc = if (raw_sc as f32).is_finite() {
+                        raw_sc
+                    } else {
+                        f64::from(raw_sc as f32)
+                    };
                     *slot = sc;
                     if sc.is_nan() {
                         saw_nan = true;

@@ -282,6 +282,59 @@ fn clip_bpe_pretokenization_merges_and_edge_cases() {
     .unwrap();
     let ub = with_unk.encode("a z", &budget).unwrap();
     assert_eq!(ub.input_ids, [0, 2, 3, 1, 0, 0]);
+    assert_eq!(with_unk.decode(&[0, 2, 3, 1], true, &budget).unwrap(), "a");
+    assert_eq!(
+        with_unk.decode(&[0, 2, 3, 1], false, &budget).unwrap(),
+        format!("{CLIP_SOT_TOKEN}a <|unk|>{CLIP_EOT_TOKEN}")
+    );
+
+    // Non-CLIP-alphabet unk_token ending in </w> is skipped or emitted verbatim.
+    let weird_unk = "<|unk|\u{fffd}|></w>";
+    let weird_tok = ClipBpeTokenizer::from_vocab_and_merges(
+        [
+            (CLIP_SOT_TOKEN, 0u32),
+            (CLIP_EOT_TOKEN, 1),
+            ("a</w>", 2),
+            (weird_unk, 3),
+        ],
+        std::iter::empty::<(&str, &str)>(),
+        ClipTokenizerConfig::default()
+            .with_context_length(6)
+            .with_unk_token(Some(String::from(weird_unk))),
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(weird_tok.decode(&[0, 2, 3, 1], true, &budget).unwrap(), "a");
+    assert_eq!(
+        weird_tok.decode(&[2, 3], false, &budget).unwrap(),
+        format!("a {weird_unk}")
+    );
+
+    // Boundary-piece truncation skips unknown symbols past max_body_end when
+    // truncate = true, while truncate = false still fails closed.
+    let boundary_vocab = [(CLIP_SOT_TOKEN, 0u32), (CLIP_EOT_TOKEN, 1), ("a", 2)];
+    let trunc_tok = ClipBpeTokenizer::from_vocab_and_merges(
+        boundary_vocab,
+        std::iter::empty::<(&str, &str)>(),
+        ClipTokenizerConfig::default()
+            .with_context_length(3)
+            .with_truncate(true),
+        &budget,
+    )
+    .unwrap();
+    let tb = trunc_tok.encode("az", &budget).unwrap();
+    assert_eq!(tb.input_ids, [0, 2, 1]);
+    assert!(trunc_tok.encode("za", &budget).is_err());
+    let strict_tok = ClipBpeTokenizer::from_vocab_and_merges(
+        boundary_vocab,
+        std::iter::empty::<(&str, &str)>(),
+        ClipTokenizerConfig::default()
+            .with_context_length(3)
+            .with_truncate(false),
+        &budget,
+    )
+    .unwrap();
+    assert!(strict_tok.encode("az", &budget).is_err());
 
     // TokenizedBatch validation & MAX_EXACT_F32_INDEX guard.
     let mut bad_batch = TokenizedBatch {
@@ -1514,10 +1567,120 @@ fn backend_selector_and_external_provider_negotiation() {
         ));
     }
 
+    // A tensor fitting max_buffer_bytes (64 KiB) but exceeding
+    // max_storage_buffer_binding_size (3 KiB) falls back before execute.
+    let small_binding = simd_caps.with_gpu(GpuCapabilities {
+        max_buffer_bytes: Some(65_536),
+        max_storage_buffer_binding_size: Some(3_072),
+        ..GpuCapabilities::default()
+    });
+    let bind_sel = BackendSelector::new()
+        .select_for_manifest(&small_binding, &manifest, 0)
+        .unwrap();
+    assert_eq!(bind_sel.selected, expected_cpu);
+    if wgpu_ok {
+        assert_eq!(
+            bind_sel.candidates[0].reason,
+            Some(ProviderRejection::ExceedsMaxBufferBytes {
+                limit_bytes: 3_072,
+                required_bytes: 4_096,
+            })
+        );
+    }
+
+    // build_for_graph factors peak live intermediate activations (with
+    // duplicate-input Add and dead-intermediate release) and max single
+    // intermediate tensor into VRAM and storage-binding checks.
+    // Graph: in [1,1,16,16] (1024 B) -> u1 [1,1,32,32] (4096 B) ->
+    //        u2 [1,1,64,64] (16384 B) -> add(u2, u2) (16384 B) ->
+    //        gap [1,1,1,1] (4 B).
+    // I/O = 1028 B, weights = 0 B, peak live = 16384 + 16384 = 32768 B,
+    // max single = 16384 B.
+    let budget = ResourceBudget::strict();
+    let empty_blob = serialize_safetensors(&[], None, &budget).unwrap();
+    let act_manifest = ModelManifest::new(
+        "act-peak",
+        sha256_hex(&empty_blob),
+        ColorEncoding::SrgbRgb,
+        vec![TensorSpec::new(
+            "in",
+            TensorShape::new(vec![1, 1, 16, 16]).unwrap(),
+            TensorDType::F32,
+        )],
+        vec![TensorSpec::new(
+            "out",
+            TensorShape::new(vec![1, 1, 1, 1]).unwrap(),
+            TensorDType::F32,
+        )],
+    )
+    .unwrap();
+    let empty_ws =
+        WeightStore::from_safetensors_bytes_verified(&empty_blob, &act_manifest, &budget).unwrap();
+    let mut act_g = VisionGraph::new();
+    let gi = act_g.add_input("in").unwrap();
+    let u1 = act_g
+        .add_node("u1", TensorOp::UpsampleNearest2x, vec![gi])
+        .unwrap();
+    let u2 = act_g
+        .add_node("u2", TensorOp::UpsampleNearest2x, vec![u1])
+        .unwrap();
+    let dup = act_g.add_node("dup", TensorOp::Add, vec![u2, u2]).unwrap();
+    let gap = act_g
+        .add_node("gap", TensorOp::GlobalAvgPool { keepdims: true }, vec![dup])
+        .unwrap();
+    act_g.set_outputs(vec![gap]).unwrap();
+
+    let act_vram = BackendSelector::new()
+        .with_policy(ProviderPolicy::prefer_gpu().with_max_vram_bytes(Some(32_767)))
+        .build_for_graph(&disc, &act_g, &empty_ws, &act_manifest)
+        .unwrap();
+    assert_eq!(act_vram.kind(), expected_cpu);
+    if wgpu_ok {
+        assert_eq!(
+            act_vram.candidates()[0].reason,
+            Some(ProviderRejection::ExceedsVramBudget {
+                limit_bytes: 32_767,
+                required_bytes: 32_768,
+            })
+        );
+    }
+    let act_bind_caps = simd_caps.with_gpu(GpuCapabilities {
+        max_buffer_bytes: Some(1 << 20),
+        max_storage_buffer_binding_size: Some(8_192),
+        ..GpuCapabilities::default()
+    });
+    let act_bind = BackendSelector::new()
+        .with_policy(ProviderPolicy::prefer_gpu())
+        .build_for_graph(&act_bind_caps, &act_g, &empty_ws, &act_manifest)
+        .unwrap();
+    assert_eq!(act_bind.kind(), expected_cpu);
+    if wgpu_ok {
+        assert_eq!(
+            act_bind.candidates()[0].reason,
+            Some(ProviderRejection::ExceedsMaxBufferBytes {
+                limit_bytes: 8_192,
+                required_bytes: 16_384,
+            })
+        );
+    }
+
     // ExternalBackendRegistry validation, priority, fallback & strict no-fallback.
     let mut reg = ExternalBackendRegistry::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    for bad_name in ["", "  ", "auto", "WGPU", "cpu_simd", "cpu_scalar", "cpu"] {
+    for bad_name in [
+        "",
+        "  ",
+        "auto",
+        "WGPU",
+        " wgpu ",
+        " coreml",
+        "coreml ",
+        "ort\t",
+        "\nort",
+        "cpu_simd",
+        "cpu_scalar",
+        "cpu",
+    ] {
         assert!(
             reg.register(Arc::new(MockProvider {
                 desc: ProviderDescriptor {

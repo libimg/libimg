@@ -150,6 +150,7 @@ fn hal_metal_family_and_dispatch_profile_parity() {
         core_count: None,
         unified_memory_bytes: None,
         max_buffer_bytes: Some(256 * 1024 * 1024),
+        max_storage_buffer_binding_size: None,
     };
     let enriched = base
         .with_metal_family(MetalGpuFamily::Apple9)
@@ -1490,6 +1491,7 @@ mod wgpu_style_geom_tests {
                 max_workgroup_invocations: g.max_workgroup_invocations,
                 max_workgroup_storage_bytes: g.max_workgroup_storage_bytes,
                 max_buffer_bytes: g.max_buffer_bytes.unwrap_or(0),
+                max_storage_buffer_binding_size: g.max_storage_buffer_binding_size.unwrap_or(0),
             };
             let enriched = gpu_capabilities_from_adapter_with_metal(
                 &info,

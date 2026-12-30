@@ -76,6 +76,16 @@ fn ai_bench_smoke_is_deterministic_and_covers_all_families() {
         );
     }
 
+    for row in &r1.rows {
+        if row.variant == "parse_header" {
+            assert_eq!(row.throughput_unit, "headers/s");
+            let expected_hps = 1_000.0 / row.median_ms;
+            assert!((row.throughput - expected_hps).abs() <= expected_hps * 1e-6);
+        } else if row.variant == "parse_decode_f32" {
+            assert_eq!(row.throughput_unit, "MiB/s (decoded f32)");
+        }
+    }
+
     // Format rendering + JSON roundtrip.
     let json = render_ai_bench(&r1, AiBenchFormat::Json).unwrap();
     let parsed: AiBenchReport = serde_json::from_str(&json).unwrap();
@@ -83,6 +93,8 @@ fn ai_bench_smoke_is_deterministic_and_covers_all_families() {
     let md = render_ai_bench(&r1, AiBenchFormat::Md).unwrap();
     assert!(md.contains("| workload | variant |"));
     assert!(md.contains("clip_text_image_e2e_l16_d32"));
+    assert!(md.contains("headers/s"));
+    assert!(md.contains("decoded output `f32` `MiB/s`"));
     let both = render_ai_bench(&r1, AiBenchFormat::Both).unwrap();
     assert!(both.contains("| workload | variant |") && both.contains(AI_BENCH_SCHEMA));
 

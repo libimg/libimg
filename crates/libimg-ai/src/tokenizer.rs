@@ -1040,6 +1040,10 @@ impl ClipBpeTokenizer {
     /// `budget`, reversing the CLIP byte-to-Unicode mapping and converting
     /// `</w>` markers to ASCII spaces (trimmed at the ends).
     ///
+    /// Special tokens (SOT, EOT, and the configured `unk_token`, if any) are
+    /// omitted when `skip_special_tokens` is `true` and emitted verbatim as
+    /// their literal UTF-8 token text when `false`.
+    ///
     /// Fails closed on unknown token IDs or invalid UTF-8 byte sequences.
     pub fn decode(
         &self,
@@ -1048,9 +1052,11 @@ impl ClipBpeTokenizer {
         budget: &ResourceBudget,
     ) -> ImgResult<String> {
         budget.validate()?;
+        let is_special =
+            |id: u32| id == self.sot_id || id == self.eot_id || self.unk_id == Some(id);
         let mut out_len = 0u64;
         for (pos, &id) in token_ids.iter().enumerate() {
-            if skip_special_tokens && (id == self.sot_id || id == self.eot_id) {
+            if skip_special_tokens && is_special(id) {
                 continue;
             }
             let tok = self.id_to_token(id).ok_or_else(|| {
@@ -1073,7 +1079,7 @@ impl ClipBpeTokenizer {
             .map_err(|_| ImgError::overflow("tokenizer_decode_cap", Some(out_len), None))?;
         let mut bytes = Vec::with_capacity(cap);
         for &id in token_ids {
-            if id == self.sot_id || id == self.eot_id {
+            if is_special(id) {
                 if !skip_special_tokens && let Some(tok) = self.id_to_token(id) {
                     bytes.extend_from_slice(tok.as_bytes());
                 }
@@ -1175,15 +1181,11 @@ impl ClipBpeTokenizer {
             self.bpe_piece(piece.as_bytes(), &mut scratch.bpe)?;
 
             for &sym in &scratch.bpe.out_syms {
-                let id = self.resolve_sym_id(sym, piece)?;
-                if cursor < max_body_end {
-                    row_ids[cursor] = id;
-                    row_mask[cursor] = 1;
-                    cursor += 1;
-                } else if self.config.truncate {
-                    truncated = true;
-                    break;
-                } else {
+                if cursor >= max_body_end {
+                    if self.config.truncate {
+                        truncated = true;
+                        break;
+                    }
                     return Err(ImgError::malformed_bounds(
                         "tokenized sequence exceeds context_length (truncate = false)",
                         None,
@@ -1191,6 +1193,10 @@ impl ClipBpeTokenizer {
                         (ctx_len + 1) as u64,
                     ));
                 }
+                let id = self.resolve_sym_id(sym, piece)?;
+                row_ids[cursor] = id;
+                row_mask[cursor] = 1;
+                cursor += 1;
             }
             if truncated {
                 break;
