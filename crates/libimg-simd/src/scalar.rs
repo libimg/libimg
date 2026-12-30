@@ -8677,3 +8677,543 @@ pub fn pointwise_grade_rgba_f32(pixels: &mut [[f32; 4]], params: &crate::SimdGra
         px[2] = v[2];
     }
 }
+
+// ============================================================================
+// M26 Wave 2: strictly FMA-free blend-mode composition & mask evaluation
+// ============================================================================
+
+pub(crate) const BLEND_W3C_LUM_R: f32 = 0.3;
+pub(crate) const BLEND_W3C_LUM_G: f32 = 0.59;
+pub(crate) const BLEND_W3C_LUM_B: f32 = 0.11;
+
+#[inline(always)]
+pub(crate) fn blend_sanitize_unit(v: f32) -> f32 {
+    grade_clamp01_pos(grade_sanitize_finite(v))
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[inline(always)]
+pub(crate) fn mask_x_fits_i32(x0: u32, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    u64::from(x0).saturating_add((len - 1) as u64) <= i32::MAX as u64
+}
+
+#[inline(always)]
+fn blend_abs(v: f32) -> f32 {
+    f32::from_bits(v.to_bits() & 0x7fff_ffff)
+}
+
+#[inline(always)]
+fn blend_min2(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn blend_max2(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+#[inline(always)]
+fn blend_screen(cb: f32, cs: f32) -> f32 {
+    grade_clamp01_pos((cb + cs) - cb * cs)
+}
+
+#[inline(always)]
+fn blend_color_dodge(cb: f32, cs: f32) -> f32 {
+    if cb == 0.0 {
+        0.0
+    } else if cs == 1.0 {
+        1.0
+    } else {
+        grade_clamp01_pos(cb / (1.0 - cs))
+    }
+}
+
+#[inline(always)]
+fn blend_color_burn(cb: f32, cs: f32) -> f32 {
+    if cb == 1.0 {
+        1.0
+    } else if cs == 0.0 {
+        0.0
+    } else {
+        grade_clamp01_pos(1.0 - grade_clamp01_pos((1.0 - cb) / cs))
+    }
+}
+
+#[inline(always)]
+fn blend_hard_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        cb * (2.0 * cs)
+    } else {
+        blend_screen(cb, 2.0 * cs - 1.0)
+    }
+}
+
+#[inline(always)]
+fn blend_soft_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        grade_clamp01_pos(cb - ((1.0 - 2.0 * cs) * cb) * (1.0 - cb))
+    } else {
+        let d = if cb <= 0.25 {
+            ((16.0 * cb - 12.0) * cb + 4.0) * cb
+        } else {
+            cb.sqrt()
+        };
+        grade_clamp01_pos(cb + (2.0 * cs - 1.0) * (d - cb))
+    }
+}
+
+#[inline(always)]
+fn blend_vivid_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        blend_color_burn(cb, 2.0 * cs)
+    } else {
+        blend_color_dodge(cb, 2.0 * cs - 1.0)
+    }
+}
+
+#[inline(always)]
+fn blend_pin_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        blend_min2(cb, 2.0 * cs)
+    } else {
+        blend_max2(cb, 2.0 * cs - 1.0)
+    }
+}
+
+#[inline(always)]
+fn blend_divide(cb: f32, cs: f32) -> f32 {
+    if cb == 0.0 {
+        0.0
+    } else if cs == 0.0 {
+        1.0
+    } else {
+        grade_clamp01_pos(cb / cs)
+    }
+}
+
+#[inline(always)]
+fn blend_w3c_lum(c: [f32; 3]) -> f32 {
+    (BLEND_W3C_LUM_R * c[0] + BLEND_W3C_LUM_G * c[1]) + BLEND_W3C_LUM_B * c[2]
+}
+
+#[inline(always)]
+fn blend_w3c_sat(c: [f32; 3]) -> f32 {
+    let mn = blend_min2(blend_min2(c[0], c[1]), c[2]);
+    let mx = blend_max2(blend_max2(c[0], c[1]), c[2]);
+    mx - mn
+}
+
+#[inline(always)]
+fn blend_w3c_clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = blend_w3c_lum(c);
+    let n = blend_min2(blend_min2(c[0], c[1]), c[2]);
+    let x = blend_max2(blend_max2(c[0], c[1]), c[2]);
+    if n < 0.0 {
+        let denom = l - n;
+        if denom > 0.0 {
+            c[0] = l + ((c[0] - l) * l) / denom;
+            c[1] = l + ((c[1] - l) * l) / denom;
+            c[2] = l + ((c[2] - l) * l) / denom;
+        } else {
+            c = [0.0, 0.0, 0.0];
+        }
+    }
+    if x > 1.0 {
+        let denom = x - l;
+        if denom > 0.0 {
+            let one_m_l = 1.0 - l;
+            c[0] = l + ((c[0] - l) * one_m_l) / denom;
+            c[1] = l + ((c[1] - l) * one_m_l) / denom;
+            c[2] = l + ((c[2] - l) * one_m_l) / denom;
+        } else {
+            c = [1.0, 1.0, 1.0];
+        }
+    }
+    [
+        grade_clamp01_pos(c[0]),
+        grade_clamp01_pos(c[1]),
+        grade_clamp01_pos(c[2]),
+    ]
+}
+
+#[inline(always)]
+fn blend_w3c_set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - blend_w3c_lum(c);
+    blend_w3c_clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline(always)]
+fn blend_w3c_set_sat_ch(v: f32, mn: f32, mx: f32, span: f32, s: f32) -> f32 {
+    if v == mn {
+        0.0
+    } else if v == mx {
+        s
+    } else {
+        ((v - mn) * s) / span
+    }
+}
+
+#[inline(always)]
+fn blend_w3c_set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mn = blend_min2(blend_min2(c[0], c[1]), c[2]);
+    let mx = blend_max2(blend_max2(c[0], c[1]), c[2]);
+    if mx > mn {
+        let span = mx - mn;
+        [
+            blend_w3c_set_sat_ch(c[0], mn, mx, span, s),
+            blend_w3c_set_sat_ch(c[1], mn, mx, span, s),
+            blend_w3c_set_sat_ch(c[2], mn, mx, span, s),
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+#[inline(always)]
+fn blend_map3(cb: [f32; 3], cs: [f32; 3], f: impl Fn(f32, f32) -> f32) -> [f32; 3] {
+    [f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2])]
+}
+
+#[inline(always)]
+fn blend_rgb_unit(mode: crate::SimdBlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    use crate::SimdBlendMode as M;
+    match mode {
+        M::Normal => cs,
+        M::Multiply => blend_map3(cb, cs, |b, s| b * s),
+        M::Screen => blend_map3(cb, cs, blend_screen),
+        M::Overlay => blend_map3(cb, cs, |b, s| blend_hard_light(s, b)),
+        M::Darken => blend_map3(cb, cs, blend_min2),
+        M::Lighten => blend_map3(cb, cs, blend_max2),
+        M::ColorDodge => blend_map3(cb, cs, blend_color_dodge),
+        M::ColorBurn => blend_map3(cb, cs, blend_color_burn),
+        M::HardLight => blend_map3(cb, cs, blend_hard_light),
+        M::SoftLight => blend_map3(cb, cs, blend_soft_light),
+        M::Difference => blend_map3(cb, cs, |b, s| blend_abs(b - s)),
+        M::Exclusion => blend_map3(cb, cs, |b, s| grade_clamp01_pos((b + s) - (2.0 * b) * s)),
+        M::LinearDodge => blend_map3(cb, cs, |b, s| grade_clamp01_pos(b + s)),
+        M::LinearBurn => blend_map3(cb, cs, |b, s| grade_clamp01_pos((b + s) - 1.0)),
+        M::VividLight => blend_map3(cb, cs, blend_vivid_light),
+        M::LinearLight => blend_map3(cb, cs, |b, s| grade_clamp01_pos(b + (2.0 * s - 1.0))),
+        M::PinLight => blend_map3(cb, cs, blend_pin_light),
+        M::HardMix => blend_map3(cb, cs, |b, s| if b + s >= 1.0 { 1.0 } else { 0.0 }),
+        M::Subtract => blend_map3(cb, cs, |b, s| grade_clamp01_pos(b - s)),
+        M::Divide => blend_map3(cb, cs, blend_divide),
+        M::Hue => blend_w3c_set_lum(blend_w3c_set_sat(cs, blend_w3c_sat(cb)), blend_w3c_lum(cb)),
+        M::Saturation => {
+            blend_w3c_set_lum(blend_w3c_set_sat(cb, blend_w3c_sat(cs)), blend_w3c_lum(cb))
+        }
+        M::Color => blend_w3c_set_lum(cs, blend_w3c_lum(cb)),
+        M::Luminosity => blend_w3c_set_lum(cb, blend_w3c_lum(cs)),
+    }
+}
+
+#[inline(always)]
+fn blend_pixel_eff(
+    mode: crate::SimdBlendMode,
+    alpha: crate::SimdBlendAlpha,
+    src: [f32; 4],
+    dst: [f32; 4],
+    eff: f32,
+) -> [f32; 4] {
+    if eff <= 0.0 {
+        return dst;
+    }
+    if alpha == crate::SimdBlendAlpha::Opaque {
+        let cb = [
+            blend_sanitize_unit(dst[0]),
+            blend_sanitize_unit(dst[1]),
+            blend_sanitize_unit(dst[2]),
+        ];
+        let cs = [
+            blend_sanitize_unit(src[0]),
+            blend_sanitize_unit(src[1]),
+            blend_sanitize_unit(src[2]),
+        ];
+        let bm = blend_rgb_unit(mode, cb, cs);
+        let inv = 1.0 - eff;
+        return [
+            grade_clamp01_pos(inv * cb[0] + eff * bm[0]),
+            grade_clamp01_pos(inv * cb[1] + eff * bm[1]),
+            grade_clamp01_pos(inv * cb[2] + eff * bm[2]),
+            1.0,
+        ];
+    }
+
+    let as_raw = blend_sanitize_unit(src[3]);
+    let as_eff = as_raw * eff;
+    if as_eff <= 0.0 {
+        return dst;
+    }
+    let ab = blend_sanitize_unit(dst[3]);
+    let (cb, cs) = if alpha == crate::SimdBlendAlpha::Premultiplied {
+        let cb = if ab > 0.0 {
+            [
+                grade_clamp01_pos(blend_sanitize_unit(dst[0]) / ab),
+                grade_clamp01_pos(blend_sanitize_unit(dst[1]) / ab),
+                grade_clamp01_pos(blend_sanitize_unit(dst[2]) / ab),
+            ]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let cs = [
+            grade_clamp01_pos(blend_sanitize_unit(src[0]) / as_raw),
+            grade_clamp01_pos(blend_sanitize_unit(src[1]) / as_raw),
+            grade_clamp01_pos(blend_sanitize_unit(src[2]) / as_raw),
+        ];
+        (cb, cs)
+    } else {
+        (
+            [
+                blend_sanitize_unit(dst[0]),
+                blend_sanitize_unit(dst[1]),
+                blend_sanitize_unit(dst[2]),
+            ],
+            [
+                blend_sanitize_unit(src[0]),
+                blend_sanitize_unit(src[1]),
+                blend_sanitize_unit(src[2]),
+            ],
+        )
+    };
+
+    let bm = blend_rgb_unit(mode, cb, cs);
+    let inv_ab = 1.0 - ab;
+    let inv_as = 1.0 - as_eff;
+    let w_b = inv_as * ab;
+    let w_s = as_eff * inv_ab;
+    let w_m = as_eff * ab;
+    let ao = grade_clamp01_pos(as_eff + w_b);
+    let p0 = (w_b * cb[0] + w_s * cs[0]) + w_m * bm[0];
+    let p1 = (w_b * cb[1] + w_s * cs[1]) + w_m * bm[1];
+    let p2 = (w_b * cb[2] + w_s * cs[2]) + w_m * bm[2];
+
+    if alpha == crate::SimdBlendAlpha::Premultiplied {
+        [
+            blend_min2(grade_clamp01_pos(p0), ao),
+            blend_min2(grade_clamp01_pos(p1), ao),
+            blend_min2(grade_clamp01_pos(p2), ao),
+            ao,
+        ]
+    } else if ao > 0.0 {
+        [
+            grade_clamp01_pos(p0 / ao),
+            grade_clamp01_pos(p1 / ao),
+            grade_clamp01_pos(p2 / ao),
+            ao,
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Safe, strictly FMA-free scalar reference for [`crate::blend_mode_rgba_f32`].
+pub fn blend_mode_rgba_f32(
+    dst: &mut [[f32; 4]],
+    src: &[[f32; 4]],
+    mask: Option<&[f32]>,
+    params: &crate::SimdBlendParams,
+) {
+    let mut n = dst.len().min(src.len());
+    if let Some(m) = mask {
+        n = n.min(m.len());
+    }
+    let op = blend_sanitize_unit(params.opacity);
+    if n == 0 || op <= 0.0 {
+        return;
+    }
+    let mode = params.mode;
+    let alpha = params.alpha;
+    match mask {
+        Some(cov) => {
+            for ((d, &s), &m) in dst[..n]
+                .iter_mut()
+                .zip(src[..n].iter())
+                .zip(cov[..n].iter())
+            {
+                let eff = op * blend_sanitize_unit(m);
+                if eff > 0.0 {
+                    *d = blend_pixel_eff(mode, alpha, s, *d, eff);
+                }
+            }
+        }
+        None => {
+            for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
+                *d = blend_pixel_eff(mode, alpha, s, *d, op);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn mask_falloff_ramp(
+    coord: f32,
+    edge0: f32,
+    inv_feather: f32,
+    smoothstep: bool,
+    invert: bool,
+) -> f32 {
+    let f = if inv_feather.is_finite() && inv_feather > 0.0 {
+        let t = (coord - edge0) * inv_feather;
+        if smoothstep {
+            grade_smoothstep01(t)
+        } else {
+            grade_clamp01_pos(t)
+        }
+    } else if coord <= edge0 {
+        0.0
+    } else {
+        1.0
+    };
+    if invert { f } else { 1.0 - f }
+}
+
+#[inline(always)]
+fn mask_ramp_out(dist: f32, tol: f32, inv_smooth: f32) -> f32 {
+    if inv_smooth.is_finite() && inv_smooth > 0.0 {
+        1.0 - grade_smoothstep01((dist - tol) * inv_smooth)
+    } else if dist <= tol {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Safe, strictly FMA-free scalar reference for [`crate::mask_eval_f32`].
+pub fn mask_eval_f32(out: &mut [f32], params: &crate::SimdMaskParams<'_>) {
+    if out.is_empty() {
+        return;
+    }
+    match *params {
+        crate::SimdMaskParams::Linear {
+            x0,
+            y,
+            start_x,
+            start_y,
+            dir_x,
+            dir_y,
+            edge0,
+            inv_feather,
+            smoothstep,
+            invert,
+        } => {
+            let y_term = (((y as f32) + 0.5) - start_y) * dir_y;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let px = (x0.wrapping_add(i as u32) as f32) + 0.5;
+                let t = (px - start_x) * dir_x + y_term;
+                *slot = mask_falloff_ramp(t, edge0, inv_feather, smoothstep, invert);
+            }
+        }
+        crate::SimdMaskParams::Radial {
+            x0,
+            y,
+            center_x,
+            center_y,
+            m00,
+            m01,
+            m10,
+            m11,
+            inner,
+            inv_feather,
+            smoothstep,
+            invert,
+        } => {
+            let dy = ((y as f32) + 0.5) - center_y;
+            let uy = dy * m01;
+            let vy = dy * m11;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let dx = ((x0.wrapping_add(i as u32) as f32) + 0.5) - center_x;
+                let u = dx * m00 + uy;
+                let v = dx * m10 + vy;
+                let r = (u * u + v * v).sqrt();
+                *slot = mask_falloff_ramp(r, inner, inv_feather, smoothstep, invert);
+            }
+        }
+        crate::SimdMaskParams::Luminosity {
+            rgba,
+            lo,
+            hi,
+            inv_feather,
+            invert,
+        } => {
+            let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+            for (slot, &px) in out.iter_mut().zip(rgba.iter()) {
+                let r = grade_sanitize_finite(px[0]);
+                let g = grade_sanitize_finite(px[1]);
+                let b = grade_sanitize_finite(px[2]);
+                let y = grade_max0_pos(grade_clamp_finite(
+                    (GRADE_LUMA_R * r + GRADE_LUMA_G * g) + GRADE_LUMA_B * b,
+                ));
+                let v = if feathered {
+                    let w_lo = 1.0 - grade_smoothstep01((lo - y) * inv_feather);
+                    let w_hi = 1.0 - grade_smoothstep01((y - hi) * inv_feather);
+                    w_lo * w_hi
+                } else if y >= lo && y <= hi {
+                    1.0
+                } else {
+                    0.0
+                };
+                *slot = if invert { 1.0 - v } else { v };
+            }
+        }
+        crate::SimdMaskParams::ColorRange {
+            rgba,
+            target_l,
+            target_a,
+            target_b,
+            target_chroma,
+            target_oct,
+            dist_tol,
+            chroma_tol,
+            hue_tol_oct,
+            inv_smooth,
+            inv_hue_smooth_oct,
+            use_hue,
+            invert,
+        } => {
+            for (slot, &px) in out.iter_mut().zip(rgba.iter()) {
+                let r = grade_max0_pos(grade_sanitize_finite(px[0]));
+                let g = grade_max0_pos(grade_sanitize_finite(px[1]));
+                let b = grade_max0_pos(grade_sanitize_finite(px[2]));
+                let l =
+                    grade_clamp_finite((0.412_221_46 * r + 0.536_332_55 * g) + 0.051_445_995 * b);
+                let m = grade_clamp_finite((0.211_903_5 * r + 0.680_699_5 * g) + 0.107_396_96 * b);
+                let s = grade_clamp_finite((0.088_302_46 * r + 0.281_718_85 * g) + 0.629_978_7 * b);
+                let l_ = grade_fast_cbrt_nonneg(l);
+                let m_ = grade_fast_cbrt_nonneg(m);
+                let s_ = grade_fast_cbrt_nonneg(s);
+                let ok_l = (0.210_454_26 * l_ + 0.793_617_8 * m_) - 0.004_072_047 * s_;
+                let ok_a = (1.977_998_5 * l_ - 2.428_592_2 * m_) + 0.450_593_7 * s_;
+                let ok_b = (0.025_904_037 * l_ + 0.782_771_77 * m_) - 0.808_675_77 * s_;
+                let dl = ok_l - target_l;
+                let da = ok_a - target_a;
+                let db = ok_b - target_b;
+                let dist = ((dl * dl + da * da) + db * db).sqrt();
+                let chroma = (ok_a * ok_a + ok_b * ok_b).sqrt();
+                let dc = blend_abs(chroma - target_chroma);
+                let w_dist = mask_ramp_out(dist, dist_tol, inv_smooth);
+                let w_chroma = mask_ramp_out(dc, chroma_tol, inv_smooth);
+                let w_hue = if use_hue {
+                    if chroma > GRADE_HUE_NEUTRAL_EPS {
+                        let oct = grade_atan2_octants(ok_b, ok_a);
+                        let raw = blend_abs(oct - target_oct);
+                        let dh = if raw > 4.0 { 8.0 - raw } else { raw };
+                        mask_ramp_out(dh, hue_tol_oct, inv_hue_smooth_oct)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    1.0
+                };
+                let v = (w_dist * w_chroma) * w_hue;
+                *slot = if invert { 1.0 - v } else { v };
+            }
+        }
+    }
+}

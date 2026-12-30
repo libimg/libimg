@@ -2164,3 +2164,548 @@ impl CpuBackend {
         })
     }
 }
+
+// M26 Wave 2: SIMD + mask-sparse 256×256 halo-tiled blend & mask dispatch
+// (appended at EOF behind `not(wasm32)` for `+0 B` WASM parity).
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_blend_mode(mode: libimg_ops::BlendMode) -> libimg_simd::SimdBlendMode {
+    use libimg_ops::BlendMode as O;
+    use libimg_simd::SimdBlendMode as S;
+    match mode {
+        O::Normal => S::Normal,
+        O::Multiply => S::Multiply,
+        O::Screen => S::Screen,
+        O::Overlay => S::Overlay,
+        O::Darken => S::Darken,
+        O::Lighten => S::Lighten,
+        O::ColorDodge => S::ColorDodge,
+        O::ColorBurn => S::ColorBurn,
+        O::HardLight => S::HardLight,
+        O::SoftLight => S::SoftLight,
+        O::Difference => S::Difference,
+        O::Exclusion => S::Exclusion,
+        O::LinearDodge => S::LinearDodge,
+        O::LinearBurn => S::LinearBurn,
+        O::VividLight => S::VividLight,
+        O::LinearLight => S::LinearLight,
+        O::PinLight => S::PinLight,
+        O::HardMix => S::HardMix,
+        O::Subtract => S::Subtract,
+        O::Divide => S::Divide,
+        O::Hue => S::Hue,
+        O::Saturation => S::Saturation,
+        O::Color => S::Color,
+        O::Luminosity => S::Luminosity,
+    }
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_blend_alpha(alpha: libimg_core::AlphaMode) -> libimg_simd::SimdBlendAlpha {
+    match alpha {
+        libimg_core::AlphaMode::Straight => libimg_simd::SimdBlendAlpha::Straight,
+        libimg_core::AlphaMode::Premultiplied => libimg_simd::SimdBlendAlpha::Premultiplied,
+        libimg_core::AlphaMode::Opaque => libimg_simd::SimdBlendAlpha::Opaque,
+    }
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_blend_params(opts: libimg_ops::BlendOptions) -> libimg_simd::SimdBlendParams {
+    libimg_simd::SimdBlendParams {
+        mode: to_simd_blend_mode(opts.mode),
+        alpha: to_simd_blend_alpha(opts.alpha_mode),
+        opacity: opts.opacity,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hal_checked_pixels(width: u32, height: u32) -> ImgResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(ImgError::malformed(
+            "image dimensions must be strictly positive",
+            None,
+        ));
+    }
+    let total = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| {
+            ImgError::overflow(
+                "hal_pixel_count",
+                Some(u64::from(width)),
+                Some(u64::from(height)),
+            )
+        })?;
+    usize::try_from(total)
+        .map_err(|_| ImgError::overflow("hal_pixel_count_usize", Some(total), None))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hal_validate_blend_slices(
+    expected: usize,
+    src_len: usize,
+    dst_len: usize,
+    mask: Option<&[f32]>,
+) -> ImgResult<()> {
+    if src_len != expected {
+        return Err(ImgError::malformed_bounds(
+            "blend src slice length does not match expected pixel count",
+            None,
+            expected as u64,
+            src_len as u64,
+        ));
+    }
+    if dst_len != expected {
+        return Err(ImgError::malformed_bounds(
+            "blend dst slice length does not match expected pixel count",
+            None,
+            expected as u64,
+            dst_len as u64,
+        ));
+    }
+    if let Some(cov) = mask
+        && cov.len() != expected
+    {
+        return Err(ImgError::malformed_bounds(
+            "blend mask slice length does not match expected pixel count",
+            None,
+            expected as u64,
+            cov.len() as u64,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CpuBackend {
+    #[inline]
+    fn blend_span_dispatch(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            let params = to_simd_blend_params(options);
+            libimg_simd::blend_mode_rgba_f32(dst, src, mask, &params);
+            return;
+        }
+        let _ = libimg_ops::blend_span_rgba_f32(src, dst, options, mask);
+    }
+
+    /// Composite a flat `src` span onto `dst` in place with `options` and
+    /// optional per-pixel `mask` coverage, dispatching to
+    /// `libimg_simd::blend_mode_rgba_f32` when [`Self::simd_enabled`] is active
+    /// (0-ULP bit-exact with [`libimg_ops::blend_span_rgba_f32`]).
+    pub fn blend_span_rgba_f32(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+    ) -> ImgResult<()> {
+        options.validate()?;
+        hal_validate_blend_slices(dst.len(), src.len(), dst.len(), mask)?;
+        if dst.is_empty() || libimg_ops::sanitize_mask_coverage(options.opacity) <= 0.0 {
+            return Ok(());
+        }
+        self.blend_span_dispatch(src, dst, options, mask);
+        Ok(())
+    }
+
+    /// Composite `src` onto `dst` in place over `width × height` with `options`
+    /// and optional per-pixel `mask` coverage, honoring [`Self::simd_enabled`]
+    /// (0-ULP bit-exact with [`libimg_ops::blend_rgba_f32`]).
+    pub fn blend_rgba_f32(
+        &self,
+        width: u32,
+        height: u32,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+    ) -> ImgResult<()> {
+        options.validate()?;
+        let expected = hal_checked_pixels(width, height)?;
+        hal_validate_blend_slices(expected, src.len(), dst.len(), mask)?;
+        if libimg_ops::sanitize_mask_coverage(options.opacity) <= 0.0 {
+            return Ok(());
+        }
+        self.blend_span_dispatch(src, dst, options, mask);
+        Ok(())
+    }
+
+    /// Composite `src` onto `dst` in place using capped `std::thread::scope`
+    /// parallelism (`<= libimg_ops::MAX_GRADE_WORKERS`) and optional SIMD
+    /// dispatch (0-ULP bit-exact with [`Self::blend_span_rgba_f32`]).
+    pub fn blend_rgba_f32_parallel(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+        max_workers: Option<usize>,
+    ) -> ImgResult<usize> {
+        options.validate()?;
+        hal_validate_blend_slices(dst.len(), src.len(), dst.len(), mask)?;
+        if libimg_ops::sanitize_mask_coverage(options.opacity) <= 0.0 {
+            if max_workers == Some(0) {
+                return Err(ImgError::malformed_bounds(
+                    "grade max_workers must be at least 1",
+                    None,
+                    1,
+                    0,
+                ));
+            }
+            return Ok(1);
+        }
+        libimg_ops::for_each_indexed_chunk_parallel(dst, max_workers, |off, d_chunk| {
+            let end = off + d_chunk.len();
+            self.blend_span_dispatch(&src[off..end], d_chunk, options, mask.map(|m| &m[off..end]));
+        })
+    }
+
+    /// Composite `src` onto `dst` in place over the `256×256` tiles of
+    /// `summary` using capped `std::thread::scope` parallelism
+    /// (`<= libimg_ops::MAX_GRADE_WORKERS`) and optional SIMD dispatch.
+    ///
+    /// Skips [`libimg_ops::TileMaskCoverage::Empty`] tiles in `O(1)` without
+    /// reading or writing `src`/`dst`/`mask`, and folds
+    /// [`libimg_ops::TileMaskCoverage::Uniform`] tiles into `opacity * u`
+    /// without reading `mask`. Output is 0-ULP bit-exact with
+    /// [`Self::blend_rgba_f32`] whenever `summary` accurately classifies `mask`.
+    pub fn blend_rgba_f32_sparse_parallel(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+        summary: &libimg_ops::MaskTileSummary,
+        max_workers: Option<usize>,
+    ) -> ImgResult<libimg_ops::SparseTileStats> {
+        options.validate()?;
+        if max_workers == Some(0) {
+            return Err(ImgError::malformed_bounds(
+                "grade max_workers must be at least 1",
+                None,
+                1,
+                0,
+            ));
+        }
+        let expected = hal_checked_pixels(summary.width(), summary.height())?;
+        hal_validate_blend_slices(expected, src.len(), dst.len(), mask)?;
+        if summary.partial_tiles() > 0 && mask.is_none() {
+            return Err(ImgError::malformed(
+                "blend mask slice is required when MaskTileSummary contains Partial tiles",
+                None,
+            ));
+        }
+        let op = libimg_ops::sanitize_mask_coverage(options.opacity);
+        if op <= 0.0 {
+            return Ok(libimg_ops::SparseTileStats {
+                total_tiles: summary.tile_count(),
+                empty_tiles: summary.tile_count(),
+                uniform_tiles: 0,
+                partial_tiles: 0,
+                workers_used: 1,
+            });
+        }
+        let width = summary.width() as usize;
+        libimg_ops::for_each_sparse_tile_strip_parallel(
+            summary,
+            dst,
+            max_workers,
+            |x0, y0, cov, row_dst| {
+                let off = (y0 as usize) * width + (x0 as usize);
+                let end = off + row_dst.len();
+                match cov {
+                    libimg_ops::TileMaskCoverage::Empty => {}
+                    libimg_ops::TileMaskCoverage::Uniform(u) => {
+                        let eff = op * u;
+                        if eff > 0.0 {
+                            self.blend_span_dispatch(
+                                &src[off..end],
+                                row_dst,
+                                options.with_opacity(eff),
+                                None,
+                            );
+                        }
+                    }
+                    libimg_ops::TileMaskCoverage::Partial => {
+                        if let Some(m) = mask {
+                            self.blend_span_dispatch(
+                                &src[off..end],
+                                row_dst,
+                                options,
+                                Some(&m[off..end]),
+                            );
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /// Composite `src` onto `dst` in place across disjoint 64-pixel-aligned
+    /// bands using `executor` (capped at [`libimg_ops::MAX_GRADE_WORKERS`]
+    /// bands, zero heap allocations).
+    pub fn blend_rgba_f32_with_executor<E: TileExecutor + ?Sized>(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+        executor: &E,
+    ) -> ImgResult<()> {
+        options.validate()?;
+        hal_validate_blend_slices(dst.len(), src.len(), dst.len(), mask)?;
+        if dst.is_empty() || libimg_ops::sanitize_mask_coverage(options.opacity) <= 0.0 {
+            return Ok(());
+        }
+        let workers = executor
+            .max_workers()
+            .clamp(1, libimg_ops::MAX_GRADE_WORKERS);
+        if workers <= 1 || dst.len() < libimg_ops::DEFAULT_GRADE_PARALLEL_THRESHOLD_PX {
+            self.blend_span_dispatch(src, dst, options, mask);
+            return Ok(());
+        }
+        let chunk_px = dst
+            .len()
+            .div_ceil(workers)
+            .max(libimg_ops::MIN_GRADE_CHUNK_PX)
+            .next_multiple_of(64);
+        if chunk_px >= dst.len() {
+            self.blend_span_dispatch(src, dst, options, mask);
+            return Ok(());
+        }
+        let mut bands: [(usize, &mut [[f32; 4]]); libimg_ops::MAX_GRADE_WORKERS] =
+            core::array::from_fn(|_| (0, &mut [][..]));
+        let mut n = 0usize;
+        for (idx, chunk) in dst.chunks_mut(chunk_px).enumerate() {
+            let off = idx * chunk_px;
+            if n < bands.len() {
+                bands[n] = (off, chunk);
+                n += 1;
+            } else {
+                let end = off + chunk.len();
+                self.blend_span_dispatch(
+                    &src[off..end],
+                    chunk,
+                    options,
+                    mask.map(|m| &m[off..end]),
+                );
+            }
+        }
+        executor.for_each_mut_band(&mut bands[..n], &|_, (off, band)| {
+            let start = *off;
+            let end = start + band.len();
+            self.blend_span_dispatch(
+                &src[start..end],
+                band,
+                options,
+                mask.map(|m| &m[start..end]),
+            );
+        });
+        Ok(())
+    }
+
+    #[inline]
+    fn eval_mask_row_dispatch(
+        &self,
+        mask: &libimg_ops::PreparedMask,
+        x0: u32,
+        y: u32,
+        rgba_row: Option<&[[f32; 4]]>,
+        out: &mut [f32],
+    ) {
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            let params = match (mask, rgba_row) {
+                (libimg_ops::PreparedMask::Linear(m), _) => libimg_simd::SimdMaskParams::Linear {
+                    x0,
+                    y,
+                    start_x: m.start_x,
+                    start_y: m.start_y,
+                    dir_x: m.dir_x,
+                    dir_y: m.dir_y,
+                    edge0: m.edge0,
+                    inv_feather: m.inv_feather,
+                    smoothstep: m.smoothstep,
+                    invert: m.invert,
+                },
+                (libimg_ops::PreparedMask::Radial(m), _) => libimg_simd::SimdMaskParams::Radial {
+                    x0,
+                    y,
+                    center_x: m.center_x,
+                    center_y: m.center_y,
+                    m00: m.m00,
+                    m01: m.m01,
+                    m10: m.m10,
+                    m11: m.m11,
+                    inner: m.inner,
+                    inv_feather: m.inv_feather,
+                    smoothstep: m.smoothstep,
+                    invert: m.invert,
+                },
+                (libimg_ops::PreparedMask::Luminosity(m), Some(rgba)) => {
+                    libimg_simd::SimdMaskParams::Luminosity {
+                        rgba,
+                        lo: m.lo,
+                        hi: m.hi,
+                        inv_feather: m.inv_feather,
+                        invert: m.invert,
+                    }
+                }
+                (libimg_ops::PreparedMask::ColorRange(m), Some(rgba)) => {
+                    libimg_simd::SimdMaskParams::ColorRange {
+                        rgba,
+                        target_l: m.target_l,
+                        target_a: m.target_a,
+                        target_b: m.target_b,
+                        target_chroma: m.target_chroma,
+                        target_oct: m.target_oct,
+                        dist_tol: m.dist_tol,
+                        chroma_tol: m.chroma_tol,
+                        hue_tol_oct: m.hue_tol_oct,
+                        inv_smooth: m.inv_smooth,
+                        inv_hue_smooth_oct: m.inv_hue_smooth_oct,
+                        use_hue: m.use_hue,
+                        invert: m.invert,
+                    }
+                }
+                _ => return,
+            };
+            libimg_simd::mask_eval_f32(out, &params);
+            return;
+        }
+        let _ = mask.eval_row(x0, y, rgba_row, out);
+    }
+
+    /// Evaluate a single horizontal row of `mask` starting at `(x0, y)` into
+    /// `out`, dispatching to `libimg_simd::mask_eval_f32` when
+    /// [`Self::simd_enabled`] is active (0-ULP bit-exact with
+    /// [`libimg_ops::PreparedMask::eval_row`]).
+    pub fn eval_mask_row_f32(
+        &self,
+        mask: &libimg_ops::PreparedMask,
+        x0: u32,
+        y: u32,
+        rgba_row: Option<&[[f32; 4]]>,
+        out: &mut [f32],
+    ) -> ImgResult<()> {
+        if mask.requires_image() {
+            let Some(src) = rgba_row else {
+                return Err(ImgError::malformed(
+                    "image-dependent mask (Luminosity/ColorRange) requires an RGBA input slice",
+                    None,
+                ));
+            };
+            if src.len() != out.len() {
+                return Err(ImgError::malformed_bounds(
+                    "mask input RGBA row length does not match output row length",
+                    None,
+                    out.len() as u64,
+                    src.len() as u64,
+                ));
+            }
+        }
+        self.eval_mask_row_dispatch(mask, x0, y, rgba_row, out);
+        Ok(())
+    }
+
+    /// Evaluate `mask` into a caller-provided `width × height` buffer, honoring
+    /// [`Self::simd_enabled`] (0-ULP bit-exact with
+    /// [`libimg_ops::PreparedMask::eval_into`]).
+    pub fn eval_mask_f32_into(
+        &self,
+        mask: &libimg_ops::PreparedMask,
+        width: u32,
+        height: u32,
+        rgba: Option<&[[f32; 4]]>,
+        out: &mut [f32],
+    ) -> ImgResult<()> {
+        let expected = hal_checked_pixels(width, height)?;
+        if out.len() != expected {
+            return Err(ImgError::malformed_bounds(
+                "mask out slice length does not match image dimensions",
+                None,
+                expected as u64,
+                out.len() as u64,
+            ));
+        }
+        let src = if mask.requires_image() {
+            let Some(s) = rgba else {
+                return Err(ImgError::malformed(
+                    "image-dependent mask (Luminosity/ColorRange) requires an RGBA input slice",
+                    None,
+                ));
+            };
+            if s.len() != expected {
+                return Err(ImgError::malformed_bounds(
+                    "mask input RGBA slice length does not match image dimensions",
+                    None,
+                    expected as u64,
+                    s.len() as u64,
+                ));
+            }
+            Some(s)
+        } else {
+            if let Some(s) = rgba
+                && s.len() != expected
+            {
+                return Err(ImgError::malformed_bounds(
+                    "mask input RGBA slice length does not match image dimensions",
+                    None,
+                    expected as u64,
+                    s.len() as u64,
+                ));
+            }
+            None
+        };
+        let w = width as usize;
+        for (y, row_out) in out.chunks_mut(w).enumerate() {
+            let row_src = src.map(|s| &s[y * w..(y + 1) * w]);
+            self.eval_mask_row_dispatch(mask, 0, y as u32, row_src, row_out);
+        }
+        Ok(())
+    }
+
+    /// Evaluate `mask` in parallel across up to `max_workers` (capped at
+    /// [`libimg_ops::MAX_GRADE_WORKERS`]) into a new `width × height` buffer
+    /// plus its exact `256×256` [`libimg_ops::MaskTileSummary`], skipping
+    /// provably empty analytical tiles in `O(1)` and honoring
+    /// [`Self::simd_enabled`].
+    pub fn eval_mask_with_summary_parallel(
+        &self,
+        mask: &libimg_ops::PreparedMask,
+        width: u32,
+        height: u32,
+        rgba: Option<&[[f32; 4]]>,
+        budget: &libimg_core::ResourceBudget,
+        max_workers: Option<usize>,
+    ) -> ImgResult<(Vec<f32>, libimg_ops::MaskTileSummary)> {
+        mask.eval_with_summary_using(width, height, rgba, budget, max_workers, |x0, y, s, o| {
+            self.eval_mask_row_dispatch(mask, x0, y, s, o);
+        })
+    }
+
+    /// Refine `mask` guided by `guide` using the mask-sparse `256×256`
+    /// halo-tiled parallel scheduler (`halo = 2 * params.radius`,
+    /// `<= libimg_ops::MAX_GRADE_WORKERS` workers), skipping `Empty` halo tiles
+    /// in `O(1)` (0-ULP bit-exact with
+    /// [`libimg_ops::GuidedEdgeRefine::refine_rgba_f32`]).
+    pub fn refine_mask_guided_sparse_parallel(
+        &self,
+        params: &libimg_ops::GuidedEdgeRefine,
+        guide: &[[f32; 4]],
+        mask: &[f32],
+        summary: &libimg_ops::MaskTileSummary,
+        budget: &libimg_core::ResourceBudget,
+        max_workers: Option<usize>,
+    ) -> ImgResult<(Vec<f32>, libimg_ops::SparseTileStats)> {
+        params.refine_rgba_f32_sparse_parallel(guide, mask, summary, budget, max_workers)
+    }
+}

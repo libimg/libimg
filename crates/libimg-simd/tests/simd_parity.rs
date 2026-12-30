@@ -3253,3 +3253,321 @@ fn m26_pointwise_grade_bit_exact_parity() {
         }
     }
 }
+
+fn m26_assert_f32_bits_eq(got: &[f32], exp: &[f32], ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len");
+    for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            e.to_bits(),
+            "{ctx}: [{i}] got {g:?} ({:#010x}) exp {e:?} ({:#010x})",
+            g.to_bits(),
+            e.to_bits(),
+        );
+    }
+}
+
+#[test]
+fn m26_blend_mode_rgba_f32_bit_exact_parity() {
+    use libimg_simd::{SimdBlendAlpha as A, SimdBlendMode as M, SimdBlendParams};
+    let modes = [
+        M::Normal,
+        M::Multiply,
+        M::Screen,
+        M::Overlay,
+        M::Darken,
+        M::Lighten,
+        M::ColorDodge,
+        M::ColorBurn,
+        M::HardLight,
+        M::SoftLight,
+        M::Difference,
+        M::Exclusion,
+        M::LinearDodge,
+        M::LinearBurn,
+        M::VividLight,
+        M::LinearLight,
+        M::PinLight,
+        M::HardMix,
+        M::Subtract,
+        M::Divide,
+        M::Hue,
+        M::Saturation,
+        M::Color,
+        M::Luminosity,
+    ];
+    let alphas = [A::Straight, A::Premultiplied, A::Opaque];
+    let mut rng = 0x2602_b1e4_d000_0001u64;
+
+    // Build a 257-pixel corpus exercising all-zero-alpha, all-opaque,
+    // singularities, HardMix ties, HSL gray/2-way ties/OOG, custom NaN payloads,
+    // -0.0, subnormals, and random values.
+    let mut dst_pool = m26_edge_pixels(&mut rng, 257);
+    let mut src_pool = m26_edge_pixels(&mut rng, 257);
+    // Block [32..48]: all-opaque (triggers ao==1 / ab==1 / as_raw==1 fast paths).
+    for i in 32..48 {
+        dst_pool[i] = [
+            m26_next_f32(&mut rng),
+            m26_next_f32(&mut rng),
+            m26_next_f32(&mut rng),
+            1.0,
+        ];
+        src_pool[i] = [
+            m26_next_f32(&mut rng),
+            m26_next_f32(&mut rng),
+            m26_next_f32(&mut rng),
+            1.0,
+        ];
+    }
+    // Block [48..56]: all-zero src.a with distinct NaN payloads in dst.
+    for i in 48..56 {
+        dst_pool[i] = [
+            f32::from_bits(0x7fc0_1000 + i as u32),
+            -0.0,
+            f32::INFINITY,
+            9.0,
+        ];
+        src_pool[i] = [0.5, 0.25, 0.75, 0.0];
+    }
+    // Block [56..64]: singularities, HardMix ties, HSL gray & 2-way ties & OOG.
+    let special_d = [
+        [0.0, 1.0, 0.0, 1.0],
+        [0.5, 0.5, 0.25, 1.0],
+        [0.5, 0.0, 1.0, 0.5],
+        [0.05, 0.05, 0.05, 1.0],
+        [0.95, 0.95, 0.95, 1.0],
+        [0.2, 0.6, 0.4, 0.7],
+        [0.2, 0.6, 0.4, 0.0],
+        [0.25, 0.25f32.next_down(), 0.25f32.next_up(), 1.0],
+    ];
+    let special_s = [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.5, 0.5f32.next_down(), 0.75, 1.0],
+        [0.0, 1.0, 0.5, 0.5],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.3, 0.3, 0.9, 0.8],
+        [0.1, 0.7, 0.7, 0.8],
+        [0.5, 0.5f32.next_up(), 1.0, 1.0],
+    ];
+    dst_pool[56..64].copy_from_slice(&special_d);
+    src_pool[56..64].copy_from_slice(&special_s);
+
+    let mut mask_mixed = vec![0.0f32; 257];
+    for (i, m) in mask_mixed.iter_mut().enumerate() {
+        *m = match i {
+            // [16..24] all-zero (triggers SIMD all-zero mask chunk skip).
+            16..24 => 0.0,
+            24 => f32::NAN,
+            25 => f32::INFINITY,
+            26 => f32::NEG_INFINITY,
+            27 => -0.0,
+            28 => -1.5,
+            29 => 2.5,
+            30 => f32::from_bits(1),
+            31 => 0.25,
+            _ => m26_next_f32(&mut rng),
+        };
+    }
+    let mask_zero = vec![0.0f32; 257];
+
+    for &mode in &modes {
+        for &alpha in &alphas {
+            for &opacity in &[
+                0.0,
+                -0.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                -0.5,
+                1.5,
+                f32::from_bits(1),
+                0.37,
+                1.0,
+            ] {
+                let params = SimdBlendParams {
+                    mode,
+                    alpha,
+                    opacity,
+                };
+                for (mname, mopt) in [
+                    ("none", None),
+                    ("mixed", Some(mask_mixed.as_slice())),
+                    ("zero", Some(mask_zero.as_slice())),
+                ] {
+                    let mut got = dst_pool.clone();
+                    let mut exp = dst_pool.clone();
+                    libimg_simd::blend_mode_rgba_f32(&mut got, &src_pool, mopt, &params);
+                    scalar::blend_mode_rgba_f32(&mut exp, &src_pool, mopt, &params);
+                    m26_assert_bits_eq(
+                        &got,
+                        &exp,
+                        &format!("blend {mode:?} {alpha:?} op={opacity:?} mask={mname}"),
+                    );
+                }
+            }
+            // Tail & unaligned lengths.
+            let params = SimdBlendParams {
+                mode,
+                alpha,
+                opacity: 0.63,
+            };
+            for &len in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33] {
+                let mut got = dst_pool[..len].to_vec();
+                let mut exp = got.clone();
+                libimg_simd::blend_mode_rgba_f32(
+                    &mut got,
+                    &src_pool[..len],
+                    Some(&mask_mixed[..len]),
+                    &params,
+                );
+                scalar::blend_mode_rgba_f32(
+                    &mut exp,
+                    &src_pool[..len],
+                    Some(&mask_mixed[..len]),
+                    &params,
+                );
+                m26_assert_bits_eq(&got, &exp, &format!("blend tail {mode:?} {alpha:?} {len}"));
+            }
+        }
+    }
+
+    // Mismatched slice lengths leave trailing dst pixels untouched.
+    let params = SimdBlendParams {
+        mode: M::SoftLight,
+        alpha: A::Straight,
+        opacity: 1.0,
+    };
+    let mut got = dst_pool[..20].to_vec();
+    let mut exp = got.clone();
+    libimg_simd::blend_mode_rgba_f32(&mut got, &src_pool[..13], Some(&mask_mixed[..11]), &params);
+    scalar::blend_mode_rgba_f32(&mut exp, &src_pool[..13], Some(&mask_mixed[..11]), &params);
+    m26_assert_bits_eq(&got, &exp, "blend mismatched");
+    m26_assert_bits_eq(&got[11..], &dst_pool[11..20], "blend mismatched tail");
+}
+
+#[test]
+fn m26_mask_eval_f32_bit_exact_parity() {
+    use libimg_simd::SimdMaskParams;
+    let mut rng = 0x2602_aa55_0000_0002u64;
+    let rgba = m26_edge_pixels(&mut rng, 257);
+    let lens = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 257];
+    let invs = [0.0f32, -1.0, f32::NAN, f32::INFINITY, 1.0, 2.5, 1.0e6];
+    let x0s = [
+        0u32,
+        17,
+        1 << 24,
+        (i32::MAX as u32) - 7,
+        (i32::MAX as u32) - 3,
+        u32::MAX - 3,
+    ];
+
+    for &inv_feather in &invs {
+        for smoothstep in [false, true] {
+            for invert in [false, true] {
+                for &x0 in &x0s {
+                    for &len in &[0usize, 1, 3, 4, 7, 8, 9, 17] {
+                        let lp = SimdMaskParams::Linear {
+                            x0,
+                            y: 11,
+                            start_x: 2.5,
+                            start_y: 3.0,
+                            dir_x: 0.05,
+                            dir_y: -0.02,
+                            edge0: 0.25,
+                            inv_feather,
+                            smoothstep,
+                            invert,
+                        };
+                        let mut got = vec![-9.0f32; len];
+                        let mut exp = got.clone();
+                        libimg_simd::mask_eval_f32(&mut got, &lp);
+                        scalar::mask_eval_f32(&mut exp, &lp);
+                        m26_assert_f32_bits_eq(&got, &exp, &format!("lin x0={x0} len={len}"));
+
+                        let rp = SimdMaskParams::Radial {
+                            x0,
+                            y: 7,
+                            center_x: 8.25,
+                            center_y: 6.5,
+                            m00: 0.08,
+                            m01: 0.04,
+                            m10: -0.06,
+                            m11: 0.12,
+                            inner: 0.4,
+                            inv_feather,
+                            smoothstep,
+                            invert,
+                        };
+                        libimg_simd::mask_eval_f32(&mut got, &rp);
+                        scalar::mask_eval_f32(&mut exp, &rp);
+                        m26_assert_f32_bits_eq(&got, &exp, &format!("rad x0={x0} len={len}"));
+                    }
+                }
+            }
+        }
+    }
+
+    for &len in &lens {
+        for &inv_f in &invs {
+            for invert in [false, true] {
+                let lum = SimdMaskParams::Luminosity {
+                    rgba: &rgba[..len],
+                    lo: 0.2,
+                    hi: 0.7,
+                    inv_feather: inv_f,
+                    invert,
+                };
+                let mut got = vec![-9.0f32; len];
+                let mut exp = got.clone();
+                libimg_simd::mask_eval_f32(&mut got, &lum);
+                scalar::mask_eval_f32(&mut exp, &lum);
+                m26_assert_f32_bits_eq(&got, &exp, &format!("lum len={len} inv={inv_f:?}"));
+
+                for use_hue in [false, true] {
+                    let cr = SimdMaskParams::ColorRange {
+                        rgba: &rgba[..len],
+                        target_l: 0.62,
+                        target_a: 0.14,
+                        target_b: -0.02,
+                        target_chroma: (0.14f32 * 0.14 + 0.02 * 0.02).sqrt(),
+                        target_oct: 7.8,
+                        dist_tol: 0.25,
+                        chroma_tol: 0.15,
+                        hue_tol_oct: 0.8,
+                        inv_smooth: inv_f,
+                        inv_hue_smooth_oct: if inv_f.is_finite() {
+                            inv_f * 0.25
+                        } else {
+                            inv_f
+                        },
+                        use_hue,
+                        invert,
+                    };
+                    libimg_simd::mask_eval_f32(&mut got, &cr);
+                    scalar::mask_eval_f32(&mut exp, &cr);
+                    m26_assert_f32_bits_eq(
+                        &got,
+                        &exp,
+                        &format!("cr len={len} inv={inv_f:?} hue={use_hue}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // Mismatched out/rgba leaves trailing sentinel untouched.
+    let mut got = vec![-123.0f32; 20];
+    let mut exp = got.clone();
+    let lum = SimdMaskParams::Luminosity {
+        rgba: &rgba[..11],
+        lo: 0.1,
+        hi: 0.9,
+        inv_feather: 5.0,
+        invert: false,
+    };
+    libimg_simd::mask_eval_f32(&mut got, &lum);
+    scalar::mask_eval_f32(&mut exp, &lum);
+    m26_assert_f32_bits_eq(&got, &exp, "mask mismatched");
+    assert!(got[11..].iter().all(|&v| v == -123.0));
+}

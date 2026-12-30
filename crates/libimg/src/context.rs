@@ -2339,4 +2339,109 @@ impl ImgContext {
         self.backend
             .apply_cube_lut_parallel_rgba_f32(lut, opts, rgba, max_workers)
     }
+
+    /// Composite `src` onto `dst` in place over `width × height` with `options`
+    /// and optional per-pixel `mask` coverage, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn blend_rgba_f32(
+        &self,
+        width: u32,
+        height: u32,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+    ) -> ImgResult<()> {
+        self.backend
+            .blend_rgba_f32(width, height, src, dst, options, mask)
+    }
+
+    /// Composite `src` onto `dst` in place across up to `max_workers` (capped
+    /// at [`libimg_ops::MAX_GRADE_WORKERS`]) scoped threads, honoring
+    /// [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn blend_rgba_f32_parallel(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+        max_workers: Option<usize>,
+    ) -> ImgResult<usize> {
+        self.backend
+            .blend_rgba_f32_parallel(src, dst, options, mask, max_workers)
+    }
+
+    /// Composite `src` onto `dst` in place over the `256×256` tiles of
+    /// `summary`, skipping [`libimg_ops::TileMaskCoverage::Empty`] tiles in
+    /// `O(1)` and honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn blend_rgba_f32_sparse_parallel(
+        &self,
+        src: &[[f32; 4]],
+        dst: &mut [[f32; 4]],
+        options: libimg_ops::BlendOptions,
+        mask: Option<&[f32]>,
+        summary: &libimg_ops::MaskTileSummary,
+        max_workers: Option<usize>,
+    ) -> ImgResult<libimg_ops::SparseTileStats> {
+        self.backend
+            .blend_rgba_f32_sparse_parallel(src, dst, options, mask, summary, max_workers)
+    }
+
+    /// Evaluate a [`libimg_ops::PreparedMask`] into a caller-provided
+    /// `width × height` buffer, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn eval_mask_f32_into(
+        &self,
+        mask: &libimg_ops::PreparedMask,
+        width: u32,
+        height: u32,
+        rgba: Option<&[[f32; 4]]>,
+        out: &mut [f32],
+    ) -> ImgResult<()> {
+        self.backend
+            .eval_mask_f32_into(mask, width, height, rgba, out)
+    }
+
+    /// Evaluate a [`libimg_ops::PreparedMask`] in parallel into a new
+    /// `width × height` buffer and its exact `256×256`
+    /// [`libimg_ops::MaskTileSummary`], enforcing `budget` and honoring
+    /// [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn eval_mask_with_summary_parallel(
+        &self,
+        mask: &libimg_ops::PreparedMask,
+        width: u32,
+        height: u32,
+        rgba: Option<&[[f32; 4]]>,
+        budget: &libimg_core::ResourceBudget,
+        max_workers: Option<usize>,
+    ) -> ImgResult<(Vec<f32>, libimg_ops::MaskTileSummary)> {
+        self.backend
+            .eval_mask_with_summary_parallel(mask, width, height, rgba, budget, max_workers)
+    }
+
+    /// Refine `mask` guided by `guide` using the mask-sparse `256×256`
+    /// halo-tiled parallel scheduler (`halo = 2 * params.radius`,
+    /// `<= libimg_ops::MAX_GRADE_WORKERS` workers), enforcing `budget`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refine_mask_guided_sparse_parallel(
+        &self,
+        params: &libimg_ops::GuidedEdgeRefine,
+        guide: &[[f32; 4]],
+        mask: &[f32],
+        summary: &libimg_ops::MaskTileSummary,
+        budget: &libimg_core::ResourceBudget,
+        max_workers: Option<usize>,
+    ) -> ImgResult<(Vec<f32>, libimg_ops::SparseTileStats)> {
+        self.backend.refine_mask_guided_sparse_parallel(
+            params,
+            guide,
+            mask,
+            summary,
+            budget,
+            max_workers,
+        )
+    }
 }

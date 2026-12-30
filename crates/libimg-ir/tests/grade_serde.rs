@@ -119,3 +119,110 @@ fn pointwise_grade_chain_and_luts_serde_roundtrip_and_reject_invalid() {
     assert!(serde_json::from_value::<LutShaper1D>(bad_shaper).is_err());
     assert!(serde_json::from_str::<LutApplyOptions>(r#"{"interpolation":"cubic"}"#).is_err());
 }
+
+#[test]
+fn blend_modes_and_masks_serde_roundtrip() {
+    use libimg_core::AlphaMode;
+    use libimg_ops::{
+        BlendMode, BlendOptions, ColorRangeMask, GuidedEdgeRefine, LinearGradientMask,
+        LuminosityRangeMask, MaskFalloff, MaskSpec, RadialGradientMask, TileMaskCoverage,
+    };
+
+    for &mode in &BlendMode::ALL {
+        let s = serde_json::to_string(&mode).unwrap();
+        let back: BlendMode = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, mode);
+    }
+    assert_eq!(
+        serde_json::from_str::<BlendMode>(r#""add""#).unwrap(),
+        BlendMode::LinearDodge
+    );
+    assert!(serde_json::from_str::<BlendMode>(r#""dissolve""#).is_err());
+
+    let opts = BlendOptions::new(BlendMode::SoftLight)
+        .with_opacity(0.625)
+        .with_alpha_mode(AlphaMode::Premultiplied);
+    let ojson = serde_json::to_string(&opts).unwrap();
+    assert_eq!(serde_json::from_str::<BlendOptions>(&ojson).unwrap(), opts);
+    assert_eq!(
+        serde_json::from_str::<BlendOptions>("{}").unwrap(),
+        BlendOptions::default()
+    );
+    assert!(
+        serde_json::from_str::<BlendOptions>(r#"{"opacity":1.5}"#)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+
+    let specs = [
+        MaskSpec::Linear(LinearGradientMask {
+            start: [10.0, 20.0],
+            end: [110.0, 220.0],
+            feather: 0.5,
+            falloff: MaskFalloff::Linear,
+            invert: true,
+        }),
+        MaskSpec::Radial(RadialGradientMask {
+            center: [64.0, 64.0],
+            radii: [32.0, 16.0],
+            rotation_rad: 0.75,
+            feather: 0.25,
+            falloff: MaskFalloff::Smoothstep,
+            invert: false,
+        }),
+        MaskSpec::Luminosity(LuminosityRangeMask {
+            lo: 0.125,
+            hi: 0.875,
+            feather: 0.25,
+            invert: true,
+        }),
+        MaskSpec::ColorRange(ColorRangeMask {
+            target_oklab: [0.5, 0.125, -0.0625],
+            distance_tolerance: 0.25,
+            chroma_tolerance: 0.125,
+            hue_tolerance_deg: 30.0,
+            smoothness: 0.125,
+            invert: false,
+        }),
+    ];
+    for spec in specs {
+        let s = serde_json::to_string(&spec).unwrap();
+        let back: MaskSpec = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, spec);
+        back.validate().unwrap();
+    }
+
+    let gr = GuidedEdgeRefine {
+        radius: 12,
+        eps: 0.0025,
+    };
+    let gjson = serde_json::to_string(&gr).unwrap();
+    assert_eq!(
+        serde_json::from_str::<GuidedEdgeRefine>(&gjson).unwrap(),
+        gr
+    );
+
+    for cov in [
+        TileMaskCoverage::Empty,
+        TileMaskCoverage::Uniform(0.5),
+        TileMaskCoverage::Partial,
+    ] {
+        let s = serde_json::to_string(&cov).unwrap();
+        let back: TileMaskCoverage = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, cov);
+        back.validate().unwrap();
+    }
+    assert!(
+        serde_json::from_str::<TileMaskCoverage>(r#"{"uniform":0.0}"#)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<TileMaskCoverage>(r#"{"uniform":1.5}"#)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}

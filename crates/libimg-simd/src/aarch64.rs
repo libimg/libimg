@@ -12330,7 +12330,7 @@ pub(crate) mod grade_kernels {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn eval_hue_bands_x4(rgb: [float32x4_t; 3], hb: &SimdHueBands) -> [float32x4_t; 3] {
+    fn linear_srgb_to_oklab_x4(rgb: [float32x4_t; 3]) -> [float32x4_t; 3] {
         let r = max0_pos_x4(rgb[0]);
         let g = max0_pos_x4(rgb[1]);
         let b = max0_pos_x4(rgb[2]);
@@ -12365,6 +12365,13 @@ pub(crate) mod grade_kernels {
             ),
             vmulq_n_f32(s_, 0.808_675_77),
         );
+        [ok_l, ok_a, ok_b]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn eval_hue_bands_x4(rgb: [float32x4_t; 3], hb: &SimdHueBands) -> [float32x4_t; 3] {
+        let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_x4(rgb);
 
         let chroma = vsqrtq_f32(vaddq_f32(vmulq_f32(ok_a, ok_a), vmulq_f32(ok_b, ok_b)));
         let active = vcgtq_f32(chroma, vdupq_n_f32(GRADE_HUE_NEUTRAL_EPS));
@@ -12795,6 +12802,820 @@ pub(crate) mod grade_kernels {
         }
         if !tail.is_empty() {
             scalar::pointwise_grade_rgba_f32(tail, params);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // M26 Wave 2: strictly FMA-free NEON blend_mode_rgba_f32 & mask_eval_f32
+    // ------------------------------------------------------------------------
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn sanitize_unit_x4(v: float32x4_t) -> float32x4_t {
+        clamp01_pos_x4(sanitize_finite_x4(v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn abs_x4(v: float32x4_t) -> float32x4_t {
+        vreinterpretq_f32_u32(vandq_u32(
+            vreinterpretq_u32_f32(v),
+            vdupq_n_u32(0x7fff_ffff),
+        ))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn min2_x4(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+        vbslq_f32(vcltq_f32(a, b), a, b)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn max2_x4(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+        vbslq_f32(vcgtq_f32(a, b), a, b)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn screen_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        clamp01_pos_x4(vsubq_f32(vaddq_f32(cb, cs), vmulq_f32(cb, cs)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn color_dodge_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let cb_zero = vceqq_f32(cb, zero);
+        let cs_one = vceqq_f32(cs, one);
+        let denom = vbslq_f32(cs_one, one, vsubq_f32(one, cs));
+        let q = clamp01_pos_x4(vdivq_f32(cb, denom));
+        vbslq_f32(cb_zero, zero, vbslq_f32(cs_one, one, q))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn color_burn_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let cb_one = vceqq_f32(cb, one);
+        let cs_zero = vceqq_f32(cs, zero);
+        let denom = vbslq_f32(cs_zero, one, cs);
+        let q = clamp01_pos_x4(vdivq_f32(vsubq_f32(one, cb), denom));
+        let r = clamp01_pos_x4(vsubq_f32(one, q));
+        vbslq_f32(cb_one, one, vbslq_f32(cs_zero, zero, r))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn hard_light_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let two_s = vmulq_n_f32(cs, 2.0);
+        let lo = vmulq_f32(cb, two_s);
+        let hi = screen_x4(cb, vsubq_f32(two_s, vdupq_n_f32(1.0)));
+        vbslq_f32(vcleq_f32(cs, vdupq_n_f32(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn soft_light_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let one = vdupq_n_f32(1.0);
+        let two_s = vmulq_n_f32(cs, 2.0);
+        let lo_term = vmulq_f32(vmulq_f32(vsubq_f32(one, two_s), cb), vsubq_f32(one, cb));
+        let lo = clamp01_pos_x4(vsubq_f32(cb, lo_term));
+        let c1 = vsubq_f32(vmulq_n_f32(cb, 16.0), vdupq_n_f32(12.0));
+        let c2 = vaddq_f32(vmulq_f32(c1, cb), vdupq_n_f32(4.0));
+        let d_lo = vmulq_f32(c2, cb);
+        let d_hi = vsqrtq_f32(cb);
+        let d = vbslq_f32(vcleq_f32(cb, vdupq_n_f32(0.25)), d_lo, d_hi);
+        let hi = clamp01_pos_x4(vaddq_f32(
+            cb,
+            vmulq_f32(vsubq_f32(two_s, one), vsubq_f32(d, cb)),
+        ));
+        vbslq_f32(vcleq_f32(cs, vdupq_n_f32(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn vivid_light_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let two_s = vmulq_n_f32(cs, 2.0);
+        let lo = color_burn_x4(cb, two_s);
+        let hi = color_dodge_x4(cb, vsubq_f32(two_s, vdupq_n_f32(1.0)));
+        vbslq_f32(vcleq_f32(cs, vdupq_n_f32(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn pin_light_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let two_s = vmulq_n_f32(cs, 2.0);
+        let lo = min2_x4(cb, two_s);
+        let hi = max2_x4(cb, vsubq_f32(two_s, vdupq_n_f32(1.0)));
+        vbslq_f32(vcleq_f32(cs, vdupq_n_f32(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn divide_x4(cb: float32x4_t, cs: float32x4_t) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let cb_zero = vceqq_f32(cb, zero);
+        let cs_zero = vceqq_f32(cs, zero);
+        let denom = vbslq_f32(cs_zero, one, cs);
+        let q = clamp01_pos_x4(vdivq_f32(cb, denom));
+        vbslq_f32(cb_zero, zero, vbslq_f32(cs_zero, one, q))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn w3c_lum_x4(c: [float32x4_t; 3]) -> float32x4_t {
+        blend3_x4(
+            c[0],
+            c[1],
+            c[2],
+            scalar::BLEND_W3C_LUM_R,
+            scalar::BLEND_W3C_LUM_G,
+            scalar::BLEND_W3C_LUM_B,
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn w3c_sat_x4(c: [float32x4_t; 3]) -> float32x4_t {
+        let mn = min2_x4(min2_x4(c[0], c[1]), c[2]);
+        let mx = max2_x4(max2_x4(c[0], c[1]), c[2]);
+        vsubq_f32(mx, mn)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn w3c_clip_color_x4(mut c: [float32x4_t; 3]) -> [float32x4_t; 3] {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let l = w3c_lum_x4(c);
+        let n = min2_x4(min2_x4(c[0], c[1]), c[2]);
+        let x = max2_x4(max2_x4(c[0], c[1]), c[2]);
+
+        let n_lt0 = vcltq_f32(n, zero);
+        if vmaxvq_u32(n_lt0) != 0 {
+            let denom = vsubq_f32(l, n);
+            let d_pos = vcgtq_f32(denom, zero);
+            let safe_d = vbslq_f32(d_pos, denom, one);
+            for ch in &mut c {
+                let adj = vaddq_f32(l, vdivq_f32(vmulq_f32(vsubq_f32(*ch, l), l), safe_d));
+                *ch = vbslq_f32(n_lt0, vbslq_f32(d_pos, adj, zero), *ch);
+            }
+        }
+
+        let x_gt1 = vcgtq_f32(x, one);
+        if vmaxvq_u32(x_gt1) != 0 {
+            let denom = vsubq_f32(x, l);
+            let d_pos = vcgtq_f32(denom, zero);
+            let safe_d = vbslq_f32(d_pos, denom, one);
+            let one_m_l = vsubq_f32(one, l);
+            for ch in &mut c {
+                let adj = vaddq_f32(l, vdivq_f32(vmulq_f32(vsubq_f32(*ch, l), one_m_l), safe_d));
+                *ch = vbslq_f32(x_gt1, vbslq_f32(d_pos, adj, one), *ch);
+            }
+        }
+
+        [
+            clamp01_pos_x4(c[0]),
+            clamp01_pos_x4(c[1]),
+            clamp01_pos_x4(c[2]),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn w3c_set_lum_x4(c: [float32x4_t; 3], l: float32x4_t) -> [float32x4_t; 3] {
+        let d = vsubq_f32(l, w3c_lum_x4(c));
+        w3c_clip_color_x4([vaddq_f32(c[0], d), vaddq_f32(c[1], d), vaddq_f32(c[2], d)])
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn w3c_set_sat_ch_x4(
+        v: float32x4_t,
+        mn: float32x4_t,
+        mx: float32x4_t,
+        safe_span: float32x4_t,
+        s: float32x4_t,
+        active: uint32x4_t,
+    ) -> float32x4_t {
+        let zero = vdupq_n_f32(0.0);
+        let mid = vdivq_f32(vmulq_f32(vsubq_f32(v, mn), s), safe_span);
+        let r = vbslq_f32(vceqq_f32(v, mx), s, mid);
+        let r = vbslq_f32(vceqq_f32(v, mn), zero, r);
+        vbslq_f32(active, r, zero)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn w3c_set_sat_x4(c: [float32x4_t; 3], s: float32x4_t) -> [float32x4_t; 3] {
+        let mn = min2_x4(min2_x4(c[0], c[1]), c[2]);
+        let mx = max2_x4(max2_x4(c[0], c[1]), c[2]);
+        let active = vcgtq_f32(mx, mn);
+        let safe_span = vbslq_f32(active, vsubq_f32(mx, mn), vdupq_n_f32(1.0));
+        [
+            w3c_set_sat_ch_x4(c[0], mn, mx, safe_span, s, active),
+            w3c_set_sat_ch_x4(c[1], mn, mx, safe_span, s, active),
+            w3c_set_sat_ch_x4(c[2], mn, mx, safe_span, s, active),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn blend_sep_ch_x4<const MODE: u8>(b: float32x4_t, s: float32x4_t) -> float32x4_t {
+        let one = vdupq_n_f32(1.0);
+        match MODE {
+            0 => s,
+            1 => vmulq_f32(b, s),
+            2 => screen_x4(b, s),
+            3 => hard_light_x4(s, b),
+            4 => min2_x4(b, s),
+            5 => max2_x4(b, s),
+            6 => color_dodge_x4(b, s),
+            7 => color_burn_x4(b, s),
+            8 => hard_light_x4(b, s),
+            9 => soft_light_x4(b, s),
+            10 => abs_x4(vsubq_f32(b, s)),
+            11 => clamp01_pos_x4(vsubq_f32(
+                vaddq_f32(b, s),
+                vmulq_f32(vmulq_n_f32(b, 2.0), s),
+            )),
+            12 => clamp01_pos_x4(vaddq_f32(b, s)),
+            13 => clamp01_pos_x4(vsubq_f32(vaddq_f32(b, s), one)),
+            14 => vivid_light_x4(b, s),
+            15 => clamp01_pos_x4(vaddq_f32(b, vsubq_f32(vmulq_n_f32(s, 2.0), one))),
+            16 => pin_light_x4(b, s),
+            17 => vbslq_f32(vcgeq_f32(vaddq_f32(b, s), one), one, vdupq_n_f32(0.0)),
+            18 => clamp01_pos_x4(vsubq_f32(b, s)),
+            _ => divide_x4(b, s),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn blend_rgb_x4<const MODE: u8>(
+        cb: [float32x4_t; 3],
+        cs: [float32x4_t; 3],
+    ) -> [float32x4_t; 3] {
+        match MODE {
+            20 => w3c_set_lum_x4(w3c_set_sat_x4(cs, w3c_sat_x4(cb)), w3c_lum_x4(cb)),
+            21 => w3c_set_lum_x4(w3c_set_sat_x4(cb, w3c_sat_x4(cs)), w3c_lum_x4(cb)),
+            22 => w3c_set_lum_x4(cs, w3c_lum_x4(cb)),
+            23 => w3c_set_lum_x4(cb, w3c_lum_x4(cs)),
+            _ => [
+                blend_sep_ch_x4::<MODE>(cb[0], cs[0]),
+                blend_sep_ch_x4::<MODE>(cb[1], cs[1]),
+                blend_sep_ch_x4::<MODE>(cb[2], cs[2]),
+            ],
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn blend_chunk_x4<const MODE: u8>(
+        d_chunk: &mut [[f32; 4]; 4],
+        s_chunk: &[[f32; 4]; 4],
+        eff: float32x4_t,
+        eff_pos: uint32x4_t,
+        alpha: crate::SimdBlendAlpha,
+    ) {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        // SAFETY: `s_chunk` holds 16 aligned readable `f32`s.
+        let s_soa = unsafe { vld4q_f32(s_chunk.as_ptr().cast::<f32>()) };
+
+        if alpha == crate::SimdBlendAlpha::Opaque {
+            // SAFETY: `d_chunk` holds 16 aligned readable `f32`s.
+            let d_soa = unsafe { vld4q_f32(d_chunk.as_ptr().cast::<f32>()) };
+            let cb = [
+                sanitize_unit_x4(d_soa.0),
+                sanitize_unit_x4(d_soa.1),
+                sanitize_unit_x4(d_soa.2),
+            ];
+            let cs = [
+                sanitize_unit_x4(s_soa.0),
+                sanitize_unit_x4(s_soa.1),
+                sanitize_unit_x4(s_soa.2),
+            ];
+            let bm = blend_rgb_x4::<MODE>(cb, cs);
+            let inv = vsubq_f32(one, eff);
+            let o0 = clamp01_pos_x4(vaddq_f32(vmulq_f32(inv, cb[0]), vmulq_f32(eff, bm[0])));
+            let o1 = clamp01_pos_x4(vaddq_f32(vmulq_f32(inv, cb[1]), vmulq_f32(eff, bm[1])));
+            let o2 = clamp01_pos_x4(vaddq_f32(vmulq_f32(inv, cb[2]), vmulq_f32(eff, bm[2])));
+            // SAFETY: `d_chunk` holds 16 aligned writable `f32`s.
+            unsafe {
+                vst4q_f32(
+                    d_chunk.as_mut_ptr().cast::<f32>(),
+                    float32x4x4_t(
+                        vbslq_f32(eff_pos, o0, d_soa.0),
+                        vbslq_f32(eff_pos, o1, d_soa.1),
+                        vbslq_f32(eff_pos, o2, d_soa.2),
+                        vbslq_f32(eff_pos, one, d_soa.3),
+                    ),
+                );
+            }
+            return;
+        }
+
+        let as_raw = sanitize_unit_x4(s_soa.3);
+        let as_eff = vmulq_f32(as_raw, eff);
+        let active = vcgtq_f32(as_eff, zero);
+        if vmaxvq_u32(active) == 0 {
+            return;
+        }
+
+        // SAFETY: `d_chunk` holds 16 aligned readable `f32`s.
+        let d_soa = unsafe { vld4q_f32(d_chunk.as_ptr().cast::<f32>()) };
+        let ab = sanitize_unit_x4(d_soa.3);
+        let mut cb = [
+            sanitize_unit_x4(d_soa.0),
+            sanitize_unit_x4(d_soa.1),
+            sanitize_unit_x4(d_soa.2),
+        ];
+        let mut cs = [
+            sanitize_unit_x4(s_soa.0),
+            sanitize_unit_x4(s_soa.1),
+            sanitize_unit_x4(s_soa.2),
+        ];
+        if alpha == crate::SimdBlendAlpha::Premultiplied {
+            if vminvq_u32(vceqq_f32(ab, one)) == 0 {
+                let ab_pos = vcgtq_f32(ab, zero);
+                let safe_ab = vbslq_f32(ab_pos, ab, one);
+                cb = [
+                    vbslq_f32(ab_pos, clamp01_pos_x4(vdivq_f32(cb[0], safe_ab)), zero),
+                    vbslq_f32(ab_pos, clamp01_pos_x4(vdivq_f32(cb[1], safe_ab)), zero),
+                    vbslq_f32(ab_pos, clamp01_pos_x4(vdivq_f32(cb[2], safe_ab)), zero),
+                ];
+            }
+            if vminvq_u32(vceqq_f32(as_raw, one)) == 0 {
+                let as_pos = vcgtq_f32(as_raw, zero);
+                let safe_as = vbslq_f32(as_pos, as_raw, one);
+                cs = [
+                    clamp01_pos_x4(vdivq_f32(cs[0], safe_as)),
+                    clamp01_pos_x4(vdivq_f32(cs[1], safe_as)),
+                    clamp01_pos_x4(vdivq_f32(cs[2], safe_as)),
+                ];
+            }
+        }
+
+        let bm = blend_rgb_x4::<MODE>(cb, cs);
+        let inv_ab = vsubq_f32(one, ab);
+        let inv_as = vsubq_f32(one, as_eff);
+        let w_b = vmulq_f32(inv_as, ab);
+        let w_s = vmulq_f32(as_eff, inv_ab);
+        let w_m = vmulq_f32(as_eff, ab);
+        let ao = clamp01_pos_x4(vaddq_f32(as_eff, w_b));
+        let p0 = vaddq_f32(
+            vaddq_f32(vmulq_f32(w_b, cb[0]), vmulq_f32(w_s, cs[0])),
+            vmulq_f32(w_m, bm[0]),
+        );
+        let p1 = vaddq_f32(
+            vaddq_f32(vmulq_f32(w_b, cb[1]), vmulq_f32(w_s, cs[1])),
+            vmulq_f32(w_m, bm[1]),
+        );
+        let p2 = vaddq_f32(
+            vaddq_f32(vmulq_f32(w_b, cb[2]), vmulq_f32(w_s, cs[2])),
+            vmulq_f32(w_m, bm[2]),
+        );
+
+        let (o0, o1, o2, oa) = if alpha == crate::SimdBlendAlpha::Premultiplied {
+            (
+                min2_x4(clamp01_pos_x4(p0), ao),
+                min2_x4(clamp01_pos_x4(p1), ao),
+                min2_x4(clamp01_pos_x4(p2), ao),
+                ao,
+            )
+        } else if vminvq_u32(vceqq_f32(ao, one)) != 0 {
+            (
+                clamp01_pos_x4(p0),
+                clamp01_pos_x4(p1),
+                clamp01_pos_x4(p2),
+                ao,
+            )
+        } else {
+            let ao_pos = vcgtq_f32(ao, zero);
+            let safe_ao = vbslq_f32(ao_pos, ao, one);
+            (
+                vbslq_f32(ao_pos, clamp01_pos_x4(vdivq_f32(p0, safe_ao)), zero),
+                vbslq_f32(ao_pos, clamp01_pos_x4(vdivq_f32(p1, safe_ao)), zero),
+                vbslq_f32(ao_pos, clamp01_pos_x4(vdivq_f32(p2, safe_ao)), zero),
+                vbslq_f32(ao_pos, ao, zero),
+            )
+        };
+
+        // SAFETY: `d_chunk` holds 16 aligned writable `f32`s.
+        unsafe {
+            vst4q_f32(
+                d_chunk.as_mut_ptr().cast::<f32>(),
+                float32x4x4_t(
+                    vbslq_f32(active, o0, d_soa.0),
+                    vbslq_f32(active, o1, d_soa.1),
+                    vbslq_f32(active, o2, d_soa.2),
+                    vbslq_f32(active, oa, d_soa.3),
+                ),
+            );
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    fn blend_loop_x4<const MODE: u8>(
+        d_chunks: &mut [[[f32; 4]; 4]],
+        s_chunks: &[[[f32; 4]; 4]],
+        m_chunks: Option<&[[f32; 4]]>,
+        op: f32,
+        alpha: crate::SimdBlendAlpha,
+    ) {
+        let op_v = vdupq_n_f32(op);
+        let zero = vdupq_n_f32(0.0);
+        match m_chunks {
+            Some(mc) => {
+                for ((dc, sc), m) in d_chunks.iter_mut().zip(s_chunks.iter()).zip(mc.iter()) {
+                    // SAFETY: `m` holds 4 aligned readable `f32`s.
+                    let mv = unsafe { vld1q_f32(m.as_ptr()) };
+                    let eff = vmulq_f32(op_v, sanitize_unit_x4(mv));
+                    let eff_pos = vcgtq_f32(eff, zero);
+                    if vmaxvq_u32(eff_pos) == 0 {
+                        continue;
+                    }
+                    blend_chunk_x4::<MODE>(dc, sc, eff, eff_pos, alpha);
+                }
+            }
+            None => {
+                let all_on = vdupq_n_u32(0xffff_ffff);
+                for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                    blend_chunk_x4::<MODE>(dc, sc, op_v, all_on, alpha);
+                }
+            }
+        }
+    }
+
+    /// NEON implementation of [`crate::blend_mode_rgba_f32`].
+    ///
+    /// # Safety
+    /// Caller must ensure NEON is supported.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn blend_mode_rgba_f32(
+        dst: &mut [[f32; 4]],
+        src: &[[f32; 4]],
+        mask: Option<&[f32]>,
+        params: &crate::SimdBlendParams,
+    ) {
+        use crate::SimdBlendMode as M;
+        let mut n = dst.len().min(src.len());
+        if let Some(m) = mask {
+            n = n.min(m.len());
+        }
+        let op = scalar::blend_sanitize_unit(params.opacity);
+        if n == 0 || op <= 0.0 {
+            return;
+        }
+        let (dc, d_tail) = dst[..n].as_chunks_mut::<4>();
+        let (sc, s_tail) = src[..n].as_chunks::<4>();
+        let (mc, m_tail) = match mask {
+            Some(m) => {
+                let (c, t) = m[..n].as_chunks::<4>();
+                (Some(c), Some(t))
+            }
+            None => (None, None),
+        };
+        let a = params.alpha;
+        match params.mode {
+            M::Normal => blend_loop_x4::<0>(dc, sc, mc, op, a),
+            M::Multiply => blend_loop_x4::<1>(dc, sc, mc, op, a),
+            M::Screen => blend_loop_x4::<2>(dc, sc, mc, op, a),
+            M::Overlay => blend_loop_x4::<3>(dc, sc, mc, op, a),
+            M::Darken => blend_loop_x4::<4>(dc, sc, mc, op, a),
+            M::Lighten => blend_loop_x4::<5>(dc, sc, mc, op, a),
+            M::ColorDodge => blend_loop_x4::<6>(dc, sc, mc, op, a),
+            M::ColorBurn => blend_loop_x4::<7>(dc, sc, mc, op, a),
+            M::HardLight => blend_loop_x4::<8>(dc, sc, mc, op, a),
+            M::SoftLight => blend_loop_x4::<9>(dc, sc, mc, op, a),
+            M::Difference => blend_loop_x4::<10>(dc, sc, mc, op, a),
+            M::Exclusion => blend_loop_x4::<11>(dc, sc, mc, op, a),
+            M::LinearDodge => blend_loop_x4::<12>(dc, sc, mc, op, a),
+            M::LinearBurn => blend_loop_x4::<13>(dc, sc, mc, op, a),
+            M::VividLight => blend_loop_x4::<14>(dc, sc, mc, op, a),
+            M::LinearLight => blend_loop_x4::<15>(dc, sc, mc, op, a),
+            M::PinLight => blend_loop_x4::<16>(dc, sc, mc, op, a),
+            M::HardMix => blend_loop_x4::<17>(dc, sc, mc, op, a),
+            M::Subtract => blend_loop_x4::<18>(dc, sc, mc, op, a),
+            M::Divide => blend_loop_x4::<19>(dc, sc, mc, op, a),
+            M::Hue => blend_loop_x4::<20>(dc, sc, mc, op, a),
+            M::Saturation => blend_loop_x4::<21>(dc, sc, mc, op, a),
+            M::Color => blend_loop_x4::<22>(dc, sc, mc, op, a),
+            M::Luminosity => blend_loop_x4::<23>(dc, sc, mc, op, a),
+        }
+        if !d_tail.is_empty() {
+            scalar::blend_mode_rgba_f32(d_tail, s_tail, m_tail, params);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn mask_falloff_x4(
+        coord: float32x4_t,
+        edge0: float32x4_t,
+        inv_f: float32x4_t,
+        feathered: bool,
+        smoothstep: bool,
+        invert: bool,
+    ) -> float32x4_t {
+        let one = vdupq_n_f32(1.0);
+        let f = if feathered {
+            let t = vmulq_f32(vsubq_f32(coord, edge0), inv_f);
+            if smoothstep {
+                smoothstep01_x4(t)
+            } else {
+                clamp01_pos_x4(t)
+            }
+        } else {
+            vbslq_f32(vcleq_f32(coord, edge0), vdupq_n_f32(0.0), one)
+        };
+        if invert { f } else { vsubq_f32(one, f) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn mask_ramp_out_x4(
+        dist: float32x4_t,
+        tol: float32x4_t,
+        inv_s: float32x4_t,
+        feathered: bool,
+    ) -> float32x4_t {
+        let one = vdupq_n_f32(1.0);
+        if feathered {
+            vsubq_f32(one, smoothstep01_x4(vmulq_f32(vsubq_f32(dist, tol), inv_s)))
+        } else {
+            vbslq_f32(vcleq_f32(dist, tol), one, vdupq_n_f32(0.0))
+        }
+    }
+
+    /// NEON implementation of [`crate::mask_eval_f32`].
+    ///
+    /// # Safety
+    /// Caller must ensure NEON is supported.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn mask_eval_f32(out: &mut [f32], params: &crate::SimdMaskParams<'_>) {
+        const LANES: [i32; 4] = [0, 1, 2, 3];
+        match *params {
+            crate::SimdMaskParams::Linear {
+                x0,
+                y,
+                start_x,
+                start_y,
+                dir_x,
+                dir_y,
+                edge0,
+                inv_feather,
+                smoothstep,
+                invert,
+            } => {
+                if !scalar::mask_x_fits_i32(x0, out.len()) {
+                    scalar::mask_eval_f32(out, params);
+                    return;
+                }
+                let (chunks, tail) = out.as_chunks_mut::<4>();
+                let done = chunks.len() * 4;
+                let half = vdupq_n_f32(0.5);
+                let sx = vdupq_n_f32(start_x);
+                let dx_v = vdupq_n_f32(dir_x);
+                let y_term = vdupq_n_f32((((y as f32) + 0.5) - start_y) * dir_y);
+                let e0 = vdupq_n_f32(edge0);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = vdupq_n_f32(inv_feather);
+                // SAFETY: `LANES` holds 4 aligned readable `i32`s.
+                let iota = unsafe { vld1q_s32(LANES.as_ptr()) };
+                let mut xi = vaddq_s32(vdupq_n_s32(x0 as i32), iota);
+                let step = vdupq_n_s32(4);
+                for chunk in chunks {
+                    let px = vaddq_f32(vcvtq_f32_s32(xi), half);
+                    let t = vaddq_f32(vmulq_f32(vsubq_f32(px, sx), dx_v), y_term);
+                    let v = mask_falloff_x4(t, e0, inv_f, feathered, smoothstep, invert);
+                    // SAFETY: `chunk` holds 4 aligned writable `f32`s.
+                    unsafe { vst1q_f32(chunk.as_mut_ptr(), v) };
+                    xi = vaddq_s32(xi, step);
+                }
+                if !tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Linear {
+                        x0: x0.wrapping_add(done as u32),
+                        y,
+                        start_x,
+                        start_y,
+                        dir_x,
+                        dir_y,
+                        edge0,
+                        inv_feather,
+                        smoothstep,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::Radial {
+                x0,
+                y,
+                center_x,
+                center_y,
+                m00,
+                m01,
+                m10,
+                m11,
+                inner,
+                inv_feather,
+                smoothstep,
+                invert,
+            } => {
+                if !scalar::mask_x_fits_i32(x0, out.len()) {
+                    scalar::mask_eval_f32(out, params);
+                    return;
+                }
+                let (chunks, tail) = out.as_chunks_mut::<4>();
+                let done = chunks.len() * 4;
+                let half = vdupq_n_f32(0.5);
+                let cx = vdupq_n_f32(center_x);
+                let dy = ((y as f32) + 0.5) - center_y;
+                let m00_v = vdupq_n_f32(m00);
+                let m10_v = vdupq_n_f32(m10);
+                let uy = vdupq_n_f32(dy * m01);
+                let vy = vdupq_n_f32(dy * m11);
+                let inner_v = vdupq_n_f32(inner);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = vdupq_n_f32(inv_feather);
+                // SAFETY: `LANES` holds 4 aligned readable `i32`s.
+                let iota = unsafe { vld1q_s32(LANES.as_ptr()) };
+                let mut xi = vaddq_s32(vdupq_n_s32(x0 as i32), iota);
+                let step = vdupq_n_s32(4);
+                for chunk in chunks {
+                    let dx = vsubq_f32(vaddq_f32(vcvtq_f32_s32(xi), half), cx);
+                    let u = vaddq_f32(vmulq_f32(dx, m00_v), uy);
+                    let v = vaddq_f32(vmulq_f32(dx, m10_v), vy);
+                    let r = vsqrtq_f32(vaddq_f32(vmulq_f32(u, u), vmulq_f32(v, v)));
+                    let out_v = mask_falloff_x4(r, inner_v, inv_f, feathered, smoothstep, invert);
+                    // SAFETY: `chunk` holds 4 aligned writable `f32`s.
+                    unsafe { vst1q_f32(chunk.as_mut_ptr(), out_v) };
+                    xi = vaddq_s32(xi, step);
+                }
+                if !tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Radial {
+                        x0: x0.wrapping_add(done as u32),
+                        y,
+                        center_x,
+                        center_y,
+                        m00,
+                        m01,
+                        m10,
+                        m11,
+                        inner,
+                        inv_feather,
+                        smoothstep,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::Luminosity {
+                rgba,
+                lo,
+                hi,
+                inv_feather,
+                invert,
+            } => {
+                let n = out.len().min(rgba.len());
+                let (o_chunks, o_tail) = out[..n].as_chunks_mut::<4>();
+                let (s_chunks, s_tail) = rgba[..n].as_chunks::<4>();
+                let lo_v = vdupq_n_f32(lo);
+                let hi_v = vdupq_n_f32(hi);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = vdupq_n_f32(inv_feather);
+                let one = vdupq_n_f32(1.0);
+                let zero = vdupq_n_f32(0.0);
+                for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+                    // SAFETY: `sc` holds 16 aligned readable `f32`s.
+                    let soa = unsafe { vld4q_f32(sc.as_ptr().cast::<f32>()) };
+                    let y = max0_pos_x4(clamp_finite_x4(blend3_x4(
+                        sanitize_finite_x4(soa.0),
+                        sanitize_finite_x4(soa.1),
+                        sanitize_finite_x4(soa.2),
+                        GRADE_LUMA_R,
+                        GRADE_LUMA_G,
+                        GRADE_LUMA_B,
+                    )));
+                    let v = if feathered {
+                        let w_lo =
+                            vsubq_f32(one, smoothstep01_x4(vmulq_f32(vsubq_f32(lo_v, y), inv_f)));
+                        let w_hi =
+                            vsubq_f32(one, smoothstep01_x4(vmulq_f32(vsubq_f32(y, hi_v), inv_f)));
+                        vmulq_f32(w_lo, w_hi)
+                    } else {
+                        let inside = vandq_u32(vcgeq_f32(y, lo_v), vcleq_f32(y, hi_v));
+                        vbslq_f32(inside, one, zero)
+                    };
+                    let out_v = if invert { vsubq_f32(one, v) } else { v };
+                    // SAFETY: `oc` holds 4 aligned writable `f32`s.
+                    unsafe { vst1q_f32(oc.as_mut_ptr(), out_v) };
+                }
+                if !o_tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Luminosity {
+                        rgba: s_tail,
+                        lo,
+                        hi,
+                        inv_feather,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(o_tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::ColorRange {
+                rgba,
+                target_l,
+                target_a,
+                target_b,
+                target_chroma,
+                target_oct,
+                dist_tol,
+                chroma_tol,
+                hue_tol_oct,
+                inv_smooth,
+                inv_hue_smooth_oct,
+                use_hue,
+                invert,
+            } => {
+                let n = out.len().min(rgba.len());
+                let (o_chunks, o_tail) = out[..n].as_chunks_mut::<4>();
+                let (s_chunks, s_tail) = rgba[..n].as_chunks::<4>();
+                let tl = vdupq_n_f32(target_l);
+                let ta = vdupq_n_f32(target_a);
+                let tb = vdupq_n_f32(target_b);
+                let tc = vdupq_n_f32(target_chroma);
+                let toct = vdupq_n_f32(target_oct);
+                let dtol = vdupq_n_f32(dist_tol);
+                let ctol = vdupq_n_f32(chroma_tol);
+                let htol = vdupq_n_f32(hue_tol_oct);
+                let s_feath = inv_smooth.is_finite() && inv_smooth > 0.0;
+                let h_feath = inv_hue_smooth_oct.is_finite() && inv_hue_smooth_oct > 0.0;
+                let inv_s = vdupq_n_f32(inv_smooth);
+                let inv_hs = vdupq_n_f32(inv_hue_smooth_oct);
+                let one = vdupq_n_f32(1.0);
+                let zero = vdupq_n_f32(0.0);
+                let four = vdupq_n_f32(4.0);
+                let eight = vdupq_n_f32(8.0);
+                let eps = vdupq_n_f32(GRADE_HUE_NEUTRAL_EPS);
+                for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+                    // SAFETY: `sc` holds 16 aligned readable `f32`s.
+                    let soa = unsafe { vld4q_f32(sc.as_ptr().cast::<f32>()) };
+                    let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_x4([
+                        sanitize_finite_x4(soa.0),
+                        sanitize_finite_x4(soa.1),
+                        sanitize_finite_x4(soa.2),
+                    ]);
+                    let dl = vsubq_f32(ok_l, tl);
+                    let da = vsubq_f32(ok_a, ta);
+                    let db = vsubq_f32(ok_b, tb);
+                    let dist = vsqrtq_f32(vaddq_f32(
+                        vaddq_f32(vmulq_f32(dl, dl), vmulq_f32(da, da)),
+                        vmulq_f32(db, db),
+                    ));
+                    let chroma =
+                        vsqrtq_f32(vaddq_f32(vmulq_f32(ok_a, ok_a), vmulq_f32(ok_b, ok_b)));
+                    let dc = abs_x4(vsubq_f32(chroma, tc));
+                    let w_dist = mask_ramp_out_x4(dist, dtol, inv_s, s_feath);
+                    let w_chroma = mask_ramp_out_x4(dc, ctol, inv_s, s_feath);
+                    let w_hue = if use_hue {
+                        let oct = atan2_octants_x4(ok_b, ok_a);
+                        let raw = abs_x4(vsubq_f32(oct, toct));
+                        let dh = vbslq_f32(vcgtq_f32(raw, four), vsubq_f32(eight, raw), raw);
+                        let wh = mask_ramp_out_x4(dh, htol, inv_hs, h_feath);
+                        vbslq_f32(vcgtq_f32(chroma, eps), wh, zero)
+                    } else {
+                        one
+                    };
+                    let v = vmulq_f32(vmulq_f32(w_dist, w_chroma), w_hue);
+                    let out_v = if invert { vsubq_f32(one, v) } else { v };
+                    // SAFETY: `oc` holds 4 aligned writable `f32`s.
+                    unsafe { vst1q_f32(oc.as_mut_ptr(), out_v) };
+                }
+                if !o_tail.is_empty() {
+                    let tp = crate::SimdMaskParams::ColorRange {
+                        rgba: s_tail,
+                        target_l,
+                        target_a,
+                        target_b,
+                        target_chroma,
+                        target_oct,
+                        dist_tol,
+                        chroma_tol,
+                        hue_tol_oct,
+                        inv_smooth,
+                        inv_hue_smooth_oct,
+                        use_hue,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(o_tail, &tp);
+                }
+            }
         }
     }
 }

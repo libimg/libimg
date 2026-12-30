@@ -693,3 +693,22 @@ pub use lut::{
     bake_lut_chain, bake_lut_chain_with_options, parse_3dl_lut, parse_3dl_lut_with_options,
     parse_3dl_shaped_lut, parse_3dl_shaped_lut_with_options, parse_csp_lut, validate_lut_chain,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mask;
+#[cfg(not(target_arch = "wasm32"))]
+pub use compose::{
+    BlendMode, BlendOptions, blend_rgba_f32, blend_rgba_f32_parallel,
+    blend_rgba_f32_sparse_parallel, blend_span_rgba_f32, blend_tile_rgba_f32,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use mask::{
+    ColorRangeMask, GuidedEdgeRefine, HaloTileJob, HaloTileRect, LinearGradientMask,
+    LuminosityRangeMask, MASK_SUMMARY_TILE_SIZE, MAX_COLOR_RANGE_AB, MAX_COLOR_RANGE_HUE_DEG,
+    MAX_COLOR_RANGE_TOLERANCE, MAX_GUIDED_REFINE_EPS, MAX_GUIDED_REFINE_RADIUS, MAX_MASK_COORD,
+    MAX_MASK_RANGE_LUMA, MAX_MASK_ROTATION_RAD, MIN_GUIDED_REFINE_EPS, MIN_MASK_SPAN, MaskFalloff,
+    MaskSpec, MaskTileRect, MaskTileSummary, PreparedColorRange, PreparedLinearGradient,
+    PreparedLuminosityRange, PreparedMask, PreparedRadialGradient, RadialGradientMask,
+    SparseHaloConfig, SparseTileMut, SparseTileStats, TileMaskCoverage,
+    for_each_indexed_chunk_parallel, for_each_sparse_tile_strip_parallel, sanitize_mask_coverage,
+    try_for_each_sparse_halo_tile_parallel, try_for_each_sparse_halo_tile_with_scratch,
+};

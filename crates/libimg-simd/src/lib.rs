@@ -5124,6 +5124,268 @@ pub fn pointwise_grade_rgba_f32(pixels: &mut [[f32; 4]], params: &SimdGradeParam
     scalar::pointwise_grade_rgba_f32(pixels, params);
 }
 
+/// Mathematical RGB blend mode selector for [`blend_mode_rgba_f32`]
+/// (20 separable + 4 non-separable W3C/PDF HSL modes).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdBlendMode {
+    /// `Cs`.
+    Normal = 0,
+    /// `Cb * Cs`.
+    Multiply = 1,
+    /// `Cb + Cs - Cb * Cs`.
+    Screen = 2,
+    /// `HardLight(Cs, Cb)`.
+    Overlay = 3,
+    /// `min(Cb, Cs)`.
+    Darken = 4,
+    /// `max(Cb, Cs)`.
+    Lighten = 5,
+    /// W3C color dodge.
+    ColorDodge = 6,
+    /// W3C color burn.
+    ColorBurn = 7,
+    /// W3C hard light.
+    HardLight = 8,
+    /// W3C piecewise-exact soft light.
+    SoftLight = 9,
+    /// `|Cb - Cs|`.
+    Difference = 10,
+    /// `Cb + Cs - 2 * Cb * Cs`.
+    Exclusion = 11,
+    /// `min(1, Cb + Cs)` (additive).
+    LinearDodge = 12,
+    /// `max(0, Cb + Cs - 1)`.
+    LinearBurn = 13,
+    /// `ColorBurn(Cb, 2 * Cs)` for `Cs <= 0.5`, else `ColorDodge(Cb, 2 * Cs - 1)`.
+    VividLight = 14,
+    /// `clamp(Cb + (2 * Cs - 1), 0, 1)`.
+    LinearLight = 15,
+    /// `min(Cb, 2 * Cs)` for `Cs <= 0.5`, else `max(Cb, 2 * Cs - 1)`.
+    PinLight = 16,
+    /// `1.0` if `Cb + Cs >= 1.0`, else `0.0`.
+    HardMix = 17,
+    /// `max(0, Cb - Cs)`.
+    Subtract = 18,
+    /// `Cb == 0 -> 0`, `Cs == 0 -> 1`, else `min(1, Cb / Cs)`.
+    Divide = 19,
+    /// W3C non-separable hue.
+    Hue = 20,
+    /// W3C non-separable saturation.
+    Saturation = 21,
+    /// W3C non-separable color.
+    Color = 22,
+    /// W3C non-separable luminosity.
+    Luminosity = 23,
+}
+
+/// Alpha interpretation for [`blend_mode_rgba_f32`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdBlendAlpha {
+    /// Unpremultiplied RGBA with W3C source-over compositing.
+    Straight = 0,
+    /// Premultiplied RGBA with W3C source-over compositing.
+    Premultiplied = 1,
+    /// Treat both input alphas as `1.0` and emit `alpha = 1.0` when `eff > 0.0`.
+    Opaque = 2,
+}
+
+/// Parameter bundle for [`blend_mode_rgba_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimdBlendParams {
+    /// Blend operator.
+    pub mode: SimdBlendMode,
+    /// Alpha interpretation.
+    pub alpha: SimdBlendAlpha,
+    /// Global source opacity (sanitized into `[+0.0, 1.0]`).
+    pub opacity: f32,
+}
+
+/// Borrowed, zero-allocation parameter bundle for [`mask_eval_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SimdMaskParams<'a> {
+    /// Analytical linear gradient row starting at pixel `(x0, y)` (centers `(x + 0.5, y + 0.5)`).
+    Linear {
+        /// Starting pixel X coordinate.
+        x0: u32,
+        /// Pixel Y coordinate.
+        y: u32,
+        /// Segment start X.
+        start_x: f32,
+        /// Segment start Y.
+        start_y: f32,
+        /// `dx / (dx^2 + dy^2)`.
+        dir_x: f32,
+        /// `dy / (dx^2 + dy^2)`.
+        dir_y: f32,
+        /// Lower transition edge `0.5 - 0.5 * feather`.
+        edge0: f32,
+        /// Finite `1.0 / feather` when feathered, or `<= 0.0`/non-finite for hard step.
+        inv_feather: f32,
+        /// `true` for cubic-Hermite smoothstep, `false` for linear ramp.
+        smoothstep: bool,
+        /// Invert output coverage.
+        invert: bool,
+    },
+    /// Analytical rotated elliptical radial gradient row starting at pixel `(x0, y)`.
+    Radial {
+        /// Starting pixel X coordinate.
+        x0: u32,
+        /// Pixel Y coordinate.
+        y: u32,
+        /// Ellipse center X.
+        center_x: f32,
+        /// Ellipse center Y.
+        center_y: f32,
+        /// `cos(rotation_rad) / rx`.
+        m00: f32,
+        /// `sin(rotation_rad) / rx`.
+        m01: f32,
+        /// `-sin(rotation_rad) / ry`.
+        m10: f32,
+        /// `cos(rotation_rad) / ry`.
+        m11: f32,
+        /// Inner normalized radius `1.0 - feather`.
+        inner: f32,
+        /// Finite `1.0 / feather` when feathered, or `<= 0.0`/non-finite for hard step.
+        inv_feather: f32,
+        /// `true` for cubic-Hermite smoothstep, `false` for linear ramp.
+        smoothstep: bool,
+        /// Invert output coverage.
+        invert: bool,
+    },
+    /// Rec.709 linear-sRGB luminosity range mask over `rgba`.
+    Luminosity {
+        /// Input linear-sRGB pixels (processes `min(out.len(), rgba.len())`).
+        rgba: &'a [[f32; 4]],
+        /// Lower bound of full-coverage interval.
+        lo: f32,
+        /// Upper bound of full-coverage interval.
+        hi: f32,
+        /// Finite `1.0 / feather` when feathered, or `<= 0.0`/non-finite for hard range.
+        inv_feather: f32,
+        /// Invert output coverage.
+        invert: bool,
+    },
+    /// OKLab distance + chroma + optional wrapped hue-angle range mask over `rgba`.
+    ColorRange {
+        /// Input linear-sRGB pixels (processes `min(out.len(), rgba.len())`).
+        rgba: &'a [[f32; 4]],
+        /// Target OKLab `L`.
+        target_l: f32,
+        /// Target OKLab `a`.
+        target_a: f32,
+        /// Target OKLab `b`.
+        target_b: f32,
+        /// Target OKLab chroma `sqrt(a^2 + b^2)`.
+        target_chroma: f32,
+        /// Target hue angle in octants `[0, 8)`.
+        target_oct: f32,
+        /// Euclidean OKLab distance tolerance.
+        dist_tol: f32,
+        /// Absolute OKLab chroma tolerance.
+        chroma_tol: f32,
+        /// Hue tolerance in octants (`deg / 45.0`).
+        hue_tol_oct: f32,
+        /// Finite `1.0 / smoothness` when feathered, or `<= 0.0`/non-finite for hard cutoff.
+        inv_smooth: f32,
+        /// Finite `1.0 / (4.0 * smoothness)` when feathered, or `<= 0.0`/non-finite for hard cutoff.
+        inv_hue_smooth_oct: f32,
+        /// Whether angular hue gating is active.
+        use_hue: bool,
+        /// Invert output coverage.
+        invert: bool,
+    },
+}
+
+/// Composite `src` onto `dst` in place using W3C source-over blending with
+/// `params` and optional per-pixel `mask` coverage, processing
+/// `min(dst.len(), src.len(), mask.len())` pixels with zero heap allocations.
+///
+/// Strictly FMA-free and bit-exact with [`scalar::blend_mode_rgba_f32`] across
+/// `x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`. Non-finite
+/// (`NaN`/`±Inf`) and non-positive values sanitize to `+0.0`; finite values
+/// `>= 1.0` clamp to `1.0`. Lanes whose effective source alpha is `<= 0.0`
+/// preserve `dst` bit-identically (and all-zero mask vectors skip loading and
+/// storing `src`/`dst`).
+#[inline]
+pub fn blend_mode_rgba_f32(
+    dst: &mut [[f32; 4]],
+    src: &[[f32; 4]],
+    mask: Option<&[f32]>,
+    params: &SimdBlendParams,
+) {
+    let mut n = dst.len().min(src.len());
+    if let Some(m) = mask {
+        n = n.min(m.len());
+    }
+    if n == 0 || scalar::blend_sanitize_unit(params.opacity) <= 0.0 {
+        return;
+    }
+    let dst = &mut dst[..n];
+    let src = &src[..n];
+    let mask = mask.map(|m| &m[..n]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above and
+            // `dst`, `src`, and `mask` (if `Some`) all have equal length `n`.
+            unsafe { x86_64::grade_kernels::blend_mode_rgba_f32(dst, src, mask, params) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above and
+            // `dst`, `src`, and `mask` (if `Some`) all have equal length `n`.
+            unsafe { aarch64::grade_kernels::blend_mode_rgba_f32(dst, src, mask, params) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::grade_kernels::blend_mode_rgba_f32(dst, src, mask, params);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::blend_mode_rgba_f32(dst, src, mask, params);
+}
+
+/// Evaluate a precomputed analytical or range mask row into `out` with zero
+/// heap allocations (outputs always finite in `[+0.0, 1.0]`).
+///
+/// Strictly FMA-free and bit-exact with [`scalar::mask_eval_f32`] across
+/// `x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`.
+#[inline]
+pub fn mask_eval_f32(out: &mut [f32], params: &SimdMaskParams<'_>) {
+    if out.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::grade_kernels::mask_eval_f32(out, params) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::grade_kernels::mask_eval_f32(out, params) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::grade_kernels::mask_eval_f32(out, params);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::mask_eval_f32(out, params);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

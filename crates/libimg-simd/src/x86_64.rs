@@ -19499,7 +19499,7 @@ pub(crate) mod grade_kernels {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn eval_hue_bands_x8(rgb: [__m256; 3], hb: &SimdHueBands) -> [__m256; 3] {
+    fn linear_srgb_to_oklab_x8(rgb: [__m256; 3]) -> [__m256; 3] {
         let r = max0_pos_x8(rgb[0]);
         let g = max0_pos_x8(rgb[1]);
         let b = max0_pos_x8(rgb[2]);
@@ -19540,6 +19540,13 @@ pub(crate) mod grade_kernels {
             ),
             _mm256_mul_ps(_mm256_set1_ps(0.808_675_77), s_),
         );
+        [ok_l, ok_a, ok_b]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn eval_hue_bands_x8(rgb: [__m256; 3], hb: &SimdHueBands) -> [__m256; 3] {
+        let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_x8(rgb);
 
         let chroma = _mm256_sqrt_ps(_mm256_add_ps(
             _mm256_mul_ps(ok_a, ok_a),
@@ -20013,6 +20020,859 @@ pub(crate) mod grade_kernels {
         }
         if !tail.is_empty() {
             scalar::pointwise_grade_rgba_f32(tail, params);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // M26 Wave 2: strictly FMA-free AVX2 blend_mode_rgba_f32 & mask_eval_f32
+    // ------------------------------------------------------------------------
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn sel_x8(cond: __m256, if_true: __m256, if_false: __m256) -> __m256 {
+        _mm256_blendv_ps(if_false, if_true, cond)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn sanitize_unit_x8(v: __m256) -> __m256 {
+        clamp01_pos_x8(sanitize_finite_x8(v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn abs_x8(v: __m256) -> __m256 {
+        _mm256_and_ps(v, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn min2_x8(a: __m256, b: __m256) -> __m256 {
+        sel_x8(_mm256_cmp_ps::<_CMP_LT_OQ>(a, b), a, b)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn max2_x8(a: __m256, b: __m256) -> __m256 {
+        sel_x8(_mm256_cmp_ps::<_CMP_GT_OQ>(a, b), a, b)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn screen_x8(cb: __m256, cs: __m256) -> __m256 {
+        clamp01_pos_x8(_mm256_sub_ps(_mm256_add_ps(cb, cs), _mm256_mul_ps(cb, cs)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn color_dodge_x8(cb: __m256, cs: __m256) -> __m256 {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let cb_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(cb, zero);
+        let cs_one = _mm256_cmp_ps::<_CMP_EQ_OQ>(cs, one);
+        let denom = sel_x8(cs_one, one, _mm256_sub_ps(one, cs));
+        let q = clamp01_pos_x8(_mm256_div_ps(cb, denom));
+        sel_x8(cb_zero, zero, sel_x8(cs_one, one, q))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn color_burn_x8(cb: __m256, cs: __m256) -> __m256 {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let cb_one = _mm256_cmp_ps::<_CMP_EQ_OQ>(cb, one);
+        let cs_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(cs, zero);
+        let denom = sel_x8(cs_zero, one, cs);
+        let q = clamp01_pos_x8(_mm256_div_ps(_mm256_sub_ps(one, cb), denom));
+        let r = clamp01_pos_x8(_mm256_sub_ps(one, q));
+        sel_x8(cb_one, one, sel_x8(cs_zero, zero, r))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hard_light_x8(cb: __m256, cs: __m256) -> __m256 {
+        let two_s = _mm256_mul_ps(_mm256_set1_ps(2.0), cs);
+        let lo = _mm256_mul_ps(cb, two_s);
+        let hi = screen_x8(cb, _mm256_sub_ps(two_s, _mm256_set1_ps(1.0)));
+        sel_x8(_mm256_cmp_ps::<_CMP_LE_OQ>(cs, _mm256_set1_ps(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn soft_light_x8(cb: __m256, cs: __m256) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        let two_s = _mm256_mul_ps(_mm256_set1_ps(2.0), cs);
+        let lo_term = _mm256_mul_ps(
+            _mm256_mul_ps(_mm256_sub_ps(one, two_s), cb),
+            _mm256_sub_ps(one, cb),
+        );
+        let lo = clamp01_pos_x8(_mm256_sub_ps(cb, lo_term));
+        let c1 = _mm256_sub_ps(
+            _mm256_mul_ps(_mm256_set1_ps(16.0), cb),
+            _mm256_set1_ps(12.0),
+        );
+        let c2 = _mm256_add_ps(_mm256_mul_ps(c1, cb), _mm256_set1_ps(4.0));
+        let d_lo = _mm256_mul_ps(c2, cb);
+        let d_hi = _mm256_sqrt_ps(cb);
+        let d = sel_x8(
+            _mm256_cmp_ps::<_CMP_LE_OQ>(cb, _mm256_set1_ps(0.25)),
+            d_lo,
+            d_hi,
+        );
+        let hi = clamp01_pos_x8(_mm256_add_ps(
+            cb,
+            _mm256_mul_ps(_mm256_sub_ps(two_s, one), _mm256_sub_ps(d, cb)),
+        ));
+        sel_x8(_mm256_cmp_ps::<_CMP_LE_OQ>(cs, _mm256_set1_ps(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn vivid_light_x8(cb: __m256, cs: __m256) -> __m256 {
+        let two_s = _mm256_mul_ps(_mm256_set1_ps(2.0), cs);
+        let lo = color_burn_x8(cb, two_s);
+        let hi = color_dodge_x8(cb, _mm256_sub_ps(two_s, _mm256_set1_ps(1.0)));
+        sel_x8(_mm256_cmp_ps::<_CMP_LE_OQ>(cs, _mm256_set1_ps(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pin_light_x8(cb: __m256, cs: __m256) -> __m256 {
+        let two_s = _mm256_mul_ps(_mm256_set1_ps(2.0), cs);
+        let lo = min2_x8(cb, two_s);
+        let hi = max2_x8(cb, _mm256_sub_ps(two_s, _mm256_set1_ps(1.0)));
+        sel_x8(_mm256_cmp_ps::<_CMP_LE_OQ>(cs, _mm256_set1_ps(0.5)), lo, hi)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn divide_x8(cb: __m256, cs: __m256) -> __m256 {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let cb_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(cb, zero);
+        let cs_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(cs, zero);
+        let denom = sel_x8(cs_zero, one, cs);
+        let q = clamp01_pos_x8(_mm256_div_ps(cb, denom));
+        sel_x8(cb_zero, zero, sel_x8(cs_zero, one, q))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn w3c_lum_x8(c: [__m256; 3]) -> __m256 {
+        blend3_x8(
+            c[0],
+            c[1],
+            c[2],
+            scalar::BLEND_W3C_LUM_R,
+            scalar::BLEND_W3C_LUM_G,
+            scalar::BLEND_W3C_LUM_B,
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn w3c_sat_x8(c: [__m256; 3]) -> __m256 {
+        let mn = min2_x8(min2_x8(c[0], c[1]), c[2]);
+        let mx = max2_x8(max2_x8(c[0], c[1]), c[2]);
+        _mm256_sub_ps(mx, mn)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn w3c_clip_color_x8(mut c: [__m256; 3]) -> [__m256; 3] {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let l = w3c_lum_x8(c);
+        let n = min2_x8(min2_x8(c[0], c[1]), c[2]);
+        let x = max2_x8(max2_x8(c[0], c[1]), c[2]);
+
+        let n_lt0 = _mm256_cmp_ps::<_CMP_LT_OQ>(n, zero);
+        if _mm256_movemask_ps(n_lt0) != 0 {
+            let denom = _mm256_sub_ps(l, n);
+            let d_pos = _mm256_cmp_ps::<_CMP_GT_OQ>(denom, zero);
+            let safe_d = sel_x8(d_pos, denom, one);
+            for ch in &mut c {
+                let adj = _mm256_add_ps(
+                    l,
+                    _mm256_div_ps(_mm256_mul_ps(_mm256_sub_ps(*ch, l), l), safe_d),
+                );
+                *ch = sel_x8(n_lt0, sel_x8(d_pos, adj, zero), *ch);
+            }
+        }
+
+        let x_gt1 = _mm256_cmp_ps::<_CMP_GT_OQ>(x, one);
+        if _mm256_movemask_ps(x_gt1) != 0 {
+            let denom = _mm256_sub_ps(x, l);
+            let d_pos = _mm256_cmp_ps::<_CMP_GT_OQ>(denom, zero);
+            let safe_d = sel_x8(d_pos, denom, one);
+            let one_m_l = _mm256_sub_ps(one, l);
+            for ch in &mut c {
+                let adj = _mm256_add_ps(
+                    l,
+                    _mm256_div_ps(_mm256_mul_ps(_mm256_sub_ps(*ch, l), one_m_l), safe_d),
+                );
+                *ch = sel_x8(x_gt1, sel_x8(d_pos, adj, one), *ch);
+            }
+        }
+
+        [
+            clamp01_pos_x8(c[0]),
+            clamp01_pos_x8(c[1]),
+            clamp01_pos_x8(c[2]),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn w3c_set_lum_x8(c: [__m256; 3], l: __m256) -> [__m256; 3] {
+        let d = _mm256_sub_ps(l, w3c_lum_x8(c));
+        w3c_clip_color_x8([
+            _mm256_add_ps(c[0], d),
+            _mm256_add_ps(c[1], d),
+            _mm256_add_ps(c[2], d),
+        ])
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn w3c_set_sat_ch_x8(
+        v: __m256,
+        mn: __m256,
+        mx: __m256,
+        safe_span: __m256,
+        s: __m256,
+        active: __m256,
+    ) -> __m256 {
+        let zero = _mm256_setzero_ps();
+        let mid = _mm256_div_ps(_mm256_mul_ps(_mm256_sub_ps(v, mn), s), safe_span);
+        let r = sel_x8(_mm256_cmp_ps::<_CMP_EQ_OQ>(v, mx), s, mid);
+        let r = sel_x8(_mm256_cmp_ps::<_CMP_EQ_OQ>(v, mn), zero, r);
+        sel_x8(active, r, zero)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn w3c_set_sat_x8(c: [__m256; 3], s: __m256) -> [__m256; 3] {
+        let mn = min2_x8(min2_x8(c[0], c[1]), c[2]);
+        let mx = max2_x8(max2_x8(c[0], c[1]), c[2]);
+        let active = _mm256_cmp_ps::<_CMP_GT_OQ>(mx, mn);
+        let safe_span = sel_x8(active, _mm256_sub_ps(mx, mn), _mm256_set1_ps(1.0));
+        [
+            w3c_set_sat_ch_x8(c[0], mn, mx, safe_span, s, active),
+            w3c_set_sat_ch_x8(c[1], mn, mx, safe_span, s, active),
+            w3c_set_sat_ch_x8(c[2], mn, mx, safe_span, s, active),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn blend_sep_ch_x8<const MODE: u8>(b: __m256, s: __m256) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        let two = _mm256_set1_ps(2.0);
+        match MODE {
+            0 => s,
+            1 => _mm256_mul_ps(b, s),
+            2 => screen_x8(b, s),
+            3 => hard_light_x8(s, b),
+            4 => min2_x8(b, s),
+            5 => max2_x8(b, s),
+            6 => color_dodge_x8(b, s),
+            7 => color_burn_x8(b, s),
+            8 => hard_light_x8(b, s),
+            9 => soft_light_x8(b, s),
+            10 => abs_x8(_mm256_sub_ps(b, s)),
+            11 => clamp01_pos_x8(_mm256_sub_ps(
+                _mm256_add_ps(b, s),
+                _mm256_mul_ps(_mm256_mul_ps(two, b), s),
+            )),
+            12 => clamp01_pos_x8(_mm256_add_ps(b, s)),
+            13 => clamp01_pos_x8(_mm256_sub_ps(_mm256_add_ps(b, s), one)),
+            14 => vivid_light_x8(b, s),
+            15 => clamp01_pos_x8(_mm256_add_ps(b, _mm256_sub_ps(_mm256_mul_ps(two, s), one))),
+            16 => pin_light_x8(b, s),
+            17 => sel_x8(
+                _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_add_ps(b, s), one),
+                one,
+                _mm256_setzero_ps(),
+            ),
+            18 => clamp01_pos_x8(_mm256_sub_ps(b, s)),
+            _ => divide_x8(b, s),
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn blend_rgb_x8<const MODE: u8>(cb: [__m256; 3], cs: [__m256; 3]) -> [__m256; 3] {
+        match MODE {
+            20 => w3c_set_lum_x8(w3c_set_sat_x8(cs, w3c_sat_x8(cb)), w3c_lum_x8(cb)),
+            21 => w3c_set_lum_x8(w3c_set_sat_x8(cb, w3c_sat_x8(cs)), w3c_lum_x8(cb)),
+            22 => w3c_set_lum_x8(cs, w3c_lum_x8(cb)),
+            23 => w3c_set_lum_x8(cb, w3c_lum_x8(cs)),
+            _ => [
+                blend_sep_ch_x8::<MODE>(cb[0], cs[0]),
+                blend_sep_ch_x8::<MODE>(cb[1], cs[1]),
+                blend_sep_ch_x8::<MODE>(cb[2], cs[2]),
+            ],
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn blend_chunk_x8<const MODE: u8>(
+        d_chunk: &mut [[f32; 4]; 8],
+        s_chunk: &[[f32; 4]; 8],
+        eff: __m256,
+        eff_pos: __m256,
+        alpha: crate::SimdBlendAlpha,
+    ) {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let [sr, sg, sb, sa] = load_rgba_soa_x8(s_chunk);
+
+        if alpha == crate::SimdBlendAlpha::Opaque {
+            let [dr, dg, db, da] = load_rgba_soa_x8(d_chunk);
+            let cb = [
+                sanitize_unit_x8(dr),
+                sanitize_unit_x8(dg),
+                sanitize_unit_x8(db),
+            ];
+            let cs = [
+                sanitize_unit_x8(sr),
+                sanitize_unit_x8(sg),
+                sanitize_unit_x8(sb),
+            ];
+            let bm = blend_rgb_x8::<MODE>(cb, cs);
+            let inv = _mm256_sub_ps(one, eff);
+            let o0 = clamp01_pos_x8(_mm256_add_ps(
+                _mm256_mul_ps(inv, cb[0]),
+                _mm256_mul_ps(eff, bm[0]),
+            ));
+            let o1 = clamp01_pos_x8(_mm256_add_ps(
+                _mm256_mul_ps(inv, cb[1]),
+                _mm256_mul_ps(eff, bm[1]),
+            ));
+            let o2 = clamp01_pos_x8(_mm256_add_ps(
+                _mm256_mul_ps(inv, cb[2]),
+                _mm256_mul_ps(eff, bm[2]),
+            ));
+            store_rgba_soa_x8(
+                d_chunk,
+                sel_x8(eff_pos, o0, dr),
+                sel_x8(eff_pos, o1, dg),
+                sel_x8(eff_pos, o2, db),
+                sel_x8(eff_pos, one, da),
+            );
+            return;
+        }
+
+        let as_raw = sanitize_unit_x8(sa);
+        let as_eff = _mm256_mul_ps(as_raw, eff);
+        let active = _mm256_cmp_ps::<_CMP_GT_OQ>(as_eff, zero);
+        if _mm256_movemask_ps(active) == 0 {
+            return;
+        }
+
+        let [dr, dg, db, da] = load_rgba_soa_x8(d_chunk);
+        let ab = sanitize_unit_x8(da);
+        let mut cb = [
+            sanitize_unit_x8(dr),
+            sanitize_unit_x8(dg),
+            sanitize_unit_x8(db),
+        ];
+        let mut cs = [
+            sanitize_unit_x8(sr),
+            sanitize_unit_x8(sg),
+            sanitize_unit_x8(sb),
+        ];
+        if alpha == crate::SimdBlendAlpha::Premultiplied {
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(ab, one)) != 0xff {
+                let ab_pos = _mm256_cmp_ps::<_CMP_GT_OQ>(ab, zero);
+                let safe_ab = sel_x8(ab_pos, ab, one);
+                cb = [
+                    sel_x8(ab_pos, clamp01_pos_x8(_mm256_div_ps(cb[0], safe_ab)), zero),
+                    sel_x8(ab_pos, clamp01_pos_x8(_mm256_div_ps(cb[1], safe_ab)), zero),
+                    sel_x8(ab_pos, clamp01_pos_x8(_mm256_div_ps(cb[2], safe_ab)), zero),
+                ];
+            }
+            if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(as_raw, one)) != 0xff {
+                let as_pos = _mm256_cmp_ps::<_CMP_GT_OQ>(as_raw, zero);
+                let safe_as = sel_x8(as_pos, as_raw, one);
+                cs = [
+                    clamp01_pos_x8(_mm256_div_ps(cs[0], safe_as)),
+                    clamp01_pos_x8(_mm256_div_ps(cs[1], safe_as)),
+                    clamp01_pos_x8(_mm256_div_ps(cs[2], safe_as)),
+                ];
+            }
+        }
+
+        let bm = blend_rgb_x8::<MODE>(cb, cs);
+        let inv_ab = _mm256_sub_ps(one, ab);
+        let inv_as = _mm256_sub_ps(one, as_eff);
+        let w_b = _mm256_mul_ps(inv_as, ab);
+        let w_s = _mm256_mul_ps(as_eff, inv_ab);
+        let w_m = _mm256_mul_ps(as_eff, ab);
+        let ao = clamp01_pos_x8(_mm256_add_ps(as_eff, w_b));
+        let p0 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(w_b, cb[0]), _mm256_mul_ps(w_s, cs[0])),
+            _mm256_mul_ps(w_m, bm[0]),
+        );
+        let p1 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(w_b, cb[1]), _mm256_mul_ps(w_s, cs[1])),
+            _mm256_mul_ps(w_m, bm[1]),
+        );
+        let p2 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(w_b, cb[2]), _mm256_mul_ps(w_s, cs[2])),
+            _mm256_mul_ps(w_m, bm[2]),
+        );
+
+        let (o0, o1, o2, oa) = if alpha == crate::SimdBlendAlpha::Premultiplied {
+            (
+                min2_x8(clamp01_pos_x8(p0), ao),
+                min2_x8(clamp01_pos_x8(p1), ao),
+                min2_x8(clamp01_pos_x8(p2), ao),
+                ao,
+            )
+        } else if _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(ao, one)) == 0xff {
+            (
+                clamp01_pos_x8(p0),
+                clamp01_pos_x8(p1),
+                clamp01_pos_x8(p2),
+                ao,
+            )
+        } else {
+            let ao_pos = _mm256_cmp_ps::<_CMP_GT_OQ>(ao, zero);
+            let safe_ao = sel_x8(ao_pos, ao, one);
+            (
+                sel_x8(ao_pos, clamp01_pos_x8(_mm256_div_ps(p0, safe_ao)), zero),
+                sel_x8(ao_pos, clamp01_pos_x8(_mm256_div_ps(p1, safe_ao)), zero),
+                sel_x8(ao_pos, clamp01_pos_x8(_mm256_div_ps(p2, safe_ao)), zero),
+                sel_x8(ao_pos, ao, zero),
+            )
+        };
+
+        store_rgba_soa_x8(
+            d_chunk,
+            sel_x8(active, o0, dr),
+            sel_x8(active, o1, dg),
+            sel_x8(active, o2, db),
+            sel_x8(active, oa, da),
+        );
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn blend_loop_x8<const MODE: u8>(
+        d_chunks: &mut [[[f32; 4]; 8]],
+        s_chunks: &[[[f32; 4]; 8]],
+        m_chunks: Option<&[[f32; 8]]>,
+        op: f32,
+        alpha: crate::SimdBlendAlpha,
+    ) {
+        let op_v = _mm256_set1_ps(op);
+        let zero = _mm256_setzero_ps();
+        match m_chunks {
+            Some(mc) => {
+                for ((dc, sc), m) in d_chunks.iter_mut().zip(s_chunks.iter()).zip(mc.iter()) {
+                    // SAFETY: `m` holds 8 contiguous readable `f32`s.
+                    let mv = unsafe { _mm256_loadu_ps(m.as_ptr()) };
+                    let eff = _mm256_mul_ps(op_v, sanitize_unit_x8(mv));
+                    let eff_pos = _mm256_cmp_ps::<_CMP_GT_OQ>(eff, zero);
+                    if _mm256_movemask_ps(eff_pos) == 0 {
+                        continue;
+                    }
+                    blend_chunk_x8::<MODE>(dc, sc, eff, eff_pos, alpha);
+                }
+            }
+            None => {
+                let all_on = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+                for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                    blend_chunk_x8::<MODE>(dc, sc, op_v, all_on, alpha);
+                }
+            }
+        }
+    }
+
+    /// AVX2 implementation of [`crate::blend_mode_rgba_f32`].
+    ///
+    /// # Safety
+    /// Caller must ensure AVX2 is supported.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn blend_mode_rgba_f32(
+        dst: &mut [[f32; 4]],
+        src: &[[f32; 4]],
+        mask: Option<&[f32]>,
+        params: &crate::SimdBlendParams,
+    ) {
+        use crate::SimdBlendMode as M;
+        let mut n = dst.len().min(src.len());
+        if let Some(m) = mask {
+            n = n.min(m.len());
+        }
+        let op = scalar::blend_sanitize_unit(params.opacity);
+        if n == 0 || op <= 0.0 {
+            return;
+        }
+        let (dc, d_tail) = dst[..n].as_chunks_mut::<8>();
+        let (sc, s_tail) = src[..n].as_chunks::<8>();
+        let (mc, m_tail) = match mask {
+            Some(m) => {
+                let (c, t) = m[..n].as_chunks::<8>();
+                (Some(c), Some(t))
+            }
+            None => (None, None),
+        };
+        let a = params.alpha;
+        match params.mode {
+            M::Normal => blend_loop_x8::<0>(dc, sc, mc, op, a),
+            M::Multiply => blend_loop_x8::<1>(dc, sc, mc, op, a),
+            M::Screen => blend_loop_x8::<2>(dc, sc, mc, op, a),
+            M::Overlay => blend_loop_x8::<3>(dc, sc, mc, op, a),
+            M::Darken => blend_loop_x8::<4>(dc, sc, mc, op, a),
+            M::Lighten => blend_loop_x8::<5>(dc, sc, mc, op, a),
+            M::ColorDodge => blend_loop_x8::<6>(dc, sc, mc, op, a),
+            M::ColorBurn => blend_loop_x8::<7>(dc, sc, mc, op, a),
+            M::HardLight => blend_loop_x8::<8>(dc, sc, mc, op, a),
+            M::SoftLight => blend_loop_x8::<9>(dc, sc, mc, op, a),
+            M::Difference => blend_loop_x8::<10>(dc, sc, mc, op, a),
+            M::Exclusion => blend_loop_x8::<11>(dc, sc, mc, op, a),
+            M::LinearDodge => blend_loop_x8::<12>(dc, sc, mc, op, a),
+            M::LinearBurn => blend_loop_x8::<13>(dc, sc, mc, op, a),
+            M::VividLight => blend_loop_x8::<14>(dc, sc, mc, op, a),
+            M::LinearLight => blend_loop_x8::<15>(dc, sc, mc, op, a),
+            M::PinLight => blend_loop_x8::<16>(dc, sc, mc, op, a),
+            M::HardMix => blend_loop_x8::<17>(dc, sc, mc, op, a),
+            M::Subtract => blend_loop_x8::<18>(dc, sc, mc, op, a),
+            M::Divide => blend_loop_x8::<19>(dc, sc, mc, op, a),
+            M::Hue => blend_loop_x8::<20>(dc, sc, mc, op, a),
+            M::Saturation => blend_loop_x8::<21>(dc, sc, mc, op, a),
+            M::Color => blend_loop_x8::<22>(dc, sc, mc, op, a),
+            M::Luminosity => blend_loop_x8::<23>(dc, sc, mc, op, a),
+        }
+        if !d_tail.is_empty() {
+            scalar::blend_mode_rgba_f32(d_tail, s_tail, m_tail, params);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mask_falloff_x8(
+        coord: __m256,
+        edge0: __m256,
+        inv_f: __m256,
+        feathered: bool,
+        smoothstep: bool,
+        invert: bool,
+    ) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        let f = if feathered {
+            let t = _mm256_mul_ps(_mm256_sub_ps(coord, edge0), inv_f);
+            if smoothstep {
+                smoothstep01_x8(t)
+            } else {
+                clamp01_pos_x8(t)
+            }
+        } else {
+            sel_x8(
+                _mm256_cmp_ps::<_CMP_LE_OQ>(coord, edge0),
+                _mm256_setzero_ps(),
+                one,
+            )
+        };
+        if invert { f } else { _mm256_sub_ps(one, f) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mask_ramp_out_x8(dist: __m256, tol: __m256, inv_s: __m256, feathered: bool) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        if feathered {
+            _mm256_sub_ps(
+                one,
+                smoothstep01_x8(_mm256_mul_ps(_mm256_sub_ps(dist, tol), inv_s)),
+            )
+        } else {
+            sel_x8(
+                _mm256_cmp_ps::<_CMP_LE_OQ>(dist, tol),
+                one,
+                _mm256_setzero_ps(),
+            )
+        }
+    }
+
+    /// AVX2 implementation of [`crate::mask_eval_f32`].
+    ///
+    /// # Safety
+    /// Caller must ensure AVX2 is supported.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn mask_eval_f32(out: &mut [f32], params: &crate::SimdMaskParams<'_>) {
+        match *params {
+            crate::SimdMaskParams::Linear {
+                x0,
+                y,
+                start_x,
+                start_y,
+                dir_x,
+                dir_y,
+                edge0,
+                inv_feather,
+                smoothstep,
+                invert,
+            } => {
+                if !scalar::mask_x_fits_i32(x0, out.len()) {
+                    scalar::mask_eval_f32(out, params);
+                    return;
+                }
+                let (chunks, tail) = out.as_chunks_mut::<8>();
+                let done = chunks.len() * 8;
+                let half = _mm256_set1_ps(0.5);
+                let sx = _mm256_set1_ps(start_x);
+                let dx_v = _mm256_set1_ps(dir_x);
+                let y_term = _mm256_set1_ps((((y as f32) + 0.5) - start_y) * dir_y);
+                let e0 = _mm256_set1_ps(edge0);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = _mm256_set1_ps(inv_feather);
+                let mut xi = _mm256_add_epi32(
+                    _mm256_set1_epi32(x0 as i32),
+                    _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+                );
+                let step = _mm256_set1_epi32(8);
+                for chunk in chunks {
+                    let px = _mm256_add_ps(_mm256_cvtepi32_ps(xi), half);
+                    let t = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(px, sx), dx_v), y_term);
+                    let v = mask_falloff_x8(t, e0, inv_f, feathered, smoothstep, invert);
+                    // SAFETY: `chunk` holds 8 contiguous writable `f32`s.
+                    unsafe { _mm256_storeu_ps(chunk.as_mut_ptr(), v) };
+                    xi = _mm256_add_epi32(xi, step);
+                }
+                if !tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Linear {
+                        x0: x0.wrapping_add(done as u32),
+                        y,
+                        start_x,
+                        start_y,
+                        dir_x,
+                        dir_y,
+                        edge0,
+                        inv_feather,
+                        smoothstep,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::Radial {
+                x0,
+                y,
+                center_x,
+                center_y,
+                m00,
+                m01,
+                m10,
+                m11,
+                inner,
+                inv_feather,
+                smoothstep,
+                invert,
+            } => {
+                if !scalar::mask_x_fits_i32(x0, out.len()) {
+                    scalar::mask_eval_f32(out, params);
+                    return;
+                }
+                let (chunks, tail) = out.as_chunks_mut::<8>();
+                let done = chunks.len() * 8;
+                let half = _mm256_set1_ps(0.5);
+                let cx = _mm256_set1_ps(center_x);
+                let dy = ((y as f32) + 0.5) - center_y;
+                let m00_v = _mm256_set1_ps(m00);
+                let m10_v = _mm256_set1_ps(m10);
+                let uy = _mm256_set1_ps(dy * m01);
+                let vy = _mm256_set1_ps(dy * m11);
+                let inner_v = _mm256_set1_ps(inner);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = _mm256_set1_ps(inv_feather);
+                let mut xi = _mm256_add_epi32(
+                    _mm256_set1_epi32(x0 as i32),
+                    _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+                );
+                let step = _mm256_set1_epi32(8);
+                for chunk in chunks {
+                    let dx = _mm256_sub_ps(_mm256_add_ps(_mm256_cvtepi32_ps(xi), half), cx);
+                    let u = _mm256_add_ps(_mm256_mul_ps(dx, m00_v), uy);
+                    let v = _mm256_add_ps(_mm256_mul_ps(dx, m10_v), vy);
+                    let r = _mm256_sqrt_ps(_mm256_add_ps(_mm256_mul_ps(u, u), _mm256_mul_ps(v, v)));
+                    let out_v = mask_falloff_x8(r, inner_v, inv_f, feathered, smoothstep, invert);
+                    // SAFETY: `chunk` holds 8 contiguous writable `f32`s.
+                    unsafe { _mm256_storeu_ps(chunk.as_mut_ptr(), out_v) };
+                    xi = _mm256_add_epi32(xi, step);
+                }
+                if !tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Radial {
+                        x0: x0.wrapping_add(done as u32),
+                        y,
+                        center_x,
+                        center_y,
+                        m00,
+                        m01,
+                        m10,
+                        m11,
+                        inner,
+                        inv_feather,
+                        smoothstep,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::Luminosity {
+                rgba,
+                lo,
+                hi,
+                inv_feather,
+                invert,
+            } => {
+                let n = out.len().min(rgba.len());
+                let (o_chunks, o_tail) = out[..n].as_chunks_mut::<8>();
+                let (s_chunks, s_tail) = rgba[..n].as_chunks::<8>();
+                let lo_v = _mm256_set1_ps(lo);
+                let hi_v = _mm256_set1_ps(hi);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = _mm256_set1_ps(inv_feather);
+                let one = _mm256_set1_ps(1.0);
+                let zero = _mm256_setzero_ps();
+                for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let [r, g, b, _] = load_rgba_soa_x8(sc);
+                    let y = max0_pos_x8(clamp_finite_x8(blend3_x8(
+                        sanitize_finite_x8(r),
+                        sanitize_finite_x8(g),
+                        sanitize_finite_x8(b),
+                        GRADE_LUMA_R,
+                        GRADE_LUMA_G,
+                        GRADE_LUMA_B,
+                    )));
+                    let v = if feathered {
+                        let w_lo = _mm256_sub_ps(
+                            one,
+                            smoothstep01_x8(_mm256_mul_ps(_mm256_sub_ps(lo_v, y), inv_f)),
+                        );
+                        let w_hi = _mm256_sub_ps(
+                            one,
+                            smoothstep01_x8(_mm256_mul_ps(_mm256_sub_ps(y, hi_v), inv_f)),
+                        );
+                        _mm256_mul_ps(w_lo, w_hi)
+                    } else {
+                        let inside = _mm256_and_ps(
+                            _mm256_cmp_ps::<_CMP_GE_OQ>(y, lo_v),
+                            _mm256_cmp_ps::<_CMP_LE_OQ>(y, hi_v),
+                        );
+                        sel_x8(inside, one, zero)
+                    };
+                    let out_v = if invert { _mm256_sub_ps(one, v) } else { v };
+                    // SAFETY: `oc` holds 8 contiguous writable `f32`s.
+                    unsafe { _mm256_storeu_ps(oc.as_mut_ptr(), out_v) };
+                }
+                if !o_tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Luminosity {
+                        rgba: s_tail,
+                        lo,
+                        hi,
+                        inv_feather,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(o_tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::ColorRange {
+                rgba,
+                target_l,
+                target_a,
+                target_b,
+                target_chroma,
+                target_oct,
+                dist_tol,
+                chroma_tol,
+                hue_tol_oct,
+                inv_smooth,
+                inv_hue_smooth_oct,
+                use_hue,
+                invert,
+            } => {
+                let n = out.len().min(rgba.len());
+                let (o_chunks, o_tail) = out[..n].as_chunks_mut::<8>();
+                let (s_chunks, s_tail) = rgba[..n].as_chunks::<8>();
+                let tl = _mm256_set1_ps(target_l);
+                let ta = _mm256_set1_ps(target_a);
+                let tb = _mm256_set1_ps(target_b);
+                let tc = _mm256_set1_ps(target_chroma);
+                let toct = _mm256_set1_ps(target_oct);
+                let dtol = _mm256_set1_ps(dist_tol);
+                let ctol = _mm256_set1_ps(chroma_tol);
+                let htol = _mm256_set1_ps(hue_tol_oct);
+                let s_feath = inv_smooth.is_finite() && inv_smooth > 0.0;
+                let h_feath = inv_hue_smooth_oct.is_finite() && inv_hue_smooth_oct > 0.0;
+                let inv_s = _mm256_set1_ps(inv_smooth);
+                let inv_hs = _mm256_set1_ps(inv_hue_smooth_oct);
+                let one = _mm256_set1_ps(1.0);
+                let zero = _mm256_setzero_ps();
+                let four = _mm256_set1_ps(4.0);
+                let eight = _mm256_set1_ps(8.0);
+                let eps = _mm256_set1_ps(GRADE_HUE_NEUTRAL_EPS);
+                for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let [r, g, b, _] = load_rgba_soa_x8(sc);
+                    let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_x8([
+                        sanitize_finite_x8(r),
+                        sanitize_finite_x8(g),
+                        sanitize_finite_x8(b),
+                    ]);
+                    let dl = _mm256_sub_ps(ok_l, tl);
+                    let da = _mm256_sub_ps(ok_a, ta);
+                    let db = _mm256_sub_ps(ok_b, tb);
+                    let dist = _mm256_sqrt_ps(_mm256_add_ps(
+                        _mm256_add_ps(_mm256_mul_ps(dl, dl), _mm256_mul_ps(da, da)),
+                        _mm256_mul_ps(db, db),
+                    ));
+                    let chroma = _mm256_sqrt_ps(_mm256_add_ps(
+                        _mm256_mul_ps(ok_a, ok_a),
+                        _mm256_mul_ps(ok_b, ok_b),
+                    ));
+                    let dc = abs_x8(_mm256_sub_ps(chroma, tc));
+                    let w_dist = mask_ramp_out_x8(dist, dtol, inv_s, s_feath);
+                    let w_chroma = mask_ramp_out_x8(dc, ctol, inv_s, s_feath);
+                    let w_hue = if use_hue {
+                        let oct = atan2_octants_x8(ok_b, ok_a);
+                        let raw = abs_x8(_mm256_sub_ps(oct, toct));
+                        let dh = sel_x8(
+                            _mm256_cmp_ps::<_CMP_GT_OQ>(raw, four),
+                            _mm256_sub_ps(eight, raw),
+                            raw,
+                        );
+                        let wh = mask_ramp_out_x8(dh, htol, inv_hs, h_feath);
+                        sel_x8(_mm256_cmp_ps::<_CMP_GT_OQ>(chroma, eps), wh, zero)
+                    } else {
+                        one
+                    };
+                    let v = _mm256_mul_ps(_mm256_mul_ps(w_dist, w_chroma), w_hue);
+                    let out_v = if invert { _mm256_sub_ps(one, v) } else { v };
+                    // SAFETY: `oc` holds 8 contiguous writable `f32`s.
+                    unsafe { _mm256_storeu_ps(oc.as_mut_ptr(), out_v) };
+                }
+                if !o_tail.is_empty() {
+                    let tp = crate::SimdMaskParams::ColorRange {
+                        rgba: s_tail,
+                        target_l,
+                        target_a,
+                        target_b,
+                        target_chroma,
+                        target_oct,
+                        dist_tol,
+                        chroma_tol,
+                        hue_tol_oct,
+                        inv_smooth,
+                        inv_hue_smooth_oct,
+                        use_hue,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(o_tail, &tp);
+                }
+            }
         }
     }
 }

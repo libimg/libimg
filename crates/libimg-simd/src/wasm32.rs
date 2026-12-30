@@ -4677,7 +4677,7 @@ pub(crate) mod grade_kernels {
     }
 
     #[inline(always)]
-    fn eval_hue_bands_x4(rgb: [v128; 3], hb: &SimdHueBands) -> [v128; 3] {
+    fn linear_srgb_to_oklab_x4(rgb: [v128; 3]) -> [v128; 3] {
         let r = max0_pos_x4(rgb[0]);
         let g = max0_pos_x4(rgb[1]);
         let b = max0_pos_x4(rgb[2]);
@@ -4718,6 +4718,12 @@ pub(crate) mod grade_kernels {
             ),
             f32x4_mul(s_, f32x4_splat(0.808_675_77)),
         );
+        [ok_l, ok_a, ok_b]
+    }
+
+    #[inline(always)]
+    fn eval_hue_bands_x4(rgb: [v128; 3], hb: &SimdHueBands) -> [v128; 3] {
+        let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_x4(rgb);
 
         let chroma = f32x4_sqrt(f32x4_add(f32x4_mul(ok_a, ok_a), f32x4_mul(ok_b, ok_b)));
         let active = f32x4_gt(chroma, f32x4_splat(GRADE_HUE_NEUTRAL_EPS));
@@ -5154,6 +5160,765 @@ pub(crate) mod grade_kernels {
         }
         if !tail.is_empty() {
             scalar::pointwise_grade_rgba_f32(tail, params);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // M26 Wave 2: strictly FMA-free wasm32 simd128 blend_mode_rgba_f32 & mask_eval_f32
+    // ------------------------------------------------------------------------
+
+    #[inline(always)]
+    fn sel_x4(cond: v128, if_true: v128, if_false: v128) -> v128 {
+        v128_bitselect(if_true, if_false, cond)
+    }
+
+    #[inline(always)]
+    fn sanitize_unit_x4(v: v128) -> v128 {
+        clamp01_pos_x4(sanitize_finite_x4(v))
+    }
+
+    #[inline(always)]
+    fn abs_x4(v: v128) -> v128 {
+        v128_and(v, u32x4_splat(0x7fff_ffff))
+    }
+
+    #[inline(always)]
+    fn min2_x4(a: v128, b: v128) -> v128 {
+        sel_x4(f32x4_lt(a, b), a, b)
+    }
+
+    #[inline(always)]
+    fn max2_x4(a: v128, b: v128) -> v128 {
+        sel_x4(f32x4_gt(a, b), a, b)
+    }
+
+    #[inline(always)]
+    fn screen_x4(cb: v128, cs: v128) -> v128 {
+        clamp01_pos_x4(f32x4_sub(f32x4_add(cb, cs), f32x4_mul(cb, cs)))
+    }
+
+    #[inline(always)]
+    fn color_dodge_x4(cb: v128, cs: v128) -> v128 {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let cb_zero = f32x4_eq(cb, zero);
+        let cs_one = f32x4_eq(cs, one);
+        let denom = sel_x4(cs_one, one, f32x4_sub(one, cs));
+        let q = clamp01_pos_x4(f32x4_div(cb, denom));
+        sel_x4(cb_zero, zero, sel_x4(cs_one, one, q))
+    }
+
+    #[inline(always)]
+    fn color_burn_x4(cb: v128, cs: v128) -> v128 {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let cb_one = f32x4_eq(cb, one);
+        let cs_zero = f32x4_eq(cs, zero);
+        let denom = sel_x4(cs_zero, one, cs);
+        let q = clamp01_pos_x4(f32x4_div(f32x4_sub(one, cb), denom));
+        let r = clamp01_pos_x4(f32x4_sub(one, q));
+        sel_x4(cb_one, one, sel_x4(cs_zero, zero, r))
+    }
+
+    #[inline(always)]
+    fn hard_light_x4(cb: v128, cs: v128) -> v128 {
+        let two_s = f32x4_mul(f32x4_splat(2.0), cs);
+        let lo = f32x4_mul(cb, two_s);
+        let hi = screen_x4(cb, f32x4_sub(two_s, f32x4_splat(1.0)));
+        sel_x4(f32x4_le(cs, f32x4_splat(0.5)), lo, hi)
+    }
+
+    #[inline(always)]
+    fn soft_light_x4(cb: v128, cs: v128) -> v128 {
+        let one = f32x4_splat(1.0);
+        let two_s = f32x4_mul(f32x4_splat(2.0), cs);
+        let lo_term = f32x4_mul(f32x4_mul(f32x4_sub(one, two_s), cb), f32x4_sub(one, cb));
+        let lo = clamp01_pos_x4(f32x4_sub(cb, lo_term));
+        let c1 = f32x4_sub(f32x4_mul(f32x4_splat(16.0), cb), f32x4_splat(12.0));
+        let c2 = f32x4_add(f32x4_mul(c1, cb), f32x4_splat(4.0));
+        let d_lo = f32x4_mul(c2, cb);
+        let d_hi = f32x4_sqrt(cb);
+        let d = sel_x4(f32x4_le(cb, f32x4_splat(0.25)), d_lo, d_hi);
+        let hi = clamp01_pos_x4(f32x4_add(
+            cb,
+            f32x4_mul(f32x4_sub(two_s, one), f32x4_sub(d, cb)),
+        ));
+        sel_x4(f32x4_le(cs, f32x4_splat(0.5)), lo, hi)
+    }
+
+    #[inline(always)]
+    fn vivid_light_x4(cb: v128, cs: v128) -> v128 {
+        let two_s = f32x4_mul(f32x4_splat(2.0), cs);
+        let lo = color_burn_x4(cb, two_s);
+        let hi = color_dodge_x4(cb, f32x4_sub(two_s, f32x4_splat(1.0)));
+        sel_x4(f32x4_le(cs, f32x4_splat(0.5)), lo, hi)
+    }
+
+    #[inline(always)]
+    fn pin_light_x4(cb: v128, cs: v128) -> v128 {
+        let two_s = f32x4_mul(f32x4_splat(2.0), cs);
+        let lo = min2_x4(cb, two_s);
+        let hi = max2_x4(cb, f32x4_sub(two_s, f32x4_splat(1.0)));
+        sel_x4(f32x4_le(cs, f32x4_splat(0.5)), lo, hi)
+    }
+
+    #[inline(always)]
+    fn divide_x4(cb: v128, cs: v128) -> v128 {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let cb_zero = f32x4_eq(cb, zero);
+        let cs_zero = f32x4_eq(cs, zero);
+        let denom = sel_x4(cs_zero, one, cs);
+        let q = clamp01_pos_x4(f32x4_div(cb, denom));
+        sel_x4(cb_zero, zero, sel_x4(cs_zero, one, q))
+    }
+
+    #[inline(always)]
+    fn w3c_lum_x4(c: [v128; 3]) -> v128 {
+        blend3_x4(
+            c[0],
+            c[1],
+            c[2],
+            scalar::BLEND_W3C_LUM_R,
+            scalar::BLEND_W3C_LUM_G,
+            scalar::BLEND_W3C_LUM_B,
+        )
+    }
+
+    #[inline(always)]
+    fn w3c_sat_x4(c: [v128; 3]) -> v128 {
+        let mn = min2_x4(min2_x4(c[0], c[1]), c[2]);
+        let mx = max2_x4(max2_x4(c[0], c[1]), c[2]);
+        f32x4_sub(mx, mn)
+    }
+
+    #[inline(always)]
+    fn w3c_clip_color_x4(mut c: [v128; 3]) -> [v128; 3] {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let l = w3c_lum_x4(c);
+        let n = min2_x4(min2_x4(c[0], c[1]), c[2]);
+        let x = max2_x4(max2_x4(c[0], c[1]), c[2]);
+
+        let n_lt0 = f32x4_lt(n, zero);
+        if v128_any_true(n_lt0) {
+            let denom = f32x4_sub(l, n);
+            let d_pos = f32x4_gt(denom, zero);
+            let safe_d = sel_x4(d_pos, denom, one);
+            for ch in &mut c {
+                let adj = f32x4_add(l, f32x4_div(f32x4_mul(f32x4_sub(*ch, l), l), safe_d));
+                *ch = sel_x4(n_lt0, sel_x4(d_pos, adj, zero), *ch);
+            }
+        }
+
+        let x_gt1 = f32x4_gt(x, one);
+        if v128_any_true(x_gt1) {
+            let denom = f32x4_sub(x, l);
+            let d_pos = f32x4_gt(denom, zero);
+            let safe_d = sel_x4(d_pos, denom, one);
+            let one_m_l = f32x4_sub(one, l);
+            for ch in &mut c {
+                let adj = f32x4_add(l, f32x4_div(f32x4_mul(f32x4_sub(*ch, l), one_m_l), safe_d));
+                *ch = sel_x4(x_gt1, sel_x4(d_pos, adj, one), *ch);
+            }
+        }
+
+        [
+            clamp01_pos_x4(c[0]),
+            clamp01_pos_x4(c[1]),
+            clamp01_pos_x4(c[2]),
+        ]
+    }
+
+    #[inline(always)]
+    fn w3c_set_lum_x4(c: [v128; 3], l: v128) -> [v128; 3] {
+        let d = f32x4_sub(l, w3c_lum_x4(c));
+        w3c_clip_color_x4([f32x4_add(c[0], d), f32x4_add(c[1], d), f32x4_add(c[2], d)])
+    }
+
+    #[inline(always)]
+    fn w3c_set_sat_ch_x4(
+        v: v128,
+        mn: v128,
+        mx: v128,
+        safe_span: v128,
+        s: v128,
+        active: v128,
+    ) -> v128 {
+        let zero = f32x4_splat(0.0);
+        let mid = f32x4_div(f32x4_mul(f32x4_sub(v, mn), s), safe_span);
+        let r = sel_x4(f32x4_eq(v, mx), s, mid);
+        let r = sel_x4(f32x4_eq(v, mn), zero, r);
+        sel_x4(active, r, zero)
+    }
+
+    #[inline(always)]
+    fn w3c_set_sat_x4(c: [v128; 3], s: v128) -> [v128; 3] {
+        let mn = min2_x4(min2_x4(c[0], c[1]), c[2]);
+        let mx = max2_x4(max2_x4(c[0], c[1]), c[2]);
+        let active = f32x4_gt(mx, mn);
+        let safe_span = sel_x4(active, f32x4_sub(mx, mn), f32x4_splat(1.0));
+        [
+            w3c_set_sat_ch_x4(c[0], mn, mx, safe_span, s, active),
+            w3c_set_sat_ch_x4(c[1], mn, mx, safe_span, s, active),
+            w3c_set_sat_ch_x4(c[2], mn, mx, safe_span, s, active),
+        ]
+    }
+
+    #[inline(always)]
+    fn blend_sep_ch_x4<const MODE: u8>(b: v128, s: v128) -> v128 {
+        let one = f32x4_splat(1.0);
+        let two = f32x4_splat(2.0);
+        match MODE {
+            0 => s,
+            1 => f32x4_mul(b, s),
+            2 => screen_x4(b, s),
+            3 => hard_light_x4(s, b),
+            4 => min2_x4(b, s),
+            5 => max2_x4(b, s),
+            6 => color_dodge_x4(b, s),
+            7 => color_burn_x4(b, s),
+            8 => hard_light_x4(b, s),
+            9 => soft_light_x4(b, s),
+            10 => abs_x4(f32x4_sub(b, s)),
+            11 => clamp01_pos_x4(f32x4_sub(f32x4_add(b, s), f32x4_mul(f32x4_mul(two, b), s))),
+            12 => clamp01_pos_x4(f32x4_add(b, s)),
+            13 => clamp01_pos_x4(f32x4_sub(f32x4_add(b, s), one)),
+            14 => vivid_light_x4(b, s),
+            15 => clamp01_pos_x4(f32x4_add(b, f32x4_sub(f32x4_mul(two, s), one))),
+            16 => pin_light_x4(b, s),
+            17 => sel_x4(f32x4_ge(f32x4_add(b, s), one), one, f32x4_splat(0.0)),
+            18 => clamp01_pos_x4(f32x4_sub(b, s)),
+            _ => divide_x4(b, s),
+        }
+    }
+
+    #[inline(always)]
+    fn blend_rgb_x4<const MODE: u8>(cb: [v128; 3], cs: [v128; 3]) -> [v128; 3] {
+        match MODE {
+            20 => w3c_set_lum_x4(w3c_set_sat_x4(cs, w3c_sat_x4(cb)), w3c_lum_x4(cb)),
+            21 => w3c_set_lum_x4(w3c_set_sat_x4(cb, w3c_sat_x4(cs)), w3c_lum_x4(cb)),
+            22 => w3c_set_lum_x4(cs, w3c_lum_x4(cb)),
+            23 => w3c_set_lum_x4(cb, w3c_lum_x4(cs)),
+            _ => [
+                blend_sep_ch_x4::<MODE>(cb[0], cs[0]),
+                blend_sep_ch_x4::<MODE>(cb[1], cs[1]),
+                blend_sep_ch_x4::<MODE>(cb[2], cs[2]),
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn blend_chunk_x4<const MODE: u8>(
+        d_chunk: &mut [[f32; 4]; 4],
+        s_chunk: &[[f32; 4]; 4],
+        eff: v128,
+        eff_pos: v128,
+        alpha: crate::SimdBlendAlpha,
+    ) {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let [sr, sg, sb, sa] = load_rgba_soa_x4(s_chunk);
+
+        if alpha == crate::SimdBlendAlpha::Opaque {
+            let [dr, dg, db, da] = load_rgba_soa_x4(d_chunk);
+            let cb = [
+                sanitize_unit_x4(dr),
+                sanitize_unit_x4(dg),
+                sanitize_unit_x4(db),
+            ];
+            let cs = [
+                sanitize_unit_x4(sr),
+                sanitize_unit_x4(sg),
+                sanitize_unit_x4(sb),
+            ];
+            let bm = blend_rgb_x4::<MODE>(cb, cs);
+            let inv = f32x4_sub(one, eff);
+            let o0 = clamp01_pos_x4(f32x4_add(f32x4_mul(inv, cb[0]), f32x4_mul(eff, bm[0])));
+            let o1 = clamp01_pos_x4(f32x4_add(f32x4_mul(inv, cb[1]), f32x4_mul(eff, bm[1])));
+            let o2 = clamp01_pos_x4(f32x4_add(f32x4_mul(inv, cb[2]), f32x4_mul(eff, bm[2])));
+            store_rgba_soa_x4(
+                d_chunk,
+                sel_x4(eff_pos, o0, dr),
+                sel_x4(eff_pos, o1, dg),
+                sel_x4(eff_pos, o2, db),
+                sel_x4(eff_pos, one, da),
+            );
+            return;
+        }
+
+        let as_raw = sanitize_unit_x4(sa);
+        let as_eff = f32x4_mul(as_raw, eff);
+        let active = f32x4_gt(as_eff, zero);
+        if !v128_any_true(active) {
+            return;
+        }
+
+        let [dr, dg, db, da] = load_rgba_soa_x4(d_chunk);
+        let ab = sanitize_unit_x4(da);
+        let mut cb = [
+            sanitize_unit_x4(dr),
+            sanitize_unit_x4(dg),
+            sanitize_unit_x4(db),
+        ];
+        let mut cs = [
+            sanitize_unit_x4(sr),
+            sanitize_unit_x4(sg),
+            sanitize_unit_x4(sb),
+        ];
+        if alpha == crate::SimdBlendAlpha::Premultiplied {
+            if !u32x4_all_true(f32x4_eq(ab, one)) {
+                let ab_pos = f32x4_gt(ab, zero);
+                let safe_ab = sel_x4(ab_pos, ab, one);
+                cb = [
+                    sel_x4(ab_pos, clamp01_pos_x4(f32x4_div(cb[0], safe_ab)), zero),
+                    sel_x4(ab_pos, clamp01_pos_x4(f32x4_div(cb[1], safe_ab)), zero),
+                    sel_x4(ab_pos, clamp01_pos_x4(f32x4_div(cb[2], safe_ab)), zero),
+                ];
+            }
+            if !u32x4_all_true(f32x4_eq(as_raw, one)) {
+                let as_pos = f32x4_gt(as_raw, zero);
+                let safe_as = sel_x4(as_pos, as_raw, one);
+                cs = [
+                    clamp01_pos_x4(f32x4_div(cs[0], safe_as)),
+                    clamp01_pos_x4(f32x4_div(cs[1], safe_as)),
+                    clamp01_pos_x4(f32x4_div(cs[2], safe_as)),
+                ];
+            }
+        }
+
+        let bm = blend_rgb_x4::<MODE>(cb, cs);
+        let inv_ab = f32x4_sub(one, ab);
+        let inv_as = f32x4_sub(one, as_eff);
+        let w_b = f32x4_mul(inv_as, ab);
+        let w_s = f32x4_mul(as_eff, inv_ab);
+        let w_m = f32x4_mul(as_eff, ab);
+        let ao = clamp01_pos_x4(f32x4_add(as_eff, w_b));
+        let p0 = f32x4_add(
+            f32x4_add(f32x4_mul(w_b, cb[0]), f32x4_mul(w_s, cs[0])),
+            f32x4_mul(w_m, bm[0]),
+        );
+        let p1 = f32x4_add(
+            f32x4_add(f32x4_mul(w_b, cb[1]), f32x4_mul(w_s, cs[1])),
+            f32x4_mul(w_m, bm[1]),
+        );
+        let p2 = f32x4_add(
+            f32x4_add(f32x4_mul(w_b, cb[2]), f32x4_mul(w_s, cs[2])),
+            f32x4_mul(w_m, bm[2]),
+        );
+
+        let (o0, o1, o2, oa) = if alpha == crate::SimdBlendAlpha::Premultiplied {
+            (
+                min2_x4(clamp01_pos_x4(p0), ao),
+                min2_x4(clamp01_pos_x4(p1), ao),
+                min2_x4(clamp01_pos_x4(p2), ao),
+                ao,
+            )
+        } else if u32x4_all_true(f32x4_eq(ao, one)) {
+            (
+                clamp01_pos_x4(p0),
+                clamp01_pos_x4(p1),
+                clamp01_pos_x4(p2),
+                ao,
+            )
+        } else {
+            let ao_pos = f32x4_gt(ao, zero);
+            let safe_ao = sel_x4(ao_pos, ao, one);
+            (
+                sel_x4(ao_pos, clamp01_pos_x4(f32x4_div(p0, safe_ao)), zero),
+                sel_x4(ao_pos, clamp01_pos_x4(f32x4_div(p1, safe_ao)), zero),
+                sel_x4(ao_pos, clamp01_pos_x4(f32x4_div(p2, safe_ao)), zero),
+                sel_x4(ao_pos, ao, zero),
+            )
+        };
+
+        store_rgba_soa_x4(
+            d_chunk,
+            sel_x4(active, o0, dr),
+            sel_x4(active, o1, dg),
+            sel_x4(active, o2, db),
+            sel_x4(active, oa, da),
+        );
+    }
+
+    fn blend_loop_x4<const MODE: u8>(
+        d_chunks: &mut [[[f32; 4]; 4]],
+        s_chunks: &[[[f32; 4]; 4]],
+        m_chunks: Option<&[[f32; 4]]>,
+        op: f32,
+        alpha: crate::SimdBlendAlpha,
+    ) {
+        let op_v = f32x4_splat(op);
+        let zero = f32x4_splat(0.0);
+        match m_chunks {
+            Some(mc) => {
+                for ((dc, sc), m) in d_chunks.iter_mut().zip(s_chunks.iter()).zip(mc.iter()) {
+                    // SAFETY: `m` holds 4 contiguous readable `f32`s (16 bytes);
+                    // `v128_load` permits unaligned addresses.
+                    let mv = unsafe { v128_load(m.as_ptr().cast::<v128>()) };
+                    let eff = f32x4_mul(op_v, sanitize_unit_x4(mv));
+                    let eff_pos = f32x4_gt(eff, zero);
+                    if !v128_any_true(eff_pos) {
+                        continue;
+                    }
+                    blend_chunk_x4::<MODE>(dc, sc, eff, eff_pos, alpha);
+                }
+            }
+            None => {
+                let all_on = u32x4_splat(0xffff_ffff);
+                for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                    blend_chunk_x4::<MODE>(dc, sc, op_v, all_on, alpha);
+                }
+            }
+        }
+    }
+
+    /// `wasm32` `simd128` implementation of [`crate::blend_mode_rgba_f32`].
+    pub(crate) fn blend_mode_rgba_f32(
+        dst: &mut [[f32; 4]],
+        src: &[[f32; 4]],
+        mask: Option<&[f32]>,
+        params: &crate::SimdBlendParams,
+    ) {
+        use crate::SimdBlendMode as M;
+        let mut n = dst.len().min(src.len());
+        if let Some(m) = mask {
+            n = n.min(m.len());
+        }
+        let op = scalar::blend_sanitize_unit(params.opacity);
+        if n == 0 || op <= 0.0 {
+            return;
+        }
+        let (dc, d_tail) = dst[..n].as_chunks_mut::<4>();
+        let (sc, s_tail) = src[..n].as_chunks::<4>();
+        let (mc, m_tail) = match mask {
+            Some(m) => {
+                let (c, t) = m[..n].as_chunks::<4>();
+                (Some(c), Some(t))
+            }
+            None => (None, None),
+        };
+        let a = params.alpha;
+        match params.mode {
+            M::Normal => blend_loop_x4::<0>(dc, sc, mc, op, a),
+            M::Multiply => blend_loop_x4::<1>(dc, sc, mc, op, a),
+            M::Screen => blend_loop_x4::<2>(dc, sc, mc, op, a),
+            M::Overlay => blend_loop_x4::<3>(dc, sc, mc, op, a),
+            M::Darken => blend_loop_x4::<4>(dc, sc, mc, op, a),
+            M::Lighten => blend_loop_x4::<5>(dc, sc, mc, op, a),
+            M::ColorDodge => blend_loop_x4::<6>(dc, sc, mc, op, a),
+            M::ColorBurn => blend_loop_x4::<7>(dc, sc, mc, op, a),
+            M::HardLight => blend_loop_x4::<8>(dc, sc, mc, op, a),
+            M::SoftLight => blend_loop_x4::<9>(dc, sc, mc, op, a),
+            M::Difference => blend_loop_x4::<10>(dc, sc, mc, op, a),
+            M::Exclusion => blend_loop_x4::<11>(dc, sc, mc, op, a),
+            M::LinearDodge => blend_loop_x4::<12>(dc, sc, mc, op, a),
+            M::LinearBurn => blend_loop_x4::<13>(dc, sc, mc, op, a),
+            M::VividLight => blend_loop_x4::<14>(dc, sc, mc, op, a),
+            M::LinearLight => blend_loop_x4::<15>(dc, sc, mc, op, a),
+            M::PinLight => blend_loop_x4::<16>(dc, sc, mc, op, a),
+            M::HardMix => blend_loop_x4::<17>(dc, sc, mc, op, a),
+            M::Subtract => blend_loop_x4::<18>(dc, sc, mc, op, a),
+            M::Divide => blend_loop_x4::<19>(dc, sc, mc, op, a),
+            M::Hue => blend_loop_x4::<20>(dc, sc, mc, op, a),
+            M::Saturation => blend_loop_x4::<21>(dc, sc, mc, op, a),
+            M::Color => blend_loop_x4::<22>(dc, sc, mc, op, a),
+            M::Luminosity => blend_loop_x4::<23>(dc, sc, mc, op, a),
+        }
+        if !d_tail.is_empty() {
+            scalar::blend_mode_rgba_f32(d_tail, s_tail, m_tail, params);
+        }
+    }
+
+    #[inline(always)]
+    fn mask_falloff_x4(
+        coord: v128,
+        edge0: v128,
+        inv_f: v128,
+        feathered: bool,
+        smoothstep: bool,
+        invert: bool,
+    ) -> v128 {
+        let one = f32x4_splat(1.0);
+        let f = if feathered {
+            let t = f32x4_mul(f32x4_sub(coord, edge0), inv_f);
+            if smoothstep {
+                smoothstep01_x4(t)
+            } else {
+                clamp01_pos_x4(t)
+            }
+        } else {
+            sel_x4(f32x4_le(coord, edge0), f32x4_splat(0.0), one)
+        };
+        if invert { f } else { f32x4_sub(one, f) }
+    }
+
+    #[inline(always)]
+    fn mask_ramp_out_x4(dist: v128, tol: v128, inv_s: v128, feathered: bool) -> v128 {
+        let one = f32x4_splat(1.0);
+        if feathered {
+            f32x4_sub(one, smoothstep01_x4(f32x4_mul(f32x4_sub(dist, tol), inv_s)))
+        } else {
+            sel_x4(f32x4_le(dist, tol), one, f32x4_splat(0.0))
+        }
+    }
+
+    /// `wasm32` `simd128` implementation of [`crate::mask_eval_f32`].
+    pub(crate) fn mask_eval_f32(out: &mut [f32], params: &crate::SimdMaskParams<'_>) {
+        match *params {
+            crate::SimdMaskParams::Linear {
+                x0,
+                y,
+                start_x,
+                start_y,
+                dir_x,
+                dir_y,
+                edge0,
+                inv_feather,
+                smoothstep,
+                invert,
+            } => {
+                if !scalar::mask_x_fits_i32(x0, out.len()) {
+                    scalar::mask_eval_f32(out, params);
+                    return;
+                }
+                let (chunks, tail) = out.as_chunks_mut::<4>();
+                let done = chunks.len() * 4;
+                let half = f32x4_splat(0.5);
+                let sx = f32x4_splat(start_x);
+                let dx_v = f32x4_splat(dir_x);
+                let y_term = f32x4_splat((((y as f32) + 0.5) - start_y) * dir_y);
+                let e0 = f32x4_splat(edge0);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = f32x4_splat(inv_feather);
+                let mut xi = i32x4_add(i32x4_splat(x0 as i32), i32x4(0, 1, 2, 3));
+                let step = i32x4_splat(4);
+                for chunk in chunks {
+                    let px = f32x4_add(f32x4_convert_i32x4(xi), half);
+                    let t = f32x4_add(f32x4_mul(f32x4_sub(px, sx), dx_v), y_term);
+                    let v = mask_falloff_x4(t, e0, inv_f, feathered, smoothstep, invert);
+                    // SAFETY: `chunk` holds 4 contiguous writable `f32`s (16 bytes);
+                    // `v128_store` permits unaligned addresses.
+                    unsafe { v128_store(chunk.as_mut_ptr().cast::<v128>(), v) };
+                    xi = i32x4_add(xi, step);
+                }
+                if !tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Linear {
+                        x0: x0.wrapping_add(done as u32),
+                        y,
+                        start_x,
+                        start_y,
+                        dir_x,
+                        dir_y,
+                        edge0,
+                        inv_feather,
+                        smoothstep,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::Radial {
+                x0,
+                y,
+                center_x,
+                center_y,
+                m00,
+                m01,
+                m10,
+                m11,
+                inner,
+                inv_feather,
+                smoothstep,
+                invert,
+            } => {
+                if !scalar::mask_x_fits_i32(x0, out.len()) {
+                    scalar::mask_eval_f32(out, params);
+                    return;
+                }
+                let (chunks, tail) = out.as_chunks_mut::<4>();
+                let done = chunks.len() * 4;
+                let half = f32x4_splat(0.5);
+                let cx = f32x4_splat(center_x);
+                let dy = ((y as f32) + 0.5) - center_y;
+                let m00_v = f32x4_splat(m00);
+                let m10_v = f32x4_splat(m10);
+                let uy = f32x4_splat(dy * m01);
+                let vy = f32x4_splat(dy * m11);
+                let inner_v = f32x4_splat(inner);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = f32x4_splat(inv_feather);
+                let mut xi = i32x4_add(i32x4_splat(x0 as i32), i32x4(0, 1, 2, 3));
+                let step = i32x4_splat(4);
+                for chunk in chunks {
+                    let dx = f32x4_sub(f32x4_add(f32x4_convert_i32x4(xi), half), cx);
+                    let u = f32x4_add(f32x4_mul(dx, m00_v), uy);
+                    let v = f32x4_add(f32x4_mul(dx, m10_v), vy);
+                    let r = f32x4_sqrt(f32x4_add(f32x4_mul(u, u), f32x4_mul(v, v)));
+                    let out_v = mask_falloff_x4(r, inner_v, inv_f, feathered, smoothstep, invert);
+                    // SAFETY: `chunk` holds 4 contiguous writable `f32`s (16 bytes);
+                    // `v128_store` permits unaligned addresses.
+                    unsafe { v128_store(chunk.as_mut_ptr().cast::<v128>(), out_v) };
+                    xi = i32x4_add(xi, step);
+                }
+                if !tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Radial {
+                        x0: x0.wrapping_add(done as u32),
+                        y,
+                        center_x,
+                        center_y,
+                        m00,
+                        m01,
+                        m10,
+                        m11,
+                        inner,
+                        inv_feather,
+                        smoothstep,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::Luminosity {
+                rgba,
+                lo,
+                hi,
+                inv_feather,
+                invert,
+            } => {
+                let n = out.len().min(rgba.len());
+                let (o_chunks, o_tail) = out[..n].as_chunks_mut::<4>();
+                let (s_chunks, s_tail) = rgba[..n].as_chunks::<4>();
+                let lo_v = f32x4_splat(lo);
+                let hi_v = f32x4_splat(hi);
+                let feathered = inv_feather.is_finite() && inv_feather > 0.0;
+                let inv_f = f32x4_splat(inv_feather);
+                let one = f32x4_splat(1.0);
+                let zero = f32x4_splat(0.0);
+                for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let [r, g, b, _] = load_rgba_soa_x4(sc);
+                    let y = max0_pos_x4(clamp_finite_x4(blend3_x4(
+                        sanitize_finite_x4(r),
+                        sanitize_finite_x4(g),
+                        sanitize_finite_x4(b),
+                        GRADE_LUMA_R,
+                        GRADE_LUMA_G,
+                        GRADE_LUMA_B,
+                    )));
+                    let v = if feathered {
+                        let w_lo =
+                            f32x4_sub(one, smoothstep01_x4(f32x4_mul(f32x4_sub(lo_v, y), inv_f)));
+                        let w_hi =
+                            f32x4_sub(one, smoothstep01_x4(f32x4_mul(f32x4_sub(y, hi_v), inv_f)));
+                        f32x4_mul(w_lo, w_hi)
+                    } else {
+                        let inside = v128_and(f32x4_ge(y, lo_v), f32x4_le(y, hi_v));
+                        sel_x4(inside, one, zero)
+                    };
+                    let out_v = if invert { f32x4_sub(one, v) } else { v };
+                    // SAFETY: `oc` holds 4 contiguous writable `f32`s (16 bytes);
+                    // `v128_store` permits unaligned addresses.
+                    unsafe { v128_store(oc.as_mut_ptr().cast::<v128>(), out_v) };
+                }
+                if !o_tail.is_empty() {
+                    let tp = crate::SimdMaskParams::Luminosity {
+                        rgba: s_tail,
+                        lo,
+                        hi,
+                        inv_feather,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(o_tail, &tp);
+                }
+            }
+            crate::SimdMaskParams::ColorRange {
+                rgba,
+                target_l,
+                target_a,
+                target_b,
+                target_chroma,
+                target_oct,
+                dist_tol,
+                chroma_tol,
+                hue_tol_oct,
+                inv_smooth,
+                inv_hue_smooth_oct,
+                use_hue,
+                invert,
+            } => {
+                let n = out.len().min(rgba.len());
+                let (o_chunks, o_tail) = out[..n].as_chunks_mut::<4>();
+                let (s_chunks, s_tail) = rgba[..n].as_chunks::<4>();
+                let tl = f32x4_splat(target_l);
+                let ta = f32x4_splat(target_a);
+                let tb = f32x4_splat(target_b);
+                let tc = f32x4_splat(target_chroma);
+                let toct = f32x4_splat(target_oct);
+                let dtol = f32x4_splat(dist_tol);
+                let ctol = f32x4_splat(chroma_tol);
+                let htol = f32x4_splat(hue_tol_oct);
+                let s_feath = inv_smooth.is_finite() && inv_smooth > 0.0;
+                let h_feath = inv_hue_smooth_oct.is_finite() && inv_hue_smooth_oct > 0.0;
+                let inv_s = f32x4_splat(inv_smooth);
+                let inv_hs = f32x4_splat(inv_hue_smooth_oct);
+                let one = f32x4_splat(1.0);
+                let zero = f32x4_splat(0.0);
+                let four = f32x4_splat(4.0);
+                let eight = f32x4_splat(8.0);
+                let eps = f32x4_splat(GRADE_HUE_NEUTRAL_EPS);
+                for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let [r, g, b, _] = load_rgba_soa_x4(sc);
+                    let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_x4([
+                        sanitize_finite_x4(r),
+                        sanitize_finite_x4(g),
+                        sanitize_finite_x4(b),
+                    ]);
+                    let dl = f32x4_sub(ok_l, tl);
+                    let da = f32x4_sub(ok_a, ta);
+                    let db = f32x4_sub(ok_b, tb);
+                    let dist = f32x4_sqrt(f32x4_add(
+                        f32x4_add(f32x4_mul(dl, dl), f32x4_mul(da, da)),
+                        f32x4_mul(db, db),
+                    ));
+                    let chroma =
+                        f32x4_sqrt(f32x4_add(f32x4_mul(ok_a, ok_a), f32x4_mul(ok_b, ok_b)));
+                    let dc = abs_x4(f32x4_sub(chroma, tc));
+                    let w_dist = mask_ramp_out_x4(dist, dtol, inv_s, s_feath);
+                    let w_chroma = mask_ramp_out_x4(dc, ctol, inv_s, s_feath);
+                    let w_hue = if use_hue {
+                        let oct = atan2_octants_x4(ok_b, ok_a);
+                        let raw = abs_x4(f32x4_sub(oct, toct));
+                        let dh = sel_x4(f32x4_gt(raw, four), f32x4_sub(eight, raw), raw);
+                        let wh = mask_ramp_out_x4(dh, htol, inv_hs, h_feath);
+                        sel_x4(f32x4_gt(chroma, eps), wh, zero)
+                    } else {
+                        one
+                    };
+                    let v = f32x4_mul(f32x4_mul(w_dist, w_chroma), w_hue);
+                    let out_v = if invert { f32x4_sub(one, v) } else { v };
+                    // SAFETY: `oc` holds 4 contiguous writable `f32`s (16 bytes);
+                    // `v128_store` permits unaligned addresses.
+                    unsafe { v128_store(oc.as_mut_ptr().cast::<v128>(), out_v) };
+                }
+                if !o_tail.is_empty() {
+                    let tp = crate::SimdMaskParams::ColorRange {
+                        rgba: s_tail,
+                        target_l,
+                        target_a,
+                        target_b,
+                        target_chroma,
+                        target_oct,
+                        dist_tol,
+                        chroma_tol,
+                        hue_tol_oct,
+                        inv_smooth,
+                        inv_hue_smooth_oct,
+                        use_hue,
+                        invert,
+                    };
+                    scalar::mask_eval_f32(o_tail, &tp);
+                }
+            }
         }
     }
 }

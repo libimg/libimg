@@ -1670,3 +1670,21 @@ pub use libimg_ops::{
 
 #[cfg(not(target_arch = "wasm32"))]
 const _: () = assert!(DEFAULT_GRADE_WORKERS == DEFAULT_TRANSPORT_WORKERS);
+
+// M26 Wave 2 mathematical blend modes, mask primitives & mask-sparse 256×256
+// halo-tiled scheduler re-exports (appended at EOF so `wasm32` panic-location
+// line numbers remain byte-identical).
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    BlendMode, BlendOptions, ColorRangeMask, GuidedEdgeRefine, HaloTileJob, HaloTileRect,
+    LinearGradientMask, LuminosityRangeMask, MASK_SUMMARY_TILE_SIZE, MAX_COLOR_RANGE_AB,
+    MAX_COLOR_RANGE_HUE_DEG, MAX_COLOR_RANGE_TOLERANCE, MAX_GUIDED_REFINE_EPS,
+    MAX_GUIDED_REFINE_RADIUS, MAX_MASK_COORD, MAX_MASK_RANGE_LUMA, MAX_MASK_ROTATION_RAD,
+    MIN_GUIDED_REFINE_EPS, MIN_MASK_SPAN, MaskFalloff, MaskSpec, MaskTileRect, MaskTileSummary,
+    PreparedColorRange, PreparedLinearGradient, PreparedLuminosityRange, PreparedMask,
+    PreparedRadialGradient, RadialGradientMask, SparseHaloConfig, SparseTileMut, SparseTileStats,
+    TileMaskCoverage, blend_rgba_f32, blend_rgba_f32_parallel, blend_rgba_f32_sparse_parallel,
+    blend_span_rgba_f32, blend_tile_rgba_f32, for_each_indexed_chunk_parallel,
+    for_each_sparse_tile_strip_parallel, sanitize_mask_coverage,
+    try_for_each_sparse_halo_tile_parallel, try_for_each_sparse_halo_tile_with_scratch,
+};

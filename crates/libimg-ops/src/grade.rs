@@ -73,7 +73,7 @@ pub const DEFAULT_HUE_CHROMA_GATE: f32 = 0.02;
 pub const IDENTITY_MATRIX_3X3: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 const CHUNK_ALIGN_PX: usize = 64;
-const HUE_NEUTRAL_CHROMA_EPS: f32 = 1.0e-6;
+pub(crate) const HUE_NEUTRAL_CHROMA_EPS: f32 = 1.0e-6;
 const CBRT_SMALL_THRESHOLD: f32 = 1.0e-12;
 const CBRT_MAGIC: u32 = 0x2a51_7d3c;
 const TWO_POW_24: f32 = f32::from_bits((127 + 24) << 23);
@@ -84,9 +84,9 @@ const LOG2_BIAS_BITS: u32 = 0x3f80_0000 - SQRT_HALF_BITS;
 const INV_THREE: f32 = 1.0 / 3.0;
 
 // Rec.709 relative luminance weights (matching `crate::color::eval_rgb_to_luma`).
-const LUMA_R: f32 = 0.2126;
-const LUMA_G: f32 = 0.7152;
-const LUMA_B: f32 = 0.0722;
+pub(crate) const LUMA_R: f32 = 0.2126;
+pub(crate) const LUMA_G: f32 = 0.7152;
+pub(crate) const LUMA_B: f32 = 0.0722;
 
 // Clean-room FMA-free near-minimax polynomial coefficients (ascending powers),
 // mirrored identically in `libimg-simd` for 0-ULP cross-ISA parity.
@@ -1255,7 +1255,7 @@ pub fn default_grade_workers() -> usize {
         .clamp(1, DEFAULT_GRADE_WORKERS)
 }
 
-fn resolve_grade_workers(max_workers: Option<usize>) -> ImgResult<usize> {
+pub(crate) fn resolve_grade_workers(max_workers: Option<usize>) -> ImgResult<usize> {
     match max_workers {
         Some(0) => Err(ImgError::malformed_bounds(
             "grade max_workers must be at least 1",
@@ -1390,7 +1390,7 @@ fn validate_tile_bounds(
 // Validation & curve compilation helpers
 // ============================================================================
 
-fn check_scalar_range(v: f32, lo: f32, hi: f32, label: &str) -> ImgResult<()> {
+pub(crate) fn check_scalar_range(v: f32, lo: f32, hi: f32, label: &str) -> ImgResult<()> {
     if !v.is_finite() || v < lo || v > hi {
         return Err(ImgError::malformed(
             format!("{label} must be finite in [{lo}, {hi}]"),
@@ -1491,7 +1491,7 @@ fn compile_channel_curves(
 // ============================================================================
 
 #[inline(always)]
-fn sanitize_finite(v: f32) -> f32 {
+pub(crate) fn sanitize_finite(v: f32) -> f32 {
     if (v.to_bits() & 0x7fff_ffff) <= 0x7f7f_ffff {
         v
     } else {
@@ -1509,12 +1509,12 @@ pub(crate) fn sanitize_rgb(rgb: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline(always)]
-fn max0_pos(v: f32) -> f32 {
+pub(crate) fn max0_pos(v: f32) -> f32 {
     if v > 0.0 { v } else { 0.0 }
 }
 
 #[inline(always)]
-fn clamp01_pos(v: f32) -> f32 {
+pub(crate) fn clamp01_pos(v: f32) -> f32 {
     if v > 0.0 {
         if v < 1.0 { v } else { 1.0 }
     } else {
@@ -1522,8 +1522,15 @@ fn clamp01_pos(v: f32) -> f32 {
     }
 }
 
+/// Map non-finite (`NaN`, `±Inf`) and non-positive (`<= 0.0`, including `-0.0`)
+/// values to `+0.0`, and clamp finite values `>= 1.0` to `1.0`.
 #[inline(always)]
-fn smoothstep01(t: f32) -> f32 {
+pub(crate) fn sanitize_unit(v: f32) -> f32 {
+    clamp01_pos(sanitize_finite(v))
+}
+
+#[inline(always)]
+pub(crate) fn smoothstep01(t: f32) -> f32 {
     let u = clamp01_pos(t);
     (u * u) * (3.0 - 2.0 * u)
 }
@@ -1602,7 +1609,7 @@ fn fast_cbrt_nonneg(x: f32) -> f32 {
 }
 
 #[inline(always)]
-fn atan2_octants(b: f32, a: f32) -> f32 {
+pub(crate) fn atan2_octants(b: f32, a: f32) -> f32 {
     let ax = f32::from_bits(a.to_bits() & 0x7fff_ffff);
     let ay = f32::from_bits(b.to_bits() & 0x7fff_ffff);
     let swap = ay > ax;
@@ -1710,8 +1717,11 @@ pub(crate) fn eval_zones_rgb(mut rgb: [f32; 3], z: &PreparedZoneGrade) -> [f32; 
     rgb
 }
 
+/// Strictly FMA-free Ottosson 2020 linear sRGB (D65) -> OKLab `[L, a, b]`
+/// matching `libimg-simd` to 0 ULP. Expects finite `rgb` (negative channels
+/// clamp to `+0.0`).
 #[inline(always)]
-pub(crate) fn eval_hue_bands_rgb(rgb: [f32; 3], hb: &PreparedHueBands) -> [f32; 3] {
+pub(crate) fn linear_srgb_to_oklab_fast(rgb: [f32; 3]) -> [f32; 3] {
     let r = max0_pos(rgb[0]);
     let g = max0_pos(rgb[1]);
     let b = max0_pos(rgb[2]);
@@ -1725,9 +1735,16 @@ pub(crate) fn eval_hue_bands_rgb(rgb: [f32; 3], hb: &PreparedHueBands) -> [f32; 
     let m_ = fast_cbrt_nonneg(m);
     let s_ = fast_cbrt_nonneg(s);
 
-    let ok_l = (0.210_454_26 * l_ + 0.793_617_8 * m_) - 0.004_072_047 * s_;
-    let ok_a = (1.977_998_5 * l_ - 2.428_592_2 * m_) + 0.450_593_7 * s_;
-    let ok_b = (0.025_904_037 * l_ + 0.782_771_77 * m_) - 0.808_675_77 * s_;
+    [
+        (0.210_454_26 * l_ + 0.793_617_8 * m_) - 0.004_072_047 * s_,
+        (1.977_998_5 * l_ - 2.428_592_2 * m_) + 0.450_593_7 * s_,
+        (0.025_904_037 * l_ + 0.782_771_77 * m_) - 0.808_675_77 * s_,
+    ]
+}
+
+#[inline(always)]
+pub(crate) fn eval_hue_bands_rgb(rgb: [f32; 3], hb: &PreparedHueBands) -> [f32; 3] {
+    let [ok_l, ok_a, ok_b] = linear_srgb_to_oklab_fast(rgb);
 
     let chroma = (ok_a * ok_a + ok_b * ok_b).sqrt();
     let (nl, na, nb) = if chroma > HUE_NEUTRAL_CHROMA_EPS {
