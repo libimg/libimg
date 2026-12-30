@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Boundary, schema, cost-accuracy, and parity tests for `libimg-agent` MCP `tools/call`
-//! and the `libimg` CLI (`libimg plan --dry-run`, `env!("CARGO_BIN_EXE_libimg")`):
+//! and the `img` CLI (`img plan --dry-run`, `env!("CARGO_BIN_EXE_img")`):
 //! - every MCP tool (7/7) and every registered `OpRegistry` op (37/37: 22 point + 10
 //!   spatial/stencil + 5 Porter-Duff) schema resolution, valid execution, and
 //!   unknown-parameter rejection,
@@ -48,7 +48,7 @@ fn prop_config(default_cases: u32) -> ProptestConfig {
 }
 
 fn libimg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libimg")
+    env!("CARGO_BIN_EXE_img")
 }
 
 fn write_image(path: &Path, img: &DecodedImage, fmt: CodecFormat) -> Vec<u8> {

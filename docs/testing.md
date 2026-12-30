@@ -160,7 +160,7 @@ Each format family is isolated in its own feature-gated integration test binary:
   `inspect_icc_profile`, and M22 W1 R2 P3 regressions (paired with
   `crates/libimg-agent/tests/m22_w2_probe_and_export.rs` covering 45 MP DNG
   zero-mosaic-read `probe --agent` NDJSON, burst/bracket clustering,
-  `LIBIMG_AGENT=1`, MCP `probe`, single-decode multi-branch `srcset` & UltraHDR
+  `IMG_AGENT=1` / `LIBIMG_AGENT=1`, MCP `probe`, single-decode multi-branch `srcset` & UltraHDR
   exports (incl. 1-ch vs. 3-ch `multichannel_gain_map` /
   `--multichannel-gain-map` and canonical `content_hash` compatibility),
   `MetadataPolicy` redaction, deterministic JSON/NDJSON manifests, and
@@ -187,6 +187,11 @@ Each format family is isolated in its own feature-gated integration test binary:
   (`crates/libimg-agent/examples/mudroom_pipeline.rs`) and companion CLI script
   (`examples/mudroom_cli_pipeline.sh`), verifying `libimg.probe@v1`,
   `libimg.manifest@v1`, contact sheet, and 3-way XMP merge outputs
+- `crates/libimg-agent/tests/img_cli_human_and_agent.rs` — `img` CLI binary
+  integration tests covering grouped `--help`, `img info` alias, default
+  human-readable views across commands and errors, `--no-color` / `NO_COLOR`
+  ANSI-free output, `IMG_*` environment variables with `LIBIMG_*` fallback and
+  precedence, and strict `--agent` / `--json` / `--ndjson` / `img mcp` parity
 - `m24_w1_prog_jpeg_and_png.rs` — `ImgContext` facade tests for progressive
   `SOF2` JPEG encoding (`JpegProgressiveOptions`, round-trip, metadata, budget)
   and ultra-fast PNG encoding (non-`wasm32`; paired with

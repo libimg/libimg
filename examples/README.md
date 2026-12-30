@@ -52,11 +52,11 @@ Per-frame sidecars named `<stem>.base.xmp`, `<stem>.ours.xmp`, and
 `<stem>.theirs.xmp` next to each input are merged automatically (or override
 with `--xmp-base`, `--xmp-ours`, `--xmp-theirs`).
 
-### Run the companion `libimg` CLI shell workflow
+### Run the companion `img` CLI shell workflow
 
 ```sh
 ./examples/mudroom_cli_pipeline.sh /tmp/mudroom-cli-out
 ```
 
-Set `LIBIMG_BIN` and `MUDROOM_EXAMPLE_BIN` to point at prebuilt binaries and
-skip `cargo run`.
+Set `IMG_BIN` (falls back to `LIBIMG_BIN`) and `MUDROOM_EXAMPLE_BIN` to point at
+prebuilt binaries and skip `cargo run`.

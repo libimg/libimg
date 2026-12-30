@@ -13,7 +13,7 @@ categories = ["multimedia::images", "command-line-utilities"]
 exclude = ["tests/"]
 
 [[bin]]
-name = "libimg"
+name = "img"
 path = "src/main.rs"
 doc = false
 

@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 fn libimg_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_libimg"))
+    PathBuf::from(env!("CARGO_BIN_EXE_img"))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -782,8 +782,9 @@ fn agent_probe_ndjson_clustering_cli_env_and_mcp() {
     assert!(!err_rec.ok);
     assert!(err_rec.error.unwrap().remediation.is_some());
 
-    // CLI `--agent` == `LIBIMG_AGENT=1`, compact single-line NDJSON, zero ANSI.
+    // CLI `--agent` == `IMG_AGENT=1` == `LIBIMG_AGENT=1`, compact single-line NDJSON, zero ANSI.
     let out_flag = Command::new(libimg_bin())
+        .env_remove("IMG_AGENT")
         .env_remove("LIBIMG_AGENT")
         .args(["probe", "--agent"])
         .args([&b2, &b1])
@@ -795,6 +796,7 @@ fn agent_probe_ndjson_clustering_cli_env_and_mcp() {
         String::from_utf8_lossy(&out_flag.stderr)
     );
     let out_env = Command::new(libimg_bin())
+        .env_remove("IMG_AGENT")
         .env("LIBIMG_AGENT", "1")
         .arg("probe")
         .args([&b1, &b2])
@@ -802,6 +804,15 @@ fn agent_probe_ndjson_clustering_cli_env_and_mcp() {
         .unwrap();
     assert!(out_env.status.success());
     assert_eq!(out_flag.stdout, out_env.stdout);
+    let out_img_env = Command::new(libimg_bin())
+        .env("IMG_AGENT", "1")
+        .env_remove("LIBIMG_AGENT")
+        .arg("probe")
+        .args([&b1, &b2])
+        .output()
+        .unwrap();
+    assert!(out_img_env.status.success());
+    assert_eq!(out_flag.stdout, out_img_env.stdout);
     assert!(!out_flag.stdout.contains(&0x1b));
     let lines: Vec<&str> = std::str::from_utf8(&out_flag.stdout)
         .unwrap()
@@ -812,15 +823,21 @@ fn agent_probe_ndjson_clustering_cli_env_and_mcp() {
     assert!(r0.path.ends_with("01_burst_a.jpg"));
     assert_eq!(r0.burst_id.as_deref(), Some("b0000"));
 
-    // `--format human` overrides `LIBIMG_AGENT=1`.
+    // `--format human` overrides `LIBIMG_AGENT=1` (and stays ANSI-free).
     let out_human = Command::new(libimg_bin())
+        .env_remove("IMG_AGENT")
         .env("LIBIMG_AGENT", "1")
         .args(["--format", "human", "probe"])
         .arg(&b1)
         .output()
         .unwrap();
     assert!(out_human.status.success());
-    assert!(String::from_utf8_lossy(&out_human.stdout).contains("container=jpeg"));
+    let human_text = String::from_utf8_lossy(&out_human.stdout);
+    assert!(!out_human.stdout.contains(&0x1b));
+    assert!(
+        human_text.contains("Format") && human_text.contains("jpeg"),
+        "{human_text}"
+    );
 
     // CLI `probe --exif --icc --xmp` compact JSON.
     let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
@@ -851,8 +868,9 @@ fn agent_probe_ndjson_clustering_cli_env_and_mcp() {
     )
     .unwrap();
     let out_meta = Command::new(libimg_bin())
+        .env_remove("IMG_AGENT")
         .env_remove("LIBIMG_AGENT")
-        .args(["probe", "--exif", "--icc", "--xmp"])
+        .args(["--json", "probe", "--exif", "--icc", "--xmp"])
         .arg(&rich_path)
         .output()
         .unwrap();

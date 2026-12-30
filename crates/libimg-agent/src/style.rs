@@ -790,7 +790,7 @@ impl DagApplyStyleOp {
                     format!("node `{node_id}` parameter `profile` must be an inline StyleProfile JSON object"),
                     Some(node_id.to_owned()),
                     Some(
-                        "DAG `apply_style` is path-free; pass an inline StyleProfile object or use `libimg apply-style --profile <path>`."
+                        "DAG `apply_style` is path-free; pass an inline StyleProfile object or use `img apply-style --profile <path>`."
                             .to_owned(),
                     ),
                 ));
@@ -813,7 +813,7 @@ impl DagApplyStyleOp {
                     ),
                     Some(node_id.to_owned()),
                     Some(
-                        "Use `libimg apply-style --profile <path> --cube <lut.cube>` (or MCP `apply_style`) for profiles with an external `.cube` LUT, or fit without `--cube`."
+                        "Use `img apply-style --profile <path> --cube <lut.cube>` (or MCP `apply_style`) for profiles with an external `.cube` LUT, or fit without `--cube`."
                             .to_owned(),
                     ),
                 ));
@@ -2814,7 +2814,7 @@ fn resolve_camera_profile<'a>(
         AgentError::invalid_input(
             format!("unknown camera profile `{cam_id}`"),
             Some(
-                "Run `libimg ops` to list registered camera profiles or load one with `--config`."
+                "Run `img ops` to list registered camera profiles or load one with `--config`."
                     .to_owned(),
             ),
         )
@@ -2856,7 +2856,7 @@ fn parse_style_profile_json(text: &str) -> AgentResult<StyleProfile> {
         AgentError::schema_invalid(
             format!("invalid StyleProfile JSON: {e}"),
             None,
-            Some("Provide a valid StyleProfile JSON written by `libimg fit-style`.".to_owned()),
+            Some("Provide a valid StyleProfile JSON written by `img fit-style`.".to_owned()),
         )
     })?;
     profile.validate().map_err(AgentError::from)?;

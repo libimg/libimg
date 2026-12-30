@@ -26,14 +26,26 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn libimg_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_libimg"))
+    PathBuf::from(env!("CARGO_BIN_EXE_img"))
 }
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(libimg_bin())
+        .arg("--json")
         .args(args)
         .output()
-        .expect("spawn libimg binary")
+        .expect("spawn img binary")
+}
+
+fn run_cli_raw(args: &[&str]) -> Output {
+    Command::new(libimg_bin())
+        .env_remove("IMG_AGENT")
+        .env_remove("LIBIMG_AGENT")
+        .env_remove("IMG_FORMAT")
+        .env_remove("LIBIMG_FORMAT")
+        .args(args)
+        .output()
+        .expect("spawn img binary")
 }
 
 fn assert_cli_ok(out: &Output, label: &str) -> Value {
@@ -325,7 +337,7 @@ fn cli_fit_style_single_and_multi_pair_toml_json_and_cube() {
         "apply-style missing explicit external cube",
     );
     assert!(!ext_out.exists());
-    let human = run_cli(&[
+    let human = run_cli_raw(&[
         "--format",
         "human",
         "apply-style",
@@ -342,7 +354,36 @@ fn cli_fit_style_single_and_multi_pair_toml_json_and_cube() {
         "{}",
         String::from_utf8_lossy(&human.stderr)
     );
-    assert!(String::from_utf8_lossy(&human.stdout).contains("apply-style 64x48 -> 64x48 png"));
+    let human_txt = String::from_utf8_lossy(&human.stdout);
+    assert!(!human.stdout.contains(&0x1b));
+    assert!(
+        human_txt.contains("64×48 → 64×48 · png") && human_txt.contains("stages"),
+        "{human_txt}"
+    );
+
+    let fit_human_prof = dir.path().join("fit_human.toml");
+    let fit_human = run_cli_raw(&[
+        "fit-style",
+        "--pair",
+        r1.to_str().unwrap(),
+        t1_png.to_str().unwrap(),
+        "-o",
+        fit_human_prof.to_str().unwrap(),
+        "--lut-size",
+        "17",
+        "--no-spatial",
+    ]);
+    assert!(
+        fit_human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fit_human.stderr)
+    );
+    let fit_txt = String::from_utf8_lossy(&fit_human.stdout);
+    assert!(!fit_human.stdout.contains(&0x1b));
+    assert!(
+        fit_txt.contains("✓ 1 pair →") && fit_txt.contains("ΔE00") && fit_txt.contains("PSNR"),
+        "{fit_txt}"
+    );
 
     eprintln!(
         "CLI_FIT_STYLE 1pair_de={:.4} 1pair_psnr={:?} 1pair_ev={:+.3} 2pair_de={:.4} 2pair_psnr={:?}",

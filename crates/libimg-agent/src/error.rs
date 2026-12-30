@@ -64,7 +64,7 @@ impl AgentError {
             observed: None,
             retryable: false,
             remediation: Some(
-                "Run `libimg ops` to inspect valid operator IDs and `libimg ops --json-schema` for schemas."
+                "Run `img ops` to inspect valid operator IDs and `img ops --json-schema` for schemas."
                     .into(),
             ),
         }
@@ -221,11 +221,11 @@ impl From<ImgError> for AgentError {
                 ..
             } => Some(remediation_for_budget_kind(*kind, *limit, *observed)),
             ImgError::MalformedContainer { .. } => Some(
-                "Inspect the container header with `libimg probe --json`; reject or re-encode corrupt bitstreams."
+                "Inspect the container header with `img probe --json`; reject or re-encode corrupt bitstreams."
                     .to_owned(),
             ),
             ImgError::UnsupportedFeature { .. } => Some(
-                "Run `libimg ops --json` to inspect supported codecs/operators or supply a `--config` profile."
+                "Run `img ops --json` to inspect supported codecs/operators or supply a `--config` profile."
                     .to_owned(),
             ),
             ImgError::IoError { io_kind, .. } => Some(match io_kind {

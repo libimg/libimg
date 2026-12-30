@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn libimg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_libimg")
+    env!("CARGO_BIN_EXE_img")
 }
 
 fn make_gradient_rgba_image(w: u32, h: u32) -> DecodedImage {
@@ -271,7 +271,7 @@ fn dag_validation_catches_cycles_unknown_ops_and_budget_bombs() {
     std::fs::write(&bomb_path, &forged_png).expect("write bomb");
 
     let out = Command::new(libimg_bin())
-        .args(["probe", bomb_path.to_str().expect("utf8")])
+        .args(["--json", "probe", bomb_path.to_str().expect("utf8")])
         .output()
         .expect("run probe on bomb");
     assert_eq!(out.status.code(), Some(2));
@@ -335,7 +335,12 @@ fn hot_config_and_budget_precedence_defaults_config_env_flags() {
 
     // 2. Verify hot-loaded format shows up in `ops --json`.
     let ops_out = Command::new(libimg_bin())
-        .args(["--config", cfg_path.to_str().expect("utf8"), "ops"])
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "ops",
+        ])
         .output()
         .expect("ops with config");
     assert!(ops_out.status.success());
@@ -403,6 +408,7 @@ fn cli_end_to_end_run_convert_preview_and_diff() {
 
     let plan_out = Command::new(libimg_bin())
         .args([
+            "--json",
             "plan",
             dag_path.to_str().expect("utf8"),
             "--input",
@@ -418,6 +424,7 @@ fn cli_end_to_end_run_convert_preview_and_diff() {
 
     let run_out = Command::new(libimg_bin())
         .args([
+            "--json",
             "run",
             dag_path.to_str().expect("utf8"),
             "--input",
@@ -670,7 +677,13 @@ fn streaming_trap_preview_cap_diff_mismatch_and_repo_configs() {
 
     // 5. CLI `plan -` reads DAG from stdin cleanly.
     let mut plan_child = Command::new(libimg_bin())
-        .args(["plan", "-", "--input", img1.to_str().expect("utf8")])
+        .args([
+            "--json",
+            "plan",
+            "-",
+            "--input",
+            img1.to_str().expect("utf8"),
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

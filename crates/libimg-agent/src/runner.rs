@@ -121,7 +121,7 @@ pub fn run_dag_path(
         .ok_or_else(|| {
             AgentError::invalid_input(
                 "run requires an input image via `--input` or `dag.source.path`",
-                Some("Pass `--input <path>` to `libimg run`.".to_owned()),
+                Some("Pass `--input <path>` to `img run`.".to_owned()),
             )
         })?;
 

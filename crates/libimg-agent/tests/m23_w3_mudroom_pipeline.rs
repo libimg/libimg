@@ -10,7 +10,7 @@ use libimg::{ImageSpec, PixelFormat, ResourceBudget, XmpDocument};
 use libimg_agent::{AGENT_PROBE_SCHEMA_VERSION, EXPORT_MANIFEST_SCHEMA_VERSION};
 
 fn libimg_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_libimg"))
+    PathBuf::from(env!("CARGO_BIN_EXE_img"))
 }
 
 fn workspace_root() -> PathBuf {
@@ -264,33 +264,37 @@ fn mudroom_pipeline_reports_xmp_conflict_and_fails_closed_on_bad_input() {
 #[test]
 fn mudroom_cli_shell_script_runs_end_to_end() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let out = tmp.path().join("cli_out");
     let script = workspace_root().join("examples/mudroom_cli_pipeline.sh");
-    let res = Command::new("bash")
-        .arg(&script)
-        .arg(&out)
-        .env("LIBIMG_BIN", libimg_bin())
-        .env("MUDROOM_EXAMPLE_BIN", mudroom_example_bin())
-        .env("SRCSET_WIDTHS", "96,180")
-        .env("SRCSET_FORMATS", "jpeg,png")
-        .output()
-        .expect("run mudroom_cli_pipeline.sh");
-    assert!(
-        res.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&res.stdout),
-        String::from_utf8_lossy(&res.stderr)
-    );
-    let cli_probe = fs::read_to_string(out.join("cli_probe.ndjson")).expect("cli_probe");
-    assert_eq!(cli_probe.lines().count(), 4);
-    for stem in ["cam_a_rggb", "cam_b_bggr", "cam_c_grbg", "cam_d_xtrans"] {
-        let man = fs::read_to_string(out.join(format!("cli_manifests/{stem}.ndjson")))
-            .expect("cli manifest");
-        assert_eq!(
-            man.lines().count(),
-            4,
-            "{stem} expected 2 widths x 2 formats"
+    for (env_var, subdir) in [("IMG_BIN", "cli_out"), ("LIBIMG_BIN", "cli_out_legacy")] {
+        let out = tmp.path().join(subdir);
+        let res = Command::new("bash")
+            .arg(&script)
+            .arg(&out)
+            .env_remove("IMG_BIN")
+            .env_remove("LIBIMG_BIN")
+            .env(env_var, libimg_bin())
+            .env("MUDROOM_EXAMPLE_BIN", mudroom_example_bin())
+            .env("SRCSET_WIDTHS", "96,180")
+            .env("SRCSET_FORMATS", "jpeg,png")
+            .output()
+            .expect("run mudroom_cli_pipeline.sh");
+        assert!(
+            res.status.success(),
+            "{env_var} stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
         );
+        let cli_probe = fs::read_to_string(out.join("cli_probe.ndjson")).expect("cli_probe");
+        assert_eq!(cli_probe.lines().count(), 4);
+        for stem in ["cam_a_rggb", "cam_b_bggr", "cam_c_grbg", "cam_d_xtrans"] {
+            let man = fs::read_to_string(out.join(format!("cli_manifests/{stem}.ndjson")))
+                .expect("cli manifest");
+            assert_eq!(
+                man.lines().count(),
+                4,
+                "{env_var} {stem} expected 2 widths x 2 formats"
+            );
+        }
+        assert!(out.join("contact_sheet.png").is_file());
     }
-    assert!(out.join("contact_sheet.png").is_file());
 }

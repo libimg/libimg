@@ -5,7 +5,7 @@
 #   1. `mudroom_pipeline` (Rust example): ingest/probe --agent -> SmartRAW ->
 #      .cube LUT -> ICC soft-proof -> srcset export -> contact sheet ->
 #      3-way disjoint XMP sidecar merge.
-#   2. Standalone `libimg` CLI: `probe --agent` on the generated/input batch
+#   2. Standalone `img` CLI: `probe --agent` on the generated/input batch
 #      and single-decode `export` (responsive srcset + NDJSON manifest) on
 #      every proofed master PNG.
 #
@@ -15,7 +15,7 @@
 #   ./examples/mudroom_cli_pipeline.sh <out-dir> [input-files...]
 #
 # Optional env overrides (skip `cargo run` when binaries are already built):
-#   LIBIMG_BIN           Path to `libimg` binary (from `libimg-agent`)
+#   IMG_BIN              Path to `img` binary (from `libimg-agent`; falls back to `LIBIMG_BIN`)
 #   MUDROOM_EXAMPLE_BIN  Path to `mudroom_pipeline` example binary
 #   SRCSET_WIDTHS        Comma-separated widths (default: 128,256)
 #   SRCSET_FORMATS       Comma-separated formats (default: jpeg,webp,png)
@@ -32,11 +32,12 @@ shift
 widths="${SRCSET_WIDTHS:-128,256}"
 formats="${SRCSET_FORMATS:-jpeg,webp,png}"
 
-run_libimg() {
-  if [[ -n "${LIBIMG_BIN:-}" ]]; then
-    "$LIBIMG_BIN" "$@"
+run_img() {
+  local bin="${IMG_BIN:-${LIBIMG_BIN:-}}"
+  if [[ -n "$bin" ]]; then
+    "$bin" "$@"
   else
-    cargo run --quiet --locked -p libimg-agent --bin libimg -- "$@"
+    cargo run --quiet --locked -p libimg-agent --bin img -- "$@"
   fi
 }
 
@@ -58,14 +59,14 @@ else
   inputs=("$@")
 fi
 
-# Standalone `libimg probe --agent` NDJSON over the input batch.
-run_libimg --agent probe "${inputs[@]}" > "$out_dir/cli_probe.ndjson"
+# Standalone `img probe --agent` NDJSON over the input batch.
+run_img --agent probe "${inputs[@]}" > "$out_dir/cli_probe.ndjson"
 
-# Standalone `libimg export` responsive srcset fan-out over each proofed master.
+# Standalone `img export` responsive srcset fan-out over each proofed master.
 mkdir -p "$out_dir/cli_srcset" "$out_dir/cli_manifests"
 for master in "$out_dir"/masters/*.png; do
   stem="$(basename "$master" .png)"
-  run_libimg export "$master" \
+  run_img export "$master" \
     --out-dir "$out_dir/cli_srcset" \
     --stem "$stem" \
     --widths "$widths" \

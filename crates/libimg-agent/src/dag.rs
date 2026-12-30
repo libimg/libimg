@@ -335,7 +335,7 @@ impl DagDocument {
                 format!("invalid DAG JSON: {e}"),
                 None,
                 Some(
-                    "Ensure JSON matches libimg.dag@v1 schema (`libimg ops --json-schema`)."
+                    "Ensure JSON matches libimg.dag@v1 schema (`img ops --json-schema`)."
                         .to_owned(),
                 ),
             )
@@ -350,7 +350,7 @@ impl DagDocument {
                 format!("invalid DAG TOML: {e}"),
                 None,
                 Some(
-                    "Ensure TOML matches libimg.dag@v1 schema (`libimg ops --json-schema`)."
+                    "Ensure TOML matches libimg.dag@v1 schema (`img ops --json-schema`)."
                         .to_owned(),
                 ),
             )
@@ -482,7 +482,7 @@ impl DagDocument {
                 return Err(AgentError::unsupported(
                     format!("DAG source.format `{fmt}` is not registered in CodecRegistry"),
                     Some(
-                        "Run `libimg ops` to inspect registered codec IDs or supply `--config`."
+                        "Run `img ops` to inspect registered codec IDs or supply `--config`."
                             .to_owned(),
                     ),
                 ));
@@ -491,8 +491,13 @@ impl DagDocument {
                 && ctx.cameras().get(cam).is_none()
             {
                 return Err(AgentError::unsupported(
-                    format!("DAG source.camera_profile `{cam}` is not registered in CameraRegistry"),
-                    Some("Run `libimg ops` to inspect registered camera profiles or supply `--config`.".to_owned()),
+                    format!(
+                        "DAG source.camera_profile `{cam}` is not registered in CameraRegistry"
+                    ),
+                    Some(
+                        "Run `img ops` to inspect registered camera profiles or supply `--config`."
+                            .to_owned(),
+                    ),
                 ));
             }
         }
