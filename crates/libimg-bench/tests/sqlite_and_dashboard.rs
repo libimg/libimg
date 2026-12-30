@@ -755,14 +755,14 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             "sota-meta.json must omit heavy array {omitted}"
         );
     }
-    // `sota-meta.json` retains every append-only historical SOTA run for the
-    // run picker (6 runs / 2,308 rows at M25, up from 1 run / 487 rows in M21
-    // when the split was introduced: 9.90% at M24 -> 11.13% at M25, ~262 KiB
-    // gzipped). Keep total size <20% of `data.json` and non-`sota_results`
-    // metadata overhead strictly <5% so heavy trial arrays cannot creep back.
+    // `sota-meta.json` inlines only the latest SOTA run and emits older
+    // historical runs (starting with M20's 487-row run) as flat lazy-loaded
+    // `sota-run-<slug>.json` bundles indexed in `sota_run_index`. Keep total
+    // size strictly <10% of `data.json` and non-`sota_results` metadata
+    // overhead strictly <5% so heavy trial arrays cannot creep back.
     assert!(
-        meta_raw.len() < raw_json.len() / 5,
-        "sota-meta.json ({}) should be <20% of data.json ({})",
+        meta_raw.len() < raw_json.len() / 10,
+        "sota-meta.json ({}) should be <10% of data.json ({})",
         meta_raw.len(),
         raw_json.len()
     );
@@ -775,10 +775,54 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
         "sota-meta.json non-sota_results overhead ({meta_overhead}) should be <5% of data.json ({})",
         raw_json.len()
     );
-    assert_eq!(
-        meta_val["sota_results"].as_array().unwrap().len(),
-        payload.sota_results.len()
-    );
+    let sota_index = meta_val["sota_run_index"].as_array().unwrap();
+    assert!(!sota_index.is_empty());
+    let inline_rows = meta_val["sota_results"].as_array().unwrap();
+    let mut inline_runs = 0usize;
+    let mut reconstructed_ids = Vec::with_capacity(payload.sota_results.len());
+    let mut lazy_sota_files = Vec::new();
+    for entry in sota_index {
+        let rid = entry["run_id"].as_str().unwrap();
+        let count = entry["row_count"].as_u64().unwrap() as usize;
+        let is_inline = entry["inline"].as_bool().unwrap();
+        let cat_sum: usize = entry["categories"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .sum();
+        assert_eq!(cat_sum, count, "category sum mismatch for {rid}");
+        if is_inline {
+            inline_runs += 1;
+            assert_eq!(Some(rid), payload.overview.latest_sota_run_id.as_deref());
+            assert!(entry.get("url").is_none());
+            assert_eq!(inline_rows.len(), count);
+            for r in inline_rows {
+                assert_eq!(r["run_id"].as_str(), Some(rid));
+                reconstructed_ids.push(r["sota_id"].as_i64().unwrap());
+            }
+        } else {
+            let url = entry["url"].as_str().unwrap();
+            let fname = url.strip_prefix("./").unwrap();
+            assert!(fname.starts_with("sota-run-") && fname.ends_with(".json"));
+            let run_raw = fs::read_to_string(out_dir.join(fname)).unwrap();
+            let run_val: serde_json::Value = serde_json::from_str(&run_raw).unwrap();
+            assert_eq!(run_val["schema_version"], DASHBOARD_SCHEMA_VERSION);
+            assert_eq!(run_val["bundle_kind"], "sota_run");
+            assert_eq!(run_val["run_id"].as_str(), Some(rid));
+            let rows = run_val["sota_results"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            for r in rows {
+                assert_eq!(r["run_id"].as_str(), Some(rid));
+                reconstructed_ids.push(r["sota_id"].as_i64().unwrap());
+            }
+            lazy_sota_files.push((fname.to_string(), run_raw.len()));
+        }
+    }
+    assert_eq!(inline_runs, 1);
+    assert!(!lazy_sota_files.is_empty());
+    let expected_ids: Vec<i64> = payload.sota_results.iter().map(|r| r.sota_id).collect();
+    assert_eq!(reconstructed_ids, expected_ids);
     assert_eq!(
         meta_val["safety_rows"].as_array().unwrap().len(),
         payload.safety_rows.len()
@@ -1008,6 +1052,29 @@ assert.equal(findPriorSotaRun({{ sotaByRunId: m }}, null, hasRaw)?.runId, "m23")
     );
     let served_meta = r_meta.body_mut().read_to_string().unwrap();
     assert_eq!(served_meta.len(), meta_raw.len());
+
+    for (fname, expected_len) in &lazy_sota_files {
+        let mut r_sr = agent.get(&format!("{base}{fname}")).call().unwrap();
+        assert_eq!(r_sr.status().as_u16(), 200, "GET {fname}");
+        assert_eq!(
+            r_sr.headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = r_sr.body_mut().read_to_string().unwrap();
+        assert_eq!(body.len(), *expected_len, "len mismatch for {fname}");
+    }
+    for bad in [
+        "sota-run-missing.json",
+        "sota-run-.json",
+        "sota-run-a.b.json",
+        "sota-run-foo/bar.json",
+        "sota-run-..%2Fdata.json",
+    ] {
+        let r_bad = agent.get(&format!("{base}{bad}")).call().unwrap();
+        assert_eq!(r_bad.status().as_u16(), 404, "expected 404 for {bad}");
+    }
 
     let mut r_trials = agent.get(&format!("{base}trials.json")).call().unwrap();
     assert_eq!(r_trials.status().as_u16(), 200);

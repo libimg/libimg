@@ -6,7 +6,11 @@
 #![forbid(unsafe_code)]
 
 use core::hint::black_box;
-use libimg_simd::{Av1QuantParams, Av1RgbToYuvParams, SimdIsa, scalar};
+use libimg_simd::{
+    Av1QuantParams, Av1RgbToYuvParams, SimdBlendAlpha, SimdBlendMode, SimdBlendParams,
+    SimdCubeLut3D, SimdGradeParams, SimdHueBands, SimdIsa, SimdLiftGammaGain, SimdMaskParams,
+    SimdZoneGrade, scalar,
+};
 use std::sync::{Mutex, OnceLock};
 
 struct Rng(u64);
@@ -37,6 +41,167 @@ impl Rng {
 fn eq_f32_bits(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
+
+fn eq_rgba_f32_bits(a: &[[f32; 4]], b: &[[f32; 4]]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| eq_f32_bits(x.as_slice(), y.as_slice()))
+}
+
+fn make_lut3d(size: usize) -> Vec<[f32; 3]> {
+    let d = (size - 1) as f32;
+    let mut out = Vec::with_capacity(size * size * size);
+    for bi in 0..size {
+        for gi in 0..size {
+            for ri in 0..size {
+                let (r, g, b) = (ri as f32 / d, gi as f32 / d, bi as f32 / d);
+                out.push([
+                    (0.88 * r + 0.08 * g + 0.04 * b).clamp(0.0, 1.0),
+                    (0.03 * r + 0.92 * g + 0.05 * b).clamp(0.0, 1.0),
+                    (0.05 * r + 0.03 * g + 0.90 * b).clamp(0.0, 1.0),
+                ]);
+            }
+        }
+    }
+    out
+}
+
+fn sample_zones(with_gamma: bool) -> SimdZoneGrade {
+    SimdZoneGrade {
+        has_zoned: true,
+        has_zoned_gamma: with_gamma,
+        has_global: true,
+        has_global_gamma: with_gamma,
+        shadow_edge0: 0.1,
+        highlight_edge0: 0.15,
+        inv_span: 1.25,
+        balance_shift: -0.12,
+        shadows: SimdLiftGammaGain {
+            lift: [0.08, -0.03, 0.12],
+            gamma: if with_gamma {
+                [0.75, 1.0, 1.35]
+            } else {
+                [1.0; 3]
+            },
+            gain: [0.95, 1.05, 1.15],
+            offset: [0.01, -0.02, 0.03],
+        },
+        midtones: SimdLiftGammaGain {
+            lift: [0.0, 0.02, -0.01],
+            gamma: if with_gamma {
+                [1.1, 1.0, 0.85]
+            } else {
+                [1.0; 3]
+            },
+            gain: [1.08, 0.97, 1.02],
+            offset: [0.0, 0.01, -0.01],
+        },
+        highlights: SimdLiftGammaGain {
+            lift: [-0.04, 0.01, 0.0],
+            gamma: if with_gamma {
+                [1.8, 1.0, 0.45]
+            } else {
+                [1.0; 3]
+            },
+            gain: [1.25, 1.1, 0.88],
+            offset: [0.02, 0.0, -0.03],
+        },
+        global: SimdLiftGammaGain {
+            lift: [0.01, 0.0, -0.01],
+            gamma: if with_gamma {
+                [0.92, 1.0, 1.12]
+            } else {
+                [1.0; 3]
+            },
+            gain: [1.03, 1.0, 0.98],
+            offset: [0.0, 0.005, 0.0],
+        },
+    }
+}
+
+fn sample_hue_bands() -> SimdHueBands {
+    SimdHueBands {
+        hue_shift_rad: [0.18, -0.1, 0.05, 0.0, -0.22, 0.12, -0.08, 0.15],
+        sat_scale: [1.15, 0.95, 1.08, 1.0, 0.85, 1.2, 0.9, 1.05],
+        luma_shift: [0.02, -0.01, 0.01, 0.0, -0.02, 0.015, -0.005, 0.01],
+        inv_chroma_gate: 50.0,
+    }
+}
+
+fn make_edge_rgba(rng: &mut Rng, len: usize) -> Vec<[f32; 4]> {
+    let specials = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -0.5,
+        2.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(1),
+        65_504.0,
+    ];
+    (0..len)
+        .map(|i| {
+            if i % 11 == 3 {
+                [
+                    specials[i % specials.len()],
+                    specials[(i + 3) % specials.len()],
+                    specials[(i + 7) % specials.len()],
+                    if i % 2 == 0 { -0.0 } else { 0.75 },
+                ]
+            } else {
+                [
+                    rng.next_f32() * 1.4 - 0.1,
+                    rng.next_f32() * 1.4 - 0.1,
+                    rng.next_f32() * 1.4 - 0.1,
+                    rng.next_f32(),
+                ]
+            }
+        })
+        .collect()
+}
+
+fn make_half_weights(r: usize) -> Vec<f32> {
+    let sigma = (r.max(1) as f32) * 0.35;
+    let inv = 1.0 / (2.0 * sigma * sigma);
+    let mut w: Vec<f32> = (0..=r)
+        .map(|k| (-(k as f32 * k as f32) * inv).exp())
+        .collect();
+    let sum = w[0] + 2.0 * w[1..].iter().copied().sum::<f32>();
+    for v in &mut w {
+        *v /= sum;
+    }
+    w
+}
+
+const ALL_BLEND_MODES: [SimdBlendMode; 24] = [
+    SimdBlendMode::Normal,
+    SimdBlendMode::Multiply,
+    SimdBlendMode::Screen,
+    SimdBlendMode::Overlay,
+    SimdBlendMode::Darken,
+    SimdBlendMode::Lighten,
+    SimdBlendMode::ColorDodge,
+    SimdBlendMode::ColorBurn,
+    SimdBlendMode::HardLight,
+    SimdBlendMode::SoftLight,
+    SimdBlendMode::Difference,
+    SimdBlendMode::Exclusion,
+    SimdBlendMode::LinearDodge,
+    SimdBlendMode::LinearBurn,
+    SimdBlendMode::VividLight,
+    SimdBlendMode::LinearLight,
+    SimdBlendMode::PinLight,
+    SimdBlendMode::HardMix,
+    SimdBlendMode::Subtract,
+    SimdBlendMode::Divide,
+    SimdBlendMode::Hue,
+    SimdBlendMode::Saturation,
+    SimdBlendMode::Color,
+    SimdBlendMode::Luminosity,
+];
 
 fn pack(cases: u32, mismatches: u32) -> u64 {
     (u64::from(cases) << 32) | u64::from(mismatches)
@@ -624,6 +789,284 @@ pub extern "C" fn libimg_v8_verify(id: u32) -> u64 {
                 }
             }
         }
+        // 21: cube_lut_3d_tetra_rgba_f32
+        21 => {
+            let entries = make_lut3d(9);
+            let src = make_edge_rgba(&mut rng, 300);
+            for &(srgb, unit, strength) in &[
+                (false, true, 1.0f32),
+                (false, true, 0.65),
+                (true, true, 1.0),
+                (false, false, 0.8),
+                (false, true, 0.0),
+            ] {
+                let (dmin, dmax, inv) = if unit {
+                    ([0.0; 3], [1.0; 3], [1.0; 3])
+                } else {
+                    ([-0.25, 0.0, -0.5], [1.75, 2.0, 1.5], [0.5, 0.5, 0.5])
+                };
+                let lut = SimdCubeLut3D {
+                    size: 9,
+                    entries: &entries,
+                    domain_min: dmin,
+                    domain_max: dmax,
+                    inv_span: inv,
+                    unit_domain: unit,
+                    srgb,
+                    strength,
+                };
+                for &n in LENS {
+                    let (mut a, mut b) = (src[..n].to_vec(), src[..n].to_vec());
+                    libimg_simd::cube_lut_3d_tetra_rgba_f32(&mut a, &lut);
+                    scalar::cube_lut_3d_tetra_rgba_f32(&mut b, &lut);
+                    check(eq_rgba_f32_bits(&a, &b));
+                }
+            }
+        }
+        // 22: pointwise_grade_rgba_f32
+        22 => {
+            let entries = make_lut3d(9);
+            let lut = SimdCubeLut3D {
+                size: 9,
+                entries: &entries,
+                domain_min: [0.0; 3],
+                domain_max: [1.0; 3],
+                inv_span: [1.0; 3],
+                unit_domain: true,
+                srgb: false,
+                strength: 0.75,
+            };
+            let mat = [
+                [1.05f32, -0.03, -0.02],
+                [-0.01, 1.03, -0.02],
+                [0.01, -0.02, 1.01],
+            ];
+            let z_full = sample_zones(true);
+            let z_ng = sample_zones(false);
+            let hb = sample_hue_bands();
+            let curve: Vec<f32> = (0..65)
+                .map(|i| {
+                    let t = i as f32 / 64.0;
+                    t * t * (3.0 - 2.0 * t)
+                })
+                .collect();
+            let src = make_edge_rgba(&mut rng, 300);
+            for &(with_gamma, curves_srgb, with_lut, with_hb) in &[
+                (true, false, true, true),
+                (true, true, false, true),
+                (false, false, true, false),
+                (false, true, false, false),
+            ] {
+                let params = SimdGradeParams {
+                    matrix: Some(&mat),
+                    zones: Some(if with_gamma { &z_full } else { &z_ng }),
+                    hue_bands: if with_hb { Some(&hb) } else { None },
+                    curves_srgb,
+                    curves: [&curve, &curve, &[]],
+                    lut: if with_lut { Some(&lut) } else { None },
+                };
+                for &n in LENS {
+                    let (mut a, mut b) = (src[..n].to_vec(), src[..n].to_vec());
+                    libimg_simd::pointwise_grade_rgba_f32(&mut a, &params);
+                    scalar::pointwise_grade_rgba_f32(&mut b, &params);
+                    check(eq_rgba_f32_bits(&a, &b));
+                }
+            }
+        }
+        // 23: blend_mode_rgba_f32
+        23 => {
+            let dst = make_edge_rgba(&mut rng, 300);
+            let src = make_edge_rgba(&mut rng, 300);
+            let mask: Vec<f32> = (0..300)
+                .map(|i| match i % 13 {
+                    0 => 0.0,
+                    1 => 1.0,
+                    2 => -0.25,
+                    3 => 1.5,
+                    4 => f32::NAN,
+                    _ => rng.next_f32(),
+                })
+                .collect();
+            for &mode in &ALL_BLEND_MODES {
+                for &alpha in &[
+                    SimdBlendAlpha::Straight,
+                    SimdBlendAlpha::Premultiplied,
+                    SimdBlendAlpha::Opaque,
+                ] {
+                    for &use_mask in &[false, true] {
+                        let params = SimdBlendParams {
+                            mode,
+                            alpha,
+                            opacity: if use_mask { 0.75 } else { 1.0 },
+                        };
+                        let n = 33usize;
+                        let (mut a, mut b) = (dst[..n].to_vec(), dst[..n].to_vec());
+                        let m = if use_mask { Some(&mask[..n]) } else { None };
+                        libimg_simd::blend_mode_rgba_f32(&mut a, &src[..n], m, &params);
+                        scalar::blend_mode_rgba_f32(&mut b, &src[..n], m, &params);
+                        check(eq_rgba_f32_bits(&a, &b));
+                    }
+                }
+            }
+            let sl = SimdBlendParams {
+                mode: SimdBlendMode::SoftLight,
+                alpha: SimdBlendAlpha::Straight,
+                opacity: 0.6,
+            };
+            for &n in LENS {
+                let (mut a, mut b) = (dst[..n].to_vec(), dst[..n].to_vec());
+                libimg_simd::blend_mode_rgba_f32(&mut a, &src[..n], Some(&mask[..n]), &sl);
+                scalar::blend_mode_rgba_f32(&mut b, &src[..n], Some(&mask[..n]), &sl);
+                check(eq_rgba_f32_bits(&a, &b));
+            }
+        }
+        // 24: mask_eval_f32
+        24 => {
+            let rgba = make_edge_rgba(&mut rng, 300);
+            for &n in LENS {
+                let variants = [
+                    SimdMaskParams::Linear {
+                        x0: 7,
+                        y: 19,
+                        start_x: 12.5,
+                        start_y: 4.0,
+                        dir_x: 0.015,
+                        dir_y: -0.008,
+                        edge0: 0.2,
+                        inv_feather: 2.5,
+                        smoothstep: true,
+                        invert: false,
+                    },
+                    SimdMaskParams::Radial {
+                        x0: 3,
+                        y: 42,
+                        center_x: 64.0,
+                        center_y: 40.0,
+                        m00: 0.02,
+                        m01: 0.005,
+                        m10: -0.005,
+                        m11: 0.025,
+                        inner: 0.35,
+                        inv_feather: 1.8,
+                        smoothstep: true,
+                        invert: true,
+                    },
+                    SimdMaskParams::Luminosity {
+                        rgba: &rgba[..n],
+                        lo: 0.2,
+                        hi: 0.8,
+                        inv_feather: 5.0,
+                        invert: false,
+                    },
+                    SimdMaskParams::ColorRange {
+                        rgba: &rgba[..n],
+                        target_l: 0.62,
+                        target_a: 0.14,
+                        target_b: -0.02,
+                        target_chroma: (0.14f32 * 0.14 + 0.02 * 0.02).sqrt(),
+                        target_oct: 7.8,
+                        dist_tol: 0.25,
+                        chroma_tol: 0.15,
+                        hue_tol_oct: 0.8,
+                        inv_smooth: 4.0,
+                        inv_hue_smooth_oct: 1.0,
+                        use_hue: true,
+                        invert: false,
+                    },
+                ];
+                for p in &variants {
+                    let (mut a, mut b) = (vec![-7.0f32; n], vec![-7.0f32; n]);
+                    libimg_simd::mask_eval_f32(&mut a, p);
+                    scalar::mask_eval_f32(&mut b, p);
+                    check(eq_f32_bits(&a, &b));
+                }
+            }
+        }
+        // 25: convolve_sym_h_rgba_f32
+        25 => {
+            let src: Vec<[f32; 4]> = (0..600)
+                .map(|i| {
+                    if i % 17 == 0 {
+                        [-0.0, 0.0, f32::from_bits(1), 65_504.0]
+                    } else {
+                        [
+                            rng.next_f32() * 4.0 - 1.0,
+                            rng.next_f32() * 4.0 - 1.0,
+                            rng.next_f32() * 4.0 - 1.0,
+                            rng.next_f32(),
+                        ]
+                    }
+                })
+                .collect();
+            for &r in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16] {
+                let hw = make_half_weights(r);
+                for &n in &[0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 33, 257, 513] {
+                    let (mut a, mut b) = (vec![[-9.0; 4]; n], vec![[-9.0; 4]; n]);
+                    libimg_simd::convolve_sym_h_rgba_f32(&src[..n + 2 * r], &mut a, &hw);
+                    scalar::convolve_sym_h_rgba_f32(&src[..n + 2 * r], &mut b, &hw);
+                    check(eq_rgba_f32_bits(&a, &b));
+                }
+            }
+            let (mut a, mut b) = (vec![[-9.0; 4]; 7], vec![[-9.0; 4]; 7]);
+            libimg_simd::convolve_sym_h_rgba_f32(&src[..7], &mut a, &[]);
+            scalar::convolve_sym_h_rgba_f32(&src[..7], &mut b, &[]);
+            check(eq_rgba_f32_bits(&a, &b));
+        }
+        // 26: convolve_sym_v_rgba_f32
+        26 => {
+            let stride = 520usize;
+            let rows: Vec<[f32; 4]> = (0..stride * 35)
+                .map(|i| {
+                    if i % 29 == 0 {
+                        [-0.0, 0.0, f32::from_bits(1), 65_504.0]
+                    } else {
+                        [
+                            rng.next_f32() * 4.0 - 1.0,
+                            rng.next_f32() * 4.0 - 1.0,
+                            rng.next_f32() * 4.0 - 1.0,
+                            rng.next_f32(),
+                        ]
+                    }
+                })
+                .collect();
+            for &r in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16] {
+                let hw = make_half_weights(r);
+                for &n in &[0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 33, 255, 256, 257, 513] {
+                    let (mut a, mut b) = (vec![[-9.0; 4]; n], vec![[-9.0; 4]; n]);
+                    libimg_simd::convolve_sym_v_rgba_f32(&rows, stride, &mut a, &hw);
+                    scalar::convolve_sym_v_rgba_f32(&rows, stride, &mut b, &hw);
+                    check(eq_rgba_f32_bits(&a, &b));
+                }
+            }
+            let (mut a, mut b) = (vec![[-9.0; 4]; 7], vec![[-9.0; 4]; 7]);
+            libimg_simd::convolve_sym_v_rgba_f32(&rows, stride, &mut a, &[]);
+            scalar::convolve_sym_v_rgba_f32(&rows, stride, &mut b, &[]);
+            check(eq_rgba_f32_bits(&a, &b));
+        }
+        // 27: median3x3_row_rgba_f32
+        27 => {
+            for _ in 0..4 {
+                let r0 = make_edge_rgba(&mut rng, 300);
+                let r1 = make_edge_rgba(&mut rng, 300);
+                let r2 = make_edge_rgba(&mut rng, 300);
+                for &n in LENS {
+                    let (mut a, mut b) = (vec![[-9.0; 4]; n], vec![[-9.0; 4]; n]);
+                    libimg_simd::median3x3_row_rgba_f32(
+                        &r0[..n + 2],
+                        &r1[..n + 2],
+                        &r2[..n + 2],
+                        &mut a,
+                    );
+                    scalar::median3x3_row_rgba_f32(
+                        &r0[..n + 2],
+                        &r1[..n + 2],
+                        &r2[..n + 2],
+                        &mut b,
+                    );
+                    check(eq_rgba_f32_bits(&a, &b));
+                }
+            }
+        }
         _ => return pack(0, 1),
     }
     pack(cases, bad)
@@ -658,6 +1101,14 @@ struct BenchBufs {
     rgba_o: Vec<[u8; 4]>,
     gif_idx: Vec<u8>,
     gif_lut: [[u8; 4]; 256],
+    f4a: Vec<[f32; 4]>,
+    f4b: Vec<[f32; 4]>,
+    f4o: Vec<[f32; 4]>,
+    f4_rows: Vec<[f32; 4]>,
+    f_mask: Vec<f32>,
+    lut17: Vec<[f32; 3]>,
+    curve65: Vec<f32>,
+    conv_hw: Vec<f32>,
 }
 
 impl BenchBufs {
@@ -704,6 +1155,46 @@ impl BenchBufs {
         for px in gif_lut.iter_mut().skip(1) {
             *px = [rng.next_u8(), rng.next_u8(), rng.next_u8(), 255];
         }
+        let conv_r = 8usize;
+        let f4a: Vec<[f32; 4]> = (0..W)
+            .map(|_| {
+                [
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    0.2 + 0.8 * rng.next_f32(),
+                ]
+            })
+            .collect();
+        let f4b: Vec<[f32; 4]> = (0..W)
+            .map(|_| {
+                [
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    0.2 + 0.8 * rng.next_f32(),
+                ]
+            })
+            .collect();
+        let f4_rows: Vec<[f32; 4]> = (0..W * (2 * conv_r + 1) + 2 * conv_r)
+            .map(|_| {
+                [
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    rng.next_f32(),
+                ]
+            })
+            .collect();
+        let f_mask: Vec<f32> = (0..W).map(|_| rng.next_f32()).collect();
+        let lut17 = make_lut3d(17);
+        let curve65: Vec<f32> = (0..65)
+            .map(|i| {
+                let t = i as f32 / 64.0;
+                t * t * (3.0 - 2.0 * t)
+            })
+            .collect();
+        let conv_hw = make_half_weights(conv_r);
         Self {
             frows,
             vh,
@@ -731,6 +1222,14 @@ impl BenchBufs {
             rgba_o: vec![[0; 4]; W],
             gif_idx,
             gif_lut,
+            f4a,
+            f4b,
+            f4o: vec![[0.0; 4]; W],
+            f4_rows,
+            f_mask,
+            lut17,
+            curve65,
+            conv_hw,
         }
     }
 }
@@ -757,6 +1256,19 @@ pub extern "C" fn libimg_v8_bench(id: u32, use_scalar: u32, iters: u32) -> u32 {
         round_num_ac: 3,
     };
     let yp = bt709(4, false);
+    let g_mat = [
+        [1.03f32, -0.02, -0.01],
+        [-0.01, 1.02, -0.01],
+        [0.0, -0.02, 1.02],
+    ];
+    let g_zones = sample_zones(true);
+    let g_hb = sample_hue_bands();
+    let bp = SimdBlendParams {
+        mode: SimdBlendMode::SoftLight,
+        alpha: SimdBlendAlpha::Straight,
+        opacity: 0.75,
+    };
+    let cr_chroma = (0.14f32 * 0.14 + 0.02 * 0.02).sqrt();
     for _ in 0..iters {
         let b = black_box(&mut *g);
         match id {
@@ -1002,6 +1514,124 @@ pub extern "C" fn libimg_v8_bench(id: u32, use_scalar: u32, iters: u32) -> u32 {
                     );
                 }
                 acc = acc.wrapping_add(black_box(u32::from_le_bytes(b.rgba_o[3])));
+            }
+            21 => {
+                b.f4o.copy_from_slice(&b.f4a);
+                let lut = SimdCubeLut3D {
+                    size: 17,
+                    entries: &b.lut17,
+                    domain_min: [0.0; 3],
+                    domain_max: [1.0; 3],
+                    inv_span: [1.0; 3],
+                    unit_domain: true,
+                    srgb: false,
+                    strength: 0.85,
+                };
+                if sc {
+                    scalar::cube_lut_3d_tetra_rgba_f32(&mut b.f4o, &lut);
+                } else {
+                    libimg_simd::cube_lut_3d_tetra_rgba_f32(&mut b.f4o, &lut);
+                }
+                acc = acc.wrapping_add(black_box(
+                    b.f4o[W - 1][0].to_bits() ^ b.f4o[17][2].to_bits(),
+                ));
+            }
+            22 => {
+                b.f4o.copy_from_slice(&b.f4a);
+                let lut = SimdCubeLut3D {
+                    size: 17,
+                    entries: &b.lut17,
+                    domain_min: [0.0; 3],
+                    domain_max: [1.0; 3],
+                    inv_span: [1.0; 3],
+                    unit_domain: true,
+                    srgb: false,
+                    strength: 0.75,
+                };
+                let gp = SimdGradeParams {
+                    matrix: Some(&g_mat),
+                    zones: Some(&g_zones),
+                    hue_bands: Some(&g_hb),
+                    curves_srgb: false,
+                    curves: [&b.curve65, &b.curve65, &b.curve65],
+                    lut: Some(&lut),
+                };
+                if sc {
+                    scalar::pointwise_grade_rgba_f32(&mut b.f4o, &gp);
+                } else {
+                    libimg_simd::pointwise_grade_rgba_f32(&mut b.f4o, &gp);
+                }
+                acc = acc.wrapping_add(black_box(
+                    b.f4o[W - 1][1].to_bits() ^ b.f4o[31][0].to_bits(),
+                ));
+            }
+            23 => {
+                b.f4o.copy_from_slice(&b.f4a);
+                if sc {
+                    scalar::blend_mode_rgba_f32(&mut b.f4o, &b.f4b, Some(&b.f_mask), &bp);
+                } else {
+                    libimg_simd::blend_mode_rgba_f32(&mut b.f4o, &b.f4b, Some(&b.f_mask), &bp);
+                }
+                acc = acc.wrapping_add(black_box(
+                    b.f4o[W - 1][0].to_bits() ^ b.f4o[19][3].to_bits(),
+                ));
+            }
+            24 => {
+                let mp = SimdMaskParams::ColorRange {
+                    rgba: &b.f4a,
+                    target_l: 0.62,
+                    target_a: 0.14,
+                    target_b: -0.02,
+                    target_chroma: cr_chroma,
+                    target_oct: 7.8,
+                    dist_tol: 0.25,
+                    chroma_tol: 0.15,
+                    hue_tol_oct: 0.8,
+                    inv_smooth: 4.0,
+                    inv_hue_smooth_oct: 1.0,
+                    use_hue: true,
+                    invert: false,
+                };
+                if sc {
+                    scalar::mask_eval_f32(&mut b.fo0, &mp);
+                } else {
+                    libimg_simd::mask_eval_f32(&mut b.fo0, &mp);
+                }
+                acc = acc.wrapping_add(black_box(b.fo0[W - 1].to_bits() ^ b.fo0[17].to_bits()));
+            }
+            25 => {
+                let pad = W + 2 * (b.conv_hw.len() - 1);
+                if sc {
+                    scalar::convolve_sym_h_rgba_f32(&b.f4_rows[..pad], &mut b.f4o, &b.conv_hw);
+                } else {
+                    libimg_simd::convolve_sym_h_rgba_f32(&b.f4_rows[..pad], &mut b.f4o, &b.conv_hw);
+                }
+                acc = acc.wrapping_add(black_box(
+                    b.f4o[W - 1][0].to_bits() ^ b.f4o[17][1].to_bits(),
+                ));
+            }
+            26 => {
+                if sc {
+                    scalar::convolve_sym_v_rgba_f32(&b.f4_rows, W, &mut b.f4o, &b.conv_hw);
+                } else {
+                    libimg_simd::convolve_sym_v_rgba_f32(&b.f4_rows, W, &mut b.f4o, &b.conv_hw);
+                }
+                acc = acc.wrapping_add(black_box(
+                    b.f4o[W - 1][0].to_bits() ^ b.f4o[17][1].to_bits(),
+                ));
+            }
+            27 => {
+                let r0 = &b.f4_rows[..W + 2];
+                let r1 = &b.f4_rows[W..2 * W + 2];
+                let r2 = &b.f4_rows[2 * W..3 * W + 2];
+                if sc {
+                    scalar::median3x3_row_rgba_f32(r0, r1, r2, &mut b.f4o);
+                } else {
+                    libimg_simd::median3x3_row_rgba_f32(r0, r1, r2, &mut b.f4o);
+                }
+                acc = acc.wrapping_add(black_box(
+                    b.f4o[W - 1][2].to_bits() ^ b.f4o[17][3].to_bits(),
+                ));
             }
             _ => return 0,
         }

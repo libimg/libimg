@@ -10550,6 +10550,7 @@ fn m26_spatial_fx(
     if (mode == M26_SFX_BILATERAL) {
         let exact_only = (flags & 1u) != 0u;
         let neg_k = params.coeffs.x;
+        let max_d2 = params.coeffs.y;
         if (r <= M26_SFX_SHARED_2D_R) {
             let stride = 16u + 2u * r;
             for (var ly = lid.y; ly < stride; ly = ly + 16u) {
@@ -10577,7 +10578,7 @@ fn m26_spatial_fx(
                         var w_r = 0.0;
                         if (d2 == 0.0) {
                             w_r = 1.0;
-                        } else if (!exact_only) {
+                        } else if (!exact_only && d2 <= max_d2) {
                             w_r = m26_fast_exp2(d2 * neg_k);
                         }
                         let wt = w_s * w_r;
@@ -10613,7 +10614,7 @@ fn m26_spatial_fx(
                     var w_r = 0.0;
                     if (d2 == 0.0) {
                         w_r = 1.0;
-                    } else if (!exact_only) {
+                    } else if (!exact_only && d2 <= max_d2) {
                         w_r = m26_fast_exp2(d2 * neg_k);
                     }
                     let wt = w_s * w_r;
@@ -10665,7 +10666,9 @@ fn m26_spatial_fx(
                 let mdi = si_s * inv_win;
                 let idx = gy * w + gx;
                 dst_a[idx] = vec4<f32>(ref_v.xyz + mdp, ref_v.w + mdi);
-                dst_b[idx] = vec4<f32>(sip * inv_win - mdi * mdp, max(sii * inv_win - mdi * mdi, 0.0));
+                let raw_v = sii * inv_win - mdi * mdi;
+                let cov_v = select(vec3<f32>(0.0), sip * inv_win - mdi * mdp, raw_v > 0.0);
+                dst_b[idx] = vec4<f32>(cov_v, select(0.0, raw_v, raw_v > 0.0));
             }
         } else if (in_bounds) {
             let ro = gy * w;
@@ -10688,7 +10691,9 @@ fn m26_spatial_fx(
             let mdp = sp * inv_win;
             let mdi = si_s * inv_win;
             dst_a[idx] = vec4<f32>(p0 + mdp, i0 + mdi);
-            dst_b[idx] = vec4<f32>(sip * inv_win - mdi * mdp, max(sii * inv_win - mdi * mdi, 0.0));
+            let raw_v = sii * inv_win - mdi * mdi;
+            let cov_v = select(vec3<f32>(0.0), sip * inv_win - mdi * mdp, raw_v > 0.0);
+            dst_b[idx] = vec4<f32>(cov_v, select(0.0, raw_v, raw_v > 0.0));
         }
         return;
     }
@@ -10721,9 +10726,12 @@ fn m26_spatial_fx(
         }
         let mdp = sdp * inv_win;
         let mdi = sdi * inv_win;
-        let var_i = max(sv * inv_win + max(sdii * inv_win - mdi * mdi, 0.0), 0.0);
-        let cov_ip = sc * inv_win + (sdip * inv_win - mdi * mdp);
-        let a = cov_ip / (var_i + params.coeffs.x);
+        let raw_bv = sdii * inv_win - mdi * mdi;
+        let bv = select(0.0, raw_bv, raw_bv > 0.0);
+        let bcov = select(vec3<f32>(0.0), sdip * inv_win - mdi * mdp, raw_bv > 0.0);
+        let var_i = max(sv * inv_win + bv, 0.0);
+        let cov_ip = sc * inv_win + bcov;
+        let a = select(vec3<f32>(0.0), cov_ip / (var_i + params.coeffs.x), var_i > 0.0);
         // Store shifted linear model (a, mean_i) and (mean_p, 0) to avoid
         // catastrophic cancellation in `mean_p - a * mean_i` on HDR guides.
         dst_a[idx] = vec4<f32>(a, ref_m.w + mdi);

@@ -5927,7 +5927,7 @@ pub(crate) mod grade_kernels {
 pub(crate) mod spatial_fx_kernels {
     use core::arch::wasm32::{
         f32x4, f32x4_add, f32x4_extract_lane, f32x4_max, f32x4_min, f32x4_mul, f32x4_splat,
-        u32x4_gt, u32x4_le, u32x4_shuffle, u32x4_splat, v128, v128_and,
+        u32x4_gt, u32x4_le, u32x4_shuffle, u32x4_splat, v128, v128_and, v128_load, v128_store,
     };
 
     #[inline(always)]
@@ -6046,48 +6046,168 @@ pub(crate) mod spatial_fx_kernels {
         if n == 0 {
             return;
         }
+        // `k`-outer tap-grouped sequential row sweeps (4 pixels / 64 B cache line
+        // per step): preserves exact left-to-right `scalar` rounding order (0-ULP),
+        // cuts `dst` read/write passes ~3x (2-tap init = 6 streams, 3-tap accum =
+        // 7 streams), and stays within an 8-way L1D set on power-of-two strides.
         let vw0 = f32x4_splat(w0);
-        let (dst_quads, dst_tail) = dst[..n].as_chunks_mut::<4>();
-        for (qi, out_q) in dst_quads.iter_mut().enumerate() {
-            let x = qi * 4;
-            let co = r * stride + x;
-            let cq = &rows[co..co + 4];
-            let mut a0 = f32x4_mul(load_px(&cq[0]), vw0);
-            let mut a1 = f32x4_mul(load_px(&cq[1]), vw0);
-            let mut a2 = f32x4_mul(load_px(&cq[2]), vw0);
-            let mut a3 = f32x4_mul(load_px(&cq[3]), vw0);
-            for (k, &w) in tail_w.iter().enumerate() {
+        if let [w1, w2, rest @ ..] = tail_w {
+            let rp = rows.as_ptr();
+            let dst_p = dst.as_mut_ptr();
+            let n4 = n & !3;
+            let (vw1, vw2) = (f32x4_splat(*w1), f32x4_splat(*w2));
+            // SAFETY: `r = tail_w.len() >= 2`, `2 * r * stride + n <= rows.len()`,
+            // `n <= dst.len()`, `rows` and `dst` are disjoint slices, and each
+            // `[f32; 4]` is 16 bytes (`v128_load`/`v128_store` accept unaligned ptrs).
+            unsafe {
+                let (mut dp, mut cp) = (dst_p, rp.add(r * stride));
+                let (mut l0, mut h0) = (rp.add((r - 1) * stride), rp.add((r + 1) * stride));
+                let (mut l1, mut h1) = (rp.add((r - 2) * stride), rp.add((r + 2) * stride));
+                let end4 = dst_p.add(n4);
+                while dp < end4 {
+                    for j in 0..4 {
+                        let a = accum_sym_x4(
+                            f32x4_mul(v128_load(cp.add(j).cast()), vw0),
+                            v128_load(l0.add(j).cast()),
+                            v128_load(h0.add(j).cast()),
+                            vw1,
+                        );
+                        v128_store(
+                            dp.add(j).cast(),
+                            accum_sym_x4(
+                                a,
+                                v128_load(l1.add(j).cast()),
+                                v128_load(h1.add(j).cast()),
+                                vw2,
+                            ),
+                        );
+                    }
+                    dp = dp.add(4);
+                    cp = cp.add(4);
+                    l0 = l0.add(4);
+                    h0 = h0.add(4);
+                    l1 = l1.add(4);
+                    h1 = h1.add(4);
+                }
+                let end = dst_p.add(n);
+                while dp < end {
+                    let a = accum_sym_x4(
+                        f32x4_mul(v128_load(cp.cast()), vw0),
+                        v128_load(l0.cast()),
+                        v128_load(h0.cast()),
+                        vw1,
+                    );
+                    v128_store(
+                        dp.cast(),
+                        accum_sym_x4(a, v128_load(l1.cast()), v128_load(h1.cast()), vw2),
+                    );
+                    dp = dp.add(1);
+                    cp = cp.add(1);
+                    l0 = l0.add(1);
+                    h0 = h0.add(1);
+                    l1 = l1.add(1);
+                    h1 = h1.add(1);
+                }
+            }
+            let mut k = 2usize;
+            let (triples, rem_w) = rest.as_chunks::<3>();
+            for wt in triples {
+                let (vw1, vw2, vw3) = (f32x4_splat(wt[0]), f32x4_splat(wt[1]), f32x4_splat(wt[2]));
+                // SAFETY: `k + 3 <= r`, so `0 <= r - k - 3` and `r + k + 3 <= 2 * r`;
+                // every row spans `n` valid `[f32; 4]` elements disjoint from `dst[..n]`.
+                unsafe {
+                    let mut dp = dst_p;
+                    let (mut l0, mut h0) =
+                        (rp.add((r - k - 1) * stride), rp.add((r + k + 1) * stride));
+                    let (mut l1, mut h1) =
+                        (rp.add((r - k - 2) * stride), rp.add((r + k + 2) * stride));
+                    let (mut l2, mut h2) =
+                        (rp.add((r - k - 3) * stride), rp.add((r + k + 3) * stride));
+                    let end4 = dst_p.add(n4);
+                    while dp < end4 {
+                        for j in 0..4 {
+                            let a = accum_sym_x4(
+                                v128_load(dp.add(j).cast()),
+                                v128_load(l0.add(j).cast()),
+                                v128_load(h0.add(j).cast()),
+                                vw1,
+                            );
+                            let a = accum_sym_x4(
+                                a,
+                                v128_load(l1.add(j).cast()),
+                                v128_load(h1.add(j).cast()),
+                                vw2,
+                            );
+                            v128_store(
+                                dp.add(j).cast(),
+                                accum_sym_x4(
+                                    a,
+                                    v128_load(l2.add(j).cast()),
+                                    v128_load(h2.add(j).cast()),
+                                    vw3,
+                                ),
+                            );
+                        }
+                        dp = dp.add(4);
+                        l0 = l0.add(4);
+                        h0 = h0.add(4);
+                        l1 = l1.add(4);
+                        h1 = h1.add(4);
+                        l2 = l2.add(4);
+                        h2 = h2.add(4);
+                    }
+                    let end = dst_p.add(n);
+                    while dp < end {
+                        let a = accum_sym_x4(
+                            v128_load(dp.cast()),
+                            v128_load(l0.cast()),
+                            v128_load(h0.cast()),
+                            vw1,
+                        );
+                        let a = accum_sym_x4(a, v128_load(l1.cast()), v128_load(h1.cast()), vw2);
+                        v128_store(
+                            dp.cast(),
+                            accum_sym_x4(a, v128_load(l2.cast()), v128_load(h2.cast()), vw3),
+                        );
+                        dp = dp.add(1);
+                        l0 = l0.add(1);
+                        h0 = h0.add(1);
+                        l1 = l1.add(1);
+                        h1 = h1.add(1);
+                        l2 = l2.add(1);
+                        h2 = h2.add(1);
+                    }
+                }
+                k += 3;
+            }
+            for &w in rem_w {
                 let d = k + 1;
                 let vw = f32x4_splat(w);
-                let lo_o = (r - d) * stride + x;
-                let hi_o = (r + d) * stride + x;
-                let lq = &rows[lo_o..lo_o + 4];
-                let hq = &rows[hi_o..hi_o + 4];
-                a0 = accum_sym_x4(a0, load_px(&lq[0]), load_px(&hq[0]), vw);
-                a1 = accum_sym_x4(a1, load_px(&lq[1]), load_px(&hq[1]), vw);
-                a2 = accum_sym_x4(a2, load_px(&lq[2]), load_px(&hq[2]), vw);
-                a3 = accum_sym_x4(a3, load_px(&lq[3]), load_px(&hq[3]), vw);
+                let lo_row = &rows[(r - d) * stride..(r - d) * stride + n];
+                let hi_row = &rows[(r + d) * stride..(r + d) * stride + n];
+                for ((out, l), h) in dst[..n].iter_mut().zip(lo_row).zip(hi_row) {
+                    let v = accum_sym_x4(load_px(out), load_px(l), load_px(h), vw);
+                    store_px(out, v);
+                }
+                k += 1;
             }
-            store_px(&mut out_q[0], a0);
-            store_px(&mut out_q[1], a1);
-            store_px(&mut out_q[2], a2);
-            store_px(&mut out_q[3], a3);
-        }
-        let done = dst_quads.len() * 4;
-        for (i, out_p) in dst_tail.iter_mut().enumerate() {
-            let x = done + i;
-            let mut acc = f32x4_mul(load_px(&rows[r * stride + x]), vw0);
-            for (k, &w) in tail_w.iter().enumerate() {
-                let d = k + 1;
-                let vw = f32x4_splat(w);
-                acc = accum_sym_x4(
-                    acc,
-                    load_px(&rows[(r - d) * stride + x]),
-                    load_px(&rows[(r + d) * stride + x]),
-                    vw,
-                );
+        } else {
+            let center = &rows[r * stride..r * stride + n];
+            if let [w1] = tail_w {
+                let vw1 = f32x4_splat(*w1);
+                let lo_row = &rows[..n];
+                let hi_row = &rows[2 * stride..2 * stride + n];
+                for (((out, c), l), h) in dst[..n].iter_mut().zip(center).zip(lo_row).zip(hi_row) {
+                    store_px(
+                        out,
+                        accum_sym_x4(f32x4_mul(load_px(c), vw0), load_px(l), load_px(h), vw1),
+                    );
+                }
+            } else {
+                for (out, c) in dst[..n].iter_mut().zip(center) {
+                    store_px(out, f32x4_mul(load_px(c), vw0));
+                }
             }
-            store_px(out_p, acc);
         }
     }
 

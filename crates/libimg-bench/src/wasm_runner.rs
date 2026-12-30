@@ -877,8 +877,10 @@ await fetch('/result', {{ method: 'POST', body: JSON.stringify(payload) }});
 ///
 /// Indices `0..11` preserve the 11 historical M20–M24 `input_id`s verbatim;
 /// indices `11..21` add the 10 M25 AV1 encode & animated-sequence
-/// `wasm32::simd128` kernels. Order must match `assets/wasm_simd128_harness.rs`.
-pub const WASM_SIMD128_KERNELS: [(&str, u32); 21] = [
+/// `wasm32::simd128` kernels; indices `21..28` add the 7 M26 grading,
+/// blending, masking, and spatial `wasm32::simd128` kernels. Order must match
+/// `assets/wasm_simd128_harness.rs`.
+pub const WASM_SIMD128_KERNELS: [(&str, u32); 28] = [
     ("bayer_amaze_hv_row_f32", 400),
     ("bayer_amaze_var_row_f32", 1_000),
     ("bayer_rcd_green_row_f32", 400),
@@ -900,6 +902,13 @@ pub const WASM_SIMD128_KERNELS: [(&str, u32); 21] = [
     ("rgba_diff_bounds_u8", 4_000),
     ("rgba_to_rgb_copy", 4_000),
     ("gif_composite_indexed_row", 3_000),
+    ("cube_lut_3d_tetra_rgba_f32", 150),
+    ("pointwise_grade_rgba_f32", 50),
+    ("blend_mode_rgba_f32", 200),
+    ("mask_eval_f32", 150),
+    ("convolve_sym_h_rgba_f32", 200),
+    ("convolve_sym_v_rgba_f32", 200),
+    ("median3x3_row_rgba_f32", 200),
 ];
 
 const WASM_SIMD128_HARNESS_SRC: &str = include_str!("../assets/wasm_simd128_harness.rs");

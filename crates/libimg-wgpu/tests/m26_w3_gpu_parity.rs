@@ -834,6 +834,65 @@ fn m26_spatial_fx_gpu_matches_cpu() {
     assert!(max_abs_rgba(&oe.pixels, &ce, "bilat_exact") < 1.0e-5);
     assert_eq!(oe.telemetry.transfer.vram_live_bytes, 0);
 
+    // W3 P3-2: extreme sigma_range (1e-15, 1e-13) with opposing ±65504 pixels
+    // (both shared-memory r=2 and global-memory r=9 paths).
+    let opp: Vec<[f32; 4]> = (0..16)
+        .map(|i| {
+            let v = if i % 2 == 0 { 65_504.0 } else { -65_504.0 };
+            [v, v, v, 0.25]
+        })
+        .collect();
+    for (rad, sr) in [(2u32, 1.0e-15f32), (2, 1.0e-13), (9, 1.0e-13)] {
+        let bf = BilateralFilter {
+            radius: rad,
+            sigma_spatial: 1.5,
+            sigma_range: sr,
+        };
+        let og = gpu
+            .apply_spatial_fx_rgba_f32((4, 4), &opp, None, GpuSpatialFx::Bilateral(bf), &budget)
+            .unwrap();
+        let oc = bf
+            .apply_rgba_f32((4, 4), &opp, SpatialFxOptions::sequential(), &budget)
+            .unwrap()
+            .0;
+        assert!(max_abs_rgba(&og.pixels, &oc, "bilat_opp_hdr") <= 0.01);
+        assert_eq!(og.telemetry.transfer.vram_live_bytes, 0);
+    }
+
+    // W3 P2: GPU guided filter on row[0]=65504, row[1..60] alt 0/0.001, eps=1e-8.
+    let spike: Vec<[f32; 4]> = (0..60usize)
+        .map(|i| {
+            let v = if i == 0 {
+                65_504.0
+            } else if i % 2 == 1 {
+                0.001
+            } else {
+                0.0
+            };
+            [v, v, v, 0.75]
+        })
+        .collect();
+    let spike_gf = GuidedFilter {
+        radius: 4,
+        eps: 1.0e-8,
+        detail_gain: 0.0,
+    };
+    let sg = gpu
+        .apply_spatial_fx_rgba_f32(
+            (60, 1),
+            &spike,
+            None,
+            GpuSpatialFx::Guided(spike_gf),
+            &budget,
+        )
+        .unwrap();
+    let sc = spike_gf
+        .apply_rgba_f32((60, 1), &spike, SpatialFxOptions::sequential(), &budget)
+        .unwrap()
+        .0;
+    assert!(max_abs_rgba(&sg.pixels[10..], &sc[10..], "guided_spike_tail") < 1.0e-5);
+    assert_eq!(sg.telemetry.transfer.vram_live_bytes, 0);
+
     let one = [[0.3f32, 0.5, 0.7, 0.9]];
     let o1 = gpu
         .apply_spatial_fx_rgba_f32(
@@ -1024,6 +1083,34 @@ fn m26_batch_double_buffer_overlap_order_errors_and_no_leaks() {
         ),
     );
     assert!(err_c.is_err());
+    assert_eq!(batch.stats().vram_live_bytes, retained);
+
+    // Producer panic surfaces "producer thread panicked" (not masked by
+    // "producer disconnected unexpectedly") and remains reusable afterwards.
+    let err_p = batch
+        .run_op(
+            &gpu,
+            4,
+            BatchGpuOp::PointwiseGrade(&gparams),
+            BatchMode::Overlapped,
+            &budget,
+            (
+                |idx, dst| {
+                    if idx == 1 {
+                        panic!("synthetic producer panic");
+                    }
+                    dst.copy_from_slice(&frames[idx]);
+                    Ok(())
+                },
+                |_idx, _out| Ok(()),
+            ),
+        )
+        .unwrap_err();
+    let err_p_msg = format!("{err_p}");
+    assert!(
+        err_p_msg.contains("producer thread panicked"),
+        "expected panic error, got: {err_p_msg}"
+    );
     assert_eq!(batch.stats().vram_live_bytes, retained);
 
     // Reusable after errors.

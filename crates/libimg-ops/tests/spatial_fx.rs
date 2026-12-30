@@ -1264,3 +1264,136 @@ fn spatial_fx_validation_and_budget_fail_closed() {
     assert!(matches!(err, ImgError::BudgetExceeded { .. }), "{err:?}");
     assert!(out.iter().all(|&p| p == sentinel));
 }
+
+#[test]
+fn w3_polish_guided_hdr_outlier_and_bilateral_extreme_sigma_range() {
+    let budget = ResourceBudget::default();
+    let n = 60usize;
+    let r = 4usize;
+    let win = (2 * r + 1) as f64;
+    let eps_f32 = 1.0e-8f32;
+    let eps = f64::from(eps_f32);
+
+    // Exact W3 P2 repro: row[0]=65504.0, row[1..60] alternating 0.0 / 0.001,
+    // r=4, eps=1e-8 (plus transposed 1x60 column and near-constant HDR patch).
+    let mut vals = Vec::with_capacity(n);
+    vals.push(65_504.0f32);
+    for i in 1..n {
+        vals.push(if i % 2 == 1 { 0.001 } else { 0.0 });
+    }
+    let src: Vec<[f32; 4]> = vals.iter().map(|&v| [v, v, v, 0.75]).collect();
+
+    // Two-pass per-window mean-centered f64 oracle (zero sliding-sum drift).
+    let mut ab = Vec::with_capacity(n);
+    for x in 0..n {
+        let mut sum = 0.0f64;
+        for k in -(r as isize)..=(r as isize) {
+            sum += f64::from(vals[clamp_idx(x as isize + k, n)]);
+        }
+        let m = sum / win;
+        let mut vsum = 0.0f64;
+        for k in -(r as isize)..=(r as isize) {
+            let d = f64::from(vals[clamp_idx(x as isize + k, n)]) - m;
+            vsum += d * d;
+        }
+        let var = vsum / win;
+        let a = if var > 0.0 { var / (var + eps) } else { 0.0 };
+        ab.push((a, m - a * m));
+    }
+    let mut expected = Vec::with_capacity(n);
+    for (x, &vx) in vals.iter().enumerate() {
+        let (mut sa, mut sb) = (0.0f64, 0.0f64);
+        for k in -(r as isize)..=(r as isize) {
+            let (a, b) = ab[clamp_idx(x as isize + k, n)];
+            sa += a;
+            sb += b;
+        }
+        expected.push((sa / win) * f64::from(vx) + (sb / win));
+    }
+
+    let gf = GuidedFilter {
+        radius: r as u32,
+        eps: eps_f32,
+        detail_gain: 0.0,
+    };
+    for (dims, label) in [((n as u32, 1), "row"), ((1, n as u32), "col")] {
+        let (got, _) = gf
+            .apply_rgba_f32(dims, &src, SpatialFxOptions::sequential(), &budget)
+            .unwrap();
+        for (i, (px, &exp)) in got.iter().zip(expected.iter()).enumerate() {
+            for (c, &val) in px.iter().enumerate().take(3) {
+                let err = (f64::from(val) - exp).abs();
+                let tol = if i > 2 * r { 1.0e-6 } else { 1.0e-2 };
+                assert!(
+                    err <= tol,
+                    "{label}[{i}][{c}]: got={val} exp={exp} err={err}"
+                );
+            }
+            assert_eq!(px[3].to_bits(), 0.75f32.to_bits());
+        }
+    }
+
+    // Near-constant HDR patch [65500, 65500 + 1 ULP] keeps narrow-range shift.
+    let ulp = 0.003_906_25f32;
+    let hdr_near: Vec<[f32; 4]> = (0..n)
+        .map(|i| {
+            let v = if i % 2 == 0 { 65_500.0 } else { 65_500.0 + ulp };
+            [v, v, v, 1.0]
+        })
+        .collect();
+    let (got_near, _) = gf
+        .apply_rgba_f32(
+            (n as u32, 1),
+            &hdr_near,
+            SpatialFxOptions::sequential(),
+            &budget,
+        )
+        .unwrap();
+    for (i, (g, s)) in got_near.iter().zip(hdr_near.iter()).enumerate() {
+        assert!((g[0] - s[0]).abs() <= ulp, "hdr_near[{i}]: {g:?} vs {s:?}");
+    }
+
+    // Constant HDR guide with extreme varying RGB: raw_var == 0 => exact double box mean.
+    let const_guide = vec![[65_504.0, 65_504.0, 65_504.0, 1.0]; 24];
+    let step_src: Vec<[f32; 4]> = (0..24)
+        .map(|i| {
+            let v = if i % 2 == 0 { 0.0 } else { 10.0 };
+            [v, -v, 5.0, 0.5]
+        })
+        .collect();
+    let (got_cg, _) = gf
+        .apply_with_guide_rgba_f32(
+            (24, 1),
+            &step_src,
+            Some(&const_guide),
+            SpatialFxOptions::sequential(),
+            &budget,
+        )
+        .unwrap();
+    assert!((got_cg[10][0] - 400.0 / 81.0).abs() < 1.0e-5);
+    assert!((got_cg[10][2] - 5.0).abs() < 1.0e-5);
+
+    // W3 P3-2: opposing ±65504 pixels with tiny sigma_range (1e-15 exact-only
+    // and 1e-13 just above threshold) stay finite and preserve each pixel.
+    let opp: Vec<[f32; 4]> = (0..16)
+        .map(|i| {
+            let v = if i % 2 == 0 { 65_504.0 } else { -65_504.0 };
+            [v, v, v, 0.25]
+        })
+        .collect();
+    for sr in [1.0e-15f32, 1.0e-13f32] {
+        let bf = BilateralFilter {
+            radius: 2,
+            sigma_spatial: 1.5,
+            sigma_range: sr,
+        };
+        let (got, _) = bf
+            .apply_rgba_f32((4, 4), &opp, SpatialFxOptions::sequential(), &budget)
+            .unwrap();
+        for (i, (g, s)) in got.iter().zip(opp.iter()).enumerate() {
+            assert!(g.iter().all(|v| v.is_finite()), "sr={sr} i={i}: {g:?}");
+            assert!((g[0] - s[0]).abs() <= 0.01, "sr={sr} i={i}: {g:?} vs {s:?}");
+            assert_eq!(g[3].to_bits(), 0.25f32.to_bits());
+        }
+    }
+}

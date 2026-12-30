@@ -43,7 +43,11 @@ const M26_SFX_GUIDED_V_APPLY: u32 = 7;
 const M26_SFX_FLAG_EXACT_ONLY: u32 = 1;
 const M26_SFX_FLAG_EXT_GUIDE: u32 = 2;
 
-const BILATERAL_MIN_NEG_LOG2_SCALE: f64 = -1.0e30;
+// Keeps `d2 * neg_k` strictly finite in `f32` for opposing `±65504` samples
+// (`max d2 = 3 * (2 * 65504)^2 ≈ 5.15e10`, `5.15e10 * 1e26 < f32::MAX`).
+const BILATERAL_MIN_NEG_LOG2_SCALE: f64 = -1.0e26;
+const BILATERAL_EXP2_CUTOFF: f64 = -151.0;
+const BILATERAL_MAX_D2_CAP: f32 = 1.0e12;
 const DUMMY_VEC4_BYTES: u64 = 16;
 const HIGH_PASS_NEUTRAL: f32 = 0.5;
 
@@ -541,7 +545,7 @@ fn encode_spatial_uniform(
     buf
 }
 
-fn build_bilateral_weights(p: BilateralFilter) -> (Vec<f32>, f32, bool) {
+fn build_bilateral_weights(p: BilateralFilter) -> (Vec<f32>, f32, f32, bool) {
     let r = p.radius as usize;
     let side = 2 * r + 1;
     let ss = f64::from(p.sigma_spatial);
@@ -566,7 +570,14 @@ fn build_bilateral_weights(p: BilateralFilter) -> (Vec<f32>, f32, bool) {
     let neg_k_f64 = -core::f64::consts::LOG2_E / (2.0 * sr * sr);
     let exact_only = !neg_k_f64.is_finite() || neg_k_f64 < BILATERAL_MIN_NEG_LOG2_SCALE;
     let neg_k = if exact_only { 0.0f32 } else { neg_k_f64 as f32 };
-    (ws, neg_k, exact_only)
+    let max_d2 = if exact_only {
+        0.0f32
+    } else if neg_k_f64 < BILATERAL_EXP2_CUTOFF / f64::from(BILATERAL_MAX_D2_CAP) {
+        (BILATERAL_EXP2_CUTOFF / neg_k_f64) as f32
+    } else {
+        BILATERAL_MAX_D2_CAP
+    };
+    (ws, neg_k, max_d2, exact_only)
 }
 
 struct PreparedGradeGpu {
@@ -807,7 +818,7 @@ impl WgpuBackend {
         let dummy_rw = self.alloc_m26_dummy(ledger, "libimg-m26-sfx-drw", budget)?;
         match fx {
             GpuSpatialFx::Bilateral(p) => {
-                let (ws, neg_k, exact_only) = build_bilateral_weights(p);
+                let (ws, neg_k, max_d2, exact_only) = build_bilateral_weights(p);
                 let weights = self.upload_storage_bytes(
                     ledger,
                     "libimg-m26-bilat-w",
@@ -831,7 +842,7 @@ impl WgpuBackend {
                             M26_SFX_BILATERAL,
                             flags,
                             p.radius,
-                            [neg_k, 0.0, 0.0, 0.0],
+                            [neg_k, max_d2, 0.0, 0.0],
                             (ox, oy),
                         )
                     },
@@ -2243,6 +2254,7 @@ impl BatchDoubleBuffer {
             };
 
             timings.overlapped = true;
+            let mut producer_disconnected = false;
             for expected_idx in 0..frame_count {
                 let tw = Instant::now();
                 let msg = ready_rx.recv();
@@ -2250,10 +2262,7 @@ impl BatchDoubleBuffer {
                     .prep_wait_ns
                     .saturating_add(tw.elapsed().as_nanos() as u64);
                 let Ok((idx, sid, buf, prep_res)) = msg else {
-                    first_err = Some(ImgError::malformed(
-                        "BatchDoubleBuffer producer disconnected unexpectedly",
-                        None,
-                    ));
+                    producer_disconnected = true;
                     break;
                 };
                 if let Err(err) = prep_res {
@@ -2338,6 +2347,12 @@ impl BatchDoubleBuffer {
                     if let Some(buf) = slot {
                         recovered[i] = Some(buf);
                     }
+                }
+                if first_err.is_none() && producer_disconnected {
+                    first_err = Some(ImgError::malformed(
+                        "BatchDoubleBuffer producer disconnected unexpectedly",
+                        None,
+                    ));
                 }
             } else if first_err.is_none() {
                 first_err = Some(ImgError::malformed(

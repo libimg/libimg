@@ -10,6 +10,7 @@ use libimg_bench_schema::{
     TelemetryDb, TestSpec, ThroughputMetrics, TimingMetrics, TransportMetrics, TrialSpec,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
@@ -874,6 +875,58 @@ struct DashboardTrendSeries<'a> {
 }
 
 #[derive(Serialize)]
+struct DashboardSotaRunEntry<'a> {
+    run_id: &'a str,
+    git_sha: &'a str,
+    row_count: usize,
+    inline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    categories: BTreeMap<&'a str, usize>,
+    has_raw: bool,
+    has_wgpu_vram_cap: bool,
+}
+
+#[derive(Serialize)]
+struct DashboardSotaRunPayload<'a> {
+    schema_version: &'a str,
+    generated_at_utc: &'a str,
+    bundle_kind: &'static str,
+    run_id: &'a str,
+    sota_results: &'a [&'a DashboardSotaRow],
+}
+
+const SOTA_RUN_FILE_PREFIX: &str = "sota-run-";
+const SOTA_RUN_FILE_SUFFIX: &str = ".json";
+const SOTA_RUN_MAX_STEM_LEN: usize = 96;
+
+fn is_safe_sota_run_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem.len() <= SOTA_RUN_MAX_STEM_LEN
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_safe_sota_run_filename(name: &str) -> bool {
+    name.strip_prefix(SOTA_RUN_FILE_PREFIX)
+        .and_then(|s| s.strip_suffix(SOTA_RUN_FILE_SUFFIX))
+        .is_some_and(is_safe_sota_run_stem)
+}
+
+fn sota_run_filename(run_id: &str) -> String {
+    if is_safe_sota_run_stem(run_id) && !run_id.starts_with("h-") {
+        format!("{SOTA_RUN_FILE_PREFIX}{run_id}{SOTA_RUN_FILE_SUFFIX}")
+    } else {
+        let digest = hex::encode(Sha256::digest(run_id.as_bytes()));
+        format!(
+            "{SOTA_RUN_FILE_PREFIX}h-{}{SOTA_RUN_FILE_SUFFIX}",
+            &digest[..24]
+        )
+    }
+}
+
+#[derive(Serialize)]
 struct DashboardMetaPayload<'a> {
     schema_version: &'a str,
     generated_at_utc: &'a str,
@@ -886,7 +939,8 @@ struct DashboardMetaPayload<'a> {
     safety_rows: &'a [SafetyRow],
     hypothesis_gates: &'a [HypothesisGateResult],
     facets: &'a DashboardFacets,
-    sota_results: &'a [DashboardSotaRow],
+    sota_results: &'a [&'a DashboardSotaRow],
+    sota_run_index: Vec<DashboardSotaRunEntry<'a>>,
     sota_facets: &'a DashboardSotaFacets,
     run_trial_counts: BTreeMap<&'a str, usize>,
     top_performers: DashboardTopPerformers<'a>,
@@ -1038,6 +1092,89 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
     } else {
         &payload.host_envs[..1]
     };
+    // Keep only the latest SOTA run inline in `sota-meta.json` and emit each
+    // older historical run as a flat `sota-run-<slug>.json` bundle loaded on
+    // demand by `app.js` (preserving chronological order in `sota_run_index`).
+    let mut sota_groups: Vec<(&str, Vec<&DashboardSotaRow>)> = Vec::new();
+    let mut sota_group_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in &payload.sota_results {
+        if let Some(&idx) = sota_group_idx.get(row.run_id.as_str()) {
+            sota_groups[idx].1.push(row);
+        } else {
+            let idx = sota_groups.len();
+            sota_group_idx.insert(row.run_id.as_str(), idx);
+            sota_groups.push((row.run_id.as_str(), vec![row]));
+        }
+    }
+    let latest_sota_id = payload.overview.latest_sota_run_id.as_deref();
+    let mut inline_sota: Vec<&DashboardSotaRow> = Vec::new();
+    let mut sota_run_index = Vec::with_capacity(sota_groups.len());
+    let mut written_sota_files: BTreeSet<String> = BTreeSet::new();
+    for (run_id, rows) in &sota_groups {
+        let mut categories: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut has_raw = false;
+        let mut has_wgpu_vram_cap = false;
+        for row in rows {
+            *categories.entry(row.category.as_str()).or_insert(0) += 1;
+            if row.category == "raw" {
+                has_raw = true;
+            }
+            if row.category == "wgpu_tiled"
+                && matches!(
+                    row.engine_id.as_str(),
+                    "libimg-wgpu-tiled" | "libimg-wgpu-mega-tiled" | "libimg-sg-wgpu-tiled"
+                )
+                && row.vram_cap_bytes.is_some_and(|v| v > 0)
+            {
+                has_wgpu_vram_cap = true;
+            }
+        }
+        let git_sha = rows.first().map_or("", |r| r.git_sha.as_str());
+        let is_inline = latest_sota_id == Some(*run_id);
+        let url = if is_inline {
+            inline_sota.extend_from_slice(rows);
+            None
+        } else {
+            let fname = sota_run_filename(run_id);
+            let run_bundle = DashboardSotaRunPayload {
+                schema_version: &payload.schema_version,
+                generated_at_utc: &payload.generated_at_utc,
+                bundle_kind: "sota_run",
+                run_id,
+                sota_results: rows,
+            };
+            let run_json = serde_json::to_string(&run_bundle)?;
+            write_atomic(
+                &opts.out_dir.join(&fname),
+                format!("{run_json}\n").as_bytes(),
+            )?;
+            let rel = format!("./{fname}");
+            written_sota_files.insert(fname);
+            Some(rel)
+        };
+        sota_run_index.push(DashboardSotaRunEntry {
+            run_id,
+            git_sha,
+            row_count: rows.len(),
+            inline: is_inline,
+            url,
+            categories,
+            has_raw,
+            has_wgpu_vram_cap,
+        });
+    }
+    if let Ok(entries) = fs::read_dir(&opts.out_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && is_safe_sota_run_filename(s)
+                && !written_sota_files.contains(s)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     let meta = DashboardMetaPayload {
         schema_version: &payload.schema_version,
         generated_at_utc: &payload.generated_at_utc,
@@ -1050,7 +1187,8 @@ pub fn export_dashboard_bundle(opts: &DashboardExportOptions) -> Result<Dashboar
         safety_rows: &payload.safety_rows,
         hypothesis_gates: &payload.hypothesis_gates,
         facets: &payload.facets,
-        sota_results: &payload.sota_results,
+        sota_results: &inline_sota,
+        sota_run_index,
         sota_facets: &payload.sota_facets,
         run_trial_counts,
         top_performers: build_top_performers(&payload.leaderboard),
@@ -1232,7 +1370,10 @@ fn handle_http_request(req: tiny_http::Request, out_root: &Path) {
         "/sota-meta.json" => Some(("sota-meta.json", "application/json")),
         "/trials.json" => Some(("trials.json", "application/json")),
         "/data.json" => Some(("data.json", "application/json")),
-        _ => None,
+        other => other
+            .strip_prefix('/')
+            .filter(|f| is_safe_sota_run_filename(f))
+            .map(|f| (f, "application/json")),
     };
 
     let Some((filename, content_type)) = mapped else {

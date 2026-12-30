@@ -2375,6 +2375,22 @@ fn run_color_science(ctx: &mut SotaCtx, export_dir: Option<&Path>) -> Result<()>
     // 4i. M25 single-pair StyleProfile fit/apply & single-pass Geometry
     //     (dedicated `style_match_sota` workload & `libimg-*` engine IDs).
     run_m25_style_match_sota(ctx, &budget, w, r, 256)?;
+
+    // 4j. M26 pure-image manipulation primitives: 16 MP PointwiseGradeChain +
+    //     baked 65^3 LUT, 24 BlendModes + 10% mask-sparse tiled, and SpatialFx
+    //     (dedicated `m26_*_sota` workloads & `libimg-m26-*` engine IDs).
+    run_m26_ops_sota(
+        ctx,
+        &budget,
+        M26OpsConfig {
+            warmup: w.min(1),
+            runs: r.clamp(1, 3),
+            mt_threads: mt,
+            side: 4096,
+            blend24_side: 512,
+            lut_size: 65,
+        },
+    )?;
     Ok(())
 }
 
@@ -3436,7 +3452,6 @@ fn crop_mosaic(
     }
 }
 
-#[cfg(feature = "wgpu")]
 fn diff_rgba_f32(a: &[[f32; 4]], b: &[[f32; 4]]) -> (f64, f64) {
     if a.len() != b.len() {
         return (f64::NAN, f64::NAN);
@@ -3487,6 +3502,7 @@ fn run_wgpu_tiled(ctx: &mut SotaCtx) -> Result<()> {
     let r = ctx.protocol.wgpu_runs;
     run_wgpu_tiled_synthetic(ctx, &backend, &adapter_name, &budget, w, r)?;
     run_m25_wgpu_style_geom(ctx, &backend, &adapter_name, &budget, w, r)?;
+    run_m26_wgpu_ops(ctx, &backend, &adapter_name, &budget, w, r)?;
     if ctx.skip_real_assets {
         return Ok(());
     }
@@ -8939,6 +8955,1479 @@ fn run_m25_wgpu_style_geom(
     ctx.push_row(r_rws)
 }
 
+const M26_POISON_PX: [f32; 4] = [-999.0, -888.0, -777.0, -666.0];
+
+#[derive(Clone, Copy)]
+struct M26OpsConfig {
+    warmup: u32,
+    runs: u32,
+    mt_threads: u32,
+    side: u32,
+    blend24_side: u32,
+    lut_size: usize,
+}
+
+fn time_op_with_reset<S, T, R, F>(
+    warmup: u32,
+    runs: u32,
+    state: &mut S,
+    mut reset: R,
+    mut f: F,
+) -> Result<(SampleStats, T)>
+where
+    R: FnMut(&mut S),
+    F: FnMut(&mut S) -> Result<T>,
+{
+    let runs = runs.max(1);
+    for _ in 0..warmup {
+        reset(state);
+        let v = f(state)?;
+        black_box(&v);
+    }
+    let mut samples = Vec::with_capacity(runs as usize);
+    let mut cpu_samples = Vec::with_capacity(runs as usize);
+    let mut last: Option<T> = None;
+    for _ in 0..runs {
+        reset(state);
+        let c0 = read_process_cpu_time_ns();
+        let t0 = Instant::now();
+        let v = f(state)?;
+        black_box(&v);
+        let dt = u64::try_from(t0.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let dc = read_process_cpu_time_ns().saturating_sub(c0);
+        samples.push(dt);
+        cpu_samples.push(dc);
+        last = Some(v);
+    }
+    let mut st = stats_from_samples_ns(&samples)?;
+    cpu_samples.sort_unstable();
+    st.cpu_time_ns = median_sorted_u64(&cpu_samples);
+    let val = last.context("timed loop produced no sample")?;
+    Ok((st, val))
+}
+
+fn make_m26_rgba(n: usize, mut s: u64) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(n);
+    let mut nx = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for _ in 0..n {
+        out.push([nx(), nx(), nx(), 0.2 + 0.8 * nx()]);
+    }
+    out
+}
+
+fn make_m26_grade_chain(budget: &ResourceBudget) -> Result<libimg::PointwiseGradeChain> {
+    let size = 17usize;
+    let d = (size - 1) as f32;
+    let mut entries = Vec::with_capacity(size * size * size);
+    for bi in 0..size {
+        for gi in 0..size {
+            for ri in 0..size {
+                let (r, g, b) = (ri as f32 / d, gi as f32 / d, bi as f32 / d);
+                entries.push([
+                    (0.88 * r + 0.08 * g + 0.04 * b).clamp(0.0, 1.0),
+                    (0.03 * r + 0.92 * g + 0.05 * b).clamp(0.0, 1.0),
+                    (0.05 * r + 0.03 * g + 0.90 * b).clamp(0.0, 1.0),
+                ]);
+            }
+        }
+    }
+    let mut bands = [libimg::HueBandDelta::IDENTITY; 8];
+    bands[0] = libimg::HueBandDelta {
+        hue_shift_deg: 10.0,
+        sat_scale: 1.12,
+        luma_shift: 0.02,
+    };
+    bands[4] = libimg::HueBandDelta {
+        hue_shift_deg: -12.0,
+        sat_scale: 0.9,
+        luma_shift: -0.01,
+    };
+    let mut params = libimg::ColorGradeParams {
+        exposure_ev: 0.25,
+        matrix_3x3: [
+            [1.03, -0.02, -0.01],
+            [-0.01, 1.02, -0.01],
+            [0.0, -0.02, 1.02],
+        ],
+        hue_bands: libimg::HueBandAdjust {
+            bands,
+            chroma_gate: 0.02,
+        },
+        curves: libimg::ChannelCurves {
+            master: Some(libimg::Curve1D::Lut(libimg::Lut1D::new(vec![
+                0.0, 0.2, 0.5, 0.8, 1.0,
+            ])?)),
+            ..libimg::ChannelCurves::default()
+        },
+        lut_options: libimg::LutApplyOptions {
+            interpolation: libimg::ClutInterpolation::Tetrahedral,
+            color_space: libimg::LutColorSpace::LinearSrgb,
+            strength: 0.75,
+        },
+        ..libimg::ColorGradeParams::default()
+    };
+    params.zones.shadows = libimg::LiftGammaGain {
+        lift: [0.01, 0.0, -0.01],
+        gamma: [1.05, 1.0, 0.97],
+        gain: [1.0, 1.0, 1.02],
+        offset: [0.0; 3],
+    };
+    params.zones.global.gamma = [1.02, 1.0, 0.99];
+    Ok(libimg::PointwiseGradeChain {
+        params,
+        lut: Some(libimg::CubeLut::from_3d(
+            size, [0.0; 3], [1.0; 3], entries, budget,
+        )?),
+    })
+}
+
+fn make_m26_radial_sp10(
+    side: u32,
+    budget: &ResourceBudget,
+    workers: usize,
+) -> Result<(Vec<f32>, libimg::MaskTileSummary)> {
+    // pi * (730 / 4096)^2 = 9.98% active area.
+    let half = (side as f32) * 0.5;
+    let rad = ((side as f32) * (730.0 / 4096.0)).max(1.0);
+    let prep = libimg::MaskSpec::Radial(libimg::RadialGradientMask {
+        center: [half, half],
+        radii: [rad, rad],
+        rotation_rad: 0.0,
+        feather: 0.5,
+        falloff: libimg::MaskFalloff::Smoothstep,
+        invert: false,
+    })
+    .prepare()?;
+    Ok(prep.eval_with_summary_parallel(side, side, None, budget, Some(workers))?)
+}
+
+fn rgba_px_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
+fn verify_m26_sparse_against_dense(
+    width: usize,
+    got: &[[f32; 4]],
+    dense_ref: &[[f32; 4]],
+    summary: &libimg::MaskTileSummary,
+    label: &str,
+) -> Result<()> {
+    let mut bad_active = 0u64;
+    let mut bad_empty = 0u64;
+    for ty in 0..summary.rows() {
+        for tx in 0..summary.cols() {
+            let (Some(cov), Some(rect)) = (summary.get(tx, ty), summary.tile_rect(tx, ty)) else {
+                bail!("{label}: missing tile ({tx}, {ty}) in MaskTileSummary");
+            };
+            let active = cov.is_active();
+            let x0 = rect.x as usize;
+            let x1 = x0 + rect.width as usize;
+            let y0 = rect.y as usize;
+            let y1 = y0 + rect.height as usize;
+            for y in y0..y1 {
+                let off = y * width;
+                for (&g, &d) in got[off + x0..off + x1]
+                    .iter()
+                    .zip(&dense_ref[off + x0..off + x1])
+                {
+                    if active {
+                        if !rgba_px_bits_eq(g, d) {
+                            bad_active += 1;
+                        }
+                    } else if !rgba_px_bits_eq(g, M26_POISON_PX) {
+                        bad_empty += 1;
+                    }
+                }
+            }
+        }
+    }
+    if bad_active != 0 || bad_empty != 0 {
+        bail!("{label}: sparse parity failed (bad_active={bad_active}, bad_empty={bad_empty})");
+    }
+    Ok(())
+}
+
+fn m26_cpu_eng<'a>(id: &'a str, label: &'a str, simd: bool, threads: u32) -> EngineMeta<'a> {
+    EngineMeta {
+        id,
+        label,
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: if simd {
+            UnsafeTier::IsolatedSimdAsm
+        } else {
+            UnsafeTier::ForbidUnsafe
+        },
+        methodology: SotaMethodology::InProcess,
+        threads,
+    }
+}
+
+fn push_m26_exact_row(
+    ctx: &mut SotaCtx,
+    inp: &InputMeta<'_>,
+    eng: &EngineMeta<'_>,
+    st: SampleStats,
+    sha: String,
+    ref_sha: &str,
+    notes: String,
+) -> Result<()> {
+    if sha != ref_sha {
+        bail!(
+            "M26 {} {} ({}) SHA-256 mismatch: {sha} != {ref_sha}",
+            inp.workload_id,
+            eng.id,
+            inp.input_id
+        );
+    }
+    let mut row = ctx.base_row(inp, eng, Some(st), SotaParityStatus::BitExact);
+    row.output_sha256 = Some(sha);
+    row.exact_mismatches = Some(0);
+    row.max_abs_err = Some(0.0);
+    row.notes = Some(notes);
+    ctx.push_row(row)
+}
+
+/// M26 CPU SOTA workloads (placed in `color_science` with dedicated
+/// `m26_{grade,blend,spatial}_sota` workloads and `libimg-m26-*` engine IDs so
+/// all M20–M25 matchup denominators stay unchanged). Every output buffer is
+/// reset or poisoned with `M26_POISON_PX` and hashed in full outside timing.
+fn run_m26_ops_sota(ctx: &mut SotaCtx, budget: &ResourceBudget, cfg: M26OpsConfig) -> Result<()> {
+    let side = cfg.side;
+    let n = (side as usize) * (side as usize);
+    let bytes = u64::from(side) * u64::from(side) * 16;
+    let mt = cfg.mt_threads.max(1);
+    let mt_u = mt as usize;
+    let has_simd = cfg!(feature = "simd");
+    let ctx_safe = ImgContext::new(budget.clone())?.with_simd_enabled(false);
+    let ctx_simd = ImgContext::new(budget.clone())?.with_simd_enabled(has_simd);
+
+    let src = make_m26_rgba(n, 0x2604_0001);
+    let mut out_a = vec![M26_POISON_PX; n];
+    let mut out_b = vec![M26_POISON_PX; n];
+
+    // 1. m26_grade_sota: fused PointwiseGradeChain + baked N^3 CubeLut (in-place).
+    let chain = make_m26_grade_chain(budget)?;
+    let prep = chain.prepare_with_budget(budget)?;
+    let t_bake = Instant::now();
+    let baked_lut = prep.bake_to_cube_lut(cfg.lut_size, budget)?;
+    let bake_ms = t_bake.elapsed().as_secs_f64() * 1e3;
+    let lut_opts = libimg::LutApplyOptions {
+        interpolation: libimg::ClutInterpolation::Tetrahedral,
+        color_space: libimg::LutColorSpace::LinearSrgb,
+        strength: 1.0,
+    };
+    let grade_id = format!("synth_grade_chain_{side}x{side}");
+    let grade_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_grade_sota",
+        input_id: &grade_id,
+        format_family: "rgba_f32",
+        format_variant: "ev_mat_zone_oklch8_curve_lut17",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    let (st_gs, ()) = time_op_with_reset(
+        cfg.warmup,
+        cfg.runs,
+        &mut out_a,
+        |b| b.copy_from_slice(&src),
+        |b| {
+            ctx_safe.apply_pointwise_grade_rgba_f32(&prep, b);
+            Ok(())
+        },
+    )?;
+    let grade_ref_sha = sha256_rgba_f32_le(&out_a);
+    let mut r_gs = ctx.base_row(
+        &grade_inp,
+        &m26_cpu_eng("libimg-m26-grade-safe-1t", "libimg Grade Safe 1T", false, 1),
+        Some(st_gs),
+        SotaParityStatus::Reference,
+    );
+    r_gs.output_sha256 = Some(grade_ref_sha.clone());
+    r_gs.notes = Some("in-place fused PointwiseGradeChain; reset & SHA-256 outside timing".into());
+    ctx.push_row(r_gs)?;
+
+    if has_simd {
+        let (st_gv1, ()) = time_op_with_reset(
+            cfg.warmup,
+            cfg.runs,
+            &mut out_b,
+            |b| b.copy_from_slice(&src),
+            |b| {
+                ctx_simd.apply_pointwise_grade_rgba_f32(&prep, b);
+                Ok(())
+            },
+        )?;
+        push_m26_exact_row(
+            ctx,
+            &grade_inp,
+            &m26_cpu_eng("libimg-m26-grade-simd-1t", "libimg Grade SIMD 1T", true, 1),
+            st_gv1,
+            sha256_rgba_f32_le(&out_b),
+            &grade_ref_sha,
+            "in-place fused PointwiseGradeChain; reset & SHA-256 outside timing".into(),
+        )?;
+
+        let (st_gvm, ()) = time_op_with_reset(
+            cfg.warmup,
+            cfg.runs,
+            &mut out_b,
+            |b| b.copy_from_slice(&src),
+            |b| {
+                let _ = ctx_simd.apply_pointwise_grade_parallel_rgba_f32(&prep, b, Some(mt_u))?;
+                Ok(())
+            },
+        )?;
+        push_m26_exact_row(
+            ctx,
+            &grade_inp,
+            &m26_cpu_eng("libimg-m26-grade-simd-mt", "libimg Grade SIMD MT", true, mt),
+            st_gvm,
+            sha256_rgba_f32_le(&out_b),
+            &grade_ref_sha,
+            format!("in-place fused PointwiseGradeChain ({mt}T); reset & SHA-256 outside timing"),
+        )?;
+    }
+
+    let (st_l1, ()) = time_op_with_reset(
+        cfg.warmup,
+        cfg.runs,
+        &mut out_b,
+        |b| b.copy_from_slice(&src),
+        |b| {
+            ctx_simd.apply_cube_lut_rgba_f32(&baked_lut, lut_opts, b)?;
+            Ok(())
+        },
+    )?;
+    let (lut_max, lut_rmse) = diff_rgba_f32(&out_b, &out_a);
+    let lut_tol = if cfg.lut_size >= 65 { 0.05 } else { 0.25 };
+    if !lut_max.is_finite() || !lut_rmse.is_finite() || lut_max > lut_tol {
+        bail!(
+            "M26 baked {}^3 LUT exceeded tolerance: max_abs={lut_max:.3e} (<= {lut_tol}), rmse={lut_rmse:.3e}",
+            cfg.lut_size
+        );
+    }
+    let lut_psnr = if lut_rmse > 0.0 {
+        -20.0 * lut_rmse.log10()
+    } else {
+        120.0
+    };
+    let lut_ref_sha = sha256_rgba_f32_le(&out_b);
+    let lut_label_1 = format!("libimg Baked {}^3 LUT 1T", cfg.lut_size);
+    let mut r_l1 = ctx.base_row(
+        &grade_inp,
+        &m26_cpu_eng("libimg-m26-lut65-simd-1t", &lut_label_1, has_simd, 1),
+        Some(st_l1),
+        SotaParityStatus::WithinTol,
+    );
+    r_l1.output_sha256 = Some(lut_ref_sha.clone());
+    r_l1.max_abs_err = Some(lut_max);
+    r_l1.rmse = Some(lut_rmse);
+    r_l1.psnr_db = Some(lut_psnr);
+    r_l1.notes = Some(format!(
+        "in-place baked {}^3 tetrahedral LUT (bake={bake_ms:.2}ms); err vs fused chain; reset outside timing",
+        cfg.lut_size
+    ));
+    ctx.push_row(r_l1)?;
+
+    // Also verify baked LUT Safe == SIMD bit-exact outside timing.
+    if has_simd {
+        out_a.copy_from_slice(&src);
+        ctx_safe.apply_cube_lut_rgba_f32(&baked_lut, lut_opts, &mut out_a)?;
+        let lut_safe_sha = sha256_rgba_f32_le(&out_a);
+        if lut_safe_sha != lut_ref_sha {
+            bail!("M26 baked LUT SIMD vs Safe SHA-256 mismatch: {lut_ref_sha} != {lut_safe_sha}");
+        }
+    }
+    let (st_lm, ()) = time_op_with_reset(
+        cfg.warmup,
+        cfg.runs,
+        &mut out_b,
+        |b| b.copy_from_slice(&src),
+        |b| {
+            let _ =
+                ctx_simd.apply_cube_lut_parallel_rgba_f32(&baked_lut, lut_opts, b, Some(mt_u))?;
+            Ok(())
+        },
+    )?;
+    let lut_label_m = format!("libimg Baked {}^3 LUT MT", cfg.lut_size);
+    push_m26_exact_row(
+        ctx,
+        &grade_inp,
+        &m26_cpu_eng("libimg-m26-lut65-simd-mt", &lut_label_m, has_simd, mt),
+        st_lm,
+        sha256_rgba_f32_le(&out_b),
+        &lut_ref_sha,
+        format!(
+            "in-place baked {}^3 tetrahedral LUT ({mt}T); bit-exact vs 1T LUT (max_abs={lut_max:.3e} vs fused)",
+            cfg.lut_size
+        ),
+    )?;
+    drop(baked_lut);
+
+    // 2. m26_blend_sota: 10% mask-sparse SoftLight + all 24 BlendModes sweep.
+    let (mask, sp10) = make_m26_radial_sp10(side, budget, mt_u)?;
+    let dst0 = make_m26_rgba(n, 0x2604_0002);
+    let bopts = libimg::BlendOptions {
+        mode: libimg::BlendMode::SoftLight,
+        opacity: 0.75,
+        alpha_mode: libimg::AlphaMode::Straight,
+    };
+    let sp_note = format!(
+        "tiles e={}/u={}/p={}/total={}",
+        sp10.empty_tiles(),
+        sp10.uniform_tiles(),
+        sp10.partial_tiles(),
+        sp10.tile_count()
+    );
+    let blend_id = format!("synth_blend_softlight_sp10_{side}x{side}");
+    let blend_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_blend_sota",
+        input_id: &blend_id,
+        format_family: "rgba_f32",
+        format_variant: "softlight_straight_radial10",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    let (st_bs, ()) = time_op_with_reset(
+        cfg.warmup,
+        cfg.runs,
+        &mut out_a,
+        |b| b.copy_from_slice(&dst0),
+        |b| {
+            ctx_safe.blend_rgba_f32(side, side, &src, b, bopts, Some(&mask))?;
+            Ok(())
+        },
+    )?;
+    let blend_ref_sha = sha256_rgba_f32_le(&out_a);
+    let mut r_bs = ctx.base_row(
+        &blend_inp,
+        &m26_cpu_eng(
+            "libimg-m26-blend-safe-1t",
+            "libimg Blend Dense Safe 1T",
+            false,
+            1,
+        ),
+        Some(st_bs),
+        SotaParityStatus::Reference,
+    );
+    r_bs.output_sha256 = Some(blend_ref_sha.clone());
+    r_bs.notes = Some(format!(
+        "in-place dense SoftLight; {sp_note}; reset outside timing"
+    ));
+    ctx.push_row(r_bs)?;
+
+    if has_simd {
+        let (st_bv1, ()) = time_op_with_reset(
+            cfg.warmup,
+            cfg.runs,
+            &mut out_b,
+            |b| b.copy_from_slice(&dst0),
+            |b| {
+                ctx_simd.blend_rgba_f32(side, side, &src, b, bopts, Some(&mask))?;
+                Ok(())
+            },
+        )?;
+        push_m26_exact_row(
+            ctx,
+            &blend_inp,
+            &m26_cpu_eng(
+                "libimg-m26-blend-simd-1t",
+                "libimg Blend Dense SIMD 1T",
+                true,
+                1,
+            ),
+            st_bv1,
+            sha256_rgba_f32_le(&out_b),
+            &blend_ref_sha,
+            format!("in-place dense SoftLight; {sp_note}; reset outside timing"),
+        )?;
+
+        let (st_bvm, ()) = time_op_with_reset(
+            cfg.warmup,
+            cfg.runs,
+            &mut out_b,
+            |b| b.copy_from_slice(&dst0),
+            |b| {
+                let _ =
+                    ctx_simd.blend_rgba_f32_parallel(&src, b, bopts, Some(&mask), Some(mt_u))?;
+                Ok(())
+            },
+        )?;
+        push_m26_exact_row(
+            ctx,
+            &blend_inp,
+            &m26_cpu_eng(
+                "libimg-m26-blend-simd-mt",
+                "libimg Blend Dense SIMD MT",
+                true,
+                mt,
+            ),
+            st_bvm,
+            sha256_rgba_f32_le(&out_b),
+            &blend_ref_sha,
+            format!("in-place dense SoftLight ({mt}T); {sp_note}; reset outside timing"),
+        )?;
+    }
+
+    let (st_bsp, ()) = time_op_with_reset(
+        cfg.warmup,
+        cfg.runs,
+        &mut out_b,
+        |b| b.copy_from_slice(&dst0),
+        |b| {
+            let _ = ctx_simd.blend_rgba_f32_sparse_parallel(
+                &src,
+                b,
+                bopts,
+                Some(&mask),
+                &sp10,
+                Some(mt_u),
+            )?;
+            Ok(())
+        },
+    )?;
+    let bsp_sha = sha256_rgba_f32_le(&out_b);
+    if bsp_sha != blend_ref_sha {
+        bail!("M26 sparse blend SHA-256 mismatch: {bsp_sha} != {blend_ref_sha}");
+    }
+    let mut r_bsp = ctx.base_row(
+        &blend_inp,
+        &m26_cpu_eng(
+            "libimg-m26-blend-sparse-mt",
+            "libimg Blend Sparse 10% MT",
+            has_simd,
+            mt,
+        ),
+        Some(st_bsp),
+        SotaParityStatus::BitExact,
+    );
+    r_bsp.output_sha256 = Some(bsp_sha);
+    r_bsp.exact_mismatches = Some(0);
+    r_bsp.max_abs_err = Some(0.0);
+    r_bsp.tile_count = Some(u32::try_from(sp10.tile_count()).unwrap_or(u32::MAX));
+    r_bsp.tile_inner_px = Some(sp10.tile_size());
+    r_bsp.notes = Some(format!(
+        "in-place sparse 256x256 tiled SoftLight ({mt}T); {sp_note}; reset outside timing"
+    ));
+    ctx.push_row(r_bsp)?;
+    drop(dst0);
+    drop(mask);
+
+    // All 24 BlendModes chained across 24 independent frames (full-frame SHA-256).
+    let b24 = cfg.blend24_side;
+    let b24_n = (b24 as usize) * (b24 as usize);
+    let b24_src = make_m26_rgba(b24_n, 0x2604_0011);
+    let b24_dst0 = make_m26_rgba(b24_n, 0x2604_0012);
+    let mut b24_buf = vec![M26_POISON_PX; b24_n * 24];
+    let reset_b24 = |buf: &mut Vec<[f32; 4]>| {
+        for chunk in buf.chunks_exact_mut(b24_n) {
+            chunk.copy_from_slice(&b24_dst0);
+        }
+    };
+    let b24_id = format!("synth_blend_all24_{b24}x{b24}");
+    let b24_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_blend_sota",
+        input_id: &b24_id,
+        format_family: "rgba_f32",
+        format_variant: "all24_modes_straight",
+        vendor: None,
+        width: b24,
+        height: b24,
+        frames: 24,
+        input_bytes: u64::from(b24) * u64::from(b24) * 16 * 24,
+        input_sha256: None,
+    };
+    let (st_24s, ()) = time_op_with_reset(cfg.warmup, cfg.runs, &mut b24_buf, reset_b24, |buf| {
+        for (&mode, dst) in libimg::BlendMode::ALL
+            .iter()
+            .zip(buf.chunks_exact_mut(b24_n))
+        {
+            let opts = libimg::BlendOptions::new(mode).with_opacity(0.8);
+            ctx_safe.blend_rgba_f32(b24, b24, &b24_src, dst, opts, None)?;
+        }
+        Ok(())
+    })?;
+    let b24_ref_sha = sha256_rgba_f32_le(&b24_buf);
+    let mut r_24s = ctx.base_row(
+        &b24_inp,
+        &m26_cpu_eng(
+            "libimg-m26-blend24-safe-1t",
+            "libimg 24-Blend Safe 1T",
+            false,
+            1,
+        ),
+        Some(st_24s),
+        SotaParityStatus::Reference,
+    );
+    r_24s.output_sha256 = Some(b24_ref_sha.clone());
+    r_24s.cases_passed = Some(24);
+    r_24s.notes = Some(
+        "all 24 BlendMode::ALL (Straight, opacity=0.8); reset & SHA-256 outside timing".into(),
+    );
+    ctx.push_row(r_24s)?;
+
+    if has_simd {
+        let (st_24v1, ()) =
+            time_op_with_reset(cfg.warmup, cfg.runs, &mut b24_buf, reset_b24, |buf| {
+                for (&mode, dst) in libimg::BlendMode::ALL
+                    .iter()
+                    .zip(buf.chunks_exact_mut(b24_n))
+                {
+                    let opts = libimg::BlendOptions::new(mode).with_opacity(0.8);
+                    ctx_simd.blend_rgba_f32(b24, b24, &b24_src, dst, opts, None)?;
+                }
+                Ok(())
+            })?;
+        let sha_24v1 = sha256_rgba_f32_le(&b24_buf);
+        if sha_24v1 != b24_ref_sha {
+            bail!("M26 24-blend SIMD 1T SHA-256 mismatch: {sha_24v1} != {b24_ref_sha}");
+        }
+        let mut r_24v1 = ctx.base_row(
+            &b24_inp,
+            &m26_cpu_eng(
+                "libimg-m26-blend24-simd-1t",
+                "libimg 24-Blend SIMD 1T",
+                true,
+                1,
+            ),
+            Some(st_24v1),
+            SotaParityStatus::BitExact,
+        );
+        r_24v1.output_sha256 = Some(sha_24v1);
+        r_24v1.exact_mismatches = Some(0);
+        r_24v1.max_abs_err = Some(0.0);
+        r_24v1.cases_passed = Some(24);
+        r_24v1.notes =
+            Some("all 24 BlendMode::ALL (Straight, opacity=0.8); 24/24 bit-exact".into());
+        ctx.push_row(r_24v1)?;
+
+        let (st_24vm, ()) =
+            time_op_with_reset(cfg.warmup, cfg.runs, &mut b24_buf, reset_b24, |buf| {
+                for (&mode, dst) in libimg::BlendMode::ALL
+                    .iter()
+                    .zip(buf.chunks_exact_mut(b24_n))
+                {
+                    let opts = libimg::BlendOptions::new(mode).with_opacity(0.8);
+                    let _ =
+                        ctx_simd.blend_rgba_f32_parallel(&b24_src, dst, opts, None, Some(mt_u))?;
+                }
+                Ok(())
+            })?;
+        let sha_24vm = sha256_rgba_f32_le(&b24_buf);
+        if sha_24vm != b24_ref_sha {
+            bail!("M26 24-blend SIMD MT SHA-256 mismatch: {sha_24vm} != {b24_ref_sha}");
+        }
+        let mut r_24vm = ctx.base_row(
+            &b24_inp,
+            &m26_cpu_eng(
+                "libimg-m26-blend24-simd-mt",
+                "libimg 24-Blend SIMD MT",
+                true,
+                mt,
+            ),
+            Some(st_24vm),
+            SotaParityStatus::BitExact,
+        );
+        r_24vm.output_sha256 = Some(sha_24vm);
+        r_24vm.exact_mismatches = Some(0);
+        r_24vm.max_abs_err = Some(0.0);
+        r_24vm.cases_passed = Some(24);
+        r_24vm.notes = Some(format!(
+            "all 24 BlendMode::ALL ({mt}T, Straight, opacity=0.8); 24/24 bit-exact"
+        ));
+        ctx.push_row(r_24vm)?;
+    }
+    drop(b24_buf);
+
+    // 3. m26_spatial_sota: UnsharpMask (+ 10% sparse), Median 3x3, Guided r=4, Bandpass 3-band.
+    let dims = (side, side);
+    let usm = libimg::UnsharpMask {
+        radius: 2.0,
+        amount: 1.5,
+        threshold: 0.02,
+    };
+    let usm_fx = libimg::SpatialFx::UnsharpMask(usm);
+    let usm_id = format!("synth_usm_s2_{side}x{side}");
+    let usm_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_spatial_sota",
+        input_id: &usm_id,
+        format_family: "rgba_f32",
+        format_variant: "unsharp_r2_a1.5_t0.02",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    out_a.fill(M26_POISON_PX);
+    let (st_us, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+        let _ = ctx_safe.apply_spatial_fx_rgba_f32_into(
+            dims,
+            &src,
+            &mut out_a,
+            usm_fx,
+            libimg::SpatialFxOptions::sequential(),
+            budget,
+        )?;
+        Ok(())
+    })?;
+    let usm_ref_sha = sha256_rgba_f32_le(&out_a);
+    let mut r_us = ctx.base_row(
+        &usm_inp,
+        &m26_cpu_eng(
+            "libimg-m26-sfx-safe-1t",
+            "libimg SpatialFx Safe 1T",
+            false,
+            1,
+        ),
+        Some(st_us),
+        SotaParityStatus::Reference,
+    );
+    r_us.output_sha256 = Some(usm_ref_sha.clone());
+    r_us.notes = Some("halo-tiled 256x256; poisoned output & SHA-256 outside timing".into());
+    ctx.push_row(r_us)?;
+
+    if has_simd {
+        out_b.fill(M26_POISON_PX);
+        let (st_uv1, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+            let _ = ctx_simd.apply_spatial_fx_rgba_f32_into(
+                dims,
+                &src,
+                &mut out_b,
+                usm_fx,
+                libimg::SpatialFxOptions::sequential(),
+                budget,
+            )?;
+            Ok(())
+        })?;
+        push_m26_exact_row(
+            ctx,
+            &usm_inp,
+            &m26_cpu_eng(
+                "libimg-m26-sfx-simd-1t",
+                "libimg SpatialFx SIMD 1T",
+                true,
+                1,
+            ),
+            st_uv1,
+            sha256_rgba_f32_le(&out_b),
+            &usm_ref_sha,
+            "halo-tiled 256x256; poisoned output & SHA-256 outside timing".into(),
+        )?;
+
+        out_b.fill(M26_POISON_PX);
+        let (st_uvm, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+            let _ = ctx_simd.apply_spatial_fx_rgba_f32_into(
+                dims,
+                &src,
+                &mut out_b,
+                usm_fx,
+                libimg::SpatialFxOptions::parallel(Some(mt_u)),
+                budget,
+            )?;
+            Ok(())
+        })?;
+        push_m26_exact_row(
+            ctx,
+            &usm_inp,
+            &m26_cpu_eng(
+                "libimg-m26-sfx-simd-mt",
+                "libimg SpatialFx SIMD MT",
+                true,
+                mt,
+            ),
+            st_uvm,
+            sha256_rgba_f32_le(&out_b),
+            &usm_ref_sha,
+            format!("halo-tiled 256x256 ({mt}T); poisoned output & SHA-256 outside timing"),
+        )?;
+    }
+
+    out_b.fill(M26_POISON_PX);
+    let (st_usp, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+        let _ = ctx_simd.apply_spatial_fx_rgba_f32_into(
+            dims,
+            &src,
+            &mut out_b,
+            usm_fx,
+            libimg::SpatialFxOptions::parallel(Some(mt_u)).with_mask_summary(&sp10),
+            budget,
+        )?;
+        Ok(())
+    })?;
+    verify_m26_sparse_against_dense(side as usize, &out_b, &out_a, &sp10, "m26_usm_sp10")?;
+    let mut r_usp = ctx.base_row(
+        &usm_inp,
+        &m26_cpu_eng(
+            "libimg-m26-sfx-sparse-mt",
+            "libimg SpatialFx Sparse 10% MT",
+            has_simd,
+            mt,
+        ),
+        Some(st_usp),
+        SotaParityStatus::BitExact,
+    );
+    r_usp.output_sha256 = Some(sha256_rgba_f32_le(&out_b));
+    r_usp.exact_mismatches = Some(0);
+    r_usp.max_abs_err = Some(0.0);
+    r_usp.tile_count = Some(u32::try_from(sp10.tile_count()).unwrap_or(u32::MAX));
+    r_usp.tile_inner_px = Some(sp10.tile_size());
+    r_usp.tile_halo_px = Some(usm.halo_radius());
+    r_usp.notes = Some(format!(
+        "sparse halo-tiled ({mt}T); {sp_note}; active tiles exact vs dense, empty tiles sentinel-verified"
+    ));
+    ctx.push_row(r_usp)?;
+
+    let med_fx = libimg::SpatialFx::Median(libimg::MedianFilter { radius: 1 });
+    let med_id = format!("synth_median3_{side}x{side}");
+    let med_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_spatial_sota",
+        input_id: &med_id,
+        format_family: "rgba_f32",
+        format_variant: "median_3x3",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    out_a.fill(M26_POISON_PX);
+    let (st_ms, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+        let _ = ctx_safe.apply_spatial_fx_rgba_f32_into(
+            dims,
+            &src,
+            &mut out_a,
+            med_fx,
+            libimg::SpatialFxOptions::sequential(),
+            budget,
+        )?;
+        Ok(())
+    })?;
+    let med_ref_sha = sha256_rgba_f32_le(&out_a);
+    let mut r_ms = ctx.base_row(
+        &med_inp,
+        &m26_cpu_eng(
+            "libimg-m26-sfx-safe-1t",
+            "libimg SpatialFx Safe 1T",
+            false,
+            1,
+        ),
+        Some(st_ms),
+        SotaParityStatus::Reference,
+    );
+    r_ms.output_sha256 = Some(med_ref_sha.clone());
+    r_ms.notes = Some("exact 3x3 sorting network; poisoned output & SHA-256 outside timing".into());
+    ctx.push_row(r_ms)?;
+
+    if has_simd {
+        out_b.fill(M26_POISON_PX);
+        let (st_mv1, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+            let _ = ctx_simd.apply_spatial_fx_rgba_f32_into(
+                dims,
+                &src,
+                &mut out_b,
+                med_fx,
+                libimg::SpatialFxOptions::sequential(),
+                budget,
+            )?;
+            Ok(())
+        })?;
+        push_m26_exact_row(
+            ctx,
+            &med_inp,
+            &m26_cpu_eng(
+                "libimg-m26-sfx-simd-1t",
+                "libimg SpatialFx SIMD 1T",
+                true,
+                1,
+            ),
+            st_mv1,
+            sha256_rgba_f32_le(&out_b),
+            &med_ref_sha,
+            "exact 3x3 sorting network; poisoned output & SHA-256 outside timing".into(),
+        )?;
+
+        out_b.fill(M26_POISON_PX);
+        let (st_mvm, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+            let _ = ctx_simd.apply_spatial_fx_rgba_f32_into(
+                dims,
+                &src,
+                &mut out_b,
+                med_fx,
+                libimg::SpatialFxOptions::parallel(Some(mt_u)),
+                budget,
+            )?;
+            Ok(())
+        })?;
+        push_m26_exact_row(
+            ctx,
+            &med_inp,
+            &m26_cpu_eng(
+                "libimg-m26-sfx-simd-mt",
+                "libimg SpatialFx SIMD MT",
+                true,
+                mt,
+            ),
+            st_mvm,
+            sha256_rgba_f32_le(&out_b),
+            &med_ref_sha,
+            format!("exact 3x3 sorting network ({mt}T); poisoned output & SHA-256 outside timing"),
+        )?;
+    }
+
+    let gf_fx = libimg::SpatialFx::Guided(libimg::GuidedFilter {
+        radius: 4,
+        eps: 0.01,
+        detail_gain: 0.5,
+    });
+    let gf_id = format!("synth_guided_r4_{side}x{side}");
+    let gf_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_spatial_sota",
+        input_id: &gf_id,
+        format_family: "rgba_f32",
+        format_variant: "guided_r4_eps0.01_g0.5",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    out_a.fill(M26_POISON_PX);
+    let (st_gfs, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+        let _ = ctx_safe.apply_spatial_fx_rgba_f32_into(
+            dims,
+            &src,
+            &mut out_a,
+            gf_fx,
+            libimg::SpatialFxOptions::sequential(),
+            budget,
+        )?;
+        Ok(())
+    })?;
+    let gf_ref_sha = sha256_rgba_f32_le(&out_a);
+    let mut r_gfs = ctx.base_row(
+        &gf_inp,
+        &m26_cpu_eng(
+            "libimg-m26-sfx-safe-1t",
+            "libimg SpatialFx Safe 1T",
+            false,
+            1,
+        ),
+        Some(st_gfs),
+        SotaParityStatus::Reference,
+    );
+    r_gfs.output_sha256 = Some(gf_ref_sha.clone());
+    r_gfs.notes =
+        Some("O(1)-radius box-guided f64; poisoned output & SHA-256 outside timing".into());
+    ctx.push_row(r_gfs)?;
+
+    out_b.fill(M26_POISON_PX);
+    let (st_gfm, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+        let _ = ctx_safe.apply_spatial_fx_rgba_f32_into(
+            dims,
+            &src,
+            &mut out_b,
+            gf_fx,
+            libimg::SpatialFxOptions::parallel(Some(mt_u)),
+            budget,
+        )?;
+        Ok(())
+    })?;
+    push_m26_exact_row(
+        ctx,
+        &gf_inp,
+        &m26_cpu_eng(
+            "libimg-m26-sfx-safe-mt",
+            "libimg SpatialFx Safe MT",
+            false,
+            mt,
+        ),
+        st_gfm,
+        sha256_rgba_f32_le(&out_b),
+        &gf_ref_sha,
+        format!("O(1)-radius box-guided f64 ({mt}T); poisoned output & SHA-256 outside timing"),
+    )?;
+
+    let bp_fx = libimg::SpatialFx::Bandpass(libimg::BandpassDetail::three_band(
+        1.0, 2.5, 5.0, 1.4, 0.8, 1.2,
+    ));
+    let bp_id = format!("synth_bandpass_3b_{side}x{side}");
+    let bp_inp = InputMeta {
+        category: SotaCategory::ColorScience,
+        workload_id: "m26_spatial_sota",
+        input_id: &bp_id,
+        format_family: "rgba_f32",
+        format_variant: "bandpass_3band_dog",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    out_a.fill(M26_POISON_PX);
+    let _ = ctx_safe.apply_spatial_fx_rgba_f32_into(
+        dims,
+        &src,
+        &mut out_a,
+        bp_fx,
+        libimg::SpatialFxOptions::sequential(),
+        budget,
+    )?;
+    let bp_ref_sha = sha256_rgba_f32_le(&out_a);
+    out_b.fill(M26_POISON_PX);
+    let (st_bpm, ()) = time_op(cfg.warmup, cfg.runs, 0, || {
+        let _ = ctx_simd.apply_spatial_fx_rgba_f32_into(
+            dims,
+            &src,
+            &mut out_b,
+            bp_fx,
+            libimg::SpatialFxOptions::parallel(Some(mt_u)),
+            budget,
+        )?;
+        Ok(())
+    })?;
+    push_m26_exact_row(
+        ctx,
+        &bp_inp,
+        &m26_cpu_eng(
+            "libimg-m26-sfx-simd-mt",
+            "libimg SpatialFx SIMD MT",
+            has_simd,
+            mt,
+        ),
+        st_bpm,
+        sha256_rgba_f32_le(&out_b),
+        &bp_ref_sha,
+        format!("3-band telescoping DoG ({mt}T); bit-exact vs 1T Safe; poisoned output"),
+    )
+}
+
+/// M26 GPU SOTA workloads (`wgpu_m26_ops`): fused `M26_POINTWISE_GRADE_WGSL`,
+/// `M26_BLEND_MASK_WGSL` (dense vs 10% sparse tile-skip), `M26_SPATIAL_FX_WGSL`
+/// (UnsharpMask & GuidedFilter), and `BatchDoubleBuffer` 8×1 MP overlap.
+/// Uses dedicated `libimg-m26-*` engine IDs and omits `vram_cap_bytes` so the
+/// historical `wgpu-vs-cpu` denominator and 51.1 MP VRAM fallback stay intact.
+#[cfg(feature = "wgpu")]
+fn run_m26_wgpu_ops(
+    ctx: &mut SotaCtx,
+    backend: &libimg::wgpu::WgpuBackend,
+    adapter_name: &str,
+    budget: &ResourceBudget,
+    w: u32,
+    r: u32,
+) -> Result<()> {
+    let runs = r.max(3);
+    let warmup = w.min(1);
+    let adapter_tag = format!(
+        "{adapter_name} ({}); unified_memory={}",
+        backend.adapter_info().backend,
+        backend.adapter_info().unified_memory
+    );
+    let img_ctx = ImgContext::new(budget.clone())?.with_simd_enabled(cfg!(feature = "simd"));
+    let cpu_eng = EngineMeta {
+        id: "libimg-m26-cpu-1t",
+        label: "libimg M26 CPU 1T",
+        version: LIBIMG_VERSION,
+        is_libimg: false,
+        unsafe_tier: if cfg!(feature = "simd") {
+            UnsafeTier::IsolatedSimdAsm
+        } else {
+            UnsafeTier::ForbidUnsafe
+        },
+        methodology: SotaMethodology::InProcess,
+        threads: 1,
+    };
+    let mk_gpu = |id, label| EngineMeta {
+        id,
+        label,
+        version: LIBIMG_VERSION,
+        is_libimg: true,
+        unsafe_tier: UnsafeTier::ForbidUnsafe,
+        methodology: SotaMethodology::WgpuCompute,
+        threads: 1,
+    };
+
+    let side = 1024u32;
+    let n = (side as usize) * (side as usize);
+    let bytes = u64::from(side) * u64::from(side) * 16;
+    let src = make_m26_rgba(n, 0x2604_1001);
+    let chain = make_m26_grade_chain(budget)?;
+    let prep = chain.prepare_with_budget(budget)?;
+    let gparams = libimg::GpuPointwiseGradeParams::from_prepared(&prep, budget)?;
+
+    // (a) Fused PointwiseGradeChain 1024x1024
+    let g_inp = InputMeta {
+        category: SotaCategory::WgpuTiled,
+        workload_id: "wgpu_m26_ops",
+        input_id: "synth_m26_grade_1024x1024",
+        format_family: "rgba_f32",
+        format_variant: "m26_pointwise_grade",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: 1,
+        input_bytes: bytes,
+        input_sha256: None,
+    };
+    let (st_gc, gc_out) = time_op(warmup, runs, 0, || {
+        let mut buf = src.clone();
+        img_ctx.apply_pointwise_grade_rgba_f32(&prep, &mut buf);
+        Ok(buf)
+    })?;
+    let mut r_gc = ctx.base_row(&g_inp, &cpu_eng, Some(st_gc), SotaParityStatus::Reference);
+    r_gc.output_sha256 = Some(sha256_rgba_f32_le(&gc_out));
+    ctx.push_row(r_gc)?;
+
+    let (st_gg, gg_out) = time_op(warmup, runs, 0, || {
+        Ok(backend.apply_pointwise_grade_params_rgba_f32((side, side), &src, &gparams, budget)?)
+    })?;
+    if gg_out.telemetry.transfer.vram_live_bytes != 0 {
+        bail!(
+            "m26 wgpu grade leaked {} B VRAM",
+            gg_out.telemetry.transfer.vram_live_bytes
+        );
+    }
+    let (g_max, g_rmse) = diff_rgba_f32(&gg_out.pixels, &gc_out);
+    let g_par = check_wgpu_parity_tol(g_inp.workload_id, g_inp.input_id, 0.0, g_max, g_rmse)?;
+    let mut r_gg = ctx.base_row(
+        &g_inp,
+        &mk_gpu("libimg-m26-wgpu-grade", "libimg wgpu M26 Grade"),
+        Some(st_gg),
+        g_par,
+    );
+    r_gg.output_sha256 = Some(sha256_rgba_f32_le(&gg_out.pixels));
+    r_gg.peak_vram_bytes = Some(gg_out.telemetry.transfer.vram_peak_bytes);
+    r_gg.h2d_bytes = Some(gg_out.telemetry.transfer.h2d_bytes);
+    r_gg.d2h_bytes = Some(gg_out.telemetry.transfer.d2h_bytes);
+    r_gg.max_abs_err = Some(g_max);
+    r_gg.rmse = Some(g_rmse);
+    r_gg.notes = Some(format!(
+        "{adapter_tag}; dispatches={} shader={:.2}ms",
+        gg_out.telemetry.transfer.compute_dispatches,
+        gg_out.telemetry.t_shader_ns as f64 / 1e6
+    ));
+    ctx.push_row(r_gg)?;
+
+    // (b) Blend + 10% radial mask 2048x2048 (64 tiles): CPU / GPU dense / GPU sparse
+    let bside = 2048u32;
+    let bn = (bside as usize) * (bside as usize);
+    let bsrc = make_m26_rgba(bn, 0x2604_1002);
+    let bdst = make_m26_rgba(bn, 0x2604_1003);
+    let (bmask, bsp10) =
+        make_m26_radial_sp10(bside, budget, ctx.protocol.mt_threads.max(1) as usize)?;
+    let bopts = libimg::BlendOptions {
+        mode: libimg::BlendMode::SoftLight,
+        opacity: 0.75,
+        alpha_mode: libimg::AlphaMode::Straight,
+    };
+    let b_inp = InputMeta {
+        category: SotaCategory::WgpuTiled,
+        workload_id: "wgpu_m26_ops",
+        input_id: "synth_m26_blend_sp10_2048x2048",
+        format_family: "rgba_f32",
+        format_variant: "m26_blend_softlight_sp10",
+        vendor: None,
+        width: bside,
+        height: bside,
+        frames: 1,
+        input_bytes: u64::from(bside) * u64::from(bside) * 16,
+        input_sha256: None,
+    };
+    let (st_bc, bc_out) = time_op(warmup, runs, 0, || {
+        let mut buf = bdst.clone();
+        img_ctx.blend_rgba_f32(bside, bside, &bsrc, &mut buf, bopts, Some(&bmask))?;
+        Ok(buf)
+    })?;
+    let mut r_bc = ctx.base_row(&b_inp, &cpu_eng, Some(st_bc), SotaParityStatus::Reference);
+    r_bc.output_sha256 = Some(sha256_rgba_f32_le(&bc_out));
+    ctx.push_row(r_bc)?;
+
+    for (eid, elbl, use_sparse) in [
+        (
+            "libimg-m26-wgpu-blend-dense",
+            "libimg wgpu M26 Blend Dense",
+            false,
+        ),
+        (
+            "libimg-m26-wgpu-blend-sparse",
+            "libimg wgpu M26 Blend Sparse",
+            true,
+        ),
+    ] {
+        let (st_bg, bg_out) = time_op(warmup, runs, 0, || {
+            let req = libimg::GpuBlendMaskRequest {
+                options: bopts,
+                mask: libimg::GpuBlendMask::Buffer(&bmask),
+                tile_summary: if use_sparse { Some(&bsp10) } else { None },
+            };
+            Ok(backend.apply_blend_mask_rgba_f32((bside, bside), &bsrc, &bdst, &req, budget)?)
+        })?;
+        let out = bg_out.output;
+        if out.telemetry.transfer.vram_live_bytes != 0 {
+            bail!(
+                "m26 {eid} leaked {} B VRAM",
+                out.telemetry.transfer.vram_live_bytes
+            );
+        }
+        let (b_max, b_rmse) = diff_rgba_f32(&out.pixels, &bc_out);
+        let b_par = check_wgpu_parity_tol(b_inp.workload_id, b_inp.input_id, 0.0, b_max, b_rmse)?;
+        let mut row = ctx.base_row(&b_inp, &mk_gpu(eid, elbl), Some(st_bg), b_par);
+        row.output_sha256 = Some(sha256_rgba_f32_le(&out.pixels));
+        row.peak_vram_bytes = Some(out.telemetry.transfer.vram_peak_bytes);
+        row.h2d_bytes = Some(out.telemetry.transfer.h2d_bytes);
+        row.d2h_bytes = Some(out.telemetry.transfer.d2h_bytes);
+        row.max_abs_err = Some(b_max);
+        row.rmse = Some(b_rmse);
+        if use_sparse {
+            row.tile_count = Some(u32::try_from(bsp10.tile_count()).unwrap_or(u32::MAX));
+            row.tile_inner_px = Some(bsp10.tile_size());
+        }
+        row.notes = Some(format!(
+            "{adapter_tag}; dispatches={} shader={:.2}ms tiles_e={}/{}",
+            out.telemetry.transfer.compute_dispatches,
+            out.telemetry.t_shader_ns as f64 / 1e6,
+            bsp10.empty_tiles(),
+            bsp10.tile_count()
+        ));
+        ctx.push_row(row)?;
+    }
+    drop((bsrc, bdst, bmask, bc_out));
+
+    // (c) SpatialFx 1024x1024: UnsharpMask (2-pass) & GuidedFilter (4-pass)
+    let usm = libimg::UnsharpMask {
+        radius: 2.0,
+        amount: 1.5,
+        threshold: 0.02,
+    };
+    let gf = libimg::GuidedFilter {
+        radius: 4,
+        eps: 0.01,
+        detail_gain: 0.5,
+    };
+    for (iid, variant, eid, elbl, cfx, gfx) in [
+        (
+            "synth_m26_usm_s2_1024x1024",
+            "m26_spatial_usm_r2",
+            "libimg-m26-wgpu-usm",
+            "libimg wgpu M26 UnsharpMask",
+            libimg::SpatialFx::UnsharpMask(usm),
+            libimg::GpuSpatialFx::UnsharpMask(usm),
+        ),
+        (
+            "synth_m26_guided_r4_1024x1024",
+            "m26_spatial_guided_r4",
+            "libimg-m26-wgpu-guided",
+            "libimg wgpu M26 GuidedFilter",
+            libimg::SpatialFx::Guided(gf),
+            libimg::GpuSpatialFx::Guided(gf),
+        ),
+    ] {
+        let s_inp = InputMeta {
+            category: SotaCategory::WgpuTiled,
+            workload_id: "wgpu_m26_ops",
+            input_id: iid,
+            format_family: "rgba_f32",
+            format_variant: variant,
+            vendor: None,
+            width: side,
+            height: side,
+            frames: 1,
+            input_bytes: bytes,
+            input_sha256: None,
+        };
+        let (st_sc, (sc_out, _)) = time_op(warmup, runs, 0, || {
+            Ok(img_ctx.apply_spatial_fx_rgba_f32(
+                (side, side),
+                &src,
+                cfx,
+                libimg::SpatialFxOptions::sequential(),
+                budget,
+            )?)
+        })?;
+        let mut r_sc = ctx.base_row(&s_inp, &cpu_eng, Some(st_sc), SotaParityStatus::Reference);
+        r_sc.output_sha256 = Some(sha256_rgba_f32_le(&sc_out));
+        ctx.push_row(r_sc)?;
+
+        let (st_sg, sg_out) = time_op(warmup, runs, 0, || {
+            Ok(backend.apply_spatial_fx_rgba_f32((side, side), &src, None, gfx, budget)?)
+        })?;
+        if sg_out.telemetry.transfer.vram_live_bytes != 0 {
+            bail!(
+                "m26 {eid} leaked {} B VRAM",
+                sg_out.telemetry.transfer.vram_live_bytes
+            );
+        }
+        let (s_max, s_rmse) = diff_rgba_f32(&sg_out.pixels, &sc_out);
+        let s_par = check_wgpu_parity_tol(s_inp.workload_id, s_inp.input_id, 0.0, s_max, s_rmse)?;
+        let mut r_sg = ctx.base_row(&s_inp, &mk_gpu(eid, elbl), Some(st_sg), s_par);
+        r_sg.output_sha256 = Some(sha256_rgba_f32_le(&sg_out.pixels));
+        r_sg.peak_vram_bytes = Some(sg_out.telemetry.transfer.vram_peak_bytes);
+        r_sg.h2d_bytes = Some(sg_out.telemetry.transfer.h2d_bytes);
+        r_sg.d2h_bytes = Some(sg_out.telemetry.transfer.d2h_bytes);
+        r_sg.max_abs_err = Some(s_max);
+        r_sg.rmse = Some(s_rmse);
+        r_sg.notes = Some(format!(
+            "{adapter_tag}; dispatches={} shader={:.2}ms",
+            sg_out.telemetry.transfer.compute_dispatches,
+            sg_out.telemetry.t_shader_ns as f64 / 1e6
+        ));
+        ctx.push_row(r_sg)?;
+    }
+
+    // (d) BatchDoubleBuffer 8x1024x1024: CPU 1T Median 3x3 prep + GPU fused Grade.
+    // Full-frame SHA-256 across all 8 frames is computed outside the timed runs.
+    let bframes = 8usize;
+    let raw_frames: Vec<Vec<[f32; 4]>> = (0..bframes)
+        .map(|i| make_m26_rgba(n, 0x2604_2000 + i as u64))
+        .collect();
+    let mut batch = libimg::BatchDoubleBuffer::new(backend, side, side, budget)?;
+    let prep_frame = |idx: usize, dst: &mut [[f32; 4]]| {
+        libimg::apply_spatial_fx_rgba_f32_into(
+            (side, side),
+            &raw_frames[idx],
+            dst,
+            libimg::SpatialFx::Median(libimg::MedianFilter { radius: 1 }),
+            libimg::SpatialFxOptions::sequential(),
+            budget,
+        )?;
+        Ok(())
+    };
+    let mut hash_batch = |mode: libimg::BatchMode| -> Result<String> {
+        let mut h = Sha256::new();
+        let _ = batch.run_op(
+            backend,
+            bframes,
+            libimg::BatchGpuOp::PointwiseGrade(&gparams),
+            mode,
+            budget,
+            (prep_frame, |idx, out| {
+                h.update((idx as u64).to_le_bytes());
+                h.update(sha256_rgba_f32_le(out).as_bytes());
+                Ok(())
+            }),
+        )?;
+        Ok(hex::encode(h.finalize()))
+    };
+    let seq_sha = hash_batch(libimg::BatchMode::Sequential)?;
+    let ov_sha = hash_batch(libimg::BatchMode::Overlapped)?;
+    if seq_sha != ov_sha {
+        bail!("M26 BatchDoubleBuffer full-frame SHA-256 mismatch: {ov_sha} != {seq_sha}");
+    }
+
+    let (st_seq, rep_seq) = time_op(warmup, runs, 0, || {
+        Ok(batch.run_op(
+            backend,
+            bframes,
+            libimg::BatchGpuOp::PointwiseGrade(&gparams),
+            libimg::BatchMode::Sequential,
+            budget,
+            (prep_frame, |_idx, out| {
+                black_box(out.last());
+                Ok(())
+            }),
+        )?)
+    })?;
+    let (st_ov, rep_ov) = time_op(warmup, runs, 0, || {
+        Ok(batch.run_op(
+            backend,
+            bframes,
+            libimg::BatchGpuOp::PointwiseGrade(&gparams),
+            libimg::BatchMode::Overlapped,
+            budget,
+            (prep_frame, |_idx, out| {
+                black_box(out.last());
+                Ok(())
+            }),
+        )?)
+    })?;
+    let final_stats = batch.into_stats();
+    if final_stats.vram_live_bytes != 0 {
+        bail!(
+            "M26 BatchDoubleBuffer leaked {} B VRAM",
+            final_stats.vram_live_bytes
+        );
+    }
+    let batch_inp = InputMeta {
+        category: SotaCategory::WgpuTiled,
+        workload_id: "wgpu_m26_ops",
+        input_id: "synth_m26_batch_8x1024x1024",
+        format_family: "rgba_f32",
+        format_variant: "batch_med3_prep_gpu_grade",
+        vendor: None,
+        width: side,
+        height: side,
+        frames: bframes as u32,
+        input_bytes: bytes * (bframes as u64),
+        input_sha256: None,
+    };
+    let mut r_seq = ctx.base_row(
+        &batch_inp,
+        &mk_gpu("libimg-m26-wgpu-batch-seq", "libimg wgpu Batch Sequential"),
+        Some(st_seq),
+        SotaParityStatus::Reference,
+    );
+    r_seq.output_sha256 = Some(seq_sha);
+    r_seq.peak_vram_bytes = Some(final_stats.vram_peak_bytes);
+    r_seq.notes = Some(format!(
+        "{adapter_tag}; 8x1MP prep={:.1}ms gpu={:.1}ms; full-frame SHA-256 verified outside timing",
+        rep_seq.cpu_prep_ns as f64 / 1e6,
+        rep_seq.gpu_exec_ns as f64 / 1e6
+    ));
+    ctx.push_row(r_seq)?;
+
+    let speedup = st_seq.median_ns as f64 / (st_ov.median_ns.max(1) as f64);
+    let mut r_ov = ctx.base_row(
+        &batch_inp,
+        &mk_gpu(
+            "libimg-m26-wgpu-batch-overlap",
+            "libimg wgpu Batch Overlapped",
+        ),
+        Some(st_ov),
+        SotaParityStatus::BitExact,
+    );
+    r_ov.output_sha256 = Some(ov_sha);
+    r_ov.exact_mismatches = Some(0);
+    r_ov.max_abs_err = Some(0.0);
+    r_ov.peak_vram_bytes = Some(final_stats.vram_peak_bytes);
+    r_ov.notes = Some(format!(
+        "{adapter_tag}; 8x1MP {speedup:.2}x vs seq; prep={:.1}ms gpu={:.1}ms wait={:.1}ms saved={:.1}ms final_vram_live=0",
+        rep_ov.cpu_prep_ns as f64 / 1e6,
+        rep_ov.gpu_exec_ns as f64 / 1e6,
+        rep_ov.prep_wait_ns as f64 / 1e6,
+        rep_ov.overlap_saved_ns as f64 / 1e6
+    ));
+    ctx.push_row(r_ov)
+}
+
 fn stats_from_samples_ns(samples: &[u64]) -> Result<SampleStats> {
     if samples.is_empty() {
         bail!("wasm_simd128 kernel returned zero timing samples");
@@ -9061,7 +10550,7 @@ mod tests {
         };
         let names: std::collections::BTreeSet<&str> =
             WASM_SIMD128_KERNELS.iter().map(|&(n, _)| n).collect();
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 28);
         for expected in [
             "bayer_amaze_hv_row_f32",
             "rw2_unpack_lsb14_9_u16",
@@ -9075,6 +10564,13 @@ mod tests {
             "rgba_diff_bounds_u8",
             "rgba_to_rgb_copy",
             "gif_composite_indexed_row",
+            "cube_lut_3d_tetra_rgba_f32",
+            "pointwise_grade_rgba_f32",
+            "blend_mode_rgba_f32",
+            "mask_eval_f32",
+            "convolve_sym_h_rgba_f32",
+            "convolve_sym_v_rgba_f32",
+            "median3x3_row_rgba_f32",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }
@@ -9223,6 +10719,18 @@ Encoders:
         let (fallback, _) = make_synth_sdr_hdr_pair(64, 64, 4.0, [1.0, 1.0, 1.0])?;
         run_m25_codec_simd(&mut ctx, &fallback, &budget, 0, 3, false)?;
         run_m25_style_match_sota(&mut ctx, &budget, 0, 3, 64)?;
+        run_m26_ops_sota(
+            &mut ctx,
+            &budget,
+            M26OpsConfig {
+                warmup: 0,
+                runs: 1,
+                mt_threads: 2,
+                side: 64,
+                blend24_side: 16,
+                lut_size: 17,
+            },
+        )?;
 
         let workloads: std::collections::BTreeSet<&str> =
             ctx.rows.iter().map(|r| r.workload_id.as_str()).collect();
@@ -9231,6 +10739,9 @@ Encoders:
             "webp_vp8_mt",
             "seq_anim_simd",
             "style_match_sota",
+            "m26_grade_sota",
+            "m26_blend_sota",
+            "m26_spatial_sota",
         ] {
             assert!(
                 workloads.contains(expected),

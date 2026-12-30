@@ -96,7 +96,11 @@ const MAX_MEDIAN_WINDOW: usize =
 const MAX_MOTION_SAMPLES: usize = MAX_MOTION_BLUR_DISTANCE as usize + 1;
 const MAX_BILATERAL_TAPS: usize =
     (2 * MAX_BILATERAL_RADIUS as usize + 1) * (2 * MAX_BILATERAL_RADIUS as usize + 1);
-const BILATERAL_MIN_NEG_LOG2_SCALE: f64 = -1.0e30;
+// Keeps `d2 * neg_k` strictly finite in `f32` for opposing `±MAX_SPATIAL_SAMPLE`
+// pixels (`max d2 = 3 * (2 * 65504)^2 ≈ 5.15e10`, `5.15e10 * 1e26 < f32::MAX`).
+const BILATERAL_MIN_NEG_LOG2_SCALE: f64 = -1.0e26;
+const BILATERAL_EXP2_CUTOFF: f64 = -151.0;
+const BILATERAL_MAX_D2_CAP: f32 = 1.0e12;
 const HIGH_PASS_NEUTRAL: f32 = 0.5;
 
 // ============================================================================
@@ -1950,6 +1954,76 @@ fn add_sub<const N: usize>(acc: &mut [f64; N], add: &[f64; N], sub: &[f64; N]) {
 }
 
 #[inline(always)]
+fn neumaier_step<const N: usize>(
+    acc: &mut [f64; N],
+    comp: &mut [f64; N],
+    v: &[f64; N],
+    negate: bool,
+) {
+    for ((s, c), &raw) in acc.iter_mut().zip(comp.iter_mut()).zip(v.iter()) {
+        let x = if negate { -raw } else { raw };
+        let t = *s + x;
+        if s.abs() >= x.abs() {
+            *c += (*s - t) + x;
+        } else {
+            *c += (x - t) + *s;
+        }
+        *s = t;
+    }
+}
+
+#[inline(always)]
+fn solve_guided_ab(acc: &[f64; 8], inv_win: f64, eps: f64) -> [f64; 6] {
+    let mp_r = acc[0] * inv_win;
+    let mp_g = acc[1] * inv_win;
+    let mp_b = acc[2] * inv_win;
+    let mi = acc[3] * inv_win;
+    let mip_r = acc[4] * inv_win;
+    let mip_g = acc[5] * inv_win;
+    let mip_b = acc[6] * inv_win;
+    let mii = acc[7] * inv_win;
+    let raw_var = mii - mi * mi;
+    // By Cauchy-Schwarz, zero guide variance implies zero covariance; also
+    // zero slope when rounding pushes `raw_var <= 0.0`.
+    let (ar, ag, ab) = if raw_var > 0.0 {
+        let inv_denom = 1.0 / (raw_var + eps);
+        (
+            (mip_r - mi * mp_r) * inv_denom,
+            (mip_g - mi * mp_g) * inv_denom,
+            (mip_b - mi * mp_b) * inv_denom,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    [ar, ag, ab, mp_r - ar * mi, mp_g - ag * mi, mp_b - ab * mi]
+}
+
+#[inline(always)]
+fn apply_guided_px(
+    acc: &[f64; 6],
+    inv_win: f64,
+    ref_px: [f64; 4],
+    op: [f32; 4],
+    alpha: f32,
+    detail_gain: f32,
+) -> [f32; 4] {
+    let di = f64::from(op[3]) - ref_px[3];
+    let br = clamp_finite((ref_px[0] + (acc[0] * inv_win) * di + acc[3] * inv_win) as f32);
+    let bg = clamp_finite((ref_px[1] + (acc[1] * inv_win) * di + acc[4] * inv_win) as f32);
+    let bb = clamp_finite((ref_px[2] + (acc[2] * inv_win) * di + acc[5] * inv_win) as f32);
+    if detail_gain == 0.0 {
+        [br, bg, bb, alpha]
+    } else {
+        [
+            clamp_finite(br + detail_gain * (op[0] - br)),
+            clamp_finite(bg + detail_gain * (op[1] - bg)),
+            clamp_finite(bb + detail_gain * (op[2] - bb)),
+            alpha,
+        ]
+    }
+}
+
+#[inline(always)]
 fn init_clamped_span(center: usize, r: usize, len: usize) -> (usize, usize, usize, usize) {
     let left_pad = r.saturating_sub(center);
     let lo = center.saturating_sub(r);
@@ -1996,219 +2070,358 @@ fn run_guided_tile(
     let hw = hx1 - hx0;
     let hh = hy1 - hy0;
 
-    // Pass 0: load sanitized [p_r, p_g, p_b, I] over image-clamped outer halo.
+    // Pass 0: load sanitized [p_r, p_g, p_b, I] over image-clamped outer halo
+    // and track per-channel bounds for a robust narrow-range-only shift.
+    let mut ch_lo = [f32::INFINITY; 4];
+    let mut ch_hi = [f32::NEG_INFINITY; 4];
     for ly in 0..hh {
         let off = (hy0 + ly) * w + hx0;
         let s_row = &src[off..off + hw];
         let g_row = &guide[off..off + hw];
         let d_row = &mut scratch.outer[ly * hw..(ly + 1) * hw];
         for ((d, &sp), &gp) in d_row.iter_mut().zip(s_row.iter()).zip(g_row.iter()) {
-            *d = [
+            let px = [
                 sanitize_spatial_sample(sp[0]),
                 sanitize_spatial_sample(sp[1]),
                 sanitize_spatial_sample(sp[2]),
                 sanitized_guide_luma(gp),
             ];
+            for c in 0..4 {
+                if px[c] < ch_lo[c] {
+                    ch_lo[c] = px[c];
+                }
+                if px[c] > ch_hi[c] {
+                    ch_hi[c] = px[c];
+                }
+            }
+            *d = px;
         }
     }
 
-    let r0 = scratch.outer[0];
-    let ref_px = [
-        f64::from(r0[0]),
-        f64::from(r0[1]),
-        f64::from(r0[2]),
-        f64::from(r0[3]),
-    ];
+    // Shift only when a channel's span is narrow relative to its midpoint so
+    // constant/near-constant HDR patches avoid cancellation while a single
+    // HDR outlier pixel (e.g. 65504 next to 0/0.001) cannot shift the tile.
+    let mut ref_px = [0.0f64; 4];
+    let mut max_dev = 0.0f64;
+    for c in 0..4 {
+        let lo = f64::from(ch_lo[c]);
+        let hi = f64::from(ch_hi[c]);
+        let mid = 0.5 * (lo + hi);
+        let span = hi - lo;
+        let rc = if span < mid.abs() { mid } else { 0.0 };
+        ref_px[c] = rc;
+        let dev = (lo - rc).abs().max((hi - rc).abs());
+        if dev > max_dev {
+            max_dev = dev;
+        }
+    }
+    // Use O(1) Neumaier-compensated running sums when an extreme HDR spike's
+    // squared-moment rounding drift could be noticeable relative to `eps`.
+    let high_dr = max_dev * max_dev * ((2 * r + 1) as f64) * 1.0e-10 >= eps;
 
     // Pass 1a: horizontal clamped O(1) box mean of shifted 8 moments (hw×hh -> mw×hh).
     let (x_lp, x_lo, x_hi, x_rp) = init_clamped_span(mx0, r, w);
-    for ly in 0..hh {
-        let row_in = &scratch.outer[ly * hw..(ly + 1) * hw];
-        let row_out = &mut scratch.h8[ly * mw..(ly + 1) * mw];
-        let mut acc = [0.0f64; 8];
-        if x_lp > 0 {
-            let m = guided_moment8(row_in[0], ref_px);
-            add_scaled(&mut acc, &m, x_lp as f64);
-        }
-        for px in &row_in[(x_lo - hx0)..=(x_hi - hx0)] {
-            let m = guided_moment8(*px, ref_px);
-            for (a, &v) in acc.iter_mut().zip(m.iter()) {
-                *a += v;
-            }
-        }
-        if x_rp > 0 {
-            let m = guided_moment8(row_in[hw - 1], ref_px);
-            add_scaled(&mut acc, &m, x_rp as f64);
-        }
-        for (lx, slot) in row_out.iter_mut().enumerate() {
-            if lx > 0 {
-                let gx = (mx0 + lx) as isize;
-                let add_i = clamp_local(gx + r_i, w, hx0);
-                let sub_i = clamp_local(gx - 1 - r_i, w, hx0);
-                if add_i != sub_i {
-                    let ma = guided_moment8(row_in[add_i], ref_px);
-                    let ms = guided_moment8(row_in[sub_i], ref_px);
-                    add_sub(&mut acc, &ma, &ms);
+    if high_dr {
+        for ly in 0..hh {
+            let row_in = &scratch.outer[ly * hw..(ly + 1) * hw];
+            let row_out = &mut scratch.h8[ly * mw..(ly + 1) * mw];
+            let mut acc = [0.0f64; 8];
+            let mut comp = [0.0f64; 8];
+            if x_lp > 0 {
+                let m = guided_moment8(row_in[0], ref_px);
+                for _ in 0..x_lp {
+                    neumaier_step(&mut acc, &mut comp, &m, false);
                 }
             }
-            for (d, &a) in slot.iter_mut().zip(acc.iter()) {
-                *d = a * inv_win;
+            for px in &row_in[(x_lo - hx0)..=(x_hi - hx0)] {
+                let m = guided_moment8(*px, ref_px);
+                neumaier_step(&mut acc, &mut comp, &m, false);
+            }
+            if x_rp > 0 {
+                let m = guided_moment8(row_in[hw - 1], ref_px);
+                for _ in 0..x_rp {
+                    neumaier_step(&mut acc, &mut comp, &m, false);
+                }
+            }
+            for (lx, slot) in row_out.iter_mut().enumerate() {
+                if lx > 0 {
+                    let gx = (mx0 + lx) as isize;
+                    let add_i = clamp_local(gx + r_i, w, hx0);
+                    let sub_i = clamp_local(gx - 1 - r_i, w, hx0);
+                    if add_i != sub_i {
+                        let ma = guided_moment8(row_in[add_i], ref_px);
+                        let ms = guided_moment8(row_in[sub_i], ref_px);
+                        neumaier_step(&mut acc, &mut comp, &ma, false);
+                        neumaier_step(&mut acc, &mut comp, &ms, true);
+                    }
+                }
+                for ((d, &a), &c) in slot.iter_mut().zip(acc.iter()).zip(comp.iter()) {
+                    *d = (a + c) * inv_win;
+                }
+            }
+        }
+    } else {
+        for ly in 0..hh {
+            let row_in = &scratch.outer[ly * hw..(ly + 1) * hw];
+            let row_out = &mut scratch.h8[ly * mw..(ly + 1) * mw];
+            let mut acc = [0.0f64; 8];
+            if x_lp > 0 {
+                let m = guided_moment8(row_in[0], ref_px);
+                add_scaled(&mut acc, &m, x_lp as f64);
+            }
+            for px in &row_in[(x_lo - hx0)..=(x_hi - hx0)] {
+                let m = guided_moment8(*px, ref_px);
+                for (a, &v) in acc.iter_mut().zip(m.iter()) {
+                    *a += v;
+                }
+            }
+            if x_rp > 0 {
+                let m = guided_moment8(row_in[hw - 1], ref_px);
+                add_scaled(&mut acc, &m, x_rp as f64);
+            }
+            for (lx, slot) in row_out.iter_mut().enumerate() {
+                if lx > 0 {
+                    let gx = (mx0 + lx) as isize;
+                    let add_i = clamp_local(gx + r_i, w, hx0);
+                    let sub_i = clamp_local(gx - 1 - r_i, w, hx0);
+                    if add_i != sub_i {
+                        let ma = guided_moment8(row_in[add_i], ref_px);
+                        let ms = guided_moment8(row_in[sub_i], ref_px);
+                        add_sub(&mut acc, &ma, &ms);
+                    }
+                }
+                for (d, &a) in slot.iter_mut().zip(acc.iter()) {
+                    *d = a * inv_win;
+                }
             }
         }
     }
 
     // Pass 1b: vertical clamped O(1) box mean + solve shifted (a, b) (mw×hh -> mw×mh).
-    let v8 = &mut scratch.v8[..mw];
-    v8.fill([0.0; 8]);
     let (y_lp, y_lo, y_hi, y_rp) = init_clamped_span(my0, r, h);
-    if y_lp > 0 {
-        let s = y_lp as f64;
-        for (a, m) in v8.iter_mut().zip(scratch.h8[..mw].iter()) {
-            add_scaled(a, m, s);
-        }
-    }
-    for ky in (y_lo - hy0)..=(y_hi - hy0) {
-        let row = &scratch.h8[ky * mw..(ky + 1) * mw];
-        for (a, m) in v8.iter_mut().zip(row.iter()) {
-            for (ac, &mc) in a.iter_mut().zip(m.iter()) {
-                *ac += mc;
+    if high_dr {
+        for lx in 0..mw {
+            let mut acc = [0.0f64; 8];
+            let mut comp = [0.0f64; 8];
+            if y_lp > 0 {
+                let m = scratch.h8[lx];
+                for _ in 0..y_lp {
+                    neumaier_step(&mut acc, &mut comp, &m, false);
+                }
+            }
+            for ky in (y_lo - hy0)..=(y_hi - hy0) {
+                neumaier_step(&mut acc, &mut comp, &scratch.h8[ky * mw + lx], false);
+            }
+            if y_rp > 0 {
+                let m = scratch.h8[(hh - 1) * mw + lx];
+                for _ in 0..y_rp {
+                    neumaier_step(&mut acc, &mut comp, &m, false);
+                }
+            }
+            for ly in 0..mh {
+                if ly > 0 {
+                    let gy = (my0 + ly) as isize;
+                    let add_y = clamp_local(gy + r_i, h, hy0);
+                    let sub_y = clamp_local(gy - 1 - r_i, h, hy0);
+                    if add_y != sub_y {
+                        neumaier_step(&mut acc, &mut comp, &scratch.h8[add_y * mw + lx], false);
+                        neumaier_step(&mut acc, &mut comp, &scratch.h8[sub_y * mw + lx], true);
+                    }
+                }
+                let sum = core::array::from_fn(|i| acc[i] + comp[i]);
+                scratch.ab[ly * mw + lx] = solve_guided_ab(&sum, inv_win, eps);
             }
         }
-    }
-    if y_rp > 0 {
-        let s = y_rp as f64;
-        let row = &scratch.h8[(hh - 1) * mw..hh * mw];
-        for (a, m) in v8.iter_mut().zip(row.iter()) {
-            add_scaled(a, m, s);
+    } else {
+        let v8 = &mut scratch.v8[..mw];
+        v8.fill([0.0; 8]);
+        if y_lp > 0 {
+            let s = y_lp as f64;
+            for (a, m) in v8.iter_mut().zip(scratch.h8[..mw].iter()) {
+                add_scaled(a, m, s);
+            }
         }
-    }
-    for ly in 0..mh {
-        if ly > 0 {
-            let gy = (my0 + ly) as isize;
-            let add_y = clamp_local(gy + r_i, h, hy0);
-            let sub_y = clamp_local(gy - 1 - r_i, h, hy0);
-            if add_y != sub_y {
-                let r_add = &scratch.h8[add_y * mw..(add_y + 1) * mw];
-                let r_sub = &scratch.h8[sub_y * mw..(sub_y + 1) * mw];
-                for ((a, p), m) in v8.iter_mut().zip(r_add.iter()).zip(r_sub.iter()) {
-                    add_sub(a, p, m);
+        for ky in (y_lo - hy0)..=(y_hi - hy0) {
+            let row = &scratch.h8[ky * mw..(ky + 1) * mw];
+            for (a, m) in v8.iter_mut().zip(row.iter()) {
+                for (ac, &mc) in a.iter_mut().zip(m.iter()) {
+                    *ac += mc;
                 }
             }
         }
-        let ab_row = &mut scratch.ab[ly * mw..(ly + 1) * mw];
-        for (slot, acc) in ab_row.iter_mut().zip(v8.iter()) {
-            let mp_r = acc[0] * inv_win;
-            let mp_g = acc[1] * inv_win;
-            let mp_b = acc[2] * inv_win;
-            let mi = acc[3] * inv_win;
-            let mip_r = acc[4] * inv_win;
-            let mip_g = acc[5] * inv_win;
-            let mip_b = acc[6] * inv_win;
-            let mii = acc[7] * inv_win;
-            let raw_var = mii - mi * mi;
-            let var_i = if raw_var > 0.0 { raw_var } else { 0.0 };
-            let inv_denom = 1.0 / (var_i + eps);
-            let ar = (mip_r - mi * mp_r) * inv_denom;
-            let ag = (mip_g - mi * mp_g) * inv_denom;
-            let ab = (mip_b - mi * mp_b) * inv_denom;
-            *slot = [ar, ag, ab, mp_r - ar * mi, mp_g - ag * mi, mp_b - ab * mi];
+        if y_rp > 0 {
+            let s = y_rp as f64;
+            let row = &scratch.h8[(hh - 1) * mw..hh * mw];
+            for (a, m) in v8.iter_mut().zip(row.iter()) {
+                add_scaled(a, m, s);
+            }
+        }
+        for ly in 0..mh {
+            if ly > 0 {
+                let gy = (my0 + ly) as isize;
+                let add_y = clamp_local(gy + r_i, h, hy0);
+                let sub_y = clamp_local(gy - 1 - r_i, h, hy0);
+                if add_y != sub_y {
+                    let r_add = &scratch.h8[add_y * mw..(add_y + 1) * mw];
+                    let r_sub = &scratch.h8[sub_y * mw..(sub_y + 1) * mw];
+                    for ((a, p), m) in v8.iter_mut().zip(r_add.iter()).zip(r_sub.iter()) {
+                        add_sub(a, p, m);
+                    }
+                }
+            }
+            let ab_row = &mut scratch.ab[ly * mw..(ly + 1) * mw];
+            for (slot, acc) in ab_row.iter_mut().zip(v8.iter()) {
+                *slot = solve_guided_ab(acc, inv_win, eps);
+            }
         }
     }
 
     // Pass 2a: horizontal clamped O(1) box mean of (a, b) (mw×mh -> tw×mh).
     let (ax_lp, ax_lo, ax_hi, ax_rp) = init_clamped_span(x0, r, w);
-    for ly in 0..mh {
-        let row_in = &scratch.ab[ly * mw..(ly + 1) * mw];
-        let row_out = &mut scratch.hab[ly * tw..(ly + 1) * tw];
-        let mut acc = [0.0f64; 6];
-        if ax_lp > 0 {
-            add_scaled(&mut acc, &row_in[0], ax_lp as f64);
-        }
-        for v in &row_in[(ax_lo - mx0)..=(ax_hi - mx0)] {
-            for (a, &x) in acc.iter_mut().zip(v.iter()) {
-                *a += x;
+    if high_dr {
+        for ly in 0..mh {
+            let row_in = &scratch.ab[ly * mw..(ly + 1) * mw];
+            let row_out = &mut scratch.hab[ly * tw..(ly + 1) * tw];
+            let mut acc = [0.0f64; 6];
+            let mut comp = [0.0f64; 6];
+            for _ in 0..ax_lp {
+                neumaier_step(&mut acc, &mut comp, &row_in[0], false);
             }
-        }
-        if ax_rp > 0 {
-            add_scaled(&mut acc, &row_in[mw - 1], ax_rp as f64);
-        }
-        for (lx, slot) in row_out.iter_mut().enumerate() {
-            if lx > 0 {
-                let gx = (x0 + lx) as isize;
-                let add_i = clamp_local(gx + r_i, w, mx0);
-                let sub_i = clamp_local(gx - 1 - r_i, w, mx0);
-                if add_i != sub_i {
-                    add_sub(&mut acc, &row_in[add_i], &row_in[sub_i]);
+            for v in &row_in[(ax_lo - mx0)..=(ax_hi - mx0)] {
+                neumaier_step(&mut acc, &mut comp, v, false);
+            }
+            for _ in 0..ax_rp {
+                neumaier_step(&mut acc, &mut comp, &row_in[mw - 1], false);
+            }
+            for (lx, slot) in row_out.iter_mut().enumerate() {
+                if lx > 0 {
+                    let gx = (x0 + lx) as isize;
+                    let add_i = clamp_local(gx + r_i, w, mx0);
+                    let sub_i = clamp_local(gx - 1 - r_i, w, mx0);
+                    if add_i != sub_i {
+                        neumaier_step(&mut acc, &mut comp, &row_in[add_i], false);
+                        neumaier_step(&mut acc, &mut comp, &row_in[sub_i], true);
+                    }
+                }
+                for ((d, &a), &c) in slot.iter_mut().zip(acc.iter()).zip(comp.iter()) {
+                    *d = (a + c) * inv_win;
                 }
             }
-            for (d, &a) in slot.iter_mut().zip(acc.iter()) {
-                *d = a * inv_win;
+        }
+    } else {
+        for ly in 0..mh {
+            let row_in = &scratch.ab[ly * mw..(ly + 1) * mw];
+            let row_out = &mut scratch.hab[ly * tw..(ly + 1) * tw];
+            let mut acc = [0.0f64; 6];
+            if ax_lp > 0 {
+                add_scaled(&mut acc, &row_in[0], ax_lp as f64);
+            }
+            for v in &row_in[(ax_lo - mx0)..=(ax_hi - mx0)] {
+                for (a, &x) in acc.iter_mut().zip(v.iter()) {
+                    *a += x;
+                }
+            }
+            if ax_rp > 0 {
+                add_scaled(&mut acc, &row_in[mw - 1], ax_rp as f64);
+            }
+            for (lx, slot) in row_out.iter_mut().enumerate() {
+                if lx > 0 {
+                    let gx = (x0 + lx) as isize;
+                    let add_i = clamp_local(gx + r_i, w, mx0);
+                    let sub_i = clamp_local(gx - 1 - r_i, w, mx0);
+                    if add_i != sub_i {
+                        add_sub(&mut acc, &row_in[add_i], &row_in[sub_i]);
+                    }
+                }
+                for (d, &a) in slot.iter_mut().zip(acc.iter()) {
+                    *d = a * inv_win;
+                }
             }
         }
     }
 
     // Pass 2b: vertical clamped O(1) box mean of (a, b) + apply (tw×mh -> tw×th).
-    let v6 = &mut scratch.v6[..tw];
-    v6.fill([0.0; 6]);
     let (ay_lp, ay_lo, ay_hi, ay_rp) = init_clamped_span(y0, r, h);
-    if ay_lp > 0 {
-        let s = ay_lp as f64;
-        for (a, m) in v6.iter_mut().zip(scratch.hab[..tw].iter()) {
-            add_scaled(a, m, s);
-        }
-    }
-    for ky in (ay_lo - my0)..=(ay_hi - my0) {
-        let row = &scratch.hab[ky * tw..(ky + 1) * tw];
-        for (a, m) in v6.iter_mut().zip(row.iter()) {
-            for (ac, &mc) in a.iter_mut().zip(m.iter()) {
-                *ac += mc;
-            }
-        }
-    }
-    if ay_rp > 0 {
-        let s = ay_rp as f64;
-        let row = &scratch.hab[(mh - 1) * tw..mh * tw];
-        for (a, m) in v6.iter_mut().zip(row.iter()) {
-            add_scaled(a, m, s);
-        }
-    }
     let ox_off = x0 - hx0;
     let oy_off = y0 - hy0;
-    for ly in 0..th {
-        if ly > 0 {
-            let gy = (y0 + ly) as isize;
-            let add_y = clamp_local(gy + r_i, h, my0);
-            let sub_y = clamp_local(gy - 1 - r_i, h, my0);
-            if add_y != sub_y {
-                let r_add = &scratch.hab[add_y * tw..(add_y + 1) * tw];
-                let r_sub = &scratch.hab[sub_y * tw..(sub_y + 1) * tw];
-                for ((a, p), m) in v6.iter_mut().zip(r_add.iter()).zip(r_sub.iter()) {
-                    add_sub(a, p, m);
+    if high_dr {
+        for lx in 0..tw {
+            let mut acc = [0.0f64; 6];
+            let mut comp = [0.0f64; 6];
+            for _ in 0..ay_lp {
+                neumaier_step(&mut acc, &mut comp, &scratch.hab[lx], false);
+            }
+            for ky in (ay_lo - my0)..=(ay_hi - my0) {
+                neumaier_step(&mut acc, &mut comp, &scratch.hab[ky * tw + lx], false);
+            }
+            for _ in 0..ay_rp {
+                neumaier_step(&mut acc, &mut comp, &scratch.hab[(mh - 1) * tw + lx], false);
+            }
+            for ly in 0..th {
+                if ly > 0 {
+                    let gy = (y0 + ly) as isize;
+                    let add_y = clamp_local(gy + r_i, h, my0);
+                    let sub_y = clamp_local(gy - 1 - r_i, h, my0);
+                    if add_y != sub_y {
+                        neumaier_step(&mut acc, &mut comp, &scratch.hab[add_y * tw + lx], false);
+                        neumaier_step(&mut acc, &mut comp, &scratch.hab[sub_y * tw + lx], true);
+                    }
+                }
+                let sum = core::array::from_fn(|i| acc[i] + comp[i]);
+                let op = scratch.outer[(oy_off + ly) * hw + ox_off + lx];
+                let alpha = src[(y0 + ly) * w + x0 + lx][3];
+                tile_out.row_mut(ly)[lx] =
+                    apply_guided_px(&sum, inv_win, ref_px, op, alpha, detail_gain);
+            }
+        }
+    } else {
+        let v6 = &mut scratch.v6[..tw];
+        v6.fill([0.0; 6]);
+        if ay_lp > 0 {
+            let s = ay_lp as f64;
+            for (a, m) in v6.iter_mut().zip(scratch.hab[..tw].iter()) {
+                add_scaled(a, m, s);
+            }
+        }
+        for ky in (ay_lo - my0)..=(ay_hi - my0) {
+            let row = &scratch.hab[ky * tw..(ky + 1) * tw];
+            for (a, m) in v6.iter_mut().zip(row.iter()) {
+                for (ac, &mc) in a.iter_mut().zip(m.iter()) {
+                    *ac += mc;
                 }
             }
         }
-        let o_row = &scratch.outer[(oy_off + ly) * hw + ox_off..(oy_off + ly) * hw + ox_off + tw];
-        let s_row = &src[(y0 + ly) * w + x0..(y0 + ly) * w + x0 + tw];
-        let d_row = tile_out.row_mut(ly);
-        for (((dst, acc), &op), &sp) in d_row
-            .iter_mut()
-            .zip(v6.iter())
-            .zip(o_row.iter())
-            .zip(s_row.iter())
-        {
-            let di = f64::from(op[3]) - ref_px[3];
-            let br = clamp_finite((ref_px[0] + (acc[0] * inv_win) * di + acc[3] * inv_win) as f32);
-            let bg = clamp_finite((ref_px[1] + (acc[1] * inv_win) * di + acc[4] * inv_win) as f32);
-            let bb = clamp_finite((ref_px[2] + (acc[2] * inv_win) * di + acc[5] * inv_win) as f32);
-            if detail_gain == 0.0 {
-                *dst = [br, bg, bb, sp[3]];
-            } else {
-                *dst = [
-                    clamp_finite(br + detail_gain * (op[0] - br)),
-                    clamp_finite(bg + detail_gain * (op[1] - bg)),
-                    clamp_finite(bb + detail_gain * (op[2] - bb)),
-                    sp[3],
-                ];
+        if ay_rp > 0 {
+            let s = ay_rp as f64;
+            let row = &scratch.hab[(mh - 1) * tw..mh * tw];
+            for (a, m) in v6.iter_mut().zip(row.iter()) {
+                add_scaled(a, m, s);
+            }
+        }
+        for ly in 0..th {
+            if ly > 0 {
+                let gy = (y0 + ly) as isize;
+                let add_y = clamp_local(gy + r_i, h, my0);
+                let sub_y = clamp_local(gy - 1 - r_i, h, my0);
+                if add_y != sub_y {
+                    let r_add = &scratch.hab[add_y * tw..(add_y + 1) * tw];
+                    let r_sub = &scratch.hab[sub_y * tw..(sub_y + 1) * tw];
+                    for ((a, p), m) in v6.iter_mut().zip(r_add.iter()).zip(r_sub.iter()) {
+                        add_sub(a, p, m);
+                    }
+                }
+            }
+            let o_row =
+                &scratch.outer[(oy_off + ly) * hw + ox_off..(oy_off + ly) * hw + ox_off + tw];
+            let s_row = &src[(y0 + ly) * w + x0..(y0 + ly) * w + x0 + tw];
+            let d_row = tile_out.row_mut(ly);
+            for (((dst, acc), &op), &sp) in d_row
+                .iter_mut()
+                .zip(v6.iter())
+                .zip(o_row.iter())
+                .zip(s_row.iter())
+            {
+                *dst = apply_guided_px(acc, inv_win, ref_px, op, sp[3], detail_gain);
             }
         }
     }
@@ -2280,6 +2493,13 @@ fn run_bilateral_into(
     let neg_k_f64 = -core::f64::consts::LOG2_E / (2.0 * sr * sr);
     let exact_only = !neg_k_f64.is_finite() || neg_k_f64 < BILATERAL_MIN_NEG_LOG2_SCALE;
     let neg_k = if exact_only { 0.0f32 } else { neg_k_f64 as f32 };
+    let max_d2 = if exact_only {
+        0.0f32
+    } else if neg_k_f64 < BILATERAL_EXP2_CUTOFF / f64::from(BILATERAL_MAX_D2_CAP) {
+        (BILATERAL_EXP2_CUTOFF / neg_k_f64) as f32
+    } else {
+        BILATERAL_MAX_D2_CAP
+    };
 
     let w = dims.0 as usize;
     let h = dims.1 as usize;
@@ -2337,7 +2557,7 @@ fn run_bilateral_into(
                             let d2 = (dr * dr + dg * dg) + db * db;
                             let w_r = if d2 == 0.0 {
                                 1.0
-                            } else if exact_only {
+                            } else if exact_only || d2 > max_d2 {
                                 0.0
                             } else {
                                 fast_exp2(d2 * neg_k)
