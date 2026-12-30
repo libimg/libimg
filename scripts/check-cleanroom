@@ -898,6 +898,7 @@ AIRGAP_CARGO_TREE_PROFILES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libimg-store (all-features)", ("-p", "libimg-store", "--all-features", "--target", "all")),
     ("libimg-io (all-features)", ("-p", "libimg-io", "--all-features", "--target", "all")),
     ("libimg-core (all-features)", ("-p", "libimg-core", "--all-features", "--target", "all")),
+    ("libimg-ai (all-features)", ("-p", "libimg-ai", "--all-features", "--target", "all")),
     ("libimg (default)", ("-p", "libimg", "--target", "all")),
     (
         "libimg (default+parallel+simd)",

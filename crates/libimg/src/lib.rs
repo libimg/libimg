@@ -1711,3 +1711,8 @@ pub use libimg_wgpu::{
     BatchDoubleBuffer, BatchGpuOp, BatchMode, BatchReport, GpuBlendMask, GpuBlendMaskRequest,
     GpuBlendOutput, GpuMaskImageSource, GpuPointwiseGradeParams, GpuSpatialFx,
 };
+
+// M27 Wave 1 opt-in stateless live image AI sub-crate re-export (appended at
+// EOF so `wasm32` panic-location line numbers remain byte-identical).
+#[cfg(feature = "ai")]
+pub use libimg_ai as ai;

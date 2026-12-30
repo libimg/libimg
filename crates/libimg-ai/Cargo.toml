@@ -1,0 +1,37 @@
+[package]
+name = "libimg-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/libimg-ai"
+rust-version.workspace = true
+description = "Safe, stateless, pure-Rust live image AI primitives: SafeTensors reader, vision pre/post-processing, 5-point Umeyama alignment, NMS, cosine top-k, and CPU tensor graph"
+keywords = ["image", "vision", "safetensors", "tensor", "inference"]
+categories = ["multimedia::images", "computer-vision", "algorithms"]
+exclude = ["tests/"]
+
+[features]
+default = []
+simd = ["dep:libimg-simd", "libimg-hal/simd"]
+
+[dependencies]
+bytemuck.workspace = true
+hex.workspace = true
+libimg-core.workspace = true
+libimg-hal.workspace = true
+libimg-io.workspace = true
+libimg-ir.workspace = true
+libimg-ops.workspace = true
+libimg-simd = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

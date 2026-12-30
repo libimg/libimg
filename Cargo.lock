@@ -1042,6 +1042,7 @@ name = "libimg"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libimg-ai",
  "libimg-codec",
  "libimg-core",
  "libimg-hal",
@@ -1080,6 +1081,25 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "libimg-ai"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "hex",
+ "libimg-core",
+ "libimg-hal",
+ "libimg-io",
+ "libimg-ir",
+ "libimg-ops",
+ "libimg-simd",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

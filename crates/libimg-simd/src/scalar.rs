@@ -9378,3 +9378,110 @@ pub fn median3x3_row_rgba_f32(
         *out = [rgb[0], rgb[1], rgb[2], w1[1][3]];
     }
 }
+
+/// Canonical quiet-NaN bit pattern emitted by [`dot_f32`] and
+/// [`cosine_dot_f32_batch`] whenever a dot product evaluates to `NaN`, keeping
+/// `f32::to_bits()` identical across scalar, AVX2, NEON, and `wasm32` `simd128`.
+const DOT_CANON_NAN_BITS: u32 = 0x7fc0_0000;
+
+#[inline]
+pub(crate) fn dot_canon_nan(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(DOT_CANON_NAN_BITS)
+    } else {
+        v
+    }
+}
+
+/// Compute the strictly FMA-free dot product of `a[..n]` and `b[..n]` where
+/// `n = a.len().min(b.len())`.
+///
+/// Uses a fixed 16-lane separate-multiply/add accumulator tree (four 4-lane
+/// groups folded `16 -> 8`, optional 8-element remainder, folded `8 -> 4`,
+/// `(s[0] + s[1]) + (s[2] + s[3])`, then sequential `0..7` scalar tail) and
+/// canonicalizes any `NaN` result to `0x7fc0_0000` so every SIMD backend is
+/// 0-ULP bit-exact with this reference. Returns `+0.0` when `n == 0`.
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a16, a_rem) = a[..n].as_chunks::<16>();
+    let (b16, b_rem) = b[..n].as_chunks::<16>();
+
+    let mut acc0 = [0.0f32; 4];
+    let mut acc1 = [0.0f32; 4];
+    let mut acc2 = [0.0f32; 4];
+    let mut acc3 = [0.0f32; 4];
+
+    for (x, y) in a16.iter().zip(b16.iter()) {
+        for k in 0..4 {
+            acc0[k] += x[k] * y[k];
+        }
+        for k in 0..4 {
+            acc1[k] += x[4 + k] * y[4 + k];
+        }
+        for k in 0..4 {
+            acc2[k] += x[8 + k] * y[8 + k];
+        }
+        for k in 0..4 {
+            acc3[k] += x[12 + k] * y[12 + k];
+        }
+    }
+
+    let mut s0 = [
+        acc0[0] + acc2[0],
+        acc0[1] + acc2[1],
+        acc0[2] + acc2[2],
+        acc0[3] + acc2[3],
+    ];
+    let mut s1 = [
+        acc1[0] + acc3[0],
+        acc1[1] + acc3[1],
+        acc1[2] + acc3[2],
+        acc1[3] + acc3[3],
+    ];
+
+    let (a_tail, b_tail) = if a_rem.len() >= 8 {
+        for k in 0..4 {
+            s0[k] += a_rem[k] * b_rem[k];
+        }
+        for k in 0..4 {
+            s1[k] += a_rem[4 + k] * b_rem[4 + k];
+        }
+        (&a_rem[8..], &b_rem[8..])
+    } else {
+        (a_rem, b_rem)
+    };
+
+    let s = [s0[0] + s1[0], s0[1] + s1[1], s0[2] + s1[2], s0[3] + s1[3]];
+    let mut sum = (s[0] + s[1]) + (s[2] + s[3]);
+    for (&x, &y) in a_tail.iter().zip(b_tail.iter()) {
+        sum += x * y;
+    }
+    dot_canon_nan(sum)
+}
+
+/// Compute strictly FMA-free dot products between `query` (length `dim`) and
+/// each contiguous row of row-major `matrix`, writing
+/// `rows = out.len().min(matrix.len() / dim)` results into `out[..rows]` and
+/// leaving `out[rows..]` untouched.
+///
+/// When `query` is empty (`dim == 0`), fills `out` with `+0.0`. For
+/// L2-normalized inputs each output equals the cosine similarity. Every entry
+/// is 0-ULP bit-exact with [`dot_f32`].
+pub fn cosine_dot_f32_batch(query: &[f32], matrix: &[f32], out: &mut [f32]) {
+    if out.is_empty() {
+        return;
+    }
+    let dim = query.len();
+    if dim == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let rows = out.len().min(matrix.len() / dim);
+    for (row, dst) in matrix
+        .chunks_exact(dim)
+        .take(rows)
+        .zip(out[..rows].iter_mut())
+    {
+        *dst = dot_f32(query, row);
+    }
+}

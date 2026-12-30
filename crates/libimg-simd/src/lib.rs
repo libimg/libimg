@@ -5535,6 +5535,82 @@ pub fn median3x3_row_rgba_f32(
     scalar::median3x3_row_rgba_f32(r0, r1, r2, dst);
 }
 
+/// Compute the strictly FMA-free dot product of `a[..n]` and `b[..n]` where
+/// `n = a.len().min(b.len())`, with zero heap allocation.
+///
+/// Uses a fixed 16-lane separate-multiply/add reduction tree and canonicalizes
+/// any `NaN` output to `0x7fc0_0000`. Bit-exact (0 ULP) with
+/// [`scalar::dot_f32`] across `x86_64` AVX2, `aarch64` NEON, and `wasm32`
+/// `simd128`. Returns `+0.0` when `n == 0`.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            return unsafe { x86_64::vector_kernels::dot_f32(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            return unsafe { aarch64::vector_kernels::dot_f32(a, b) };
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vector_kernels::dot_f32(a, b)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::dot_f32(a, b)
+}
+
+/// Compute strictly FMA-free dot products between `query` (length `dim`) and
+/// each contiguous row of row-major `matrix`, writing
+/// `rows = out.len().min(matrix.len() / dim)` results into `out[..rows]` and
+/// leaving `out[rows..]` untouched, with zero heap allocation.
+///
+/// When `query` is empty (`dim == 0`), fills `out` with `+0.0`. For
+/// L2-normalized inputs each output equals the cosine similarity. Bit-exact
+/// (0 ULP) with [`scalar::cosine_dot_f32_batch`] and [`dot_f32`] across
+/// `x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`.
+#[inline]
+pub fn cosine_dot_f32_batch(query: &[f32], matrix: &[f32], out: &mut [f32]) {
+    if out.is_empty() {
+        return;
+    }
+    if query.is_empty() {
+        out.fill(0.0);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::vector_kernels::cosine_dot_f32_batch(query, matrix, out) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::vector_kernels::cosine_dot_f32_batch(query, matrix, out) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::vector_kernels::cosine_dot_f32_batch(query, matrix, out);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::cosine_dot_f32_batch(query, matrix, out);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

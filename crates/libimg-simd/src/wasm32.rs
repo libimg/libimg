@@ -6262,3 +6262,157 @@ pub(crate) mod spatial_fx_kernels {
         }
     }
 }
+
+/// Strictly FMA-free `wasm32` `simd128` vector dot-product kernels (0-ULP
+/// bit-exact with `scalar`).
+pub(crate) mod vector_kernels {
+    use core::arch::wasm32::{
+        f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat, v128, v128_load,
+    };
+
+    use crate::scalar::dot_canon_nan;
+
+    #[inline(always)]
+    fn load_f32x8(chunk: &[f32; 8]) -> (v128, v128) {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` references 8 contiguous valid `f32`s (32 bytes), so
+        // `ptr` and `ptr.add(4)` each cover 16 in-bounds bytes; `v128_load`
+        // permits arbitrary alignment.
+        unsafe {
+            (
+                v128_load(ptr.cast::<v128>()),
+                v128_load(ptr.add(4).cast::<v128>()),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn load_f32x16(chunk: &[f32; 16]) -> (v128, v128, v128, v128) {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` references 16 contiguous valid `f32`s (64 bytes), so
+        // offsets 0, 4, 8, and 12 each cover 16 in-bounds bytes; `v128_load`
+        // permits arbitrary alignment.
+        unsafe {
+            (
+                v128_load(ptr.cast::<v128>()),
+                v128_load(ptr.add(4).cast::<v128>()),
+                v128_load(ptr.add(8).cast::<v128>()),
+                v128_load(ptr.add(12).cast::<v128>()),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn finish_dot_x8(s0: v128, s1: v128, a_tail: &[f32], b_tail: &[f32]) -> f32 {
+        let s = f32x4_add(s0, s1);
+        let mut sum = (f32x4_extract_lane::<0>(s) + f32x4_extract_lane::<1>(s))
+            + (f32x4_extract_lane::<2>(s) + f32x4_extract_lane::<3>(s));
+        for (&x, &y) in a_tail.iter().zip(b_tail.iter()) {
+            sum += x * y;
+        }
+        dot_canon_nan(sum)
+    }
+
+    pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len().min(b.len());
+        let (a16, a_rem) = a[..n].as_chunks::<16>();
+        let (b16, b_rem) = b[..n].as_chunks::<16>();
+
+        let mut acc0 = f32x4_splat(0.0);
+        let mut acc1 = f32x4_splat(0.0);
+        let mut acc2 = f32x4_splat(0.0);
+        let mut acc3 = f32x4_splat(0.0);
+
+        for (x, y) in a16.iter().zip(b16.iter()) {
+            let (x0, x1, x2, x3) = load_f32x16(x);
+            let (y0, y1, y2, y3) = load_f32x16(y);
+            acc0 = f32x4_add(acc0, f32x4_mul(x0, y0));
+            acc1 = f32x4_add(acc1, f32x4_mul(x1, y1));
+            acc2 = f32x4_add(acc2, f32x4_mul(x2, y2));
+            acc3 = f32x4_add(acc3, f32x4_mul(x3, y3));
+        }
+
+        let mut s0 = f32x4_add(acc0, acc2);
+        let mut s1 = f32x4_add(acc1, acc3);
+        let (a8, a_tail) = a_rem.as_chunks::<8>();
+        let (b8, b_tail) = b_rem.as_chunks::<8>();
+        if let (Some(x), Some(y)) = (a8.first(), b8.first()) {
+            let (x0, x1) = load_f32x8(x);
+            let (y0, y1) = load_f32x8(y);
+            s0 = f32x4_add(s0, f32x4_mul(x0, y0));
+            s1 = f32x4_add(s1, f32x4_mul(x1, y1));
+        }
+        finish_dot_x8(s0, s1, a_tail, b_tail)
+    }
+
+    pub(crate) fn cosine_dot_f32_batch(query: &[f32], matrix: &[f32], out: &mut [f32]) {
+        if out.is_empty() {
+            return;
+        }
+        let dim = query.len();
+        if dim == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let rows = out.len().min(matrix.len() / dim);
+        let (q16, q_rem) = query.as_chunks::<16>();
+        let (q8, q_tail) = q_rem.as_chunks::<8>();
+        let q8_first = q8.first().map(load_f32x8);
+        let n16 = q16.len();
+
+        let (out2, out_tail) = out[..rows].as_chunks_mut::<2>();
+        let stride2 = dim * 2;
+        for (gi, dst2) in out2.iter_mut().enumerate() {
+            let base = gi * stride2;
+            let (r0_16, r0_rem) = matrix[base..base + dim].as_chunks::<16>();
+            let (r1_16, r1_rem) = matrix[base + dim..base + stride2].as_chunks::<16>();
+
+            let mut a00 = f32x4_splat(0.0);
+            let mut a01 = f32x4_splat(0.0);
+            let mut a02 = f32x4_splat(0.0);
+            let mut a03 = f32x4_splat(0.0);
+            let mut a10 = f32x4_splat(0.0);
+            let mut a11 = f32x4_splat(0.0);
+            let mut a12 = f32x4_splat(0.0);
+            let mut a13 = f32x4_splat(0.0);
+
+            for i in 0..n16 {
+                let (q0, q1, q2, q3) = load_f32x16(&q16[i]);
+                let (x00, x01, x02, x03) = load_f32x16(&r0_16[i]);
+                let (x10, x11, x12, x13) = load_f32x16(&r1_16[i]);
+                a00 = f32x4_add(a00, f32x4_mul(q0, x00));
+                a01 = f32x4_add(a01, f32x4_mul(q1, x01));
+                a02 = f32x4_add(a02, f32x4_mul(q2, x02));
+                a03 = f32x4_add(a03, f32x4_mul(q3, x03));
+                a10 = f32x4_add(a10, f32x4_mul(q0, x10));
+                a11 = f32x4_add(a11, f32x4_mul(q1, x11));
+                a12 = f32x4_add(a12, f32x4_mul(q2, x12));
+                a13 = f32x4_add(a13, f32x4_mul(q3, x13));
+            }
+
+            let mut s00 = f32x4_add(a00, a02);
+            let mut s01 = f32x4_add(a01, a03);
+            let mut s10 = f32x4_add(a10, a12);
+            let mut s11 = f32x4_add(a11, a13);
+
+            let (r0_8, r0_t) = r0_rem.as_chunks::<8>();
+            let (r1_8, r1_t) = r1_rem.as_chunks::<8>();
+            if let (Some((qv0, qv1)), Some(y0), Some(y1)) = (q8_first, r0_8.first(), r1_8.first()) {
+                let (y00, y01) = load_f32x8(y0);
+                let (y10, y11) = load_f32x8(y1);
+                s00 = f32x4_add(s00, f32x4_mul(qv0, y00));
+                s01 = f32x4_add(s01, f32x4_mul(qv1, y01));
+                s10 = f32x4_add(s10, f32x4_mul(qv0, y10));
+                s11 = f32x4_add(s11, f32x4_mul(qv1, y11));
+            }
+
+            dst2[0] = finish_dot_x8(s00, s01, q_tail, r0_t);
+            dst2[1] = finish_dot_x8(s10, s11, q_tail, r1_t);
+        }
+
+        if let Some(dst) = out_tail.first_mut() {
+            let start = out2.len() * stride2;
+            *dst = dot_f32(query, &matrix[start..start + dim]);
+        }
+    }
+}

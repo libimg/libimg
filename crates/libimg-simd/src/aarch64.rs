@@ -13851,3 +13851,155 @@ pub(crate) mod spatial_fx_kernels {
         }
     }
 }
+
+/// Strictly FMA-free NEON vector dot-product kernels (0-ULP bit-exact with `scalar`).
+pub(crate) mod vector_kernels {
+    use core::arch::aarch64::{
+        float32x4_t, vaddq_f32, vdupq_n_f32, vgetq_lane_f32, vld1q_f32, vmulq_f32,
+    };
+
+    use crate::scalar::dot_canon_nan;
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_f32x8(chunk: &[f32; 8]) -> (float32x4_t, float32x4_t) {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` references 8 contiguous 4-byte-aligned `f32`s (32 bytes),
+        // so `ptr` and `ptr.add(4)` each cover 4 in-bounds `f32`s.
+        unsafe { (vld1q_f32(ptr), vld1q_f32(ptr.add(4))) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_f32x16(chunk: &[f32; 16]) -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` references 16 contiguous 4-byte-aligned `f32`s (64 bytes),
+        // so offsets 0, 4, 8, and 12 each cover 4 in-bounds `f32`s.
+        unsafe {
+            (
+                vld1q_f32(ptr),
+                vld1q_f32(ptr.add(4)),
+                vld1q_f32(ptr.add(8)),
+                vld1q_f32(ptr.add(12)),
+            )
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn finish_dot_x8(s0: float32x4_t, s1: float32x4_t, a_tail: &[f32], b_tail: &[f32]) -> f32 {
+        let s = vaddq_f32(s0, s1);
+        let mut sum = (vgetq_lane_f32::<0>(s) + vgetq_lane_f32::<1>(s))
+            + (vgetq_lane_f32::<2>(s) + vgetq_lane_f32::<3>(s));
+        for (&x, &y) in a_tail.iter().zip(b_tail.iter()) {
+            sum += x * y;
+        }
+        dot_canon_nan(sum)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len().min(b.len());
+        let (a16, a_rem) = a[..n].as_chunks::<16>();
+        let (b16, b_rem) = b[..n].as_chunks::<16>();
+
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut acc2 = vdupq_n_f32(0.0);
+        let mut acc3 = vdupq_n_f32(0.0);
+
+        for (x, y) in a16.iter().zip(b16.iter()) {
+            let (x0, x1, x2, x3) = load_f32x16(x);
+            let (y0, y1, y2, y3) = load_f32x16(y);
+            acc0 = vaddq_f32(acc0, vmulq_f32(x0, y0));
+            acc1 = vaddq_f32(acc1, vmulq_f32(x1, y1));
+            acc2 = vaddq_f32(acc2, vmulq_f32(x2, y2));
+            acc3 = vaddq_f32(acc3, vmulq_f32(x3, y3));
+        }
+
+        let mut s0 = vaddq_f32(acc0, acc2);
+        let mut s1 = vaddq_f32(acc1, acc3);
+        let (a8, a_tail) = a_rem.as_chunks::<8>();
+        let (b8, b_tail) = b_rem.as_chunks::<8>();
+        if let (Some(x), Some(y)) = (a8.first(), b8.first()) {
+            let (x0, x1) = load_f32x8(x);
+            let (y0, y1) = load_f32x8(y);
+            s0 = vaddq_f32(s0, vmulq_f32(x0, y0));
+            s1 = vaddq_f32(s1, vmulq_f32(x1, y1));
+        }
+        finish_dot_x8(s0, s1, a_tail, b_tail)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn cosine_dot_f32_batch(query: &[f32], matrix: &[f32], out: &mut [f32]) {
+        if out.is_empty() {
+            return;
+        }
+        let dim = query.len();
+        if dim == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let rows = out.len().min(matrix.len() / dim);
+        let (q16, q_rem) = query.as_chunks::<16>();
+        let (q8, q_tail) = q_rem.as_chunks::<8>();
+        let q8_first = q8.first().map(|c| load_f32x8(c));
+        let n16 = q16.len();
+
+        let (out2, out_tail) = out[..rows].as_chunks_mut::<2>();
+        let stride2 = dim * 2;
+        for (gi, dst2) in out2.iter_mut().enumerate() {
+            let base = gi * stride2;
+            let (r0_16, r0_rem) = matrix[base..base + dim].as_chunks::<16>();
+            let (r1_16, r1_rem) = matrix[base + dim..base + stride2].as_chunks::<16>();
+
+            let mut a00 = vdupq_n_f32(0.0);
+            let mut a01 = vdupq_n_f32(0.0);
+            let mut a02 = vdupq_n_f32(0.0);
+            let mut a03 = vdupq_n_f32(0.0);
+            let mut a10 = vdupq_n_f32(0.0);
+            let mut a11 = vdupq_n_f32(0.0);
+            let mut a12 = vdupq_n_f32(0.0);
+            let mut a13 = vdupq_n_f32(0.0);
+
+            for i in 0..n16 {
+                let (q0, q1, q2, q3) = load_f32x16(&q16[i]);
+                let (x00, x01, x02, x03) = load_f32x16(&r0_16[i]);
+                let (x10, x11, x12, x13) = load_f32x16(&r1_16[i]);
+                a00 = vaddq_f32(a00, vmulq_f32(q0, x00));
+                a01 = vaddq_f32(a01, vmulq_f32(q1, x01));
+                a02 = vaddq_f32(a02, vmulq_f32(q2, x02));
+                a03 = vaddq_f32(a03, vmulq_f32(q3, x03));
+                a10 = vaddq_f32(a10, vmulq_f32(q0, x10));
+                a11 = vaddq_f32(a11, vmulq_f32(q1, x11));
+                a12 = vaddq_f32(a12, vmulq_f32(q2, x12));
+                a13 = vaddq_f32(a13, vmulq_f32(q3, x13));
+            }
+
+            let mut s00 = vaddq_f32(a00, a02);
+            let mut s01 = vaddq_f32(a01, a03);
+            let mut s10 = vaddq_f32(a10, a12);
+            let mut s11 = vaddq_f32(a11, a13);
+
+            let (r0_8, r0_t) = r0_rem.as_chunks::<8>();
+            let (r1_8, r1_t) = r1_rem.as_chunks::<8>();
+            if let (Some((qv0, qv1)), Some(y0), Some(y1)) = (q8_first, r0_8.first(), r1_8.first()) {
+                let (y00, y01) = load_f32x8(y0);
+                let (y10, y11) = load_f32x8(y1);
+                s00 = vaddq_f32(s00, vmulq_f32(qv0, y00));
+                s01 = vaddq_f32(s01, vmulq_f32(qv1, y01));
+                s10 = vaddq_f32(s10, vmulq_f32(qv0, y10));
+                s11 = vaddq_f32(s11, vmulq_f32(qv1, y11));
+            }
+
+            dst2[0] = finish_dot_x8(s00, s01, q_tail, r0_t);
+            dst2[1] = finish_dot_x8(s10, s11, q_tail, r1_t);
+        }
+
+        if let Some(dst) = out_tail.first_mut() {
+            let start = out2.len() * stride2;
+            // SAFETY: caller guarantees NEON is enabled (same `#[target_feature]`).
+            *dst = unsafe { dot_f32(query, &matrix[start..start + dim]) };
+        }
+    }
+}

@@ -15,6 +15,7 @@ members = [
     "crates/libimg-ir",
     "crates/libimg-simd",
     "crates/libimg-hal",
+    "crates/libimg-ai",
     "crates/libimg-wgpu",
     "crates/libimg-bench-schema",
     "crates/libimg-bench",
@@ -47,6 +48,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 image-webp = "0.2"
 libimg = { version = "0.1.0", path = "crates/libimg" }
 libimg-agent = { version = "0.1.0", path = "crates/libimg-agent" }
+libimg-ai = { version = "0.1.0", path = "crates/libimg-ai" }
 libimg-bench-schema = { version = "0.1.0", path = "crates/libimg-bench-schema" }
 libimg-codec = { version = "0.1.0", path = "crates/libimg-codec", default-features = false }
 libimg-core = { version = "0.1.0", path = "crates/libimg-core" }

@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Seven disjoint domain subsets partitioning all Cargo.toml workspace members.
 CORE_CRATES=(libimg-core libimg-io libimg-store libimg-ir libimg-test libimg)
-OPS_CRATES=(libimg-ops libimg-simd libimg-hal)
+OPS_CRATES=(libimg-ops libimg-simd libimg-hal libimg-ai)
 CODECS_CRATES=(libimg-codec)
 RAW_CRATES=(libimg-raw)
 GPU_CRATES=(libimg-wgpu)
@@ -89,7 +89,7 @@ print_list() {
   cat <<EOF
 core         Core types, I/O, store, IR, test helpers, and top-level facade
              ($(join_csv "${CORE_CRATES[@]}"))
-ops          Image operations, isolated SIMD kernels, and CPU HAL
+ops          Image operations, isolated SIMD kernels, CPU HAL, and stateless AI
              ($(join_csv "${OPS_CRATES[@]}"))
 codecs       Built-in image codecs, streaming codecs, and B1-B10 preflight guards
              ($(join_csv "${CODECS_CRATES[@]}"))

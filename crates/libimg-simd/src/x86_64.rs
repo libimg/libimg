@@ -21136,3 +21136,160 @@ pub(crate) mod spatial_fx_kernels {
         }
     }
 }
+
+/// Strictly FMA-free AVX2 vector dot-product kernels (0-ULP bit-exact with `scalar`).
+pub(crate) mod vector_kernels {
+    use core::arch::x86_64::{
+        __m256, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+        _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
+        _mm256_mul_ps, _mm256_setzero_ps,
+    };
+
+    use crate::scalar::dot_canon_nan;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_f32x8(chunk: &[f32; 8]) -> __m256 {
+        // SAFETY: `chunk` references 8 contiguous valid `f32`s (32 bytes);
+        // `_mm256_loadu_ps` permits arbitrary alignment.
+        unsafe { _mm256_loadu_ps(chunk.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_f32x16(chunk: &[f32; 16]) -> (__m256, __m256) {
+        let ptr = chunk.as_ptr();
+        // SAFETY: `chunk` references 16 contiguous valid `f32`s (64 bytes), so
+        // `ptr` and `ptr.add(8)` each cover 8 in-bounds `f32`s; `_mm256_loadu_ps`
+        // permits arbitrary alignment.
+        unsafe { (_mm256_loadu_ps(ptr), _mm256_loadu_ps(ptr.add(8))) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn finish_dot_x8(s8: __m256, a_tail: &[f32], b_tail: &[f32]) -> f32 {
+        let lo = _mm256_castps256_ps128(s8);
+        let hi = _mm256_extractf128_ps::<1>(s8);
+        let s4 = _mm_add_ps(lo, hi);
+        // Exact `(s[0] + s[1]) + (s[2] + s[3])` ordering.
+        let shuf = _mm_movehdup_ps(s4);
+        let pairs = _mm_add_ps(s4, shuf);
+        let upper = _mm_movehl_ps(shuf, pairs);
+        let mut sum = _mm_cvtss_f32(_mm_add_ss(pairs, upper));
+        for (&x, &y) in a_tail.iter().zip(b_tail.iter()) {
+            sum += x * y;
+        }
+        dot_canon_nan(sum)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len().min(b.len());
+        let (a16, a_rem) = a[..n].as_chunks::<16>();
+        let (b16, b_rem) = b[..n].as_chunks::<16>();
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+
+        for (x, y) in a16.iter().zip(b16.iter()) {
+            let (x0, x1) = load_f32x16(x);
+            let (y0, y1) = load_f32x16(y);
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(x0, y0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(x1, y1));
+        }
+
+        let mut s8 = _mm256_add_ps(acc0, acc1);
+        let (a8, a_tail) = a_rem.as_chunks::<8>();
+        let (b8, b_tail) = b_rem.as_chunks::<8>();
+        if let (Some(x), Some(y)) = (a8.first(), b8.first()) {
+            s8 = _mm256_add_ps(s8, _mm256_mul_ps(load_f32x8(x), load_f32x8(y)));
+        }
+        finish_dot_x8(s8, a_tail, b_tail)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn cosine_dot_f32_batch(query: &[f32], matrix: &[f32], out: &mut [f32]) {
+        if out.is_empty() {
+            return;
+        }
+        let dim = query.len();
+        if dim == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let rows = out.len().min(matrix.len() / dim);
+        let (q16, q_rem) = query.as_chunks::<16>();
+        let (q8, q_tail) = q_rem.as_chunks::<8>();
+        let q8_first = q8.first().map(|c| load_f32x8(c));
+        let n16 = q16.len();
+
+        let (out4, out_tail) = out[..rows].as_chunks_mut::<4>();
+        let stride4 = dim * 4;
+        for (gi, dst4) in out4.iter_mut().enumerate() {
+            let base = gi * stride4;
+            let (r0_16, r0_rem) = matrix[base..base + dim].as_chunks::<16>();
+            let (r1_16, r1_rem) = matrix[base + dim..base + 2 * dim].as_chunks::<16>();
+            let (r2_16, r2_rem) = matrix[base + 2 * dim..base + 3 * dim].as_chunks::<16>();
+            let (r3_16, r3_rem) = matrix[base + 3 * dim..base + stride4].as_chunks::<16>();
+
+            let mut a00 = _mm256_setzero_ps();
+            let mut a01 = _mm256_setzero_ps();
+            let mut a10 = _mm256_setzero_ps();
+            let mut a11 = _mm256_setzero_ps();
+            let mut a20 = _mm256_setzero_ps();
+            let mut a21 = _mm256_setzero_ps();
+            let mut a30 = _mm256_setzero_ps();
+            let mut a31 = _mm256_setzero_ps();
+
+            for i in 0..n16 {
+                let (q0, q1) = load_f32x16(&q16[i]);
+                let (x00, x01) = load_f32x16(&r0_16[i]);
+                let (x10, x11) = load_f32x16(&r1_16[i]);
+                let (x20, x21) = load_f32x16(&r2_16[i]);
+                let (x30, x31) = load_f32x16(&r3_16[i]);
+                a00 = _mm256_add_ps(a00, _mm256_mul_ps(q0, x00));
+                a01 = _mm256_add_ps(a01, _mm256_mul_ps(q1, x01));
+                a10 = _mm256_add_ps(a10, _mm256_mul_ps(q0, x10));
+                a11 = _mm256_add_ps(a11, _mm256_mul_ps(q1, x11));
+                a20 = _mm256_add_ps(a20, _mm256_mul_ps(q0, x20));
+                a21 = _mm256_add_ps(a21, _mm256_mul_ps(q1, x21));
+                a30 = _mm256_add_ps(a30, _mm256_mul_ps(q0, x30));
+                a31 = _mm256_add_ps(a31, _mm256_mul_ps(q1, x31));
+            }
+
+            let mut s0 = _mm256_add_ps(a00, a01);
+            let mut s1 = _mm256_add_ps(a10, a11);
+            let mut s2 = _mm256_add_ps(a20, a21);
+            let mut s3 = _mm256_add_ps(a30, a31);
+
+            let (r0_8, r0_t) = r0_rem.as_chunks::<8>();
+            let (r1_8, r1_t) = r1_rem.as_chunks::<8>();
+            let (r2_8, r2_t) = r2_rem.as_chunks::<8>();
+            let (r3_8, r3_t) = r3_rem.as_chunks::<8>();
+            if let (Some(qv), Some(y0), Some(y1), Some(y2), Some(y3)) = (
+                q8_first,
+                r0_8.first(),
+                r1_8.first(),
+                r2_8.first(),
+                r3_8.first(),
+            ) {
+                s0 = _mm256_add_ps(s0, _mm256_mul_ps(qv, load_f32x8(y0)));
+                s1 = _mm256_add_ps(s1, _mm256_mul_ps(qv, load_f32x8(y1)));
+                s2 = _mm256_add_ps(s2, _mm256_mul_ps(qv, load_f32x8(y2)));
+                s3 = _mm256_add_ps(s3, _mm256_mul_ps(qv, load_f32x8(y3)));
+            }
+
+            dst4[0] = finish_dot_x8(s0, q_tail, r0_t);
+            dst4[1] = finish_dot_x8(s1, q_tail, r1_t);
+            dst4[2] = finish_dot_x8(s2, q_tail, r2_t);
+            dst4[3] = finish_dot_x8(s3, q_tail, r3_t);
+        }
+
+        let tail_base = out4.len() * stride4;
+        for (ri, dst) in out_tail.iter_mut().enumerate() {
+            let start = tail_base + ri * dim;
+            // SAFETY: caller guarantees AVX2 is enabled (same `#[target_feature]`).
+            *dst = unsafe { dot_f32(query, &matrix[start..start + dim]) };
+        }
+    }
+}

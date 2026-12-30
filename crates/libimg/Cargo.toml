@@ -15,7 +15,8 @@ exclude = ["tests/"]
 [features]
 default = ["png", "jpeg", "jpeg_encode", "pnm", "qoi", "raw", "tiff", "webp", "exr", "gif", "dng", "bmp", "tga", "hdr", "ico", "avif", "farbfeld", "dds", "psd", "jxl"]
 parallel = ["libimg-hal/parallel"]
-simd = ["libimg-hal/simd", "libimg-raw/simd", "libimg-io/simd", "libimg-codec/simd"]
+simd = ["libimg-hal/simd", "libimg-raw/simd", "libimg-io/simd", "libimg-codec/simd", "libimg-ai?/simd"]
+ai = ["dep:libimg-ai"]
 wgpu = ["dep:libimg-wgpu"]
 png = ["libimg-codec/png"]
 jpeg = ["libimg-codec/jpeg"]
@@ -39,6 +40,7 @@ psd = ["libimg-codec/psd"]
 jxl = ["libimg-codec/jxl"]
 
 [dependencies]
+libimg-ai = { workspace = true, optional = true }
 libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-hal.workspace = true

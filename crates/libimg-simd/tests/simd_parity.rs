@@ -3746,3 +3746,138 @@ fn median3x3_row_rgba_f32_bit_exact_with_scalar() {
         assert_eq!(go[(bits as usize) * 3][0], want);
     }
 }
+
+fn m27_next_f32(state: &mut u64, allow_special: bool) -> f32 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let hi = (*state >> 32) as u32;
+    if allow_special {
+        match hi % 64 {
+            0 => return -0.0,
+            1 => return 0.0,
+            2 => return f32::from_bits(1), // smallest positive subnormal
+            3 => return f32::from_bits(0x8000_0001), // smallest negative subnormal
+            4 => return f32::from_bits(0x007f_ffff), // largest subnormal
+            5 => return f32::NAN,
+            6 => return f32::from_bits(0xffc0_1234), // negative quiet NaN payload
+            7 => return f32::INFINITY,
+            8 => return f32::NEG_INFINITY,
+            9 => return 1.0e20,
+            10 => return -1.0e20,
+            _ => {}
+        }
+    }
+    let unit = ((hi >> 8) as f32) * (1.0 / ((1u32 << 24) as f32));
+    (unit * 2.0 - 1.0) * 3.5
+}
+
+#[test]
+fn m27_dot_f32_and_cosine_dot_batch_bit_exact_parity() {
+    let dims = [
+        0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 63, 64, 128, 512, 1025,
+    ];
+    let mut rng = 0x2701_cafe_babe_d00d_u64;
+    let sentinel = f32::from_bits(0x42de_adbe);
+
+    for &dim in &dims {
+        for allow_special in [false, true] {
+            // Allocate with +3 prefix so we also exercise unaligned slice starts.
+            let pad = 3usize;
+            let a_buf: Vec<f32> = (0..dim + pad)
+                .map(|_| m27_next_f32(&mut rng, allow_special))
+                .collect();
+            let b_buf: Vec<f32> = (0..dim + pad)
+                .map(|_| m27_next_f32(&mut rng, allow_special))
+                .collect();
+            for off in 0..=pad {
+                let a = &a_buf[off..off + dim];
+                let b = &b_buf[pad - off..pad - off + dim];
+                let got = libimg_simd::dot_f32(a, b);
+                let exp = scalar::dot_f32(a, b);
+                assert_eq!(
+                    got.to_bits(),
+                    exp.to_bits(),
+                    "dot_f32 mismatch dim={dim} off={off} special={allow_special}: got={got:?} exp={exp:?}"
+                );
+                if got.is_nan() {
+                    assert_eq!(got.to_bits(), 0x7fc0_0000);
+                }
+            }
+
+            // Batch parity across row counts spanning 4-row (AVX2) and 2-row (NEON/wasm32) tails.
+            let q = &a_buf[1..1 + dim];
+            for rows in [0usize, 1, 2, 3, 4, 5, 7, 8, 11, 17] {
+                let extra_elems = dim.saturating_sub(1);
+                let mat_buf: Vec<f32> = (0..1 + rows * dim + extra_elems)
+                    .map(|_| m27_next_f32(&mut rng, allow_special))
+                    .collect();
+                let mat = &mat_buf[1..];
+                let mut got = vec![sentinel; rows + 3];
+                let mut exp = vec![sentinel; rows + 3];
+                libimg_simd::cosine_dot_f32_batch(q, mat, &mut got);
+                scalar::cosine_dot_f32_batch(q, mat, &mut exp);
+                for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "batch mismatch dim={dim} rows={rows} i={i} special={allow_special}"
+                    );
+                }
+                if dim == 0 {
+                    assert!(got.iter().all(|&v| v.to_bits() == 0));
+                } else {
+                    assert!(
+                        got[rows..]
+                            .iter()
+                            .all(|&v| v.to_bits() == sentinel.to_bits())
+                    );
+                    for (r, &g) in got[..rows].iter().enumerate() {
+                        let single = libimg_simd::dot_f32(q, &mat[r * dim..(r + 1) * dim]);
+                        assert_eq!(g.to_bits(), single.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    // Mismatched slice lengths use min(a.len(), b.len()).
+    let a: Vec<f32> = (0..37).map(|i| (i as f32) * 0.25 - 1.5).collect();
+    let b: Vec<f32> = (0..19).map(|i| (i as f32) * -0.125 + 0.75).collect();
+    assert_eq!(
+        libimg_simd::dot_f32(&a, &b).to_bits(),
+        scalar::dot_f32(&a[..19], &b).to_bits()
+    );
+    assert_eq!(
+        libimg_simd::dot_f32(&b, &a).to_bits(),
+        scalar::dot_f32(&b, &a[..19]).to_bits()
+    );
+
+    // Classic FMA-vs-separate-mul-add cancellation check: (1 + 2^-12)^2 - (1 + 2^-11)
+    // in the same lane (indices 0 and 16).
+    let mut fa = [0.0f32; 32];
+    let mut fb = [0.0f32; 32];
+    fa[0] = 1.0 + f32::from_bits(0x3980_0000); // 1 + 2^-12
+    fb[0] = fa[0];
+    fa[16] = -(1.0 + f32::from_bits(0x3a00_0000)); // -(1 + 2^-11)
+    fb[16] = 1.0;
+    assert_eq!(libimg_simd::dot_f32(&fa, &fb).to_bits(), 0.0f32.to_bits());
+    // Also reverse order (where FMA would retain the 2^-24 term in lane 0).
+    fa.swap(0, 16);
+    fb.swap(0, 16);
+    assert_eq!(libimg_simd::dot_f32(&fa, &fb).to_bits(), 0.0f32.to_bits());
+
+    // All -0.0 * +1.0 stays +0.0, and 0.0 * Inf canonicalizes to 0x7fc0_0000.
+    let neg_z = [-0.0f32; 25];
+    let ones = [1.0f32; 25];
+    assert_eq!(
+        libimg_simd::dot_f32(&neg_z, &ones).to_bits(),
+        0.0f32.to_bits()
+    );
+    let mut inf_v = [0.0f32; 25];
+    inf_v[24] = f32::INFINITY;
+    assert_eq!(libimg_simd::dot_f32(&neg_z, &inf_v).to_bits(), 0x7fc0_0000);
+
+    // Empty output slice is a no-op.
+    libimg_simd::cosine_dot_f32_batch(&ones, &ones, &mut []);
+}
