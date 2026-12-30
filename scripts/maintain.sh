@@ -19,10 +19,10 @@ TARGET_DIR=""
 print_usage() {
   cat <<'EOF'
 Usage:
-  scripts/maintenance_check.sh [--fast | --full] [--json] [--offline]
-                               [--repo OWNER/REPO] [--branch BRANCH]
-                               [--toolchains CSV] [--target-dir DIR]
-                               [--dry-run] [--self-test] [-h | --help]
+  scripts/maintain.sh [--fast | --full] [--json] [--offline]
+                      [--repo OWNER/REPO] [--branch BRANCH]
+                      [--toolchains CSV] [--target-dir DIR]
+                      [--dry-run] [--self-test] [-h | --help]
 
 Runs deterministic, read-only health checks for the libimg maintenance flywheel
 from the repository root without modifying tracked files or Cargo.lock.
@@ -43,7 +43,7 @@ Modes:
                     full_raw_hdr wasm-release < 900,000 B).
 
 Options:
-  --json            Emit a single JSON object (libimg.maintenance_check@v1).
+  --json            Emit a single JSON object (libimg.maintain@v1).
   --offline         Skip GitHub CLI (gh) network queries (marked as skip).
   --repo REPO       GitHub repository slug (default: libimg/libimg).
   --branch BRANCH   GitHub branch to inspect for CI/Pages (default: main).
@@ -148,12 +148,12 @@ if [[ ! "${REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   echo "error: --repo must be formatted as OWNER/REPO (got '${REPO}')" >&2
   exit 2
 fi
-if [[ -z "${BRANCH}" ]]; then
-  echo "error: --branch must not be empty" >&2
+if [[ -z "${BRANCH}" || "${BRANCH}" == -* || "${BRANCH}" == *\\* || "${BRANCH}" == *..* ]]; then
+  echo "error: --branch must be a non-empty branch name without leading '-', '..', or '\\' (got '${BRANCH}')" >&2
   exit 2
 fi
-if [[ -z "${TOOLCHAINS}" ]]; then
-  echo "error: --toolchains must not be empty" >&2
+if [[ -z "${TOOLCHAINS}" || "${TOOLCHAINS}" == -* ]]; then
+  echo "error: --toolchains must be non-empty and must not start with '-' (got '${TOOLCHAINS}')" >&2
   exit 2
 fi
 
@@ -163,7 +163,7 @@ if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
   exit 2
 fi
 
-SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/libimg-maint-check.XXXXXX")"
+SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/libimg-maintain.XXXXXX")"
 cleanup() {
   rm -rf -- "${SCRATCH_DIR}"
 }
@@ -208,7 +208,8 @@ if sys.version_info < (3, 11):
 
 import tomllib
 
-SCHEMA = "libimg.maintenance_check@v1"
+SCHEMA = "libimg.maintain@v1"
+TOOLCHAIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 REQUIRED_WORKFLOWS = (
     "CI",
     "Deploy Docs and Benchmark Dashboard to GitHub Pages",
@@ -457,37 +458,43 @@ def strip_cfg_test_items(code: str) -> str:
         if idx == -1:
             out.append(code[i:])
             break
-        close_attr = _find_matching(code, idx + 1, "[", "]")
-        if close_attr == -1:
-            out.append(code[i:])
-            break
-        inner = code[idx + 2 : close_attr].strip()
+        # Collect the full contiguous run of outer attributes attached to one item
+        # so attributes placed before #[cfg(test)] (e.g. #[allow(...)]) are dropped
+        # together with the item, while inner #![...] attributes stay untouched.
+        j = idx
         is_test_cfg = False
-        m = re.match(r"^cfg\s*\(", inner)
-        if m:
-            open_p = m.end() - 1
-            close_p = _find_matching(inner, open_p, "(", ")")
-            if close_p == len(inner) - 1 and _cfg_requires_test(inner[open_p + 1 : close_p]):
-                is_test_cfg = True
+        unclosed = False
+        while j < n:
+            k = j
+            while k < n and code[k].isspace():
+                k += 1
+            if code[k : k + 2] != "#[":
+                break
+            close_attr = _find_matching(code, k + 1, "[", "]")
+            if close_attr == -1:
+                unclosed = True
+                break
+            inner = code[k + 2 : close_attr].strip()
+            m = re.match(r"^cfg\s*\(", inner)
+            if m:
+                open_p = m.end() - 1
+                close_p = _find_matching(inner, open_p, "(", ")")
+                if close_p == len(inner) - 1 and _cfg_requires_test(inner[open_p + 1 : close_p]):
+                    is_test_cfg = True
+            j = close_attr + 1
+        if unclosed:
+            if is_test_cfg:
+                out.append(code[i:idx])
+                out.append("\n" * code[idx:n].count("\n"))
+            else:
+                out.append(code[i:])
+            break
         if not is_test_cfg:
-            out.append(code[i : close_attr + 1])
-            i = close_attr + 1
+            out.append(code[i:j])
+            i = j
             continue
 
         out.append(code[i:idx])
-        j = close_attr + 1
-        # Skip trailing outer attributes attached to the same item.
-        while j < n:
-            while j < n and code[j].isspace():
-                j += 1
-            if code[j : j + 2] == "#[":
-                nxt = _find_matching(code, j + 1, "[", "]")
-                if nxt == -1:
-                    j = n
-                    break
-                j = nxt + 1
-            else:
-                break
         # Advance to the item's terminating ';' or matching '{ ... }' body,
         # ignoring ';' inside array types such as `fn f(x: [u8; 4]) { ... }`.
         nest = 0
@@ -662,6 +669,7 @@ def _collect_md_anchors(path: pathlib.Path) -> set[str]:
 def check_markdown_links(
     root: pathlib.Path, files: list[pathlib.Path]
 ) -> tuple[int, list[str]]:
+    resolved_root = root.resolve()
     checked = 0
     broken: list[str] = []
     anchor_cache: dict[pathlib.Path, set[str]] = {}
@@ -670,6 +678,14 @@ def check_markdown_links(
         if not path.is_file():
             continue
         rel_src = path.relative_to(root).as_posix()
+        try:
+            resolved_src = path.resolve()
+        except (OSError, RuntimeError):
+            broken.append(f"{rel_src} (unresolvable source)")
+            continue
+        if not resolved_src.is_relative_to(resolved_root):
+            broken.append(f"{rel_src} (escapes repository root)")
+            continue
         body = _strip_md_inline_code(_strip_md_fences(path.read_text(encoding="utf-8")))
         for m in link_re.finditer(body):
             raw = m.group(1).strip()
@@ -680,7 +696,14 @@ def check_markdown_links(
                 continue
             checked += 1
             file_part, sep, frag = target.partition("#")
-            dest = path.resolve() if not file_part else (path.parent / file_part).resolve()
+            try:
+                dest = resolved_src if not file_part else (path.parent / file_part).resolve()
+            except (OSError, RuntimeError):
+                broken.append(f"{rel_src} -> {target} (unresolvable target)")
+                continue
+            if not dest.is_relative_to(resolved_root):
+                broken.append(f"{rel_src} -> {target} (escapes repository root)")
+                continue
             if not dest.exists():
                 broken.append(f"{rel_src} -> {target} (missing target)")
                 continue
@@ -718,6 +741,47 @@ def brotli_q9_size(path: pathlib.Path) -> tuple[int, str]:
     return len(proc.stdout), "brotli-cli"
 
 
+def validate_branch(branch: str) -> str | None:
+    """Validate --branch as a safe git branch ref (no leading '-', '..', or '\\')."""
+    if (
+        not branch
+        or branch.startswith(("-", "/"))
+        or branch.endswith("/")
+        or "\\" in branch
+        or ".." in branch
+        or "//" in branch
+        or "\x00" in branch
+    ):
+        return f"invalid --branch {branch!r}: must be a valid git branch name without leading '-', '..', or '\\'"
+    try:
+        proc = subprocess.run(
+            ["git", "check-ref-format", f"refs/heads/{branch}"],
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch):
+            return f"invalid --branch {branch!r}: must be a valid git branch name"
+        return None
+    if proc.returncode != 0:
+        return f"invalid --branch {branch!r}: rejected by git check-ref-format"
+    return None
+
+
+def parse_toolchains(raw: str) -> tuple[list[str], str | None]:
+    """Parse and validate comma-separated rustup toolchain names for --toolchains."""
+    toolchains = [t.strip() for t in raw.split(",") if t.strip()]
+    if not toolchains:
+        return [], "--toolchains must contain at least one toolchain"
+    for tc in toolchains:
+        if not TOOLCHAIN_RE.fullmatch(tc) or ".." in tc:
+            return (
+                [],
+                f"invalid toolchain {tc!r} in --toolchains: must match [A-Za-z0-9][A-Za-z0-9._-]* without '..'",
+            )
+    return toolchains, None
+
+
 def run_self_test() -> int:
     # 1. Rust lexer: comments, raw strings, char literals (incl. '"', '{') vs lifetimes.
     sample = r'''
@@ -746,6 +810,13 @@ def run_self_test() -> int:
         fn arr_helper(x: [u8; 4]) -> [u8; 4] {
             Some(x).unwrap()
         }
+        #[allow(dead_code)]
+        // comment between leading outer attr and cfg(test)
+        #[cfg(test)]
+        #[allow(unused)]
+        mod leading_attr_tests {
+            fn t() { let _ = Some(4).unwrap(); }
+        }
         #[cfg(all(not(test), feature = "x"))]
         fn real_prod() {
             let _ = Some(3).unwrap();
@@ -756,6 +827,19 @@ def run_self_test() -> int:
     prod = strip_cfg_test_items(stripped)
     assert not re.search(r"#!?\[\s*allow\s*\(", prod), "false allow hit in cfg(test)"
     assert len(re.findall(r"\.unwrap\s*\(\s*\)", prod)) == 1, "expected only not(test) unwrap"
+    assert prod.count("\n") == stripped.count("\n"), "strip_cfg_test_items changed line count"
+
+    keep_sample = (
+        "#![allow(dead_code)]\n"
+        "#[cfg(test)]\n"
+        "mod t1 {}\n"
+        "#[allow(dead_code)]\n"
+        "fn prod_fn() {}\n"
+        "#[cfg(test)]\n"
+        "mod t2 {}\n"
+    )
+    keep_prod = strip_cfg_test_items(strip_rust_comments_and_literals(keep_sample))
+    assert len(re.findall(r"#!?\[\s*allow\s*\(", keep_prod)) == 2, keep_prod
 
     # 2. CI classifier: pass, pending, fail, missing, and ignoring PR events.
     ci_ok = {
@@ -797,19 +881,60 @@ def run_self_test() -> int:
     assert len(evaluate_wasm_cap("1.93.0", "wasm-release", "minimal", 256_001)) == 1
     assert evaluate_wasm_cap("1.101.0", "release", "full_raw_hdr", 2_000_000) == []
 
-    # 4. Markdown link + anchor checker.
+    # 4. Markdown link + anchor checker (incl. root containment & symlinks).
     with tempfile.TemporaryDirectory() as td:
-        troot = pathlib.Path(td)
+        base = pathlib.Path(td)
+        outside = base / "outside.md"
+        outside.write_text("# Secret\n", encoding="utf-8")
+        troot = base / "repo"
+        troot.mkdir()
         (troot / "b.md").write_text("# Target Section\n", encoding="utf-8")
+        (troot / "escape.md").symlink_to(outside)
         (troot / "a.md").write_text(
-            "See [ok](b.md#target-section), `[ignored](nope.md)`, and [bad](b.md#missing).\n"
+            "See [ok](b.md#target-section), `[ignored](nope.md)`, [bad](b.md#missing), "
+            f"[up](../outside.md#secret), [abs]({outside}), and [sym](escape.md#secret).\n"
             "```md\n[fenced](also_nope.md)\n```\n",
             encoding="utf-8",
         )
-        checked, broken = check_markdown_links(troot, [troot / "a.md"])
-        assert checked == 2 and len(broken) == 1, (checked, broken)
+        alias_root = base / "repo_alias"
+        alias_root.symlink_to(troot)
+        checked, broken = check_markdown_links(alias_root, [alias_root / "a.md"])
+        assert checked == 5 and len(broken) == 4, (checked, broken)
+        assert sum("escapes repository root" in b for b in broken) == 3, broken
 
-    print("ok: maintenance_check self-test passed (4/4 test groups)")
+    # 5. CLI --branch and --toolchains validation.
+    for good_branch in ("main", "maint/issue-1-rename", "release/1.0"):
+        assert validate_branch(good_branch) is None, good_branch
+    for bad_branch in ("", "-foo", "--help", "../x", "a/../b", "a..b", "a\\b", "/a", "a/", "a//b", "a b", "@{-1}"):
+        assert validate_branch(bad_branch) is not None, bad_branch
+    tcs, tc_err = parse_toolchains("1.93.0, 1.101.0, nightly-2026-12-01-x86_64-unknown-linux-gnu")
+    assert tc_err is None and len(tcs) == 3, (tcs, tc_err)
+    for bad_tc in ("", " , ", "-x", "1.93.0,-y", "../tc", "a/b", "a\\b", "1..2", ".hidden", "1.93 0"):
+        _, err = parse_toolchains(bad_tc)
+        assert err is not None, bad_tc
+
+    # 6. Structured "fail" returns on missing/corrupt TOML and SQLite inputs.
+    with tempfile.TemporaryDirectory() as td:
+        troot = pathlib.Path(td)
+        assert check_wasm_bindgen_pin(troot)[0] == "fail"
+        (troot / ".github/workflows").mkdir(parents=True)
+        (troot / ".github/workflows/ci.yml").write_text('wb_ver="0.2.130"\n', encoding="utf-8")
+        assert check_wasm_bindgen_pin(troot)[0] == "fail"
+        (troot / "Cargo.lock").write_text("[[package]\nbroken", encoding="utf-8")
+        assert check_wasm_bindgen_pin(troot)[0] == "fail"
+
+        assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
+        (troot / "README.md").write_text("# libimg\n", encoding="utf-8")
+        assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
+        (troot / "data").mkdir()
+        db = troot / "data/benchmarks.sqlite"
+        db.write_bytes(b"not a sqlite database")
+        assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
+        db.unlink()
+        sqlite3.connect(db).close()
+        assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
+
+    print("ok: maintain self-test passed (6/6 test groups)")
     return 0
 
 
@@ -1054,6 +1179,7 @@ def check_github_intake(
         "actionable_open_issues_count": len(actionable),
         "open_prs_count": len(open_prs),
         "intake_count": len(open_issues) + len(open_prs),
+        "actionable_intake_count": len(actionable) + len(open_prs),
         "recent_closed_count": len(parsed["closed_issues"]),
         "recent_closed_by_reason": closed_by_reason,
         "open_issues": open_issues,
@@ -1090,14 +1216,27 @@ def check_cmd_sequence(
 
 
 def check_wasm_bindgen_pin(root: pathlib.Path) -> tuple[str, str, dict[str, Any]]:
-    ci_text = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    try:
+        ci_text = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return "fail", f"failed to read .github/workflows/ci.yml: {exc}", {}
     m = re.search(r'^\s*wb_ver="([^"]+)"', ci_text, flags=re.M)
     if not m:
         return "fail", "could not locate wb_ver pin in .github/workflows/ci.yml", {}
     ci_ver = m.group(1)
-    lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+    try:
+        lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return "fail", f"failed to parse Cargo.lock: {exc}", {}
+    pkgs = lock.get("package", [])
+    if not isinstance(pkgs, list):
+        return "fail", "Cargo.lock 'package' must be a list of tables", {}
     lock_vers = sorted(
-        {str(p["version"]) for p in lock.get("package", []) if p.get("name") == "wasm-bindgen"}
+        {
+            str(p["version"])
+            for p in pkgs
+            if isinstance(p, dict) and p.get("name") == "wasm-bindgen" and "version" in p
+        }
     )
     if lock_vers != [ci_ver]:
         return (
@@ -1161,13 +1300,17 @@ def check_sqlite_and_readme(
     root: pathlib.Path, full: bool
 ) -> tuple[str, str, dict[str, Any], dict[tuple[str, str], tuple[int, int]]]:
     db_path = (root / "data/benchmarks.sqlite").resolve()
-    readme_text = (root / "README.md").read_text(encoding="utf-8")
+    try:
+        readme_text = (root / "README.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return "fail", f"failed to read README.md: {exc}", {}, {}
     uri = f"file:{urllib.request.pathname2url(str(db_path))}?mode=ro"
     errors: list[str] = []
     wasm_baseline: dict[tuple[str, str], tuple[int, int]] = {}
 
-    con = sqlite3.connect(uri, uri=True)
+    con: sqlite3.Connection | None = None
     try:
+        con = sqlite3.connect(uri, uri=True)
         cur = con.cursor()
         pragma_name = "integrity_check" if full else "quick_check"
         ic_rows = [r[0] for r in cur.execute(f"PRAGMA {pragma_name}").fetchall()]
@@ -1226,8 +1369,16 @@ def check_sqlite_and_readme(
                 expected_prefix = f"| `{input_id}` | `rustc {tc}` | {raw_i:,} | {br_i:,} |"
                 if expected_prefix not in readme_text:
                     errors.append(f"README.md missing matching WASM row: {expected_prefix}")
+    except (sqlite3.Error, OSError) as exc:
+        return (
+            "fail",
+            f"failed to inspect data/benchmarks.sqlite: {exc}",
+            {"error": str(exc)},
+            wasm_baseline,
+        )
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
     details = {
         "pragma": pragma_name,
@@ -1414,7 +1565,8 @@ def check_wasm_matrix(
         tdir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = str(tdir)
-        env["RUSTFLAGS"] = f"--remap-path-prefix={root}=/libimg"
+        env.pop("RUSTFLAGS", None)
+        env["CARGO_ENCODED_RUSTFLAGS"] = f"--remap-path-prefix={root}=/libimg"
         for profile in WASM_PROFILES:
             for feature in WASM_FEATURES:
                 cmd = [
@@ -1440,10 +1592,10 @@ def check_wasm_matrix(
                     )
                     continue
                 wasm_path = tdir / "wasm32-unknown-unknown" / profile / "libimg_wasm.wasm"
-                raw_bytes = wasm_path.stat().st_size
                 try:
+                    raw_bytes = wasm_path.stat().st_size
                     br_bytes, brotli_impl = brotli_q9_size(wasm_path)
-                except RuntimeError as exc:
+                except (RuntimeError, OSError) as exc:
                     return "fail", str(exc), {"cells": cells}
 
                 input_id = f"{feature}_{profile.replace('-', '_')}"
@@ -1469,8 +1621,14 @@ def check_wasm_matrix(
                             f"{tc}/{profile}/{feature}: wasm-bindgen failed (rc={wrc}): {tail_lines(werr or wout, 3)}"
                         )
                     else:
-                        bg_br, _ = brotli_q9_size(bg_dir / "libimg_wasm_bg.wasm")
-                        cell["bg_brotli_q9_bytes"] = bg_br
+                        try:
+                            bg_br, _ = brotli_q9_size(bg_dir / "libimg_wasm_bg.wasm")
+                        except (RuntimeError, OSError) as exc:
+                            errors.append(
+                                f"{tc}/{profile}/{feature}: failed to compress libimg_wasm_bg.wasm: {exc}"
+                            )
+                        else:
+                            cell["bg_brotli_q9_bytes"] = bg_br
 
                 violations = evaluate_wasm_cap(tc, profile, feature, br_bytes)
                 errors.extend(violations)
@@ -1511,9 +1669,13 @@ def main(argv: list[str]) -> int:
     json_out = json_out_s == "1"
     offline = offline_s == "1"
     dry_run = dry_run_s == "1"
-    toolchains = [t.strip() for t in toolchains_s.split(",") if t.strip()]
-    if not toolchains:
-        print("error: --toolchains must contain at least one toolchain", file=sys.stderr)
+    branch_err = validate_branch(branch)
+    if branch_err is not None:
+        print(f"error: {branch_err}", file=sys.stderr)
+        return 2
+    toolchains, tc_err = parse_toolchains(toolchains_s)
+    if tc_err is not None:
+        print(f"error: {tc_err}", file=sys.stderr)
         return 2
     target_root = pathlib.Path(target_dir_s).resolve()
     scratch_dir = pathlib.Path(scratch_dir_s).resolve()
@@ -1536,7 +1698,7 @@ def main(argv: list[str]) -> int:
                 )
             )
         else:
-            print(f"libimg maintenance_check --{mode} --dry-run (repo={repo}, branch={branch})")
+            print(f"libimg maintain --{mode} --dry-run (repo={repo}, branch={branch})")
             for idx, step in enumerate(plan, 1):
                 print(f"  {idx:2d}. {step['name']:<22s} {step['action']}")
         return 0
@@ -1551,12 +1713,18 @@ def main(argv: list[str]) -> int:
         "actionable_open_issues": None,
         "open_prs": None,
         "intake_count": None,
+        "actionable_intake_count": None,
     }
     wasm_baseline: dict[tuple[str, str], tuple[int, int]] = {}
 
     def record(name: str, fn: Any) -> dict[str, Any]:
         t0 = time.monotonic()
-        status, summary, details = fn()
+        try:
+            status, summary, details = fn()
+        except (OSError, UnicodeDecodeError, sqlite3.Error, tomllib.TOMLDecodeError) as exc:
+            status = "fail"
+            summary = f"{type(exc).__name__}: {exc}"
+            details = {"error": str(exc)}
         dur_ms = int(round((time.monotonic() - t0) * 1000))
         entry = {
             "name": name,
@@ -1581,6 +1749,7 @@ def main(argv: list[str]) -> int:
             intake_summary["actionable_open_issues"] = d["actionable_open_issues_count"]
             intake_summary["open_prs"] = d["open_prs_count"]
             intake_summary["intake_count"] = d["intake_count"]
+            intake_summary["actionable_intake_count"] = d["actionable_intake_count"]
 
     record(
         "cleanroom_self_test",
@@ -1804,7 +1973,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(
-            f"libimg maintenance_check --{mode} "
+            f"libimg maintain --{mode} "
             f"head={head_sha[:12] or 'unknown'} repo={repo} branch={branch} ts={timestamp_utc}"
         )
         for c in checks:
@@ -1822,6 +1991,7 @@ def main(argv: list[str]) -> int:
             f"OVERALL={overall.upper()} "
             f"pass={counts['pass']} warn={counts['warn']} fail={counts['fail']} skip={counts['skip']} "
             f"intake={intake_summary['intake_count'] if intake_summary['intake_count'] is not None else 'skipped'} "
+            f"actionable_intake={intake_summary['actionable_intake_count'] if intake_summary['actionable_intake_count'] is not None else 'skipped'} "
             f"pending_ci={str(intake_summary['pending_ci']).lower()}"
         )
 

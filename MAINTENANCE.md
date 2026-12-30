@@ -14,7 +14,7 @@ completed fix, and rejected experiment lives as a searchable GitHub Issue.
 | Companion Artifact | Purpose |
 | :--- | :--- |
 | `MAINTENANCE.md` *(this file)* | End-to-end flywheel setup, wake/backoff, GitHub-issue-first loop, health checks, 4-track rotation, review, and shipping. |
-| [`scripts/maintenance_check.sh`](scripts/maintenance_check.sh) | Idempotent, zero-side-effect deterministic health check (`--fast` poll and `--full` pre-review ladder). |
+| [`scripts/maintain.sh`](scripts/maintain.sh) | Idempotent, zero-side-effect deterministic health check (`--fast` poll and `--full` pre-review ladder). |
 | [`MAINTAINER.md`](MAINTAINER.md) | Steady-state 1-maintainer + 1-reviewer mission, clean-room policy, architectural taste, and terminology. |
 | [`specs/maintainer/RUNBOOK.md`](specs/maintainer/RUNBOOK.md) | Detailed label taxonomy, priority order, "come up for air" scan, release-watch benchmarking, and escalation rules. |
 | [`specs/maintainer/LIBRARIES.toml`](specs/maintainer/LIBRARIES.toml) | Machine-readable watchlist of peer and reference imaging libraries. |
@@ -83,8 +83,8 @@ rustup target list --installed --toolchain 1.101.0 | grep wasm32-unknown-unknown
 python3 -c 'import brotli; print(brotli.__version__)' || brotli --version
 wasm-bindgen --version             # optional for --full; must match Cargo.lock when used
 
-./scripts/maintenance_check.sh --self-test
-./scripts/maintenance_check.sh --fast
+./scripts/maintain.sh --self-test
+./scripts/maintain.sh --fast
 ```
 
 Seed the repository's GitHub label taxonomy idempotently (matches
@@ -132,17 +132,18 @@ Choose one wake topology; all three execute the exact same loop in §§3–7:
   (`@<reviewer>`) in the host prompt.
 - **Option B — Lead-driven idle heartbeat (zero idle worker cost):**
   On a 30–60 minute heartbeat when `#libimg` is idle (or between feature
-  waves), the channel lead runs `./scripts/maintenance_check.sh --fast --json`
+  waves), the channel lead runs `./scripts/maintain.sh --fast --json`
   and checks one rotation target, spawning a short-lived ephemeral worker only
   when intake or an audit produces a qualifying hit.
 - **Option C — Impromptu (`imp`) or standalone scheduler (`cron` / `systemd --user`):**
-  Run `./scripts/maintenance_check.sh --fast --json` every 30 minutes from an
+  Run `./scripts/maintain.sh --fast --json` every 30 minutes from an
   Impromptu agent loop or OS timer, and invoke the maintainer agent only when
-  `overall == "fail"`, `intake.actionable_open_issues > 0`,
-  `intake.open_prs > 0`, `origin/main` advanced, an
-  Impromptu/Mudroom request arrived, or the next backed-off audit tick is due:
+  `overall == "fail"`, `intake.actionable_open_issues > 0` or
+  `intake.open_prs > 0` (equivalently `intake.actionable_intake_count > 0`),
+  `origin/main` advanced, an Impromptu/Mudroom request arrived, or the next
+  backed-off audit tick is due:
   ```cron
-  */30 * * * * cd <repo-path> && { ./scripts/maintenance_check.sh --fast --json > /tmp/libimg-maint-last.json.tmp 2> /tmp/libimg-maint-last.err; rc=$?; [ -s /tmp/libimg-maint-last.json.tmp ] && mv -f /tmp/libimg-maint-last.json.tmp /tmp/libimg-maint-last.json; exit "$rc"; }
+  */30 * * * * cd <repo-path> && { d="${XDG_RUNTIME_DIR:-/tmp}"; tmp=$(mktemp "$d/libimg-maint-last.json.XXXXXX") || exit 1; err=$(mktemp "$d/libimg-maint-last.err.XXXXXX") || { rm -f "$tmp"; exit 1; }; ./scripts/maintain.sh --fast --json > "$tmp" 2> "$err"; rc=$?; if [ -s "$tmp" ]; then mv -f "$tmp" "$d/libimg-maint-last.json"; else rm -f "$tmp"; fi; mv -f "$err" "$d/libimg-maint-last.err"; exit "$rc"; }
   ```
 
 ### 2.3 Thin Host System Prompt
@@ -255,7 +256,8 @@ If no open issue already covers the work, create one with a single concrete
 concern:
 
 ```bash
-cat <<'EOF' > /tmp/libimg-issue-body.md
+body_file="$(mktemp "${TMPDIR:-/tmp}/libimg-issue-body.XXXXXX")"
+cat <<'EOF' > "$body_file"
 ## Problem / Goal
 <!-- 1-3 sentences grounded in a failing check, profile, SOTA row, or request. -->
 
@@ -278,8 +280,8 @@ EOF
 gh issue create --repo libimg/libimg \
   --title "[<crate|area>] <concise problem or improvement>" \
   --label "<track>,<P0|P1|P2|P3>" \
-  --body-file /tmp/libimg-issue-body.md
-rm -f /tmp/libimg-issue-body.md
+  --body-file "$body_file"
+rm -f "$body_file"
 ```
 
 ### Step 3 — Claim & Post the Plan
@@ -367,21 +369,21 @@ gh run watch <pages-run-id> --repo libimg/libimg --exit-status
 
 ## 4. Deterministic Health Checks
 
-### 4.1 `scripts/maintenance_check.sh`
+### 4.1 `scripts/maintain.sh`
 
-[`scripts/maintenance_check.sh`](scripts/maintenance_check.sh) is the single
+[`scripts/maintain.sh`](scripts/maintain.sh) is the single
 idempotent entry point for deterministic checks. It runs from any working
 directory, opens SQLite strictly read-only (`?mode=ro`), writes all temporary
 artifacts into a `trap`-cleaned scratch directory (unless `--target-dir` is
 passed), and never modifies tracked files or `Cargo.lock`.
 
 ```bash
-./scripts/maintenance_check.sh --fast                  # 30-min poll (text)
-./scripts/maintenance_check.sh --fast --json           # structured JSON (libimg.maintenance_check@v1)
-./scripts/maintenance_check.sh --fast --offline        # skip gh network queries
-./scripts/maintenance_check.sh --full --target-dir /tmp/libimg-target-maint-<N>
-./scripts/maintenance_check.sh --full --dry-run        # inspect exact ordered plan
-./scripts/maintenance_check.sh --self-test             # fast unit tests for embedded rules
+./scripts/maintain.sh --fast                  # 30-min poll (text)
+./scripts/maintain.sh --fast --json           # structured JSON (libimg.maintain@v1)
+./scripts/maintain.sh --fast --offline        # skip gh network queries
+./scripts/maintain.sh --full --target-dir /tmp/libimg-target-maint-<N>
+./scripts/maintain.sh --full --dry-run        # inspect exact ordered plan
+./scripts/maintain.sh --self-test             # fast unit tests for embedded rules
 ```
 
 Exit codes: `0` = all executed checks passed (`warn` for in-progress CI and
@@ -399,13 +401,13 @@ least one check failed, `2` = invalid CLI usage or missing Python 3.11+.
 | `wasm_bindgen_pin` | Yes | Yes | `.github/workflows/ci.yml` `wb_ver` matches `Cargo.lock` `wasm-bindgen`. |
 | `libraries_toml` | Yes | Yes | `specs/maintainer/LIBRARIES.toml` schema version, 12 required keys, unique IDs, enum values, `https://` URLs, and ISO-8601 `last_checked`. |
 | `sqlite_and_readme` | Yes | Yes | Read-only `data/benchmarks.sqlite` `quick_check` (`--fast`) / `integrity_check` (`--full`), `foreign_key_check == 0`, `journal_mode == delete`, `freelist_count == 0`, latest `sota_results` `run_id` present in `README.md`, and every latest `wasm_bundle` row within caps and matching `README.md` verbatim. |
-| `doc_links` | Yes | Yes | Relative Markdown links and `#anchor` headings across `MAINTENANCE.md`, `MAINTAINER.md`, `README.md`, `docs/*.md`, and `specs/maintainer/*.md`. |
+| `doc_links` | Yes | Yes | Relative Markdown links (confined to the repository root) and `#anchor` headings across `MAINTENANCE.md`, `MAINTAINER.md`, `README.md`, `docs/*.md`, and `specs/maintainer/*.md`. |
 | `hygiene_scan` | Yes | Yes | Reads workspace members dynamically from `Cargo.toml`. Hard-fails on `unsafe` or missing `unsafe_code = "forbid"` outside `{libimg-simd, libimg-ffi, libimg-py}`, missing `#![deny(unsafe_op_in_unsafe_fn)]` / `#![forbid(clippy::undocumented_unsafe_blocks)]` on those three, `unsafe` in `libimg-simd/src/scalar.rs`, or any production `#[allow(...)]`. Reports production `.unwrap()`, `.expect()`, `.unwrap_or_default()`, and `panic!` counts per crate. |
 | `clippy_<tc>` | — | Yes | `cargo +<tc> clippy --offline --locked --workspace --all-targets -- -D warnings` (default toolchains: `1.93.0,1.101.0`). |
 | `bindings_<tc>` | — | Yes | `libimg-py --features extension-module` and `libimg-wasm` (`wasm32-unknown-unknown`) for `minimal`, `web_default`, and `full_raw_hdr`. |
 | `rustdoc_<tc>` | — | Yes | `RUSTDOCFLAGS="-D warnings" cargo +<tc> doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py`. |
 | `fuzz_plugins_<tc>` | — | Yes | `cargo check` / `clippy --all-targets -D warnings` for `fuzz/` and `plugins/*`. |
-| `wasm_matrix` | — | Yes | Canonical `12/12` `libimg-wasm` builds (`1.93.0,1.101.0` × `release,wasm-release` × `minimal,web_default,full_raw_hdr`) with `RUSTFLAGS="--remap-path-prefix=<repo>=/libimg"`, Brotli q9 (Python `brotli` or `brotli` CLI), reporting SQLite deltas and enforcing caps below. |
+| `wasm_matrix` | — | Yes | Canonical `12/12` `libimg-wasm` builds (`1.93.0,1.101.0` × `release,wasm-release` × `minimal,web_default,full_raw_hdr`) with `CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=<repo>=/libimg"` (`RUSTFLAGS` unset), Brotli q9 (Python `brotli` or `brotli` CLI), reporting SQLite deltas and enforcing caps below. |
 
 *\*Skipped when `--offline` is passed.*
 
@@ -441,7 +443,7 @@ exact candidate `HEAD`:
 - **Dashboard (`/bench/`) changes:** headless Chrome across all routes,
   light/dark themes, desktop/mobile viewports, strict CSP (0 violations), and
   `axe-core` (0 WCAG 2 AA violations), plus live Pages check after push.
-- **Docs/script-only changes:** `./scripts/maintenance_check.sh --fast`,
+- **Docs/script-only changes:** `./scripts/maintain.sh --fast`,
   `--self-test` (and `bash -n` / `shellcheck` if installed for shell scripts).
 
 ---
@@ -566,7 +568,7 @@ drive-by edit — file a scoped GitHub Issue for each real finding (§3).
    (`Refs #<N>` for direct `--ff-only` push to `main`; `Fixes #<N>` for a
    CI-gated PR — see §3, Step 5).
 4. **Verify on the exact candidate `HEAD`:** Run
-   `./scripts/maintenance_check.sh --full --target-dir /tmp/libimg-target-maint-<N>`
+   `./scripts/maintain.sh --full --target-dir /tmp/libimg-target-maint-<N>`
    plus the applicable §4.2 gates. Save logs under
    `/tmp/libimg-work-maint-<N>/` with `HEAD` SHA, UTC timestamp, and exit code
    (`log timestamp >= commit timestamp > max file mtime`). Never advance past a
@@ -583,7 +585,7 @@ drive-by edit — file a scoped GitHub Issue for each real finding (§3).
      or gate defect. Fix, re-commit, re-verify on the new `HEAD`, and request
      re-review with an itemized resolution list.
    - **Shift-left rule:** encode any mechanical defect caught twice in review
-     into `scripts/maintenance_check.sh` or an automated test.
+     into `scripts/maintain.sh` or an automated test.
 7. **Fast-forward merge & push** (only after `1/1` `approve`; never force-push
    `main`):
    ```bash
@@ -614,7 +616,7 @@ drive-by edit — file a scoped GitHub Issue for each real finding (§3).
 
 A cycle reaches `FIXED_POINT` when **all four** hold:
 
-1. `./scripts/maintenance_check.sh --fast` exits `0` with `overall == "pass"`
+1. `./scripts/maintain.sh --fast` exits `0` with `overall == "pass"`
    (no failing check and no pending CI run).
 2. Zero unblocked, file-disjoint Track 1 intake items exist
    (`actionable_open_issues == 0`, `open_prs == 0`, no pending
