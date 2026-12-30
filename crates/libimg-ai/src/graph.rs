@@ -898,6 +898,11 @@ impl WeightStore {
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
+
+    /// Iterate over stored `(name, tensor)` pairs in deterministic sorted order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &AiTensor)> {
+        self.tensors.iter().map(|(k, v)| (k.as_str(), v))
+    }
 }
 
 /// Execution telemetry returned by [`VisionModelBackend::execute`].

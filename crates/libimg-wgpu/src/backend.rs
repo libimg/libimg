@@ -90,7 +90,7 @@ fn lock_loader_lifecycle() -> MutexGuard<'static, ()> {
 /// holding [`WGPU_LOADER_LIFECYCLE_LOCK`].
 ///
 /// Must never be dropped while the current thread already holds [`WGPU_LOADER_LIFECYCLE_LOCK`].
-struct DeviceLease {
+pub(crate) struct DeviceLease {
     handles: Option<(wgpu::Queue, wgpu::Device, wgpu::Instance)>,
 }
 
@@ -132,7 +132,7 @@ pub const MAX_GPU_GRAPH_OPS: usize = 256;
 /// Maximum pixel count addressable by 32-bit packed byte/word shader indices (`<= 2^28 - 1`).
 const MAX_GPU_PIXELS: u64 = (1u64 << 28) - 1;
 
-const COPY_ALIGN: u64 = wgpu::COPY_BUFFER_ALIGNMENT;
+pub(crate) const COPY_ALIGN: u64 = wgpu::COPY_BUFFER_ALIGNMENT;
 const TILE_WORKGROUPS_PER_AXIS: u32 = MASK_TILE_EDGE / WORKGROUP_EDGE_2D;
 
 const FLAG_SRGB_TO_LINEAR: u32 = 1;
@@ -557,7 +557,7 @@ impl GpuTuning {
         }
     }
 
-    fn clamp_workgroup_to_limits(&self, limits: &wgpu::Limits) -> [u32; 2] {
+    pub(crate) fn clamp_workgroup_to_limits(&self, limits: &wgpu::Limits) -> [u32; 2] {
         clamp_wg_2d(
             self.workgroup_2d,
             [
@@ -607,7 +607,7 @@ fn clamp_wg_2d(preferred: [u32; 2], max_size: [u32; 3], max_invocations: u32) ->
     [x, y]
 }
 
-fn align_up_pow2(bytes: u64, align: u64) -> ImgResult<u64> {
+pub(crate) fn align_up_pow2(bytes: u64, align: u64) -> ImgResult<u64> {
     let a = align.max(COPY_ALIGN);
     debug_assert!(a.is_power_of_two());
     let mask = a - 1;
@@ -1961,7 +1961,7 @@ pub struct GpuBenchmarkReport {
 
 /// Lock-free GPU VRAM and H2D/D2H byte accounting ledger.
 #[derive(Debug, Default)]
-struct GpuVramLedger {
+pub(crate) struct GpuVramLedger {
     live_bytes: AtomicU64,
     peak_bytes: AtomicU64,
     total_bytes: AtomicU64,
@@ -1972,13 +1972,13 @@ struct GpuVramLedger {
 }
 
 impl GpuVramLedger {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    fn record_alloc(&self, size: u64, budget: &ResourceBudget) -> ImgResult<()> {
+    fn try_add_live(&self, size: u64, budget: &ResourceBudget) -> ImgResult<u64> {
         let mut live = self.live_bytes.load(Ordering::Relaxed);
-        let next_live = loop {
+        loop {
             let candidate = live
                 .checked_add(size)
                 .ok_or_else(|| ImgError::overflow("gpu_vram_live_bytes", Some(live), Some(size)))?;
@@ -1995,10 +1995,25 @@ impl GpuVramLedger {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break candidate,
+                Ok(_) => return Ok(candidate),
                 Err(observed) => live = observed,
             }
-        };
+        }
+    }
+
+    /// Account for already-allocated external resident GPU bytes against
+    /// `max_live_bytes` (without double-charging `max_total_bytes`).
+    pub(crate) fn reserve_live(&self, size: u64, budget: &ResourceBudget) -> ImgResult<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        let next_live = self.try_add_live(size, budget)?;
+        self.peak_bytes.fetch_max(next_live, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn record_alloc(&self, size: u64, budget: &ResourceBudget) -> ImgResult<()> {
+        let next_live = self.try_add_live(size, budget)?;
         let mut total = self.total_bytes.load(Ordering::Relaxed);
         loop {
             let Some(candidate) = total.checked_add(size) else {
@@ -2031,8 +2046,16 @@ impl GpuVramLedger {
         Ok(())
     }
 
-    fn record_free(&self, size: u64) {
+    pub(crate) fn record_free(&self, size: u64) {
         self.live_bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes.load(Ordering::Relaxed)
     }
 
     fn record_h2d(&self, bytes: u64) {
@@ -2044,11 +2067,11 @@ impl GpuVramLedger {
         self.readbacks.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_dispatch(&self) {
+    pub(crate) fn record_dispatch(&self) {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn snapshot(&self) -> GpuTransferStats {
+    pub(crate) fn snapshot(&self) -> GpuTransferStats {
         GpuTransferStats {
             vram_peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
             vram_live_bytes: self.live_bytes.load(Ordering::Relaxed),
@@ -2064,9 +2087,9 @@ impl GpuVramLedger {
 
 /// RAII `wgpu::Buffer` wrapper that deterministically calls `buffer.destroy()` and releases its
 /// bytes from [`GpuVramLedger`] on `Drop`.
-struct TrackedGpuBuffer {
-    buffer: wgpu::Buffer,
-    size: u64,
+pub(crate) struct TrackedGpuBuffer {
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) size: u64,
     ledger: Arc<GpuVramLedger>,
 }
 
@@ -2264,17 +2287,17 @@ impl PinnedStagingRing {
     }
 }
 
-struct CompiledPipeline {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+pub(crate) struct CompiledPipeline {
+    pub(crate) layout: wgpu::BindGroupLayout,
+    pub(crate) pipeline: wgpu::ComputePipeline,
 }
 
 /// Safe `wgpu` compute backend owning a validated device, queue, core pre-compiled WGSL compute
 /// pipelines, and lazily initialized (`OnceLock`) specialized compute pipelines for `libimg`.
 pub struct WgpuBackend {
-    backend_id: u64,
+    pub(crate) backend_id: u64,
     adapter_info: GpuAdapterInfo,
-    limits: wgpu::Limits,
+    pub(crate) limits: wgpu::Limits,
     cold_init_ns: u64,
     timestamp_query_enabled: bool,
     timestamp_period_ns: f32,
@@ -2349,12 +2372,12 @@ pub struct WgpuBackend {
     #[cfg(not(target_arch = "wasm32"))]
     m26_spatial_fx: OnceLock<CompiledPipeline>,
     display_export: OnceLock<CompiledPipeline>,
-    queue: wgpu::Queue,
-    device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
     // Must stay last (struct fields drop in declaration order) so every pipeline, queue, and
     // device clone drops before `DeviceLease::drop` acquires `WGPU_LOADER_LIFECYCLE_LOCK` for
     // final device/instance teardown.
-    device_lease: Arc<DeviceLease>,
+    pub(crate) device_lease: Arc<DeviceLease>,
 }
 
 impl std::fmt::Debug for WgpuBackend {
@@ -4964,7 +4987,7 @@ impl WgpuBackend {
         Ok(pixels)
     }
 
-    fn check_storage_limit(&self, size: u64) -> ImgResult<()> {
+    pub(crate) fn check_storage_limit(&self, size: u64) -> ImgResult<()> {
         let max_binding = self.limits.max_storage_buffer_binding_size;
         let max_buf = self.limits.max_buffer_size;
         let limit = max_binding.min(max_buf);
@@ -4978,7 +5001,7 @@ impl WgpuBackend {
         Ok(())
     }
 
-    fn alloc_buffer(
+    pub(crate) fn alloc_buffer(
         &self,
         ledger: &Arc<GpuVramLedger>,
         label: &str,
@@ -5048,7 +5071,7 @@ impl WgpuBackend {
         Ok(buf)
     }
 
-    fn upload_uniform_bytes(
+    pub(crate) fn upload_uniform_bytes(
         &self,
         ledger: &Arc<GpuVramLedger>,
         label: &str,
@@ -5069,7 +5092,7 @@ impl WgpuBackend {
         Ok(buf)
     }
 
-    fn map_read_with<T>(
+    pub(crate) fn map_read_with<T>(
         &self,
         ledger: &GpuVramLedger,
         readback: &wgpu::Buffer,
@@ -5143,7 +5166,7 @@ impl WgpuBackend {
         })
     }
 
-    fn poll_wait(&self) -> ImgResult<()> {
+    pub(crate) fn poll_wait(&self) -> ImgResult<()> {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|err| {
@@ -5954,17 +5977,17 @@ impl WgpuBackend {
 }
 
 #[derive(Clone, Copy)]
-struct BufAllocOpts {
+pub(crate) struct BufAllocOpts {
     mapped_at_creation: bool,
     is_storage: bool,
 }
 
 impl BufAllocOpts {
-    const STORAGE: Self = Self {
+    pub(crate) const STORAGE: Self = Self {
         mapped_at_creation: false,
         is_storage: true,
     };
-    const HOST_OR_UNIFORM: Self = Self {
+    pub(crate) const HOST_OR_UNIFORM: Self = Self {
         mapped_at_creation: false,
         is_storage: false,
     };
@@ -6340,7 +6363,7 @@ fn classify_vendor(vendor_id: u32, name: &str, driver: &str) -> String {
     .to_string()
 }
 
-fn compile_pipeline(
+pub(crate) fn compile_pipeline(
     device: &wgpu::Device,
     label: &str,
     wgsl_source: &str,
@@ -6371,7 +6394,7 @@ fn compile_pipeline(
     CompiledPipeline { layout, pipeline }
 }
 
-const fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -6384,7 +6407,7 @@ const fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-const fn bgl_storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+pub(crate) const fn bgl_storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -6427,7 +6450,7 @@ fn elapsed_ns_nonzero(d: Duration) -> u64 {
 }
 
 #[inline]
-fn align_up_copy(bytes: u64) -> ImgResult<u64> {
+pub(crate) fn align_up_copy(bytes: u64) -> ImgResult<u64> {
     let add = COPY_ALIGN - 1;
     let sum = bytes
         .checked_add(add)
@@ -9171,7 +9194,7 @@ impl WgpuBackend {
         ))
     }
 
-    fn upload_storage_maybe_zero_copy(
+    pub(crate) fn upload_storage_maybe_zero_copy(
         &self,
         ledger: &Arc<GpuVramLedger>,
         label: &str,
@@ -10929,7 +10952,7 @@ fn has_mask_before_reset(ops: &[PreparedGraphOp]) -> bool {
 }
 
 #[inline]
-fn storage_handle_usage(zero_copy: bool) -> wgpu::BufferUsages {
+pub(crate) fn storage_handle_usage(zero_copy: bool) -> wgpu::BufferUsages {
     let base =
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
     if zero_copy {

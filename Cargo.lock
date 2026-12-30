@@ -1096,6 +1096,7 @@ dependencies = [
  "libimg-ir",
  "libimg-ops",
  "libimg-simd",
+ "libimg-wgpu",
  "proptest",
  "serde",
  "serde_json",

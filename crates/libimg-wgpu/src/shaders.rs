@@ -11423,7 +11423,11 @@ mod tests {
         };
 
         for lang_version in [(2, 3), (3, 0)] {
-            for desc in ALL_SHADERS.iter().chain(SOFTWARE_DIRECT_SHADERS.iter()) {
+            for desc in ALL_SHADERS
+                .iter()
+                .chain(SOFTWARE_DIRECT_SHADERS.iter())
+                .chain(crate::tensor::ALL_TENSOR_SHADERS.iter())
+            {
                 let module = wgsl::parse_str(desc.source).unwrap_or_else(|e| {
                     panic!(
                         "{}: parse failed: {}",

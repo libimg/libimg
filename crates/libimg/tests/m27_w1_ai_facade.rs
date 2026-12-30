@@ -5,6 +5,17 @@
 #[test]
 fn libimg_ai_facade_reexport_and_feature_forwarding() {
     assert_eq!(libimg::ai::simd_compiled(), cfg!(feature = "simd"));
+    assert_eq!(libimg::ai::wgpu_compiled(), cfg!(feature = "wgpu"));
+    #[cfg(feature = "wgpu")]
+    {
+        let validated = libimg::wgpu::validate_all_tensor_shaders().unwrap();
+        assert_eq!(validated.len(), libimg::wgpu::ALL_TENSOR_SHADERS.len());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            fn assert_backend_trait<B: libimg::ai::VisionModelBackend + Clone + Send + Sync>() {}
+            assert_backend_trait::<libimg::ai::WgpuVisionBackend>();
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         assert_eq!(

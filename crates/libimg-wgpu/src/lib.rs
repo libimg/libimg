@@ -20,9 +20,14 @@
 //!   ([`PinnedStagingRing`]), optional `MAPPABLE_PRIMARY_BUFFERS` unified-memory zero-copy staging,
 //!   [`GpuTuning`] workgroup/staging/budget sizing, and explicit 3-number + `T_chain(K)` +
 //!   [`GpuStageTelemetry`] timing & `vram_peak_bytes`/`h2d_bytes`/`d2h_bytes` accounting.
+//! - [`tensor`]: 14 generic, lazily validated/compiled WGSL `f32` tensor, linear-algebra, and
+//!   inverse-affine warp compute shaders ([`ALL_TENSOR_SHADERS`], `var<workgroup> <= 2,048 B`)
+//!   plus [`GpuTensorRunner`] / [`GpuTensorSession`] / [`GpuTensorDispatch`] with
+//!   `ResourceBudget`-bounded dead-activation buffer pooling and zero-copy unified-memory support.
 
 pub mod backend;
 pub mod shaders;
+pub mod tensor;
 
 pub use ::wgpu as raw_wgpu;
 
@@ -63,4 +68,16 @@ pub use shaders::{
     STYLE_POINTWISE_WGSL, STYLE_SPATIAL_WGSL, ShaderDescriptor, TONEMAP_WGSL, ValidatedShader,
     WORKGROUP_EDGE_2D, XTRANS_DEMOSAIC_WGSL, XTRANS_DIRECTIONAL_WGSL, XTRANS_MARKESTEIJN_WGSL,
     validate_all_shaders, validate_wgsl,
+};
+pub use tensor::{
+    ALL_TENSOR_SHADERS, GpuActivation, GpuConcatInput, GpuConv2dParams, GpuCosineMode,
+    GpuCosineParams, GpuDepthwiseConv2dParams, GpuMatMulParams, GpuPool2dParams, GpuTensorBuffer,
+    GpuTensorDispatch, GpuTensorRef, GpuTensorRunner, GpuTensorSession, GpuTensorSlot,
+    GpuTensorStats, GpuWarpFilter, GpuWarpRgbToNchwParams, TENSOR_ACTIVATION_WGSL, TENSOR_ADD_WGSL,
+    TENSOR_CONCAT_WGSL, TENSOR_CONV2D_WGSL, TENSOR_COSINE_SIMILARITY_WGSL,
+    TENSOR_DEPTHWISE_CONV2D_WGSL, TENSOR_FOLDED_BATCH_NORM_WGSL, TENSOR_GLOBAL_AVG_POOL_WGSL,
+    TENSOR_LAYER_NORM_WGSL, TENSOR_MATMUL_WGSL, TENSOR_MAX_POOL2D_WGSL,
+    TENSOR_MAX_WORKGROUP_STORAGE_BYTES, TENSOR_SOFTMAX_WGSL, TENSOR_TILE_EDGE,
+    TENSOR_UPSAMPLE_NEAREST_2X_WGSL, TENSOR_WARP_RGB_TO_NCHW_WGSL, TENSOR_WORKGROUP_1D,
+    validate_all_tensor_shaders,
 };

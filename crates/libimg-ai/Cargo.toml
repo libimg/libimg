@@ -15,6 +15,7 @@ exclude = ["tests/"]
 [features]
 default = []
 simd = ["dep:libimg-simd", "libimg-hal/simd"]
+wgpu = ["dep:libimg-wgpu"]
 
 [dependencies]
 bytemuck.workspace = true
@@ -25,6 +26,7 @@ libimg-io.workspace = true
 libimg-ir.workspace = true
 libimg-ops.workspace = true
 libimg-simd = { workspace = true, optional = true }
+libimg-wgpu = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

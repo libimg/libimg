@@ -334,6 +334,30 @@ fn drain_sorted_best_first(heap: BinaryHeap<WorstFirst>) -> Vec<CosineMatch> {
     heap.into_sorted_vec().into_iter().map(|w| w.0).collect()
 }
 
+/// Select the top `k` finite scores ranked by `(score desc, index asc)`,
+/// skipping `NaN`/`±Inf` entries and canonicalizing `-0.0` to `+0.0`.
+#[cfg(feature = "wgpu")]
+pub(crate) fn select_top_k_scores(scores: &[f32], k: usize) -> Vec<CosineMatch> {
+    if scores.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let cap = k.min(scores.len());
+    let mut heap = BinaryHeap::with_capacity(cap);
+    for (index, &raw) in scores.iter().enumerate() {
+        if raw.is_finite() {
+            push_top_k(
+                &mut heap,
+                cap,
+                CosineMatch {
+                    index,
+                    score: canon_zero_f32(raw),
+                },
+            );
+        }
+    }
+    drain_sorted_best_first(heap)
+}
+
 /// Return the top `k` candidate rows most similar to `query` using
 /// [`CosineTopKOptions::default`] (pre-normalized, portable safe, `1T`).
 pub fn cosine_top_k(query: &[f32], candidates: &[f32], k: usize) -> ImgResult<Vec<CosineMatch>> {

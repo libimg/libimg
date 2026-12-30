@@ -24,6 +24,9 @@
 //! - [`model`]: stateless [`FaceDetector`], [`FaceEmbedder`],
 //!   [`ImageEmbedder`], and [`Segmenter`] traits plus graph-backed
 //!   implementations.
+//! - `wgpu_backend` *(opt-in `feature = "wgpu"`)*: portable `WgpuVisionBackend`
+//!   implementing [`VisionModelBackend`] over `libimg-wgpu` WGSL tensor/warp
+//!   compute kernels, plus explicit `WgpuWeightCache` and `WgpuWarpNorm`.
 //!
 //! This crate intentionally contains **no** catalog database, cross-photo
 //! clustering, persistent identity records, CRDT/XMP provenance, or model-hub
@@ -38,6 +41,14 @@ pub mod preprocess;
 pub mod safetensors;
 pub mod tensor;
 pub mod vector;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_backend;
+
+/// Returns `true` when `libimg-ai` was compiled with the optional `wgpu` feature.
+#[inline]
+pub const fn wgpu_compiled() -> bool {
+    cfg!(feature = "wgpu")
+}
 
 /// Default worker-thread cap for parallel CPU tensor and vector execution
 /// (matches `libimg_ops::DEFAULT_GRADE_WORKERS`).
@@ -84,3 +95,5 @@ pub use vector::{
     cosine_top_k, cosine_top_k_with_options, dot_f32, dot_f32_safe, l2_norm_f32, l2_normalize,
     l2_normalize_in_place, simd_compiled,
 };
+#[cfg(feature = "wgpu")]
+pub use wgpu_backend::{WgpuVisionBackend, WgpuWarpNorm, WgpuWeightCache};
