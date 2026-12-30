@@ -3779,6 +3779,10 @@ function makeQualityBadges(r) {
   if (r.peak_vram_bytes !== null && r.peak_vram_bytes !== undefined) {
     badges.push(`VRAM ${fmtBytes(r.peak_vram_bytes)}`);
   }
+  if (r.format_family === "ai") {
+    const tp = parseAiNotes(r.notes).throughput;
+    if (tp) badges.push(tp);
+  }
   if (r.wasm_brotli_bytes !== null && r.wasm_brotli_bytes !== undefined) {
     badges.push(`br9 ${fmtBytes(r.wasm_brotli_bytes)}`);
   }
@@ -3946,10 +3950,16 @@ function buildScoreboardCards(rows, matchups, payload = null) {
     ? null
     : allWgRows.some(
           (r) =>
-            r.workload_id === "wgpu_m26_ops" ||
-            String(r.engine_id || "").startsWith("libimg-m26-wgpu-")
+            r.workload_id === "wgpu_m27_ai" ||
+            String(r.engine_id || "").startsWith("libimg-m27-wgpu-")
         )
-      ? 41
+      ? 57
+      : allWgRows.some(
+            (r) =>
+              r.workload_id === "wgpu_m26_ops" ||
+              String(r.engine_id || "").startsWith("libimg-m26-wgpu-")
+          )
+        ? 41
       : wgRows.some(
             (r) =>
               r.engine_id === "libimg-sg-wgpu-tiled" ||
@@ -3990,6 +4000,7 @@ function buildScoreboardCards(rows, matchups, payload = null) {
       ? `Active run ${activeRunId} recorded ${wgRows.length} synthetic wgpu pipelines; 51.1 MP capped VRAM shown from preserved ${wgFb.runId} (${wgFb.sha8}).`
       : null,
     footR: wgslCount !== null ? `${wgslCount} WGSL →` : "WGSL →",
+    footRTitle: wgslCount === 57 ? "41 image + 16 tensor = 57 built-in WGSL shaders (+ 4 direct Software variants)" : null,
   });
 
   // 6. Burst HDR
@@ -4077,7 +4088,7 @@ function buildScoreboardCards(rows, matchups, payload = null) {
         el("div", { className: "score-card-head" }, el("span", { className: "score-card-title", text: meta.label }), pill),
         el("div", { className: `score-card-metric ${c.metricCls || ""}`.trim(), text: c.metric }),
         el("div", { className: "score-card-sub", text: c.sub }),
-        el("div", { className: "score-card-foot" }, el("span", { text: c.footL, title: c.footLTitle || null }), el("span", { text: c.footR }))
+        el("div", { className: "score-card-foot" }, el("span", { text: c.footL, title: c.footLTitle || null }), el("span", { text: c.footR, title: c.footRTitle || null }))
       );
     })
   );
@@ -5124,6 +5135,331 @@ function renderWgpuVramSvg(rows) {
   return svg;
 }
 
+// --- M27 Stateless Image AI & wgpu Tensor Compute Helpers ---
+function isAiSotaRow(r) {
+  return r.workload_id === "m27_ai_sota" || r.workload_id === "wgpu_m27_ai";
+}
+
+function parseAiNotes(notes) {
+  const out = Object.create(null);
+  if (!notes) return out;
+  for (const raw of String(notes).split(";")) {
+    const part = raw.trim();
+    const eq = part.indexOf("=");
+    if (eq > 0) {
+      out[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+    }
+  }
+  return out;
+}
+
+function aiPeakLiveBytes(r, kv) {
+  if (r.peak_vram_bytes !== null && r.peak_vram_bytes !== undefined) {
+    return Number(r.peak_vram_bytes);
+  }
+  if (kv.peak_live_bytes !== undefined) {
+    const n = Number(kv.peak_live_bytes);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return null;
+}
+
+function aiRefMap(aiRows) {
+  const map = new Map();
+  for (const r of aiRows) {
+    if (r.parity_status === "reference" && isTimedRow(r)) {
+      map.set(`${r.workload_id}|${r.input_id}`, Number(r.median_ns));
+    }
+  }
+  return map;
+}
+
+function buildAiOverviewStrip(rows) {
+  const aiRows = rows.filter(isAiSotaRow);
+  if (!aiRows.length) return null;
+  const find = (inp, eid) => aiRows.find((r) => r.input_id === inp && r.engine_id === eid);
+  const wgpuSample = aiRows.find((r) => r.methodology === "wgpu_compute");
+  const wgpuKv = parseAiNotes(wgpuSample?.notes);
+
+  const cosSafe = find("cosine_topk_100000x512", "libimg-m27-ai-safe-1t");
+  const cosSimd = find("cosine_topk_100000x512", "libimg-m27-ai-simd-1t");
+  const cosMt = find("cosine_topk_100000x512", "libimg-m27-ai-simd-mt");
+  const cosRatio = cosSafe && cosMt && isTimedRow(cosSafe) && isTimedRow(cosMt)
+    ? Number(cosSafe.median_ns) / Number(cosMt.median_ns)
+    : null;
+  const cosSimdRatio = cosSafe && cosSimd && isTimedRow(cosSafe) && isTimedRow(cosSimd)
+    ? Number(cosSafe.median_ns) / Number(cosSimd.median_ns)
+    : null;
+
+  const gCpu1 = find("graph_320x320_conv_dw_lin", "libimg-m27-ai-cpu-1t");
+  const gCpuMt = find("graph_320x320_conv_dw_lin", "libimg-m27-ai-cpu-mt");
+  const gCached = find("graph_320x320_conv_dw_lin", "libimg-m27-wgpu-steady-cached");
+  const gCold = find("graph_320x320_conv_dw_lin", "libimg-m27-wgpu-cold-compile-upload");
+
+  const clipMt = find("clip_text_image_e2e_l77_d128", "libimg-m27-ai-cpu-mt");
+  const clipGpu = find("clip_text_image_e2e_l77_d128", "libimg-m27-wgpu-e2e");
+  const bpe = find("clip_bpe_tokenize_1000", "libimg-m27-ai-cpu-1t");
+  const bpeKv = parseAiNotes(bpe?.notes);
+
+  const stF32Dec = find("safetensors_f32", "libimg-m27-ai-parse-decode-f32");
+  const stF32Hdr = find("safetensors_f32", "libimg-m27-ai-parse-header");
+  const umey = find("umeyama_align_112x112", "libimg-m27-ai-cpu-1t");
+  const stDecKv = parseAiNotes(stF32Dec?.notes);
+  const stHdrKv = parseAiNotes(stF32Hdr?.notes);
+  const umeyKv = parseAiNotes(umey?.notes);
+
+  const kpis = [
+    {
+      title: "Cosine Top-K (100k×512)",
+      metric: cosRatio ? fmtSpeedup(cosRatio) : (cosMt ? fmtLatencyNs(cosMt.median_ns) : "—"),
+      cls: cosRatio && cosRatio >= 1 ? "is-win" : "is-accent",
+      sub: cosMt
+        ? `SIMD ${cosMt.threads}T ${fmtLatencyNs(cosMt.median_ns)} vs Safe 1T ${fmtLatencyNs(cosSafe?.median_ns)}${cosSimdRatio ? ` (1T ${fmtSpeedup(cosSimdRatio)})` : ""}`
+        : "FMA-free 16-lane dot/cosine",
+      foot: cosMt ? `${cosMt.parity_status} · maxΔ ${fmtSci(cosMt.max_abs_err)}` : "forbid_unsafe",
+    },
+    {
+      title: "Conv/DW/Linear (320×320)",
+      metric: gCached ? fmtLatencyNs(gCached.median_ns) : "—",
+      cls: "is-accent",
+      sub: gCached
+        ? `wgpu cached · cold ${fmtLatencyNs(gCold?.median_ns)} · CPU ${gCpuMt ? `${gCpuMt.threads}T ${fmtLatencyNs(gCpuMt.median_ns)}` : fmtLatencyNs(gCpu1?.median_ns)}`
+        : "VisionGraph DAG execution",
+      foot: gCached ? `maxΔ ${fmtSci(gCached.max_abs_err)} · VRAM ${fmtBytes(gCached.peak_vram_bytes)}` : "wgpu_compute",
+    },
+    {
+      title: "CLIP Text-Image E2E (L77, D128)",
+      metric: clipGpu ? fmtLatencyNs(clipGpu.median_ns) : (clipMt ? fmtLatencyNs(clipMt.median_ns) : "—"),
+      cls: "is-accent",
+      sub: `wgpu e2e · CPU ${clipMt ? `${clipMt.threads}T ${fmtLatencyNs(clipMt.median_ns)}` : "—"} · BPE ${bpeKv.throughput || "—"}`,
+      foot: clipGpu ? `maxΔ ${fmtSci(clipGpu.max_abs_err)} · 17 TensorOps` : "CLIP BPE + SDPA",
+    },
+    {
+      title: "SafeTensors & Umeyama",
+      metric: stDecKv.throughput ? stDecKv.throughput.replace(" (decoded f32)", "") : (stF32Dec ? fmtLatencyNs(stF32Dec.median_ns) : "—"),
+      cls: "is-accent",
+      sub: `F32 decode · hdr ${stHdrKv.throughput || "—"}`,
+      foot: `Umeyama 112×112: ${umeyKv.throughput || fmtLatencyNs(umey?.median_ns)}`,
+    },
+  ];
+
+  const badge = makePill(`${aiRows.length} rows · 41+16 = 57 WGSL`, "accent");
+  badge.classList.add("pill-sm");
+  const subParts = ["Opt-in stateless libimg-ai + 16 lazy ALL_TENSOR_SHADERS (vram_cap_bytes = NULL; prior matchup denominators unchanged)"];
+  if (wgpuKv.adapter) subParts.push(`wgpu: ${wgpuKv.adapter}`);
+  if (wgpuKv.probed) subParts.push(`probed: ${wgpuKv.probed}`);
+
+  return el(
+    "section",
+    { className: "ai-overview-strip", id: "sota-ai-overview", "aria-labelledby": "sota-ai-overview-title" },
+    el(
+      "div",
+      { className: "ai-strip-head" },
+      el(
+        "div",
+        null,
+        el("div", { className: "ai-strip-title-row" },
+          el("h2", { id: "sota-ai-overview-title", className: "ai-strip-title", text: "M27 Image AI & Tensor Compute" }),
+          badge
+        ),
+        el("p", { className: "ai-strip-sub", text: subParts.join(" · ") })
+      ),
+      el("a", { className: "btn btn-ghost", href: "#/color", text: "Inspect AI Panel →" })
+    ),
+    el(
+      "div",
+      { className: "ai-kpi-grid" },
+      kpis.map((k) => el(
+        "div",
+        { className: "ai-kpi-card" },
+        el("div", { className: "ai-kpi-title", text: k.title }),
+        el("div", { className: `ai-kpi-metric ${k.cls}`, text: k.metric }),
+        el("div", { className: "ai-kpi-sub", text: k.sub }),
+        el("div", { className: "ai-kpi-foot mono", text: k.foot })
+      ))
+    )
+  );
+}
+
+function renderAiCompareSvg(aiRows) {
+  const groups = [
+    ["cosine_topk_100000x512", "cosine 100k×512"],
+    ["cosine_topk_32000x512", "cosine 32k×512"],
+    ["graph_320x320_conv_dw_lin", "graph 320×320"],
+    ["clip_text_image_e2e_l77_d128", "CLIP L77 D128"],
+  ];
+  const items = [];
+  for (const [inp, shortLbl] of groups) {
+    for (const r of aiRows) {
+      if (r.input_id !== inp || !isTimedRow(r)) continue;
+      const kv = parseAiNotes(r.notes);
+      items.push({
+        label: `${shortLbl} · ${kv.variant || r.engine_id}`,
+        ms: Math.max(0.01, Number(r.median_ns) / 1e6),
+        ns: Number(r.median_ns),
+        color: r.methodology === "wgpu_compute"
+          ? "var(--tier-ipc)"
+          : (r.threads > 1 ? "var(--tier-simd)" : "var(--tier-safe)"),
+      });
+    }
+  }
+  if (!items.length) return el("div", { className: "empty-state", text: "No multi-variant AI rows." });
+  const W = 900;
+  const padL = 290;
+  const padR = 96;
+  const padT = 10;
+  const padB = 24;
+  const rowH = 19;
+  const H = padT + padB + items.length * rowH;
+  const plotW = W - padL - padR;
+  const minLog = Math.floor(Math.log10(Math.min(...items.map((x) => x.ms))));
+  const maxLog = Math.max(minLog + 1, Math.ceil(Math.log10(Math.max(...items.map((x) => x.ms)))));
+  const xOf = (ms) => padL + ((Math.log10(ms) - minLog) / (maxLog - minLog)) * plotW;
+  const svg = svgEl("svg", {
+    class: "sota-svg",
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": "M27 AI and tensor median latency comparison (log10 ms)",
+  });
+  for (let p = minLog; p <= maxLog; p++) {
+    const v = Math.pow(10, p);
+    const tx = xOf(v);
+    svg.appendChild(svgEl("line", { x1: tx.toFixed(1), y1: padT, x2: tx.toFixed(1), y2: H - padB, stroke: "var(--chart-grid)" }));
+    const lbl = v >= 1000 ? `${(v / 1000).toFixed(0)} s` : (v >= 1 ? `${v} ms` : `${v.toFixed(1)} ms`);
+    svg.appendChild(svgEl("text", { x: tx.toFixed(1), y: H - 8, "text-anchor": "middle", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, lbl));
+  }
+  items.forEach((it, i) => {
+    const y = padT + i * rowH;
+    const bw = Math.max(3, xOf(it.ms) - padL);
+    svg.appendChild(svgEl("text", { x: padL - 8, y: y + 13, "text-anchor": "end", "font-size": "9.5", class: "svg-mono", fill: "var(--fg)" }, it.label));
+    svg.appendChild(svgEl("rect", { x: padL, y: y + 4, width: bw.toFixed(1), height: 12, rx: 3, fill: it.color }));
+    svg.appendChild(svgEl("text", { x: (padL + bw + 6).toFixed(1), y: y + 13, "font-size": "9.2", class: "svg-mono", fill: "var(--fg)" }, fmtLatencyNs(it.ns)));
+  });
+  return svg;
+}
+
+function buildAiTensorPanel(rows) {
+  const aiRows = rows.filter(isAiSotaRow);
+  if (!aiRows.length) return null;
+  const refs = aiRefMap(aiRows);
+  const wgpuSample = aiRows.find((r) => r.methodology === "wgpu_compute");
+  const wgpuKv = parseAiNotes(wgpuSample?.notes);
+  const filterDefs = [
+    { id: "all", label: "All", fn: () => true },
+    { id: "cpu", label: "CPU / SIMD", fn: (r) => r.workload_id === "m27_ai_sota" },
+    { id: "wgpu", label: "wgpu / Tensor", fn: (r) => r.workload_id === "wgpu_m27_ai" },
+    { id: "safetensors", label: "SafeTensors", fn: (r) => r.input_id.startsWith("safetensors_") },
+    { id: "cosine", label: "Cosine Top-K", fn: (r) => r.input_id.startsWith("cosine_topk_") },
+    { id: "graph_clip", label: "Graph & CLIP", fn: (r) => r.input_id.startsWith("graph_") || r.input_id.startsWith("clip_text_image_") },
+  ];
+  let active = "all";
+  const tbody = el("tbody", null);
+  const btns = [];
+
+  const draw = () => {
+    const def = filterDefs.find((d) => d.id === active) || filterDefs[0];
+    const shown = aiRows.filter(def.fn);
+    for (const b of btns) {
+      const on = b.dataset.aiFilter === active;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    tbody.replaceChildren(
+      ...(shown.length ? shown.map((r) => {
+        const kv = parseAiNotes(r.notes);
+        const refNs = refs.get(`${r.workload_id}|${r.input_id}`);
+        const ratio = refNs && isTimedRow(r) ? refNs / Number(r.median_ns) : null;
+        const pk = aiPeakLiveBytes(r, kv);
+        const ratioCls = ratio === null ? "muted" : (ratio > 1.02 ? "speedup-win" : (ratio < 0.98 ? "speedup-loss" : ""));
+        return el(
+          "tr",
+          { className: r.methodology === "wgpu_compute" || r.threads > 1 ? "sota-row-libimg" : "" },
+          el("td", { className: "mono", text: r.input_id }),
+          el("td", { text: r.engine_label }),
+          el("td", { className: "num mono", text: `${r.threads}T` }),
+          el("td", { className: "num mono", text: fmtLatencyNs(r.median_ns) }),
+          el("td", { className: `num mono ${ratioCls}`.trim(), text: ratio !== null ? fmtSpeedup(ratio) : "—" }),
+          el("td", { className: "num mono", text: kv.throughput || "—" }),
+          el("td", { className: "num mono", text: pk !== null ? fmtBytes(pk) : "—" }),
+          el("td", { className: "num mono", text: fmtSci(r.max_abs_err) }),
+          el("td", null, makeParityPill(r.parity_status))
+        );
+      }) : [el("tr", null, el("td", { colSpan: "9", className: "empty-state", text: "No AI rows match this filter." }))])
+    );
+  };
+
+  for (const d of filterDefs) {
+    const count = aiRows.filter(d.fn).length;
+    const btn = el("button", {
+      type: "button",
+      className: "ai-filter-btn",
+      dataset: { aiFilter: d.id },
+      "aria-pressed": "false",
+      text: `${d.label} (${count})`,
+      onClick: () => {
+        active = d.id;
+        draw();
+      },
+    });
+    btns.push(btn);
+  }
+  draw();
+
+  const shaderPill = makePill("41 image + 16 tensor = 57 WGSL", "accent");
+  shaderPill.classList.add("pill-sm");
+  const noteText =
+    "libimg-bench ai --profile full (n=3, warmup=1, mt=12, taskset -c 0-11). " +
+    "parse_header reports zero-copy header validation only (headers/s, no payload scan); " +
+    "parse_decode_f32 reports decoded f32 output MiB/s (2× packed wire size for F16/BF16). " +
+    (wgpuKv.adapter ? `wgpu adapter: ${wgpuKv.adapter} (software Vulkan; vram_cap_bytes = NULL).` : "vram_cap_bytes = NULL.");
+
+  return el(
+    "section",
+    { className: "ai-panel", id: "sota-ai-panel", "aria-labelledby": "sota-ai-panel-title" },
+    el(
+      "div",
+      { className: "section-header" },
+      el("div", { className: "ai-strip-title-row" },
+        el("h2", { id: "sota-ai-panel-title", text: `M27 Image AI & wgpu Tensor Compute (${aiRows.length})` }),
+        shaderPill
+      ),
+      el("div", { className: "ai-filter-bar", role: "group", "aria-label": "Filter M27 AI workloads" }, btns)
+    ),
+    el("p", { className: "ai-strip-sub", text: noteText }),
+    el(
+      "div",
+      { className: "sota-chart-card ai-chart-card" },
+      el("div", { className: "sota-chart-head" },
+        el("div", null,
+          el("h3", { className: "sota-chart-title", text: "Multi-Variant Latency (log10 scale, lower is faster)" }),
+          el("p", { className: "sota-chart-sub", text: "CPU 1T (teal) · CPU SIMD 12T (blue) · wgpu compute (violet)" })
+        )
+      ),
+      el("div", { className: "sota-svg-wrap" }, renderAiCompareSvg(aiRows))
+    ),
+    el(
+      "div",
+      { className: "table-wrap" },
+      el(
+        "table",
+        { id: "sota-ai-table", className: "sota-table-compact" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Workload" }),
+          el("th", { text: "Engine / Variant" }),
+          el("th", { className: "num", text: "Thr" }),
+          el("th", { className: "num", text: "Median" }),
+          el("th", { className: "num", text: "vs Ref" }),
+          el("th", { className: "num", text: "Throughput" }),
+          el("th", { className: "num", text: "Peak Live" }),
+          el("th", { className: "num", text: "maxΔ" }),
+          el("th", { text: "Parity" })
+        )),
+        tbody
+      )
+    )
+  );
+}
+
 function buildSotaExecutiveBlocks(payload, onRerender) {
   const activeRunId = getActiveSotaRunId(payload);
   const rows = getActiveSotaRows(payload);
@@ -5163,7 +5499,7 @@ function buildSotaExecutiveBlocks(payload, onRerender) {
         el("h1", { id: "sota-hero-title", className: "hero-title", text: "libimg SOTA Benchmark Scoreboard" }),
         el("p", {
           className: "hero-subtitle",
-          text: "Pinned head-to-head measurements across classic codecs, EXR DWAA/DWAB & ISO 21496-1 UltraHDR, native Modular & VarDCT JXL, 14-vendor 37-RAW unpack & preview, color-science & Mudroom primitives, 2D-tiled 51.1 MP wgpu SmartRAW, Burst HDR, WASM Brotli-9 caps, and Chrome V8 wasm32::simd128.",
+          text: "Pinned head-to-head measurements across classic codecs, EXR DWAA/DWAB & ISO 21496-1 UltraHDR, native Modular & VarDCT JXL, 14-vendor 37-RAW unpack & preview, color-science & Mudroom primitives, 2D-tiled 51.1 MP wgpu SmartRAW, stateless libimg-ai & wgpu tensor compute, Burst HDR, WASM Brotli-9 caps, and Chrome V8 wasm32::simd128.",
         })
       ),
       el(
@@ -5203,10 +5539,13 @@ function buildSotaExecutiveBlocks(payload, onRerender) {
       ? el("div", { className: "method-note", id: "sota-run-note", text: `Run note (${activeRunId}): ${activeRunMeta.notes}` })
       : null;
 
+  const aiStrip = buildAiOverviewStrip(rows);
+
   return [
     hero,
     ...(partialNote ? [partialNote] : []),
     buildScoreboardCards(rows, matchups, payload),
+    ...(aiStrip ? [aiStrip] : []),
     buildWinLossMatrix(matchups),
     charts,
   ];
@@ -5231,6 +5570,7 @@ function computeRowBaseline(row, groupRows, baselineMode) {
       timed.find((r) => r.engine_id === "libimg-sg-cpu-1t") ||
       timed.find((r) => r.engine_id === "libimg-m26-cpu-1t") ||
       timed.find((r) => r.engine_id === "libimg-m26-wgpu-batch-seq") ||
+      timed.find((r) => r.engine_id === "libimg-m27-ai-cpu-1t") ||
       null;
   }
   const extSameT = timed.filter((r) => !r.is_libimg && r.threads === row.threads);
@@ -5645,7 +5985,8 @@ function renderColorAndGpuView(payload, root) {
           r.engine_id === "libimg-wgpu-mega-tiled" ||
           r.engine_id === "libimg-wgpu-mega-ws" ||
           String(r.engine_id || "").startsWith("libimg-sg-wgpu-") ||
-          String(r.engine_id || "").startsWith("libimg-m26-wgpu-")
+          String(r.engine_id || "").startsWith("libimg-m26-wgpu-") ||
+          String(r.engine_id || "").startsWith("libimg-m27-wgpu-")
         ) ? "sota-row-libimg" : ""
       },
         el("td", { className: "mono", text: r.workload_id }),
@@ -5696,8 +6037,10 @@ function renderColorAndGpuView(payload, root) {
     )
   );
 
+  const aiPanel = buildAiTensorPanel(rows);
+
   root.replaceChildren(
-    el("div", { className: "section-header" }, el("h1", { className: "page-title", text: "Color Science, 2D-Tiled wgpu & Burst HDR" }), el("a", { href: "#/overview", className: "btn btn-ghost", text: "← Scoreboard" })),
+    el("div", { className: "section-header" }, el("h1", { className: "page-title", text: aiPanel ? "Color Science, 2D-Tiled wgpu, AI Tensor & Burst HDR" : "Color Science, 2D-Tiled wgpu & Burst HDR" }), el("a", { href: "#/overview", className: "btn btn-ghost", text: "← Scoreboard" })),
     el("div", { className: "method-note", text: "Methodology: libimg rows are measured in-process; RawTherapee and darktable rows are black-box CLI invocations (including process startup & file I/O) on the exact same exported DNG charts and CC0 RAW files. wgpu rows report exact adapter telemetry (peak VRAM, live VRAM = 0 after completion, and tiled-vs-single-pass crop seam error)." }),
     el(
       "div",
@@ -5710,6 +6053,7 @@ function renderColorAndGpuView(payload, root) {
         el("div", { className: "sota-svg-wrap" }, renderWgpuVramSvg(rows))
       )
     ),
+    ...(aiPanel ? [aiPanel] : []),
     el("section", null, el("div", { className: "section-header" }, el("h2", { text: `Color Science Quality & Speed (${cs.length})` })), csTable),
     el("section", null, el("div", { className: "section-header" }, el("h2", { text: `2D-Tiled wgpu SmartRAW (${wg.length})` })), wgTable),
     el("section", null, el("div", { className: "section-header" }, el("h2", { text: `Burst HDR RAW Merge (${bh.length})` })), bhTable)
@@ -5920,7 +6264,7 @@ function neededSotaRunsForRoute(payload, route) {
       }
     } else if (qCat) {
       for (const e of payload.sotaRunIndex) {
-        if ((e.categories[qCat] || 0) > 0) wanted.push(e.run_id);
+        if (Object.hasOwn(e.categories, qCat) && (e.categories[qCat] || 0) > 0) wanted.push(e.run_id);
       }
     } else {
       for (const rid of payload.sotaRunOrder) wanted.push(rid);

@@ -44,7 +44,7 @@ duplicate crates) and that every integration test target referenced by `diff`,
 
 ### Subsets
 
-The seven domain subsets partition all 18 workspace crates; `fast` and `all`
+The seven domain subsets partition all 19 workspace crates; `fast` and `all`
 compose them from shared crate arrays for inner-loop and full-workspace runs,
 and `diff`, `prop`, and `fuzz-replay` select focused cross-crate integration
 test profiles:
@@ -52,13 +52,13 @@ test profiles:
 | Subset | Crates / Scope | Notes |
 |---|---|---|
 | `core` | `libimg-core`, `libimg-io`, `libimg-store`, `libimg-ir`, `libimg-test`, `libimg` | Core types, budgets, I/O, store, IR, fixtures, and top-level facade (default features). |
-| `ops` | `libimg-ops`, `libimg-simd`, `libimg-hal` | Point/color/spatial/compose ops, isolated SIMD kernels, and CPU HAL. Pass `--features libimg-hal/parallel,libimg-hal/simd` for optional HAL features. |
+| `ops` | `libimg-ops`, `libimg-simd`, `libimg-hal`, `libimg-ai` | Point/color/spatial/compose ops, isolated SIMD kernels, CPU HAL, and stateless opt-in `libimg-ai`. Pass `--features libimg-hal/parallel,libimg-hal/simd` for optional HAL features. |
 | `codecs` | `libimg-codec` | All 19 built-in codec families (20 codec features incl. `jpeg_encode` and `jxl`; 17 integration test targets), streaming codecs, and `B1–B10` preflight guards. |
 | `raw` | `libimg-raw` | Clean-room DNG and vendor camera RAW (`CR2`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`) decoding, demosaicing (incl. RCD and X-Trans 6×6), and camera TOML profiles. (Packed RAW Bayer in `libimg-codec` lives in `scripts/test-subset codecs --test raw_bayer`; end-to-end vendor RAW dispatch/adversarial tests live in `crates/libimg/tests/m6_raw_formats.rs`.) |
 | `gpu` | `libimg-wgpu` | `naga` WGSL validation and `wgpu` compute/timing tests. Requires a Vulkan (e.g. Mesa Lavapipe), Metal, or DX12 adapter. |
 | `bindings` | `libimg-ffi`, `libimg-py`, `libimg-wasm`, `libimg-agent` | C99 ABI, PyO3/PEP 3118, host-side WASM API, and agent CLI/MCP tests. |
 | `bench` | `libimg-bench-schema`, `libimg-bench` | JSON schema/SQLite views, CLI, dashboard, E2E transports, and backend/SIMD/H1–H11 gates. |
-| `fast` | `core` + `ops` + `codecs` + `raw` + `libimg-bench-schema` | Pure-Rust inner loop (12 crates) excluding `gpu`, `bindings`, and `libimg-bench`. |
+| `fast` | `core` + `ops` + `codecs` + `raw` + `libimg-bench-schema` | Pure-Rust inner loop (13 crates) excluding `gpu`, `bindings`, and `libimg-bench`. |
 | `diff` | `libimg-codec:{diff_oracles,format_edge_matrix}`, `libimg-raw:raw_edge_and_diff` | Differential oracles (`image`, `zune-jpeg`, plus optional runtime-probed `magick`/`ffmpeg`) and 14-format + RAW/DNG edge suites. |
 | `prop` | `libimg-ops:op_matrix_and_proptest`, `libimg-simd:simd_parity`, `libimg:pipeline_proptest`, `libimg-store:proxy_roi_invariants`, `libimg-agent:tool_call_boundary` | `proptest` invariants, 30-op matrix, SIMD parity, store proxy/ROI, and agent tool-call boundary suites. |
 | `fuzz-replay` | `libimg-codec:fuzz_regressions`, `libimg:fuzz_source_and_ops`, `libimg-agent:fuzz_mcp_regressions` | Fast deterministic replay of all `fuzz/corpus/` seeds and crash regressions. (Standalone `adversarial_fuzz`, `fuzz_coalesce`, and `fuzz_store` run in `codecs`/`core`.) |
@@ -129,7 +129,7 @@ Each format family is isolated in its own feature-gated integration test binary:
   regression tests
 - `m21_w3_parity_burst_and_primitives.rs` — CPU↔GPU parity & zero-seam 2D
   tiling for `XTransDirectional`/`XTransMarkesteijn`, full Adobe `DCP`, and
-  sub-pixel Burst HDR (now 41 built-in + 4 direct WGSL shaders with M26 W3), plus
+  sub-pixel Burst HDR (now 57 built-in [41 image + 16 tensor] + 4 direct WGSL shaders with M27), plus
   `extract_raw_preview` (optional `LIBIMG_RAW37_DIR`), `HeaderRing`/`MultiSink`,
   and `XmpDocument` ↔ `crs:` round-trips
 - `m21_w4_ultrahdr_dwa_and_mudroom.rs` — OpenEXR `DWAA`/`DWAB` encode/decode
@@ -234,6 +234,8 @@ Each format family is isolated in its own feature-gated integration test binary:
   `UnsharpMask`, `HighPass`, `MedianFilter`, `MotionBlur`, `RadialBlur`),
   mask-sparse tile skipping, fused M26 WGSL mega-kernels, and
   `BatchDoubleBuffer` (under `--features wgpu`)
+- `m27_w1_ai_facade.rs` — opt-in `libimg::ai` facade and weak feature-forwarding
+  tests across `ai`, `ai,simd`, `ai,wgpu`, and `ai,wgpu,simd,parallel`
 
 ### `crates/libimg-bench/tests/`
 
@@ -253,6 +255,9 @@ Each format family is isolated in its own feature-gated integration test binary:
 - `backends_and_simd.rs` — `H1` SIMD/safe pairing, `libimg-native-simd` adapter,
   `H6` GPU gate invariants, suite backend validation, and `wgpu` feature routing
   (both `wgpu` and `not(wgpu)`)
+- `ai_bench_smoke.rs` — `libimg-bench ai --profile smoke` unit/JSON/Markdown
+  contract (incl. `parse_header` `headers/s` and `parse_decode_f32`
+  `MiB/s (decoded f32)` throughput units, under `--features ai`)
 - `common/mod.rs` and `common/fixtures.rs` — shared helpers placed under
   `tests/common/` (not `tests/common.rs`) so Cargo does not compile them as
   standalone test binaries
@@ -268,7 +273,7 @@ with `crates/libimg-io/examples/transport_bench.rs` —
 `eps=1e-8` HDR-outlier regression and extreme `BilateralFilter` `sigma_range`
 guard), `crates/libimg-wgpu/tests/m26_w3_gpu_parity.rs` (M26 WGSL CPU↔GPU
 parity, HDR-outlier/bilateral guards, and `BatchDoubleBuffer` producer-panic
-precedence), and the opt-in `libimg-bench sota --categories wasm_simd128`
+precedence), `crates/libimg-wgpu/tests/tensor_compute_and_shaders.rs` (all 16 `ALL_TENSOR_SHADERS` `naga`/MSL `2.3`–`3.2` validation, `var<workgroup> <= 2,048 B`, overflow-safe offset bounds, OOB `tensor_conv2d` non-finite weight guard, `max_aligned` staging reuse, and `upload_f32_batch`), `crates/libimg-ai/tests/{safetensors_and_tensor,vision_pre_post_and_vector,graph_and_pipeline_e2e,tokenizer_attention_and_provider,wgpu_vision_parity}.rs` (SafeTensors/Umeyama/NMS/SIMD cosine, CLIP BPE truncation & `unk_id` decode, `BackendSelector` `max_storage_buffer_binding_size` & peak-activation fallback, and CPU↔GPU parity across all 17 `TensorOp`s), and the opt-in `libimg-bench sota --categories wasm_simd128`
 28-kernel Chrome V8 parity/timing harness, `3,147` cases per toolchain.)*
 
 ## Fuzzing & Regression Replay (`fuzz/`)
@@ -398,7 +403,13 @@ cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 cargo fmt --manifest-path plugins/libimg-plugin-example/Cargo.toml --all -- --check
 cargo fmt --manifest-path plugins/libimg-plugin-jxl/Cargo.toml --all -- --check
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+cargo clippy --offline --locked -p libimg-ai --all-features --all-targets -- -D warnings
+cargo clippy --offline --locked -p libimg --features ai,wgpu,simd,parallel --all-targets -- -D warnings
+cargo clippy --offline --locked -p libimg-bench --features ai --all-targets -- -D warnings
 cargo test --offline --locked --workspace
+LIBIMG_REQUIRE_WGPU=1 cargo test --offline --locked -p libimg-ai --all-features
+LIBIMG_REQUIRE_WGPU=1 cargo test --offline --locked -p libimg --features ai,wgpu,simd,parallel
+LIBIMG_REQUIRE_WGPU=1 cargo test --offline --locked -p libimg-bench --features ai
 cargo check --offline --locked -p libimg-py --features extension-module
 cargo check --offline --locked -p libimg-wasm --target wasm32-unknown-unknown
 cargo check --offline --locked --manifest-path fuzz/Cargo.toml --all-targets
@@ -406,6 +417,7 @@ cargo clippy --offline --locked --manifest-path fuzz/Cargo.toml --all-targets --
 cargo clippy --offline --locked --manifest-path plugins/libimg-plugin-example/Cargo.toml --all-targets -- -D warnings
 cargo clippy --offline --locked --manifest-path plugins/libimg-plugin-jxl/Cargo.toml --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --locked --no-deps -p libimg-ai --all-features
 ```
 
 ## Concurrency & Timing Notes
