@@ -2018,42 +2018,66 @@ mod wgpu_style_geom_tests {
 
         // P2-1: BorderMode::Reflect with |sx| > 2^24 (sx = ±(2.0e7 - 0.3)) where
         // f32 `bf - 1.0` used to lose the -1 ULP before the 8,388,608 wrap +
-        // 2-step ds reduction + i32 `floor(f)` fold.
-        let (rw, rh) = (17u32, 9u32);
-        let mut ramp = Vec::with_capacity((rw * rh) as usize);
-        for y in 0..rh {
-            for x in 0..rw {
-                ramp.push([
-                    (x as f32) / 16.0,
-                    if (x & 1) == 0 { 0.0 } else { 1.0 },
-                    (y as f32) / 8.0,
-                    1.0,
-                ]);
+        // 2-step ds reduction + i32 `floor(f)` fold. Also cover non-pow2
+        // `rw = 51` (`period = 100`) at `±(2e7 - 0.3)` and `±1e12` (where
+        // `q1 = floor(c.x / 100.0)` leaves a ~1e5 remainder so the second `ds`
+        // reduction step `q2` is exercised; at `|sx| = 1e12`, ~48-bit `ds`
+        // coordinate precision is ~`1e12 * 2^-48 ≈ 3.6e-3` px).
+        let reflect_cases: &[(u32, &[(f64, f32)])] = &[
+            (
+                17,
+                &[
+                    (2.0e7_f64 - 0.3, 1e-4),
+                    (-(2.0e7_f64 - 0.3), 1e-4),
+                    (1.677_721_6e7_f64 - 0.25, 1e-4),
+                ],
+            ),
+            (
+                51,
+                &[
+                    (2.0e7_f64 - 0.3, 1e-4),
+                    (-(2.0e7_f64 - 0.3), 1e-4),
+                    (1.0e12_f64, 5e-3),
+                    (-1.0e12_f64, 5e-3),
+                    (1.0e12_f64 - 0.3, 5e-3),
+                    (-(1.0e12_f64 - 0.3), 5e-3),
+                ],
+            ),
+        ];
+        let rh = 9u32;
+        for &(rw, shifts) in reflect_cases {
+            let mut ramp = Vec::with_capacity((rw * rh) as usize);
+            let denom = (rw - 1) as f32;
+            for y in 0..rh {
+                for x in 0..rw {
+                    ramp.push([
+                        (x as f32) / denom,
+                        if (x & 1) == 0 { 0.0 } else { 1.0 },
+                        (y as f32) / 8.0,
+                        1.0,
+                    ]);
+                }
             }
-        }
-        for shift in [
-            2.0e7_f64 - 0.3,
-            -(2.0e7_f64 - 0.3),
-            1.677_721_6e7_f64 - 0.25,
-        ] {
-            for filter in [ResampleFilter::Bilinear, ResampleFilter::Bicubic] {
-                let tf = GeometryTransform {
-                    homography: Some(Homography {
-                        matrix: [[1.0, 0.0, -shift], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                    }),
-                    filter,
-                    border: BorderMode::Reflect,
-                    ..GeometryTransform::default()
-                };
-                let cpu = apply_geometry_rgba_f32(rw, rh, &ramp, &tf, &budget).unwrap();
-                let got = gpu
-                    .apply_geometry_rgba_f32(rw, rh, &ramp, &tf, &budget)
-                    .unwrap();
-                let err = max_abs_diff(&got.pixels, &cpu.pixels, "reflect_extreme_ds");
-                assert!(
-                    err <= 1e-4,
-                    "reflect_extreme_ds shift={shift} filter={filter:?}: err={err:.3e}"
-                );
+            for &(shift, tol) in shifts {
+                for filter in [ResampleFilter::Bilinear, ResampleFilter::Bicubic] {
+                    let tf = GeometryTransform {
+                        homography: Some(Homography {
+                            matrix: [[1.0, 0.0, -shift], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                        }),
+                        filter,
+                        border: BorderMode::Reflect,
+                        ..GeometryTransform::default()
+                    };
+                    let cpu = apply_geometry_rgba_f32(rw, rh, &ramp, &tf, &budget).unwrap();
+                    let got = gpu
+                        .apply_geometry_rgba_f32(rw, rh, &ramp, &tf, &budget)
+                        .unwrap();
+                    let err = max_abs_diff(&got.pixels, &cpu.pixels, "reflect_extreme_ds");
+                    assert!(
+                        err <= tol,
+                        "reflect_extreme_ds rw={rw} shift={shift} filter={filter:?}: err={err:.3e} > tol={tol:.3e}"
+                    );
+                }
             }
         }
 

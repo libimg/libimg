@@ -39,3 +39,23 @@ pub use zip::{
     ZipArchiveIndex, ZipCompression, ZipEntrySpan, ZipInspectOptions, inspect_zip_bytes,
     inspect_zip_source, inspect_zip_source_with_options,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod striped;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod transport;
+#[cfg(not(target_arch = "wasm32"))]
+pub use striped::{
+    DEFAULT_STRIPE_BYTES, MAX_STRIPE_BYTES, StripedOptions, StripedReader, StripedReport,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tee::{
+    HeaderTeeAction, HeaderTeeConfig, HeaderTeeOutcome, stream_header_then_tee,
+    stream_header_then_tee_source,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::{
+    CancellationToken, CopyMethod, CopyReport, DEFAULT_MAX_IN_FLIGHT, DEFAULT_SLAB_BYTES,
+    DEFAULT_TRANSPORT_WORKERS, IoBudget, MAX_SLAB_BYTES, MAX_SLAB_COUNT, MAX_TRANSPORT_IN_FLIGHT,
+    MAX_TRANSPORT_WORKERS, RateLimiter, RateLimiterStats, SharedSlab, SlabHandle, SlabPool,
+    SlabPoolStats, SlabPriority, TransportContext, copy_file_fast, default_transport_workers,
+};

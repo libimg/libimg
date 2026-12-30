@@ -947,6 +947,7 @@ fn compile_wasm_simd128_module(
     let hrlib = sub.join("libwasm_simd128_harness.rlib");
     let entry_rs = sub.join("entry.rs");
     let wasm = sub.join("harness.wasm");
+    let simd_flag = simd128_target_feature_flag(enable_simd128);
     let mut cmd = Command::new(rustc);
     cmd.args([
         "--edition",
@@ -961,10 +962,9 @@ fn compile_wasm_simd128_module(
         "opt-level=3",
         "-C",
         "panic=abort",
+        "-C",
+        simd_flag,
     ]);
-    if enable_simd128 {
-        cmd.args(["-C", "target-feature=+simd128"]);
-    }
     let out = cmd
         .arg(simd_lib_rs)
         .arg("-o")
@@ -995,9 +995,7 @@ fn compile_wasm_simd128_module(
         "--extern",
     ]);
     hcmd.arg(format!("libimg_simd={}", rlib.display()));
-    if enable_simd128 {
-        hcmd.args(["-C", "target-feature=+simd128"]);
-    }
+    hcmd.args(["-C", simd_flag]);
     let hout = hcmd
         .arg(harness_rs)
         .arg("-o")
@@ -1041,9 +1039,7 @@ fn compile_wasm_simd128_module(
     lcmd.arg(format!("dependency={}", sub.display()));
     lcmd.arg("--extern");
     lcmd.arg(format!("wasm_simd128_harness={}", hrlib.display()));
-    if enable_simd128 {
-        lcmd.args(["-C", "target-feature=+simd128"]);
-    }
+    lcmd.args(["-C", simd_flag]);
     let lout = lcmd
         .arg(&entry_rs)
         .arg("-o")
@@ -1059,8 +1055,17 @@ fn compile_wasm_simd128_module(
     fs::read(&wasm).with_context(|| format!("reading {}", wasm.display()))
 }
 
-/// Compile `libimg-simd` for `wasm32-unknown-unknown` both without and with
-/// `-C target-feature=+simd128` using `RUSTC` (default `rustc`, honoring
+const fn simd128_target_feature_flag(enable_simd128: bool) -> &'static str {
+    if enable_simd128 {
+        "target-feature=+simd128"
+    } else {
+        "target-feature=-simd128"
+    }
+}
+
+/// Compile `libimg-simd` for `wasm32-unknown-unknown` both with
+/// `-C target-feature=-simd128` and with `-C target-feature=+simd128` using
+/// `RUSTC` (default `rustc`, honoring
 /// `RUSTUP_TOOLCHAIN`) and measure bit-exact parity + interleaved TurboFan
 /// (`--js-flags=--no-liftoff`) timings in Headless Chrome for all
 /// [`WASM_SIMD128_KERNELS`].
@@ -1133,9 +1138,21 @@ pub fn run_headless_chrome_wasm_simd128(
     ]);
     const bind = (exp) => {{
       const pick = (needle) => {{
-        const hit = Object.entries(exp).find(([k, v]) => typeof v === 'function' && k.includes(needle) && !k.includes('closure'));
-        if (!hit) throw new Error('missing export ' + needle);
-        return hit[1];
+        const seg = needle.length + needle;
+        const legacyRe = new RegExp(seg + '17h[0-9a-f]{{16}}E$');
+        const v0ClosureRe = /^_R(N[a-zA-Z])*NC/;
+        const hits = Object.entries(exp).filter(([k, v]) => {{
+          if (typeof v !== 'function') return false;
+          if (k === needle) return true;
+          if (k.startsWith('_R')) return !v0ClosureRe.test(k) && k.endsWith(seg);
+          if (k.startsWith('_ZN')) return !k.includes('closure') && legacyRe.test(k);
+          return false;
+        }});
+        if (hits.length === 0) throw new Error('missing export ' + needle);
+        if (hits.length !== 1) {{
+          throw new Error('ambiguous export ' + needle + ': ' + hits.map(([k]) => k).join(', '));
+        }}
+        return hits[0][1];
       }};
       return {{
         is_simd128: pick('libimg_v8_is_simd128'),
@@ -1345,6 +1362,15 @@ mod tests {
                 ""
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn simd128_target_feature_flag_is_explicit_both_ways() {
+        assert_eq!(simd128_target_feature_flag(true), "target-feature=+simd128");
+        assert_eq!(
+            simd128_target_feature_flag(false),
+            "target-feature=-simd128"
         );
     }
 }

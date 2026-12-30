@@ -7508,6 +7508,41 @@ fn rgb8_psnr(a: &[u8], b: &[u8]) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+fn decode_rgb8_psnr(ctx: &ImgContext, expected: &DecodedImage, wire: &[u8]) -> Result<f64> {
+    if expected.spec.format != libimg::PixelFormat::RGB8 {
+        bail!(
+            "expected reference PixelFormat::RGB8, got {:?}",
+            expected.spec.format
+        );
+    }
+    let decoded = ctx
+        .decode_bytes(wire)
+        .context("decoding encoded image for RGB8 parity")?;
+    if decoded.spec.format != libimg::PixelFormat::RGB8 {
+        bail!(
+            "expected decoded PixelFormat::RGB8, got {:?}",
+            decoded.spec.format
+        );
+    }
+    if decoded.spec.width != expected.spec.width || decoded.spec.height != expected.spec.height {
+        bail!(
+            "expected decoded dimensions {}x{}, got {}x{}",
+            expected.spec.width,
+            expected.spec.height,
+            decoded.spec.width,
+            decoded.spec.height
+        );
+    }
+    rgb8_psnr(&expected.data, &decoded.data)
+        .context("computing finite RGB8 PSNR (empty or byte-length mismatch)")
+}
+
+fn ffmpeg_has_encoder(enc_list: &str, codec_tok: &str) -> bool {
+    enc_list
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(codec_tok))
+}
+
 fn push_m25_exact_pair_row(
     ctx: &mut SotaCtx,
     inp: &InputMeta<'_>,
@@ -7611,10 +7646,9 @@ fn run_m25_codec_simd(
         Ok(ctx_safe.encode_avif_with(&avif_src, avif_opts, AvifTileGrid::SINGLE, &seq_exec)?)
     })?;
     let a_safe_sha = sha256_hex(&a_safe);
-    let a_safe_psnr = ctx_safe
-        .decode_bytes(&a_safe)
-        .ok()
-        .and_then(|d| rgb8_psnr(&avif_src.data, &d.data));
+    let a_safe_psnr_val = decode_rgb8_psnr(&ctx_safe, &avif_src, &a_safe)
+        .context("libimg AVIF 1x1 safe RGB8 decode parity")?;
+    let a_safe_psnr = Some(a_safe_psnr_val);
     push_m25_exact_pair_row(
         ctx,
         &avif_inp,
@@ -7631,9 +7665,8 @@ fn run_m25_codec_simd(
         &a_safe_sha,
         None,
         format!(
-            "tiles=1x1; out_bytes={}; psnr_db={:.2}",
+            "tiles=1x1; out_bytes={}; psnr_db={a_safe_psnr_val:.2}",
             a_safe.len(),
-            a_safe_psnr.unwrap_or(0.0)
         ),
     )?;
     if let Some(last) = ctx.rows.last_mut() {
@@ -7670,10 +7703,10 @@ fn run_m25_codec_simd(
         Ok(ctx_safe.encode_avif_with(&avif_src, avif_opts, grid_4x2, &seq_exec)?)
     })?;
     let t_safe_sha = sha256_hex(&t_safe);
-    let t_psnr = ctx_safe
-        .decode_bytes(&t_safe)
-        .ok()
-        .and_then(|d| rgb8_psnr(&avif_src.data, &d.data));
+    let t_psnr = Some(
+        decode_rgb8_psnr(&ctx_safe, &avif_src, &t_safe)
+            .context("libimg AVIF 4x2 safe RGB8 decode parity")?,
+    );
     push_m25_exact_pair_row(
         ctx,
         &avif_inp,
@@ -7814,7 +7847,7 @@ fn run_m25_codec_simd(
             ),
         ];
         for (codec_tok, eid, elbl, extra) in specs {
-            if !enc_list.contains(codec_tok) {
+            if !ffmpeg_has_encoder(&enc_list, codec_tok) {
                 continue;
             }
             let out_path = tmp.path().join(format!("{codec_tok}.avif"));
@@ -7847,6 +7880,8 @@ fn run_m25_codec_simd(
                 }
                 Ok(fs::read(&out_path)?)
             })?;
+            let ext_psnr = decode_rgb8_psnr(&ctx_safe, &avif_src, &wire)
+                .with_context(|| format!("ffmpeg {codec_tok} AVIF RGB8 decode parity"))?;
             let mut row = ctx.base_row(
                 &avif_inp,
                 &EngineMeta {
@@ -7862,12 +7897,9 @@ fn run_m25_codec_simd(
                 SotaParityStatus::Verified,
             );
             row.output_sha256 = Some(sha256_hex(&wire));
-            row.psnr_db = ctx_safe
-                .decode_bytes(&wire)
-                .ok()
-                .and_then(|d| rgb8_psnr(&avif_src.data, &d.data));
+            row.psnr_db = Some(ext_psnr);
             row.notes = Some(format!(
-                "black-box CLI; out_bytes={}; args={}",
+                "black-box CLI; out_bytes={}; psnr_db={ext_psnr:.2}; args={}",
                 wire.len(),
                 extra.join(" ")
             ));
@@ -8673,16 +8705,32 @@ fn run_m25_wgpu_style_geom(
             color_space: libimg::wgpu::GpuDisplayColorSpace::DisplayP3,
             ..libimg::wgpu::GpuDisplayExportOptions::default()
         };
-        let (st_d, (tex, g_tel, d_tel)) = time_op(w.min(1), runs, 0, || {
+        let (st_d, (tex, out_h_bytes, g_tel, d_tel)) = time_op(w.min(1), runs, 0, || {
             let (out_h, gt) =
                 backend.execute_graph_in_workspace(&mut ws, &in_h, &sg_graph, budget)?;
+            let out_len = out_h.byte_len();
             let (tx, dt) = backend.export_display_texture(&out_h, dopts, budget)?;
-            Ok((tx, gt, dt))
+            Ok((tx, out_len, gt, dt))
         })?;
-        if g_tel.transfer.readback_count != 0 || d_tel.t_readback_ns != 0 {
+        if g_tel.transfer.readback_count != 0
+            || d_tel.transfer.readback_count != 0
+            || d_tel.t_readback_ns != 0
+        {
             bail!("display export {tag} unexpectedly performed a CPU readback");
         }
         let rb = backend.readback_display_texture(&tex, budget)?;
+        // `export_display_texture` tracks its own ledger (`out_h` reservation +
+        // `tex` + `packed` + uniforms) while `ws`, `in_h`, and `out_h` remain
+        // live; include the incremental export allocation without double-counting
+        // `out_h`.
+        let export_ledger_peak = d_tel.transfer.vram_peak_bytes;
+        let export_extra = export_ledger_peak.saturating_sub(out_h_bytes);
+        let export_concurrent = ws
+            .reserved_bytes()
+            .saturating_add(in_h.byte_len())
+            .saturating_add(g_tel.transfer.vram_live_bytes)
+            .saturating_add(export_extra);
+        let combined_peak = g_tel.transfer.vram_peak_bytes.max(export_concurrent);
         let mut r_d = ctx.base_row(
             &sg_inp,
             &mk_gpu(eid, elbl),
@@ -8690,12 +8738,14 @@ fn run_m25_wgpu_style_geom(
             SotaParityStatus::Verified,
         );
         r_d.output_sha256 = Some(sha256_hex(&rb));
-        r_d.peak_vram_bytes = Some(g_tel.transfer.vram_peak_bytes);
+        r_d.peak_vram_bytes = Some(combined_peak);
         r_d.h2d_bytes = Some(g_tel.transfer.h2d_bytes);
         r_d.d2h_bytes = Some(0);
         r_d.notes = Some(format!(
-            "{adapter_tag}; zero-readback {tag}; readbacks=0; out_bytes={}",
-            rb.len()
+            "{adapter_tag}; zero-readback {tag}; readbacks=0; out_bytes={}; graph_vram_peak={} B; export_ledger_peak={export_ledger_peak} B; export_extra={export_extra} B (tex={} B + packed/uniforms)",
+            rb.len(),
+            g_tel.transfer.vram_peak_bytes,
+            tex.byte_len()
         ));
         ctx.push_row(r_d)?;
     }
@@ -8935,10 +8985,15 @@ fn push_wasm_simd128_report(
         threads: 1,
     };
     for k in &report.kernels {
-        if k.scalar_mismatches != 0 || k.simd_mismatches != 0 || !k.checksum_match {
+        if k.cases_passed == 0
+            || k.scalar_mismatches != 0
+            || k.simd_mismatches != 0
+            || !k.checksum_match
+        {
             bail!(
-                "wasm_simd128 parity failure on {}: scalar_mismatches={}, simd_mismatches={}, checksum_match={}",
+                "wasm_simd128 parity failure on {}: cases_passed={}, scalar_mismatches={}, simd_mismatches={}, checksum_match={}",
                 k.input_id,
+                k.cases_passed,
                 k.scalar_mismatches,
                 k.simd_mismatches,
                 k.checksum_match
@@ -8964,7 +9019,7 @@ fn push_wasm_simd128_report(
         srow.cpu_time_ns = None;
         srow.cases_passed = Some(k.cases_passed);
         srow.notes = Some(format!(
-            "{} (--no-liftoff); active_isa=Scalar (compiled without +simd128)",
+            "{} (--no-liftoff); active_isa=Scalar (compiled with -simd128)",
             report.chrome_version
         ));
         ctx.push_row(srow)?;
@@ -9080,9 +9135,56 @@ mod tests {
         assert_eq!(ctx.rows[1].max_abs_err, Some(0.0));
         assert_eq!(ctx.rows[1].cases_passed, Some(126));
 
-        let mut bad = report;
+        let mut bad = report.clone();
         bad.kernels[0].simd_mismatches = 1;
         assert!(push_wasm_simd128_report(&mut ctx, &bad).is_err());
+
+        let mut zero_cases = report;
+        zero_cases.kernels[0].cases_passed = 0;
+        assert!(push_wasm_simd128_report(&mut ctx, &zero_cases).is_err());
+    }
+
+    #[test]
+    fn ffmpeg_encoder_token_and_decode_rgb8_psnr_fail_closed() -> Result<()> {
+        let enc_list = "\
+Encoders:
+ V..... = Video
+ ------
+ V....D libaom-av1           libaom AV1 (codec av1)
+ V....D other_enc            wrapper mentioning librav1e in description
+ V....D librav1e_exp         experimental encoder
+";
+        assert!(ffmpeg_has_encoder(enc_list, "libaom-av1"));
+        assert!(!ffmpeg_has_encoder(enc_list, "libaom"));
+        assert!(!ffmpeg_has_encoder(enc_list, "librav1e"));
+        assert!(ffmpeg_has_encoder(enc_list, "librav1e_exp"));
+        assert!(!ffmpeg_has_encoder(enc_list, "V....D"));
+
+        let budget = large_budget();
+        let img_ctx = ImgContext::new(budget)?;
+        let caps = libimg::DecodeCapabilities::default();
+        let rgb_spec = libimg::ImageSpec::new(4, 3, libimg::PixelFormat::RGB8)?;
+        let rgb = DecodedImage::new(rgb_spec, caps, vec![120u8; 4 * 3 * 3])?;
+        let rgb_wire = img_ctx.encode_bytes(&rgb, CodecFormat::Qoi)?;
+        let psnr = decode_rgb8_psnr(&img_ctx, &rgb, &rgb_wire)?;
+        assert!(psnr.is_finite() && psnr >= 100.0);
+
+        // Corrupt / undecodable bytes fail closed.
+        assert!(decode_rgb8_psnr(&img_ctx, &rgb, b"not-an-avif").is_err());
+
+        // Non-RGB8 image with the exact same byte length (3*3*4 == 4*3*3 == 36)
+        // must fail closed on PixelFormat mismatch.
+        let rgba_spec = libimg::ImageSpec::new(3, 3, libimg::PixelFormat::RGBA8)?;
+        let rgba = DecodedImage::new(rgba_spec, caps, vec![120u8; 3 * 3 * 4])?;
+        let rgba_wire = img_ctx.encode_bytes(&rgba, CodecFormat::Qoi)?;
+        assert!(decode_rgb8_psnr(&img_ctx, &rgb, &rgba_wire).is_err());
+
+        // Same format & byte length, transposed dimensions (3x4 vs 4x3).
+        let rot_spec = libimg::ImageSpec::new(3, 4, libimg::PixelFormat::RGB8)?;
+        let rot = DecodedImage::new(rot_spec, caps, vec![120u8; 3 * 4 * 3])?;
+        let rot_wire = img_ctx.encode_bytes(&rot, CodecFormat::Qoi)?;
+        assert!(decode_rgb8_psnr(&img_ctx, &rgb, &rot_wire).is_err());
+        Ok(())
     }
 
     #[test]

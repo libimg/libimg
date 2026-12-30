@@ -13,13 +13,18 @@
 
 use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc::{self, TrySendError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use libimg_core::{BudgetKind, ImgError, ImgResult, IoErrorKind, ResourceBudget};
 use serde::{Deserialize, Serialize};
 
 use crate::coalesce::ByteRange;
 use crate::source::{ByteSource, SliceSource};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::transport::{CancellationToken, SharedSlab, SlabPool};
+use crate::transport::{SlabHandle, TransportContext};
 
 /// Recommended minimum [`HeaderRing`] prefix size (`64 KiB`).
 pub const MIN_HEADER_RING_BYTES: usize = 64 * 1024;
@@ -44,7 +49,7 @@ pub const MAX_RANGE_TAPS: usize = 32;
 /// digest) invoked in exact stream order for every non-empty chunk.
 pub type ChunkObserver<'a> = &'a mut (dyn FnMut(&[u8]) -> ImgResult<()> + 'a);
 
-fn try_alloc_vec(cap: usize, label: &str) -> ImgResult<Vec<u8>> {
+pub(crate) fn try_alloc_vec(cap: usize, label: &str) -> ImgResult<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(cap).map_err(|_| ImgError::IoError {
         io_kind: IoErrorKind::OutOfMemory,
@@ -54,7 +59,7 @@ fn try_alloc_vec(cap: usize, label: &str) -> ImgResult<Vec<u8>> {
     Ok(buf)
 }
 
-fn io_err(err: std::io::Error, context: &str, offset: Option<u64>) -> ImgError {
+pub(crate) fn io_err(err: std::io::Error, context: &str, offset: Option<u64>) -> ImgError {
     ImgError::IoError {
         io_kind: IoErrorKind::from(err.kind()),
         message: format!("{context}: {err}"),
@@ -201,7 +206,17 @@ impl HeaderRing {
         reader: &mut R,
         budget: &ResourceBudget,
     ) -> ImgResult<usize> {
+        self.fill_from_reader_with_transport(reader, budget, &TransportContext::new())
+    }
+
+    pub(crate) fn fill_from_reader_with_transport<R: Read + ?Sized>(
+        &mut self,
+        reader: &mut R,
+        budget: &ResourceBudget,
+        transport: &TransportContext<'_>,
+    ) -> ImgResult<usize> {
         budget.validate()?;
+        transport.check_cancel("HeaderRing::fill_from_reader")?;
         if self.reached_eof || self.is_full() {
             return Ok(0);
         }
@@ -221,6 +236,7 @@ impl HeaderRing {
                 })?;
             if allowed == 0 {
                 // Probe 1 byte only to distinguish exact EOF from exceeding max_bytes_read.
+                transport.before_read(None, "HeaderRing::fill_from_reader")?;
                 let mut probe = [0u8; 1];
                 match reader.read(&mut probe) {
                     Ok(0) => {
@@ -241,6 +257,7 @@ impl HeaderRing {
                 }
             }
             let step = usize::try_from(allowed).unwrap_or(usize::MAX).min(rem_cap);
+            transport.before_read(None, "HeaderRing::fill_from_reader")?;
             self.buf.resize(cur + step, 0);
             match reader.read(&mut self.buf[cur..cur + step]) {
                 Ok(0) => {
@@ -250,9 +267,10 @@ impl HeaderRing {
                 }
                 Ok(n) => {
                     let new_len = cur + n.min(step);
+                    let got = (new_len - cur) as u64;
                     self.buf.truncate(new_len);
-                    self.total_observed =
-                        self.total_observed.saturating_add((new_len - cur) as u64);
+                    self.total_observed = self.total_observed.saturating_add(got);
+                    transport.after_read(cur as u64, got, None)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     self.buf.truncate(cur);
@@ -275,9 +293,20 @@ impl HeaderRing {
         source: &S,
         budget: &ResourceBudget,
     ) -> ImgResult<usize> {
+        self.fill_from_source_with_transport(source, budget, &TransportContext::new())
+            .map(|(n, _)| n)
+    }
+
+    pub(crate) fn fill_from_source_with_transport<S: ByteSource + ?Sized>(
+        &mut self,
+        source: &S,
+        budget: &ResourceBudget,
+        transport: &TransportContext<'_>,
+    ) -> ImgResult<(usize, u64)> {
         budget.validate()?;
+        transport.check_cancel("HeaderRing::fill_from_source")?;
         if self.reached_eof || self.is_full() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let start_len = self.buf.len();
         let mut requests = 0u64;
@@ -310,6 +339,7 @@ impl HeaderRing {
                 }
                 requests = requests.saturating_add(1);
                 budget.check_range_requests(requests)?;
+                transport.before_read(None, "HeaderRing::fill_from_source")?;
                 let mut probe = [0u8; 1];
                 match source.read_at(cur as u64, &mut probe) {
                     Ok(0) => {
@@ -337,6 +367,7 @@ impl HeaderRing {
             }
             requests = requests.saturating_add(1);
             budget.check_range_requests(requests)?;
+            transport.before_read(None, "HeaderRing::fill_from_source")?;
             self.buf.resize(cur + step, 0);
             match source.read_at(cur as u64, &mut self.buf[cur..cur + step]) {
                 Ok(0) => {
@@ -346,9 +377,10 @@ impl HeaderRing {
                 }
                 Ok(n) => {
                     let new_len = cur + n.min(step);
+                    let got = (new_len - cur) as u64;
                     self.buf.truncate(new_len);
-                    self.total_observed =
-                        self.total_observed.saturating_add((new_len - cur) as u64);
+                    self.total_observed = self.total_observed.saturating_add(got);
+                    transport.after_read(cur as u64, got, None)?;
                 }
                 Err(ImgError::IoError {
                     io_kind: IoErrorKind::Interrupted,
@@ -368,7 +400,7 @@ impl HeaderRing {
         {
             self.reached_eof = true;
         }
-        Ok(self.buf.len() - start_len)
+        Ok((self.buf.len() - start_len, requests))
     }
 
     /// Chain this already-captured prefix in front of `reader` for a single
@@ -429,6 +461,20 @@ pub trait ByteSink: Send {
     /// Optional diagnostic label reported in [`SinkFailure`].
     fn label(&self) -> &str {
         "sink"
+    }
+}
+
+impl<T: ByteSink + ?Sized> ByteSink for Box<T> {
+    fn write_chunk(&mut self, chunk: &[u8]) -> ImgResult<()> {
+        (**self).write_chunk(chunk)
+    }
+
+    fn finish(&mut self) -> ImgResult<()> {
+        (**self).finish()
+    }
+
+    fn label(&self) -> &str {
+        (**self).label()
     }
 }
 
@@ -816,16 +862,50 @@ impl MultiSink {
         budget: &ResourceBudget,
         on_chunk: Option<ChunkObserver<'_>>,
     ) -> ImgResult<TeeReport> {
+        self.pump_reader_with_transport(
+            header,
+            reader,
+            sinks,
+            budget,
+            &TransportContext::new(),
+            on_chunk,
+        )
+    }
+
+    /// Like [`Self::pump_reader`], reusing slabs from `transport.pool` (when
+    /// provided; requires `pool.slab_bytes() >= options.chunk_bytes`), pacing
+    /// reads with `transport.limiter`, recording completed non-empty reads into
+    /// `transport.meter`, and honoring `transport.cancel`.
+    pub fn pump_reader_with_transport<R: Read + ?Sized>(
+        &self,
+        header: Option<&HeaderRing>,
+        reader: &mut R,
+        sinks: &mut [&mut dyn ByteSink],
+        budget: &ResourceBudget,
+        transport: &TransportContext<'_>,
+        on_chunk: Option<ChunkObserver<'_>>,
+    ) -> ImgResult<TeeReport> {
         let mut pull = |offset: u64, dst: &mut [u8]| -> ImgResult<usize> {
             loop {
+                transport.before_read(None, "MultiSink::pump_reader")?;
                 match reader.read(dst) {
-                    Ok(n) => return Ok(n.min(dst.len())),
+                    Ok(n) => {
+                        let got = n.min(dst.len());
+                        transport.after_read(offset, got as u64, None)?;
+                        return Ok(got);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(io_err(e, "MultiSink::pump_reader", Some(offset))),
                 }
             }
         };
-        self.pump_inner(header, None, &mut pull, sinks, budget, on_chunk)
+        let input = PumpInput {
+            header,
+            known_len: None,
+            budget,
+            transport,
+        };
+        self.pump_inner(input, &mut pull, sinks, on_chunk)
     }
 
     /// Flush an optional pre-filled [`HeaderRing`] prefix and stream the
@@ -839,8 +919,50 @@ impl MultiSink {
         budget: &ResourceBudget,
         on_chunk: Option<ChunkObserver<'_>>,
     ) -> ImgResult<TeeReport> {
-        let known_len = source.len();
-        let mut requests = 0u64;
+        self.pump_source_with_transport(
+            header,
+            source,
+            sinks,
+            budget,
+            &TransportContext::new(),
+            on_chunk,
+        )
+    }
+
+    /// Like [`Self::pump_source`], integrating optional [`SlabPool`] reuse,
+    /// [`RateLimiter`](crate::RateLimiter) pacing,
+    /// [`IoMeter`](crate::IoMeter) accounting, and
+    /// [`CancellationToken`] cancellation via `transport`.
+    pub fn pump_source_with_transport<S: ByteSource + ?Sized>(
+        &self,
+        header: Option<&HeaderRing>,
+        source: &S,
+        sinks: &mut [&mut dyn ByteSink],
+        budget: &ResourceBudget,
+        transport: &TransportContext<'_>,
+        on_chunk: Option<ChunkObserver<'_>>,
+    ) -> ImgResult<TeeReport> {
+        let input = PumpInput {
+            header,
+            known_len: source.len(),
+            budget,
+            transport,
+        };
+        self.pump_source_inner(input, source, 0, sinks, on_chunk)
+    }
+
+    fn pump_source_inner<S: ByteSource + ?Sized>(
+        &self,
+        input: PumpInput<'_>,
+        source: &S,
+        initial_requests: u64,
+        sinks: &mut [&mut dyn ByteSink],
+        on_chunk: Option<ChunkObserver<'_>>,
+    ) -> ImgResult<TeeReport> {
+        let known_len = input.known_len;
+        let budget = input.budget;
+        let transport = input.transport;
+        let mut requests = initial_requests;
         let mut pull = |offset: u64, dst: &mut [u8]| -> ImgResult<usize> {
             if let Some(total) = known_len
                 && offset >= total
@@ -856,8 +978,13 @@ impl MultiSink {
             loop {
                 requests = requests.saturating_add(1);
                 budget.check_range_requests(requests)?;
+                transport.before_read(None, "MultiSink::pump_source")?;
                 match source.read_at(offset, &mut dst[..cap]) {
-                    Ok(n) => return Ok(n.min(cap)),
+                    Ok(n) => {
+                        let got = n.min(cap);
+                        transport.after_read(offset, got as u64, None)?;
+                        return Ok(got);
+                    }
                     Err(ImgError::IoError {
                         io_kind: IoErrorKind::Interrupted,
                         ..
@@ -866,7 +993,7 @@ impl MultiSink {
                 }
             }
         };
-        self.pump_inner(header, known_len, &mut pull, sinks, budget, on_chunk)
+        self.pump_inner(input, &mut pull, sinks, on_chunk)
     }
 
     fn prepare_taps(
@@ -914,13 +1041,19 @@ impl MultiSink {
 
     fn pump_inner(
         &self,
-        header: Option<&HeaderRing>,
-        known_len: Option<u64>,
+        input: PumpInput<'_>,
         pull: &mut dyn FnMut(u64, &mut [u8]) -> ImgResult<usize>,
         sinks: &mut [&mut dyn ByteSink],
-        budget: &ResourceBudget,
         on_chunk: Option<ChunkObserver<'_>>,
     ) -> ImgResult<TeeReport> {
+        let PumpInput {
+            header,
+            known_len,
+            budget,
+            transport,
+        } = input;
+        transport.check_cancel("MultiSink::pump")?;
+        validate_pool_chunk(transport, self.options.chunk_bytes)?;
         let (prefix, header_eof) = match header {
             Some(h) => {
                 if h.is_truncated() {
@@ -946,6 +1079,7 @@ impl MultiSink {
             known_len,
             chunk_bytes: self.options.chunk_bytes,
             budget,
+            transport,
             taps: &mut taps,
             on_chunk,
             header_bytes_flushed: 0,
@@ -988,12 +1122,35 @@ impl MultiSink {
     }
 }
 
+fn validate_pool_chunk(transport: &TransportContext<'_>, chunk_bytes: usize) -> ImgResult<()> {
+    if let Some(pool) = transport.pool
+        && pool.slab_bytes() < chunk_bytes
+    {
+        return Err(ImgError::malformed_bounds(
+            "SlabPool::slab_bytes must be >= TeeOptions::chunk_bytes",
+            None,
+            chunk_bytes as u64,
+            pool.slab_bytes() as u64,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PumpInput<'a> {
+    header: Option<&'a HeaderRing>,
+    known_len: Option<u64>,
+    budget: &'a ResourceBudget,
+    transport: &'a TransportContext<'a>,
+}
+
 struct PumpState<'a, 'cb> {
     prefix: &'a [u8],
     header_eof: bool,
     known_len: Option<u64>,
     chunk_bytes: usize,
     budget: &'a ResourceBudget,
+    transport: &'a TransportContext<'a>,
     taps: &'a mut [ActiveTap],
     on_chunk: Option<ChunkObserver<'cb>>,
     header_bytes_flushed: u64,
@@ -1002,7 +1159,28 @@ struct PumpState<'a, 'cb> {
     chunks_dispatched: u64,
 }
 
-impl PumpState<'_, '_> {
+impl<'a, 'cb> PumpState<'a, 'cb> {
+    fn observe_chunk(&mut self, chunk: &[u8]) -> ImgResult<()> {
+        let offset = self.total_bytes;
+        for tap in self.taps.iter_mut() {
+            tap.feed(offset, chunk)?;
+        }
+        if let Some(cb) = self.on_chunk.as_deref_mut() {
+            cb(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn record_dispatched(&mut self, len: usize) -> ImgResult<()> {
+        let offset = self.total_bytes;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(len as u64)
+            .ok_or_else(|| ImgError::overflow("tee_total_bytes", Some(offset), Some(len as u64)))?;
+        self.chunks_dispatched = self.chunks_dispatched.saturating_add(1);
+        Ok(())
+    }
+
     fn emit_chunk(
         &mut self,
         chunk: &[u8],
@@ -1011,25 +1189,64 @@ impl PumpState<'_, '_> {
         if chunk.is_empty() {
             return Ok(true);
         }
-        let offset = self.total_bytes;
-        for tap in self.taps.iter_mut() {
-            tap.feed(offset, chunk)?;
-        }
-        if let Some(cb) = self.on_chunk.as_deref_mut() {
-            cb(chunk)?;
-        }
+        self.observe_chunk(chunk)?;
         let keep_going = send(chunk)?;
-        self.total_bytes = self
-            .total_bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| {
-                ImgError::overflow("tee_total_bytes", Some(offset), Some(chunk.len() as u64))
-            })?;
-        self.chunks_dispatched = self.chunks_dispatched.saturating_add(1);
+        self.record_dispatched(chunk.len())?;
         Ok(keep_going)
     }
 
-    /// Drive prefix + remaining input into `send`. Returns `Ok(true)` on clean
+    fn has_more_input(&self) -> bool {
+        if self.header_eof {
+            return false;
+        }
+        self.known_len.is_none_or(|total| self.total_bytes < total)
+    }
+
+    fn next_read_step(
+        &self,
+        pull: &mut dyn FnMut(u64, &mut [u8]) -> ImgResult<usize>,
+    ) -> ImgResult<Option<usize>> {
+        self.transport.check_cancel("MultiSink::pump")?;
+        let offset = self.total_bytes;
+        if let Some(total) = self.known_len
+            && offset >= total
+        {
+            return Ok(None);
+        }
+        let allowed = self
+            .budget
+            .max_bytes_read
+            .checked_sub(offset)
+            .ok_or_else(|| {
+                ImgError::budget_exceeded(BudgetKind::BytesRead, self.budget.max_bytes_read, offset)
+            })?;
+        if allowed == 0 {
+            if let Some(total) = self.known_len {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::BytesRead,
+                    self.budget.max_bytes_read,
+                    total,
+                ));
+            }
+            let mut probe = [0u8; 1];
+            let n = pull(offset, &mut probe)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            return Err(ImgError::budget_exceeded(
+                BudgetKind::BytesRead,
+                self.budget.max_bytes_read,
+                offset.saturating_add(1),
+            ));
+        }
+        let step = usize::try_from(allowed)
+            .unwrap_or(usize::MAX)
+            .min(self.chunk_bytes);
+        Ok(Some(step))
+    }
+
+    /// Drive prefix + remaining input into `send`, reusing a single pooled slab
+    /// (when provided) or a single scratch buffer. Returns `Ok(true)` on clean
     /// EOF, `Ok(false)` when `send` requested an early stop (sink failure).
     fn drive(
         &mut self,
@@ -1038,69 +1255,99 @@ impl PumpState<'_, '_> {
     ) -> ImgResult<bool> {
         let prefix = self.prefix;
         for part in prefix.chunks(self.chunk_bytes) {
+            self.transport.check_cancel("MultiSink::pump")?;
             let keep = self.emit_chunk(part, send)?;
             self.header_bytes_flushed = self.header_bytes_flushed.saturating_add(part.len() as u64);
             if !keep {
                 return Ok(false);
             }
         }
-        if self.header_eof {
+        if !self.has_more_input() {
             return Ok(true);
         }
-        if let Some(total) = self.known_len
-            && self.total_bytes >= total
-        {
-            return Ok(true);
+        let mut pooled: Option<SlabHandle> = None;
+        let mut scratch: Vec<u8> = Vec::new();
+        if let Some(pool) = self.transport.pool {
+            pooled = Some(pool.acquire_cancellable_pair(
+                self.transport.priority,
+                self.transport.cancel,
+                None,
+            )?);
+        } else {
+            scratch = try_alloc_vec(self.chunk_bytes, "MultiSink chunk buffer")?;
+            scratch.resize(self.chunk_bytes, 0);
         }
-        let mut scratch = try_alloc_vec(self.chunk_bytes, "MultiSink chunk buffer")?;
-        scratch.resize(self.chunk_bytes, 0);
-        loop {
+        let work_buf: &mut [u8] = match pooled.as_mut() {
+            Some(slab) => slab.buf_mut(),
+            None => &mut scratch[..],
+        };
+        while let Some(step) = self.next_read_step(pull)? {
             let offset = self.total_bytes;
-            let allowed = self
-                .budget
-                .max_bytes_read
-                .checked_sub(offset)
-                .ok_or_else(|| {
-                    ImgError::budget_exceeded(
-                        BudgetKind::BytesRead,
-                        self.budget.max_bytes_read,
-                        offset,
-                    )
-                })?;
-            if allowed == 0 {
-                if let Some(total) = self.known_len {
-                    if offset >= total {
-                        return Ok(true);
-                    }
-                    return Err(ImgError::budget_exceeded(
-                        BudgetKind::BytesRead,
-                        self.budget.max_bytes_read,
-                        total,
-                    ));
-                }
-                let mut probe = [0u8; 1];
-                let n = pull(offset, &mut probe)?;
-                if n == 0 {
-                    return Ok(true);
-                }
-                return Err(ImgError::budget_exceeded(
-                    BudgetKind::BytesRead,
-                    self.budget.max_bytes_read,
-                    offset.saturating_add(1),
-                ));
-            }
-            let step = usize::try_from(allowed)
-                .unwrap_or(usize::MAX)
-                .min(self.chunk_bytes);
-            let n = pull(offset, &mut scratch[..step])?;
+            let buf = &mut work_buf[..step];
+            let n = pull(offset, buf)?;
             if n == 0 {
                 return Ok(true);
             }
             self.bytes_read_from_input = self.bytes_read_from_input.saturating_add(n as u64);
-            if !self.emit_chunk(&scratch[..n], send)? {
+            if !self.emit_chunk(&buf[..n], send)? {
                 return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    /// Drive borrowed prefix slices and slab-pooled input chunks into parallel
+    /// sink workers with zero per-chunk heap allocations and zero extra copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drive_slabs(
+        &mut self,
+        pool: Option<&SlabPool>,
+        pull: &mut dyn FnMut(u64, &mut [u8]) -> ImgResult<usize>,
+        send_msg: &mut dyn FnMut(WorkerMsg<'a>) -> ImgResult<bool>,
+    ) -> ImgResult<bool> {
+        let prefix = self.prefix;
+        for part in prefix.chunks(self.chunk_bytes) {
+            if part.is_empty() {
+                continue;
+            }
+            self.transport.check_cancel("MultiSink::pump")?;
+            self.observe_chunk(part)?;
+            let keep = send_msg(WorkerMsg::Prefix(part))?;
+            self.record_dispatched(part.len())?;
+            self.header_bytes_flushed = self.header_bytes_flushed.saturating_add(part.len() as u64);
+            if !keep {
+                return Ok(false);
+            }
+        }
+        if !self.has_more_input() {
+            return Ok(true);
+        }
+        let Some(pool) = pool else {
+            return Ok(true);
+        };
+        while let Some(step) = self.next_read_step(pull)? {
+            let offset = self.total_bytes;
+            let mut slab = pool.acquire_cancellable_pair(
+                self.transport.priority,
+                self.transport.cancel,
+                None,
+            )?;
+            let n = pull(offset, &mut slab.buf_mut()[..step])?;
+            if n == 0 {
+                return Ok(true);
+            }
+            self.bytes_read_from_input = self.bytes_read_from_input.saturating_add(n as u64);
+            let shared = slab.freeze_len(n)?;
+            self.observe_chunk(shared.as_slice())?;
+            // Move `shared` into `send_msg` so the producer releases its clone
+            // before acquiring the next slab (deadlock-free even with 1 slab).
+            let keep = send_msg(WorkerMsg::Slab(shared))?;
+            self.record_dispatched(n)?;
+            if !keep {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1111,10 +1358,14 @@ fn dispatch_sequential(
     policy: TeeErrorPolicy,
 ) -> ImgResult<Vec<SinkFailure>> {
     let mut failed: Vec<Option<ImgError>> = vec![None; sinks.len()];
+    let cancel = state.transport.cancel;
     let mut send = |chunk: &[u8]| -> ImgResult<bool> {
         for (idx, sink) in sinks.iter_mut().enumerate() {
             if failed[idx].is_some() {
                 continue;
+            }
+            if let Some(c) = cancel {
+                c.check("MultiSink::pump")?;
             }
             if let Err(err) = sink.write_chunk(chunk) {
                 match policy {
@@ -1127,10 +1378,12 @@ fn dispatch_sequential(
     };
     let completed = state.drive(pull, &mut send)?;
     if completed {
+        state.transport.check_cancel("MultiSink::pump")?;
         for (idx, sink) in sinks.iter_mut().enumerate() {
             if failed[idx].is_some() {
                 continue;
             }
+            state.transport.check_cancel("MultiSink::pump")?;
             if let Err(err) = sink.finish() {
                 match policy {
                     TeeErrorPolicy::FailFast => return Err(err),
@@ -1153,14 +1406,45 @@ fn dispatch_sequential(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-enum WorkerMsg {
-    Chunk(Arc<[u8]>),
+const SEND_CANCEL_POLL: Duration = Duration::from_millis(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+enum WorkerMsg<'a> {
+    Prefix(&'a [u8]),
+    Slab(SharedSlab),
     Finish,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_parallel(
-    state: &mut PumpState<'_, '_>,
+fn send_cancellable<'a>(
+    tx: &mpsc::SyncSender<WorkerMsg<'a>>,
+    mut msg: WorkerMsg<'a>,
+    cancel: Option<&CancellationToken>,
+) -> ImgResult<bool> {
+    let Some(token) = cancel else {
+        return Ok(tx.send(msg).is_ok());
+    };
+    loop {
+        token.check("MultiSink::pump")?;
+        match tx.try_send(msg) {
+            Ok(()) => return Ok(true),
+            Err(TrySendError::Disconnected(_)) => return Ok(false),
+            Err(TrySendError::Full(returned)) => {
+                if token.wait_timeout(SEND_CANCEL_POLL) {
+                    return Err(ImgError::Cancelled {
+                        reason: "MultiSink::pump: cancelled".to_owned(),
+                    });
+                }
+                msg = returned;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_parallel<'a>(
+    state: &mut PumpState<'a, '_>,
     pull: &mut dyn FnMut(u64, &mut [u8]) -> ImgResult<usize>,
     sinks: &mut [&mut dyn ByteSink],
     options: TeeOptions,
@@ -1168,17 +1452,36 @@ fn dispatch_parallel(
     let labels: Vec<String> = sinks.iter().map(|s| s.label().to_owned()).collect();
     let policy = options.error_policy;
     let depth = options.in_flight_chunks;
+    let cancel = state.transport.cancel;
+    let needs_input_pool = !state.header_eof
+        && state
+            .known_len
+            .is_none_or(|total| (state.prefix.len() as u64) < total);
+    let pool = if needs_input_pool {
+        Some(match state.transport.pool {
+            Some(p) => p.clone(),
+            // `depth + 2` fits within `TeeOptions::validate`'s `depth + 3` slot budget.
+            None => SlabPool::with_budget(options.chunk_bytes, depth + 2, 0, state.budget)?,
+        })
+    } else {
+        None
+    };
 
     std::thread::scope(|scope| {
-        let mut senders: Vec<Option<mpsc::SyncSender<WorkerMsg>>> = Vec::with_capacity(sinks.len());
+        let mut senders: Vec<Option<mpsc::SyncSender<WorkerMsg<'a>>>> =
+            Vec::with_capacity(sinks.len());
         let mut handles = Vec::with_capacity(sinks.len());
         for sink in sinks.iter_mut() {
-            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(depth);
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg<'a>>(depth);
             let sink_ref: &mut dyn ByteSink = &mut **sink;
             let handle = scope.spawn(move || -> ImgResult<()> {
                 while let Ok(msg) = rx.recv() {
+                    if let Some(c) = cancel {
+                        c.check("MultiSink::worker")?;
+                    }
                     match msg {
-                        WorkerMsg::Chunk(chunk) => sink_ref.write_chunk(&chunk)?,
+                        WorkerMsg::Prefix(chunk) => sink_ref.write_chunk(chunk)?,
+                        WorkerMsg::Slab(slab) => sink_ref.write_chunk(slab.as_slice())?,
                         WorkerMsg::Finish => return sink_ref.finish(),
                     }
                 }
@@ -1189,13 +1492,12 @@ fn dispatch_parallel(
             handles.push(handle);
         }
 
-        let mut send = |chunk: &[u8]| -> ImgResult<bool> {
-            let shared: Arc<[u8]> = Arc::from(chunk);
+        let mut send = |msg: WorkerMsg<'a>| -> ImgResult<bool> {
             for slot in &mut senders {
                 let Some(tx) = slot.as_ref() else {
                     continue;
                 };
-                if tx.send(WorkerMsg::Chunk(Arc::clone(&shared))).is_err() {
+                if !send_cancellable(tx, msg.clone(), cancel)? {
                     *slot = None;
                     if policy == TeeErrorPolicy::FailFast {
                         return Ok(false);
@@ -1205,12 +1507,23 @@ fn dispatch_parallel(
             Ok(true)
         };
 
-        let drive_res = state.drive(pull, &mut send);
+        let mut drive_res = state.drive_slabs(pool.as_ref(), pull, &mut send);
+        if matches!(drive_res, Ok(true))
+            && let Err(err) = state.transport.check_cancel("MultiSink::pump")
+        {
+            drive_res = Err(err);
+        }
         if matches!(drive_res, Ok(true)) {
             for slot in &mut senders {
-                if let Some(tx) = slot.take() {
-                    let _ = tx.send(WorkerMsg::Finish);
+                if let Some(tx) = slot.take()
+                    && let Err(err) = send_cancellable(&tx, WorkerMsg::Finish, cancel)
+                {
+                    drive_res = Err(err);
+                    break;
                 }
+            }
+            if drive_res.is_err() {
+                senders.clear();
             }
         } else {
             // Drop all senders without Finish so workers exit without finalizing partial output.
@@ -1239,11 +1552,187 @@ fn dispatch_parallel(
         }
 
         drive_res?;
+        if let Some(c) = cancel
+            && c.is_cancelled()
+            && failures
+                .iter()
+                .any(|f| matches!(f.error, ImgError::Cancelled { .. }))
+        {
+            return Err(ImgError::Cancelled {
+                reason: "MultiSink::pump: cancelled".to_owned(),
+            });
+        }
         if policy == TeeErrorPolicy::FailFast && !failures.is_empty() {
             return Err(failures.swap_remove(0).error);
         }
         Ok(failures)
     })
+}
+
+/// Configuration for [`stream_header_then_tee`] and
+/// [`stream_header_then_tee_source`].
+#[derive(Debug, Clone, Copy)]
+pub struct HeaderTeeConfig<'a> {
+    /// Prefix bytes captured once into a [`HeaderRing`] before invoking the
+    /// caller callback (`1..=MAX_HEADER_RING_BYTES`; defaults to
+    /// [`DEFAULT_HEADER_RING_BYTES`], `256 KiB`).
+    pub header_bytes: usize,
+    /// [`MultiSink`] options used when the callback selects
+    /// [`HeaderTeeAction::Tee`].
+    pub tee: TeeOptions,
+    /// Optional shared [`SlabPool`], [`RateLimiter`](crate::RateLimiter),
+    /// [`IoMeter`](crate::IoMeter), and [`CancellationToken`].
+    pub transport: TransportContext<'a>,
+}
+
+impl Default for HeaderTeeConfig<'_> {
+    fn default() -> Self {
+        Self {
+            header_bytes: DEFAULT_HEADER_RING_BYTES,
+            tee: TeeOptions::default(),
+            transport: TransportContext::new(),
+        }
+    }
+}
+
+/// Decision returned by the caller's header-inspection callback in
+/// [`stream_header_then_tee`] and [`stream_header_then_tee_source`].
+#[derive(Debug)]
+pub enum HeaderTeeAction<S> {
+    /// Stop immediately after capturing the header without reading the
+    /// remainder of the input or writing to any sink.
+    Skip,
+    /// Flush the captured header prefix and stream the remainder once through
+    /// [`MultiSink`] to `sinks`, capturing any requested inline `range_taps`.
+    Tee {
+        sinks: Vec<S>,
+        range_taps: Vec<ByteRange>,
+    },
+}
+
+/// Outcome of [`stream_header_then_tee`] or [`stream_header_then_tee_source`].
+#[derive(Debug)]
+pub enum HeaderTeeOutcome<S> {
+    /// The callback returned [`HeaderTeeAction::Skip`]; no remainder was read.
+    Skipped {
+        header_bytes_read: u64,
+        reached_eof: bool,
+    },
+    /// The header and remainder were streamed once through [`MultiSink`].
+    /// Ownership of `sinks` is returned so callers can inspect, sync, or
+    /// finalize their destinations.
+    Streamed { sinks: Vec<S>, report: TeeReport },
+}
+
+/// Read up to `config.header_bytes` once into a [`HeaderRing`], pass the
+/// captured `&[u8]` prefix to `on_header`, and (when
+/// [`HeaderTeeAction::Tee`] is returned) flush the prefix plus the remaining
+/// bytes of `reader` once through [`MultiSink`] with exact byte accounting.
+///
+/// Use `S = Box<dyn ByteSink>` for heterogeneous destination sets.
+pub fn stream_header_then_tee<R, S, F>(
+    reader: &mut R,
+    config: &HeaderTeeConfig<'_>,
+    budget: &ResourceBudget,
+    on_header: F,
+    on_chunk: Option<ChunkObserver<'_>>,
+) -> ImgResult<HeaderTeeOutcome<S>>
+where
+    R: Read + ?Sized,
+    S: ByteSink,
+    F: FnOnce(&[u8]) -> ImgResult<HeaderTeeAction<S>>,
+{
+    config.tee.validate(budget)?;
+    validate_pool_chunk(&config.transport, config.tee.chunk_bytes)?;
+    config.transport.check_cancel("stream_header_then_tee")?;
+    let mut ring = HeaderRing::with_budget(config.header_bytes, budget)?;
+    let _ = ring.fill_from_reader_with_transport(reader, budget, &config.transport)?;
+    config.transport.check_cancel("stream_header_then_tee")?;
+
+    match on_header(ring.as_slice())? {
+        HeaderTeeAction::Skip => Ok(HeaderTeeOutcome::Skipped {
+            header_bytes_read: ring.len() as u64,
+            reached_eof: ring.reached_eof(),
+        }),
+        HeaderTeeAction::Tee {
+            mut sinks,
+            range_taps,
+        } => {
+            let mut tee = MultiSink::new(config.tee);
+            for range in range_taps {
+                tee.add_range_tap(range)?;
+            }
+            let report = {
+                let mut refs: Vec<&mut dyn ByteSink> =
+                    sinks.iter_mut().map(|s| s as &mut dyn ByteSink).collect();
+                tee.pump_reader_with_transport(
+                    Some(&ring),
+                    reader,
+                    &mut refs,
+                    budget,
+                    &config.transport,
+                    on_chunk,
+                )?
+            };
+            Ok(HeaderTeeOutcome::Streamed { sinks, report })
+        }
+    }
+}
+
+/// [`ByteSource`] counterpart to [`stream_header_then_tee`], enforcing
+/// `budget.max_bytes_read` and a single combined `budget.max_range_requests`
+/// count across header capture and remainder streaming.
+pub fn stream_header_then_tee_source<Src, S, F>(
+    source: &Src,
+    config: &HeaderTeeConfig<'_>,
+    budget: &ResourceBudget,
+    on_header: F,
+    on_chunk: Option<ChunkObserver<'_>>,
+) -> ImgResult<HeaderTeeOutcome<S>>
+where
+    Src: ByteSource + ?Sized,
+    S: ByteSink,
+    F: FnOnce(&[u8]) -> ImgResult<HeaderTeeAction<S>>,
+{
+    config.tee.validate(budget)?;
+    validate_pool_chunk(&config.transport, config.tee.chunk_bytes)?;
+    config
+        .transport
+        .check_cancel("stream_header_then_tee_source")?;
+    let mut ring = HeaderRing::with_budget(config.header_bytes, budget)?;
+    let (_, header_requests) =
+        ring.fill_from_source_with_transport(source, budget, &config.transport)?;
+    config
+        .transport
+        .check_cancel("stream_header_then_tee_source")?;
+
+    match on_header(ring.as_slice())? {
+        HeaderTeeAction::Skip => Ok(HeaderTeeOutcome::Skipped {
+            header_bytes_read: ring.len() as u64,
+            reached_eof: ring.reached_eof(),
+        }),
+        HeaderTeeAction::Tee {
+            mut sinks,
+            range_taps,
+        } => {
+            let mut tee = MultiSink::new(config.tee);
+            for range in range_taps {
+                tee.add_range_tap(range)?;
+            }
+            let input = PumpInput {
+                header: Some(&ring),
+                known_len: source.len(),
+                budget,
+                transport: &config.transport,
+            };
+            let report = {
+                let mut refs: Vec<&mut dyn ByteSink> =
+                    sinks.iter_mut().map(|s| s as &mut dyn ByteSink).collect();
+                tee.pump_source_inner(input, source, header_requests, &mut refs, on_chunk)?
+            };
+            Ok(HeaderTeeOutcome::Streamed { sinks, report })
+        }
+    }
 }
 
 #[cfg(test)]

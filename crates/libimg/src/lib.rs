@@ -1636,3 +1636,15 @@ pub fn develop_raw_with_style_wgpu(
     let norm = libimg_raw::normalize_mosaic_f32(mosaic, params, &eff_budget)?;
     backend.run_graph_bayer_f32(w, h, &norm, &graph, &eff_budget)
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers remain byte-identical.
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_io::{
+    CancellationToken, CopyMethod, CopyReport, DEFAULT_MAX_IN_FLIGHT, DEFAULT_SLAB_BYTES,
+    DEFAULT_STRIPE_BYTES, DEFAULT_TRANSPORT_WORKERS, HeaderTeeAction, HeaderTeeConfig,
+    HeaderTeeOutcome, IoBudget, MAX_SLAB_BYTES, MAX_SLAB_COUNT, MAX_STRIPE_BYTES,
+    MAX_TRANSPORT_IN_FLIGHT, MAX_TRANSPORT_WORKERS, RateLimiter, RateLimiterStats, SharedSlab,
+    SlabHandle, SlabPool, SlabPoolStats, SlabPriority, StripedOptions, StripedReader,
+    StripedReport, TransportContext, copy_file_fast, default_transport_workers,
+    stream_header_then_tee, stream_header_then_tee_source,
+};
