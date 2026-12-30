@@ -4249,3 +4249,911 @@ pub(crate) mod av1_enc_seq_kernels {
         }
     }
 }
+
+/// Strictly FMA-free 4-wide `wasm32` `simd128` kernels for fused pointwise
+/// color grading and 3D tetrahedral LUT evaluation (0-ULP bit-exact with
+/// [`crate::scalar`]).
+pub(crate) mod grade_kernels {
+    use core::arch::wasm32::*;
+    use core::f32::consts::{FRAC_PI_2, PI};
+
+    use super::transpose_4x4_f32;
+    use crate::scalar::{
+        self, GRADE_ATAN_OCT_POLY, GRADE_CBRT_MAGIC, GRADE_CBRT_SMALL, GRADE_COS_POLY,
+        GRADE_EXP2_POLY, GRADE_HUE_NEUTRAL_EPS, GRADE_INV_THREE, GRADE_LOG2_BIAS_BITS,
+        GRADE_LOG2_POLY, GRADE_LUMA_B, GRADE_LUMA_G, GRADE_LUMA_R, GRADE_MAX_SIMD_CURVE_LEN,
+        GRADE_SIN_POLY, GRADE_SQRT_HALF_BITS, GRADE_TWO_POW_24, GRADE_TWO_POW_120,
+        GRADE_TWO_POW_NEG_40, INV_SRGB_SLOPE, L2S_POLY, LINEAR_TO_SRGB_KNEE, S2L_POLY, SRGB_OFFSET,
+        SRGB_SLOPE, SRGB_TO_LINEAR_KNEE,
+    };
+    use crate::{SimdCubeLut3D, SimdGradeParams, SimdHueBands, SimdZoneGrade};
+
+    #[inline(always)]
+    fn sanitize_finite_x4(v: v128) -> v128 {
+        let abs_b = v128_and(v, u32x4_splat(0x7fff_ffff));
+        let fin = u32x4_le(abs_b, u32x4_splat(0x7f7f_ffff));
+        v128_and(v, fin)
+    }
+
+    #[inline(always)]
+    fn clamp_finite_x4(v: v128) -> v128 {
+        let max_b = u32x4_splat(0x7f7f_ffff);
+        let abs_b = v128_and(v, u32x4_splat(0x7fff_ffff));
+        let fin = u32x4_le(abs_b, max_b);
+        let is_inf = u32x4_eq(abs_b, u32x4_splat(0x7f80_0000));
+        let sign = v128_and(v, u32x4_splat(0x8000_0000));
+        let sat = v128_and(is_inf, v128_or(sign, max_b));
+        v128_bitselect(v, sat, fin)
+    }
+
+    #[inline(always)]
+    fn max0_pos_x4(v: v128) -> v128 {
+        v128_and(v, f32x4_gt(v, f32x4_splat(0.0)))
+    }
+
+    #[inline(always)]
+    fn clamp01_pos_x4(v: v128) -> v128 {
+        let one = f32x4_splat(1.0);
+        let hi = v128_bitselect(v, one, f32x4_lt(v, one));
+        v128_and(hi, f32x4_gt(v, f32x4_splat(0.0)))
+    }
+
+    #[inline(always)]
+    fn smoothstep01_x4(t: v128) -> v128 {
+        let u = clamp01_pos_x4(t);
+        let u2 = f32x4_mul(u, u);
+        let k = f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), u));
+        f32x4_mul(u2, k)
+    }
+
+    #[inline(always)]
+    fn mul_add_sep(a: v128, b: v128, c: v128) -> v128 {
+        f32x4_add(f32x4_mul(a, b), c)
+    }
+
+    #[inline(always)]
+    fn horner4_x4(x: v128, c: &[f32; 4]) -> v128 {
+        let mut acc = f32x4_splat(c[3]);
+        acc = mul_add_sep(acc, x, f32x4_splat(c[2]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[1]));
+        mul_add_sep(acc, x, f32x4_splat(c[0]))
+    }
+
+    #[inline(always)]
+    fn horner5_x4(x: v128, c: &[f32; 5]) -> v128 {
+        let mut acc = f32x4_splat(c[4]);
+        acc = mul_add_sep(acc, x, f32x4_splat(c[3]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[2]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[1]));
+        mul_add_sep(acc, x, f32x4_splat(c[0]))
+    }
+
+    #[inline(always)]
+    fn horner7_x4(x: v128, c: &[f32; 7]) -> v128 {
+        let mut acc = f32x4_splat(c[6]);
+        acc = mul_add_sep(acc, x, f32x4_splat(c[5]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[4]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[3]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[2]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[1]));
+        mul_add_sep(acc, x, f32x4_splat(c[0]))
+    }
+
+    #[inline(always)]
+    fn horner8_x4(x: v128, c: &[f32; 8]) -> v128 {
+        let mut acc = f32x4_splat(c[7]);
+        acc = mul_add_sep(acc, x, f32x4_splat(c[6]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[5]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[4]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[3]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[2]));
+        acc = mul_add_sep(acc, x, f32x4_splat(c[1]));
+        mul_add_sep(acc, x, f32x4_splat(c[0]))
+    }
+
+    #[inline(always)]
+    fn load_rgba_soa_x4(chunk: &[[f32; 4]; 4]) -> [v128; 4] {
+        let p = chunk.as_ptr().cast::<v128>();
+        // SAFETY: `chunk` holds 4 contiguous `[f32; 4]` pixels (64 readable bytes);
+        // `v128_load` permits unaligned addresses.
+        let (r0, r1, r2, r3) = unsafe {
+            (
+                v128_load(p),
+                v128_load(p.add(1)),
+                v128_load(p.add(2)),
+                v128_load(p.add(3)),
+            )
+        };
+        transpose_4x4_f32(r0, r1, r2, r3)
+    }
+
+    #[inline(always)]
+    fn store_rgba_soa_x4(chunk: &mut [[f32; 4]; 4], r: v128, g: v128, b: v128, a: v128) {
+        let [p0, p1, p2, p3] = transpose_4x4_f32(r, g, b, a);
+        let p = chunk.as_mut_ptr().cast::<v128>();
+        // SAFETY: `chunk` holds 4 contiguous `[f32; 4]` pixels (64 writable bytes);
+        // `v128_store` permits unaligned addresses.
+        unsafe {
+            v128_store(p, p0);
+            v128_store(p.add(1), p1);
+            v128_store(p.add(2), p2);
+            v128_store(p.add(3), p3);
+        }
+    }
+
+    #[inline(always)]
+    fn linear_to_srgb_unit_x4(v: v128) -> v128 {
+        let pos = max0_pos_x4(v);
+        let lin = f32x4_mul(pos, f32x4_splat(SRGB_SLOPE));
+        let t = f32x4_sqrt(f32x4_sqrt(pos));
+        let curve = f32x4_min(horner8_x4(t, &L2S_POLY), f32x4_splat(1.0));
+        v128_bitselect(lin, curve, f32x4_le(pos, f32x4_splat(LINEAR_TO_SRGB_KNEE)))
+    }
+
+    #[inline(always)]
+    fn srgb_to_linear_unit_x4(v: v128) -> v128 {
+        let pos = max0_pos_x4(v);
+        let lin = f32x4_mul(pos, f32x4_splat(INV_SRGB_SLOPE));
+        let u = f32x4_add(pos, f32x4_splat(SRGB_OFFSET));
+        let t = f32x4_sqrt(u);
+        let curve = f32x4_min(
+            f32x4_mul(f32x4_mul(u, u), horner8_x4(t, &S2L_POLY)),
+            f32x4_splat(1.0),
+        );
+        v128_bitselect(lin, curve, f32x4_le(pos, f32x4_splat(SRGB_TO_LINEAR_KNEE)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn linear_to_srgb_slow_x4(v: v128) -> v128 {
+        f32x4(
+            scalar::grade_linear_to_srgb(f32x4_extract_lane::<0>(v)),
+            scalar::grade_linear_to_srgb(f32x4_extract_lane::<1>(v)),
+            scalar::grade_linear_to_srgb(f32x4_extract_lane::<2>(v)),
+            scalar::grade_linear_to_srgb(f32x4_extract_lane::<3>(v)),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn srgb_to_linear_clamped_slow_x4(v: v128) -> v128 {
+        f32x4(
+            scalar::grade_clamp_finite(scalar::grade_srgb_to_linear(f32x4_extract_lane::<0>(v))),
+            scalar::grade_clamp_finite(scalar::grade_srgb_to_linear(f32x4_extract_lane::<1>(v))),
+            scalar::grade_clamp_finite(scalar::grade_srgb_to_linear(f32x4_extract_lane::<2>(v))),
+            scalar::grade_clamp_finite(scalar::grade_srgb_to_linear(f32x4_extract_lane::<3>(v))),
+        )
+    }
+
+    #[inline(always)]
+    fn linear_to_srgb_x4(v: v128) -> v128 {
+        if v128_any_true(f32x4_gt(v, f32x4_splat(1.0))) {
+            return linear_to_srgb_slow_x4(v);
+        }
+        linear_to_srgb_unit_x4(v)
+    }
+
+    #[inline(always)]
+    fn srgb_to_linear_clamped_x4(v: v128, lane_mask: u8) -> v128 {
+        if (u32x4_bitmask(f32x4_gt(v, f32x4_splat(1.0))) & lane_mask) != 0 {
+            return srgb_to_linear_clamped_slow_x4(v);
+        }
+        srgb_to_linear_unit_x4(v)
+    }
+
+    #[inline(always)]
+    fn fast_pow_pos_x4(x: v128, p: v128) -> v128 {
+        let one = f32x4_splat(1.0);
+        let pos = f32x4_gt(x, f32x4_splat(0.0));
+        let ne1 = f32x4_ne(p, one);
+        let active = v128_and(pos, ne1);
+        let xs = v128_bitselect(x, one, pos);
+
+        let sub = f32x4_lt(xs, f32x4_splat(f32::MIN_POSITIVE));
+        let xn = v128_bitselect(f32x4_mul(xs, f32x4_splat(GRADE_TWO_POW_24)), xs, sub);
+        let e_bias = v128_and(sub, i32x4_splat(-24));
+
+        let adj = u32x4_add(xn, u32x4_splat(GRADE_LOG2_BIAS_BITS));
+        let bias127 = i32x4_splat(127);
+        let e = i32x4_add(i32x4_sub(u32x4_shr(adj, 23), bias127), e_bias);
+        let m = u32x4_add(
+            v128_and(adj, u32x4_splat(0x007f_ffff)),
+            u32x4_splat(GRADE_SQRT_HALF_BITS),
+        );
+        let u = f32x4_div(f32x4_sub(m, one), f32x4_add(m, one));
+        let u2 = f32x4_mul(u, u);
+        let l2 = f32x4_add(
+            f32x4_convert_i32x4(e),
+            f32x4_mul(u, horner4_x4(u2, &GRADE_LOG2_POLY)),
+        );
+        let y = f32x4_mul(p, l2);
+
+        let lo = f32x4_splat(-150.0);
+        let hi = f32x4_splat(128.0);
+        let ge_lo = f32x4_ge(y, lo);
+        let ge_hi = f32x4_ge(y, hi);
+        let yc = v128_bitselect(hi, v128_bitselect(y, lo, ge_lo), ge_hi);
+
+        let kf = f32x4_floor(f32x4_add(yc, f32x4_splat(0.5)));
+        let r = f32x4_sub(yc, kf);
+        let poly = horner7_x4(r, &GRADE_EXP2_POLY);
+        let k = i32x4_trunc_sat_f32x4(kf);
+        let k_hi = i32x4_shr(k, 1);
+        let k_lo = i32x4_sub(k, k_hi);
+        let s_hi = i32x4_shl(i32x4_add(k_hi, bias127), 23);
+        let s_lo = i32x4_shl(i32x4_add(k_lo, bias127), 23);
+        let res = clamp_finite_x4(f32x4_mul(f32x4_mul(poly, s_hi), s_lo));
+        let res = v128_and(res, ge_lo);
+        let res = v128_bitselect(f32x4_splat(f32::MAX), res, ge_hi);
+        v128_bitselect(res, x, active)
+    }
+
+    #[inline(always)]
+    fn div3_u32_x4(u: v128) -> v128 {
+        let magic = u32x4_splat(0xAAAA_AAAB);
+        let lo = u64x2_shr(u64x2_extmul_low_u32x4(u, magic), 33);
+        let hi = u64x2_shr(u64x2_extmul_high_u32x4(u, magic), 33);
+        i32x4_shuffle::<0, 2, 4, 6>(lo, hi)
+    }
+
+    #[inline(always)]
+    fn fast_cbrt_nonneg_x4(x: v128) -> v128 {
+        let pos = f32x4_gt(x, f32x4_splat(0.0));
+        let xp = v128_and(x, pos);
+        let small = f32x4_lt(xp, f32x4_splat(GRADE_CBRT_SMALL));
+        let xs = v128_bitselect(f32x4_mul(xp, f32x4_splat(GRADE_TWO_POW_120)), xp, small);
+        let mut y = u32x4_add(div3_u32_x4(xs), u32x4_splat(GRADE_CBRT_MAGIC));
+        let two = f32x4_splat(2.0);
+        let inv3 = f32x4_splat(GRADE_INV_THREE);
+        y = f32x4_mul(
+            f32x4_add(f32x4_mul(two, y), f32x4_div(xs, f32x4_mul(y, y))),
+            inv3,
+        );
+        y = f32x4_mul(
+            f32x4_add(f32x4_mul(two, y), f32x4_div(xs, f32x4_mul(y, y))),
+            inv3,
+        );
+        let ys = v128_bitselect(f32x4_mul(y, f32x4_splat(GRADE_TWO_POW_NEG_40)), y, small);
+        v128_and(ys, pos)
+    }
+
+    #[inline(always)]
+    fn atan2_octants_x4(b: v128, a: v128) -> v128 {
+        let zero = f32x4_splat(0.0);
+        let ax = f32x4_abs(a);
+        let ay = f32x4_abs(b);
+        let swap = f32x4_gt(ay, ax);
+        let mn = v128_bitselect(ax, ay, swap);
+        let mx = v128_bitselect(ay, ax, swap);
+        let mx_pos = f32x4_gt(mx, zero);
+        let denom = v128_bitselect(mx, f32x4_splat(1.0), mx_pos);
+        let z = v128_and(f32x4_div(mn, denom), mx_pos);
+        let z2 = f32x4_mul(z, z);
+        let mut t = clamp01_pos_x4(f32x4_mul(z, horner7_x4(z2, &GRADE_ATAN_OCT_POLY)));
+        t = v128_bitselect(f32x4_sub(f32x4_splat(2.0), t), t, swap);
+        t = v128_bitselect(f32x4_sub(f32x4_splat(4.0), t), t, f32x4_lt(a, zero));
+        let eight = f32x4_splat(8.0);
+        t = v128_bitselect(f32x4_sub(eight, t), t, f32x4_lt(b, zero));
+        v128_andnot(t, f32x4_ge(t, eight))
+    }
+
+    #[inline(always)]
+    fn sincos_poly_x4(angle: v128) -> (v128, v128) {
+        let sign_mask = u32x4_splat(0x8000_0000);
+        let abs_a = f32x4_abs(angle);
+        let flip = f32x4_gt(abs_a, f32x4_splat(FRAC_PI_2));
+        let signed_pi = v128_or(f32x4_splat(PI), v128_and(angle, sign_mask));
+        let r = v128_bitselect(f32x4_sub(signed_pi, angle), angle, flip);
+        let r2 = f32x4_mul(r, r);
+        let s = f32x4_mul(r, horner5_x4(r2, &GRADE_SIN_POLY));
+        let c0 = horner5_x4(r2, &GRADE_COS_POLY);
+        let c = v128_xor(c0, v128_and(flip, sign_mask));
+        (s, c)
+    }
+
+    #[inline(always)]
+    fn apply_lgg_x4(
+        x: v128,
+        lift: v128,
+        gain: v128,
+        offset: v128,
+        gamma: v128,
+        do_gamma: bool,
+    ) -> v128 {
+        let omx = f32x4_sub(f32x4_splat(1.0), clamp01_pos_x4(x));
+        let lifted = f32x4_add(x, f32x4_mul(lift, omx));
+        let x1 = clamp_finite_x4(f32x4_add(f32x4_mul(gain, lifted), offset));
+        if do_gamma {
+            fast_pow_pos_x4(x1, gamma)
+        } else {
+            x1
+        }
+    }
+
+    #[inline(always)]
+    fn blend3_x4(ws: v128, wm: v128, wh: v128, s: f32, m: f32, h: f32) -> v128 {
+        f32x4_add(
+            f32x4_add(f32x4_mul(ws, f32x4_splat(s)), f32x4_mul(wm, f32x4_splat(m))),
+            f32x4_mul(wh, f32x4_splat(h)),
+        )
+    }
+
+    #[inline(always)]
+    fn eval_zones_x4(mut rgb: [v128; 3], z: &SimdZoneGrade) -> [v128; 3] {
+        let one = f32x4_splat(1.0);
+        if z.has_zoned {
+            let y = blend3_x4(
+                rgb[0],
+                rgb[1],
+                rgb[2],
+                GRADE_LUMA_R,
+                GRADE_LUMA_G,
+                GRADE_LUMA_B,
+            );
+            let yc = clamp01_pos_x4(y);
+            let yb = clamp01_pos_x4(f32x4_add(yc, f32x4_splat(z.balance_shift)));
+            let inv_span = f32x4_splat(z.inv_span);
+            let ws0 = f32x4_sub(
+                one,
+                smoothstep01_x4(f32x4_mul(
+                    f32x4_sub(yb, f32x4_splat(z.shadow_edge0)),
+                    inv_span,
+                )),
+            );
+            let wh0 = smoothstep01_x4(f32x4_mul(
+                f32x4_sub(yb, f32x4_splat(z.highlight_edge0)),
+                inv_span,
+            ));
+            let sh = f32x4_add(ws0, wh0);
+            let over = f32x4_gt(sh, one);
+            let (ws, wm, wh) = if v128_any_true(over) {
+                let inv = f32x4_div(one, v128_bitselect(sh, one, over));
+                (
+                    v128_bitselect(f32x4_mul(ws0, inv), ws0, over),
+                    v128_andnot(f32x4_sub(one, sh), over),
+                    v128_bitselect(f32x4_mul(wh0, inv), wh0, over),
+                )
+            } else {
+                (ws0, f32x4_sub(one, sh), wh0)
+            };
+            for (c, ch) in rgb.iter_mut().enumerate() {
+                let lift = blend3_x4(
+                    ws,
+                    wm,
+                    wh,
+                    z.shadows.lift[c],
+                    z.midtones.lift[c],
+                    z.highlights.lift[c],
+                );
+                let gain = blend3_x4(
+                    ws,
+                    wm,
+                    wh,
+                    z.shadows.gain[c],
+                    z.midtones.gain[c],
+                    z.highlights.gain[c],
+                );
+                let off = blend3_x4(
+                    ws,
+                    wm,
+                    wh,
+                    z.shadows.offset[c],
+                    z.midtones.offset[c],
+                    z.highlights.offset[c],
+                );
+                let gamma = if z.has_zoned_gamma {
+                    blend3_x4(
+                        ws,
+                        wm,
+                        wh,
+                        z.shadows.gamma[c],
+                        z.midtones.gamma[c],
+                        z.highlights.gamma[c],
+                    )
+                } else {
+                    one
+                };
+                *ch = apply_lgg_x4(*ch, lift, gain, off, gamma, z.has_zoned_gamma);
+            }
+        }
+        if z.has_global {
+            for (c, ch) in rgb.iter_mut().enumerate() {
+                *ch = apply_lgg_x4(
+                    *ch,
+                    f32x4_splat(z.global.lift[c]),
+                    f32x4_splat(z.global.gain[c]),
+                    f32x4_splat(z.global.offset[c]),
+                    f32x4_splat(z.global.gamma[c]),
+                    z.has_global_gamma && z.global.gamma[c] != 1.0,
+                );
+            }
+        }
+        rgb
+    }
+
+    #[inline(always)]
+    fn gather_band8_x4(tbl: &[f32; 8], idx: [usize; 4]) -> v128 {
+        f32x4(tbl[idx[0]], tbl[idx[1]], tbl[idx[2]], tbl[idx[3]])
+    }
+
+    #[inline(always)]
+    fn eval_hue_bands_x4(rgb: [v128; 3], hb: &SimdHueBands) -> [v128; 3] {
+        let r = max0_pos_x4(rgb[0]);
+        let g = max0_pos_x4(rgb[1]);
+        let b = max0_pos_x4(rgb[2]);
+
+        let l = clamp_finite_x4(blend3_x4(
+            r,
+            g,
+            b,
+            0.412_221_46,
+            0.536_332_55,
+            0.051_445_995,
+        ));
+        let m = clamp_finite_x4(blend3_x4(r, g, b, 0.211_903_5, 0.680_699_5, 0.107_396_96));
+        let s = clamp_finite_x4(blend3_x4(r, g, b, 0.088_302_46, 0.281_718_85, 0.629_978_7));
+
+        let l_ = fast_cbrt_nonneg_x4(l);
+        let m_ = fast_cbrt_nonneg_x4(m);
+        let s_ = fast_cbrt_nonneg_x4(s);
+
+        let ok_l = f32x4_sub(
+            f32x4_add(
+                f32x4_mul(l_, f32x4_splat(0.210_454_26)),
+                f32x4_mul(m_, f32x4_splat(0.793_617_8)),
+            ),
+            f32x4_mul(s_, f32x4_splat(0.004_072_047)),
+        );
+        let ok_a = f32x4_add(
+            f32x4_sub(
+                f32x4_mul(l_, f32x4_splat(1.977_998_5)),
+                f32x4_mul(m_, f32x4_splat(2.428_592_2)),
+            ),
+            f32x4_mul(s_, f32x4_splat(0.450_593_7)),
+        );
+        let ok_b = f32x4_sub(
+            f32x4_add(
+                f32x4_mul(l_, f32x4_splat(0.025_904_037)),
+                f32x4_mul(m_, f32x4_splat(0.782_771_77)),
+            ),
+            f32x4_mul(s_, f32x4_splat(0.808_675_77)),
+        );
+
+        let chroma = f32x4_sqrt(f32x4_add(f32x4_mul(ok_a, ok_a), f32x4_mul(ok_b, ok_b)));
+        let active = f32x4_gt(chroma, f32x4_splat(GRADE_HUE_NEUTRAL_EPS));
+
+        let oct = atan2_octants_x4(ok_b, ok_a);
+        let kf = f32x4_floor(oct);
+        let ki = v128_and(u32x4_trunc_sat_f32x4(kf), u32x4_splat(7));
+        let k0 = [
+            (u32x4_extract_lane::<0>(ki) as usize) & 7,
+            (u32x4_extract_lane::<1>(ki) as usize) & 7,
+            (u32x4_extract_lane::<2>(ki) as usize) & 7,
+            (u32x4_extract_lane::<3>(ki) as usize) & 7,
+        ];
+        let k1 = [
+            (k0[0] + 1) & 7,
+            (k0[1] + 1) & 7,
+            (k0[2] + 1) & 7,
+            (k0[3] + 1) & 7,
+        ];
+        let frac = f32x4_sub(oct, kf);
+        let half = f32x4_splat(0.5);
+        let sr = f32x4_mul(f32x4_sub(frac, half), f32x4_splat(PI));
+        let sr2 = f32x4_mul(sr, sr);
+        let w1 = clamp01_pos_x4(f32x4_add(
+            half,
+            f32x4_mul(half, f32x4_mul(sr, horner5_x4(sr2, &GRADE_SIN_POLY))),
+        ));
+        let one = f32x4_splat(1.0);
+        let w0 = f32x4_sub(one, w1);
+
+        let dh = f32x4_add(
+            f32x4_mul(gather_band8_x4(&hb.hue_shift_rad, k0), w0),
+            f32x4_mul(gather_band8_x4(&hb.hue_shift_rad, k1), w1),
+        );
+        let sat = f32x4_add(
+            f32x4_mul(gather_band8_x4(&hb.sat_scale, k0), w0),
+            f32x4_mul(gather_band8_x4(&hb.sat_scale, k1), w1),
+        );
+        let dl = f32x4_add(
+            f32x4_mul(gather_band8_x4(&hb.luma_shift, k0), w0),
+            f32x4_mul(gather_band8_x4(&hb.luma_shift, k1), w1),
+        );
+
+        let gate = if hb.inv_chroma_gate > 0.0 {
+            smoothstep01_x4(f32x4_mul(chroma, f32x4_splat(hb.inv_chroma_gate)))
+        } else {
+            one
+        };
+        let (sin_dh, cos_dh) = sincos_poly_x4(dh);
+        let ra = f32x4_mul(
+            f32x4_sub(f32x4_mul(ok_a, cos_dh), f32x4_mul(ok_b, sin_dh)),
+            sat,
+        );
+        let rb = f32x4_mul(
+            f32x4_add(f32x4_mul(ok_a, sin_dh), f32x4_mul(ok_b, cos_dh)),
+            sat,
+        );
+        let rl = max0_pos_x4(f32x4_add(ok_l, f32x4_mul(dl, gate)));
+
+        let nl = v128_bitselect(rl, ok_l, active);
+        let na = v128_bitselect(ra, ok_a, active);
+        let nb = v128_bitselect(rb, ok_b, active);
+
+        let il_ = max0_pos_x4(f32x4_add(
+            f32x4_add(nl, f32x4_mul(na, f32x4_splat(0.396_337_78))),
+            f32x4_mul(nb, f32x4_splat(0.215_803_76)),
+        ));
+        let im_ = max0_pos_x4(f32x4_sub(
+            f32x4_sub(nl, f32x4_mul(na, f32x4_splat(0.105_561_346))),
+            f32x4_mul(nb, f32x4_splat(0.063_854_17)),
+        ));
+        let is_ = max0_pos_x4(f32x4_sub(
+            f32x4_sub(nl, f32x4_mul(na, f32x4_splat(0.089_484_18))),
+            f32x4_mul(nb, f32x4_splat(1.291_485_5)),
+        ));
+
+        let il = clamp_finite_x4(f32x4_mul(f32x4_mul(il_, il_), il_));
+        let im = clamp_finite_x4(f32x4_mul(f32x4_mul(im_, im_), im_));
+        let is = clamp_finite_x4(f32x4_mul(f32x4_mul(is_, is_), is_));
+
+        [
+            max0_pos_x4(clamp_finite_x4(f32x4_add(
+                f32x4_sub(
+                    f32x4_mul(il, f32x4_splat(4.076_741_7)),
+                    f32x4_mul(im, f32x4_splat(3.307_711_6)),
+                ),
+                f32x4_mul(is, f32x4_splat(0.230_969_94)),
+            ))),
+            max0_pos_x4(clamp_finite_x4(f32x4_sub(
+                f32x4_add(
+                    f32x4_mul(il, f32x4_splat(-1.268_438)),
+                    f32x4_mul(im, f32x4_splat(2.609_757_4)),
+                ),
+                f32x4_mul(is, f32x4_splat(0.341_319_38)),
+            ))),
+            max0_pos_x4(clamp_finite_x4(f32x4_add(
+                f32x4_sub(
+                    f32x4_mul(il, f32x4_splat(-0.004_196_086_3)),
+                    f32x4_mul(im, f32x4_splat(0.703_418_6)),
+                ),
+                f32x4_mul(is, f32x4_splat(1.707_614_7)),
+            ))),
+        ]
+    }
+
+    #[inline(always)]
+    fn split_coord_x4(u: v128, last: u32) -> (v128, v128) {
+        let scaled = f32x4_mul(u, f32x4_splat(last as f32));
+        let idx_raw = u32x4_trunc_sat_f32x4(scaled);
+        let last_m1 = u32x4_splat(last - 1);
+        let at_end = u32x4_gt(idx_raw, last_m1);
+        let idx = u32x4_min(idx_raw, last_m1);
+        let frac_raw = clamp01_pos_x4(f32x4_sub(scaled, f32x4_convert_u32x4(idx_raw)));
+        let frac = v128_bitselect(f32x4_splat(1.0), frac_raw, at_end);
+        (idx, frac)
+    }
+
+    /// # Safety
+    /// Caller must ensure `2 <= table.len() <= GRADE_MAX_SIMD_CURVE_LEN`.
+    #[inline(always)]
+    unsafe fn eval_lut1d_x4(table: &[f32], x: v128) -> v128 {
+        let last = (table.len() - 1) as u32;
+        let u = clamp01_pos_x4(sanitize_finite_x4(x));
+        let (idx_v, frac) = split_coord_x4(u, last);
+        let i0 = u32x4_extract_lane::<0>(idx_v) as usize;
+        let i1 = u32x4_extract_lane::<1>(idx_v) as usize;
+        let i2 = u32x4_extract_lane::<2>(idx_v) as usize;
+        let i3 = u32x4_extract_lane::<3>(idx_v) as usize;
+        let tp = table.as_ptr();
+        // SAFETY: `u` is in `[0.0, 1.0]` and `1 <= last < 2^24`, so each index
+        // lies in `0..=last - 1` and `i + 1 < table.len()`.
+        let (lo_v, hi_v) = unsafe {
+            (
+                f32x4(*tp.add(i0), *tp.add(i1), *tp.add(i2), *tp.add(i3)),
+                f32x4(
+                    *tp.add(i0 + 1),
+                    *tp.add(i1 + 1),
+                    *tp.add(i2 + 1),
+                    *tp.add(i3 + 1),
+                ),
+            )
+        };
+        let omf = f32x4_sub(f32x4_splat(1.0), frac);
+        clamp_finite_x4(f32x4_add(f32x4_mul(lo_v, omf), f32x4_mul(hi_v, frac)))
+    }
+
+    #[inline(always)]
+    fn normalize_lut_channel_x4(v: v128, c: usize, lut: &SimdCubeLut3D<'_>) -> v128 {
+        if lut.unit_domain {
+            return clamp01_pos_x4(sanitize_finite_x4(v));
+        }
+        f32x4(
+            scalar::grade_normalize_lut_channel(f32x4_extract_lane::<0>(v), c, lut),
+            scalar::grade_normalize_lut_channel(f32x4_extract_lane::<1>(v), c, lut),
+            scalar::grade_normalize_lut_channel(f32x4_extract_lane::<2>(v), c, lut),
+            scalar::grade_normalize_lut_channel(f32x4_extract_lane::<3>(v), c, lut),
+        )
+    }
+
+    /// # Safety
+    /// `idx + 1 < entries_len` and `ep` points to `entries_len * 3` readable `f32`s.
+    #[inline(always)]
+    unsafe fn load_rgb3_interior(ep: *const f32, idx: usize) -> v128 {
+        // SAFETY: `idx <= entries_len - 2`, so `idx * 3 + 4 <= entries_len * 3 - 2`;
+        // `v128_load` permits unaligned addresses.
+        unsafe { v128_load(ep.add(idx * 3).cast::<v128>()) }
+    }
+
+    /// # Safety
+    /// `idx < entries_len` and `ep` points to `entries_len * 3` readable `f32`s.
+    #[inline(always)]
+    unsafe fn load_rgb3_any(ep: *const f32, entries_len: usize, idx: usize) -> v128 {
+        if idx + 1 < entries_len {
+            // SAFETY: `idx + 1 < entries_len`, so `idx * 3 + 4 <= entries_len * 3 - 2`.
+            unsafe { v128_load(ep.add(idx * 3).cast::<v128>()) }
+        } else {
+            // SAFETY: `idx < entries_len`, so `idx * 3 + 0..3` are in bounds.
+            unsafe {
+                let p = ep.add(idx * 3);
+                f32x4(*p, *p.add(1), *p.add(2), 0.0)
+            }
+        }
+    }
+
+    /// # Safety
+    /// `scalar::grade_lut_valid(lut)` must hold.
+    #[inline(always)]
+    unsafe fn eval_lut3d_store_x4(
+        chunk: &mut [[f32; 4]; 4],
+        r: v128,
+        g: v128,
+        b: v128,
+        a: v128,
+        lut: &SimdCubeLut3D<'_>,
+    ) {
+        if lut.strength == 0.0 {
+            store_rgba_soa_x4(chunk, r, g, b, a);
+            return;
+        }
+        let (er, eg, eb) = if lut.srgb {
+            (
+                linear_to_srgb_x4(r),
+                linear_to_srgb_x4(g),
+                linear_to_srgb_x4(b),
+            )
+        } else {
+            (r, g, b)
+        };
+        let ur = normalize_lut_channel_x4(er, 0, lut);
+        let ug = normalize_lut_channel_x4(eg, 1, lut);
+        let ub = normalize_lut_channel_x4(eb, 2, lut);
+
+        let n = lut.size as u32;
+        let n2 = n * n;
+        let last = n - 1;
+        let (ir, dx) = split_coord_x4(ur, last);
+        let (ig, dy) = split_coord_x4(ug, last);
+        let (ib, dz) = split_coord_x4(ub, last);
+
+        let ox = u32x4_splat(1);
+        let oy = u32x4_splat(n);
+        let oz = u32x4_splat(n2);
+        let base_v = u32x4_add(u32x4_add(ir, u32x4_mul(ig, oy)), u32x4_mul(ib, oz));
+
+        let c_xy = f32x4_ge(dx, dy);
+        let c_yz = f32x4_ge(dy, dz);
+        let c_xz = f32x4_ge(dx, dz);
+        let n_xy = v128_not(c_xy);
+        let n_yz = v128_not(c_yz);
+        let n_xz = v128_not(c_xz);
+
+        let i1_v = u32x4_add(
+            u32x4_add(
+                v128_and(v128_and(c_xy, c_xz), ox),
+                v128_and(v128_and(n_xy, c_yz), oy),
+            ),
+            v128_and(v128_and(n_xz, n_yz), oz),
+        );
+        let i2_v = u32x4_add(
+            u32x4_add(
+                v128_and(v128_or(c_xy, c_xz), ox),
+                v128_and(v128_or(n_xy, c_yz), oy),
+            ),
+            v128_and(v128_or(n_xz, n_yz), oz),
+        );
+
+        let hi_xy = f32x4_max(dx, dy);
+        let lo_xy = f32x4_min(dx, dy);
+        let d_max = f32x4_max(hi_xy, dz);
+        let d_mid = f32x4_max(lo_xy, f32x4_min(hi_xy, dz));
+        let d_min = f32x4_min(lo_xy, dz);
+
+        let w0_v = f32x4_sub(f32x4_splat(1.0), d_max);
+        let w1_v = f32x4_sub(d_max, d_mid);
+        let w2_v = f32x4_sub(d_mid, d_min);
+        let w3_v = d_min;
+
+        let base_a = [
+            u32x4_extract_lane::<0>(base_v) as usize,
+            u32x4_extract_lane::<1>(base_v) as usize,
+            u32x4_extract_lane::<2>(base_v) as usize,
+            u32x4_extract_lane::<3>(base_v) as usize,
+        ];
+        let i1_a = [
+            u32x4_extract_lane::<0>(i1_v) as usize,
+            u32x4_extract_lane::<1>(i1_v) as usize,
+            u32x4_extract_lane::<2>(i1_v) as usize,
+            u32x4_extract_lane::<3>(i1_v) as usize,
+        ];
+        let i2_a = [
+            u32x4_extract_lane::<0>(i2_v) as usize,
+            u32x4_extract_lane::<1>(i2_v) as usize,
+            u32x4_extract_lane::<2>(i2_v) as usize,
+            u32x4_extract_lane::<3>(i2_v) as usize,
+        ];
+        let w0_a = [
+            f32x4_extract_lane::<0>(w0_v),
+            f32x4_extract_lane::<1>(w0_v),
+            f32x4_extract_lane::<2>(w0_v),
+            f32x4_extract_lane::<3>(w0_v),
+        ];
+        let w1_a = [
+            f32x4_extract_lane::<0>(w1_v),
+            f32x4_extract_lane::<1>(w1_v),
+            f32x4_extract_lane::<2>(w1_v),
+            f32x4_extract_lane::<3>(w1_v),
+        ];
+        let w2_a = [
+            f32x4_extract_lane::<0>(w2_v),
+            f32x4_extract_lane::<1>(w2_v),
+            f32x4_extract_lane::<2>(w2_v),
+            f32x4_extract_lane::<3>(w2_v),
+        ];
+        let w3_a = [
+            f32x4_extract_lane::<0>(w3_v),
+            f32x4_extract_lane::<1>(w3_v),
+            f32x4_extract_lane::<2>(w3_v),
+            f32x4_extract_lane::<3>(w3_v),
+        ];
+        let alpha_a = [
+            u32x4_extract_lane::<0>(a),
+            u32x4_extract_lane::<1>(a),
+            u32x4_extract_lane::<2>(a),
+            u32x4_extract_lane::<3>(a),
+        ];
+
+        let need_blend = lut.strength != 1.0;
+        let src_px = if need_blend {
+            transpose_4x4_f32(r, g, b, a)
+        } else {
+            [f32x4_splat(0.0); 4]
+        };
+        let s_v = f32x4_splat(lut.strength);
+        let oms_v = f32x4_splat(1.0 - lut.strength);
+        let ep = lut.entries.as_ptr().cast::<f32>();
+        let elen = lut.entries.len();
+        let o111 = 1 + lut.size + lut.size * lut.size;
+        let dp = chunk.as_mut_ptr().cast::<v128>();
+
+        for k in 0..4 {
+            let b0 = base_a[k];
+            // SAFETY: caller verified `grade_lut_valid(lut)` and `ir, ig, ib <= n - 2`,
+            // so `b0 + o111 <= n^3 - 1 < elen` and `b0`, `b0 + i1`, `b0 + i2 <= elen - 2`.
+            let (va, vb, vc, vd) = unsafe {
+                (
+                    load_rgb3_interior(ep, b0),
+                    load_rgb3_interior(ep, b0 + i1_a[k]),
+                    load_rgb3_interior(ep, b0 + i2_a[k]),
+                    load_rgb3_any(ep, elen, b0 + o111),
+                )
+            };
+            let sum = f32x4_add(
+                f32x4_add(
+                    f32x4_add(
+                        f32x4_mul(f32x4_splat(w0_a[k]), va),
+                        f32x4_mul(f32x4_splat(w1_a[k]), vb),
+                    ),
+                    f32x4_mul(f32x4_splat(w2_a[k]), vc),
+                ),
+                f32x4_mul(f32x4_splat(w3_a[k]), vd),
+            );
+            let mut out = clamp_finite_x4(sum);
+            if lut.srgb {
+                out = srgb_to_linear_clamped_x4(out, 0b0111);
+            }
+            if need_blend {
+                out = clamp_finite_x4(f32x4_add(f32x4_mul(src_px[k], oms_v), f32x4_mul(out, s_v)));
+            }
+            // Replace alpha as raw `u32` bits so NaN payloads/signs stay verbatim.
+            let merged = u32x4_replace_lane::<3>(out, alpha_a[k]);
+            // SAFETY: `k < 4`, so `dp.add(k)` is within the 64 writable bytes of `chunk`.
+            unsafe { v128_store(dp.add(k), merged) };
+        }
+    }
+
+    pub(crate) fn cube_lut_3d_tetra_rgba_f32(pixels: &mut [[f32; 4]], lut: &SimdCubeLut3D<'_>) {
+        if !scalar::grade_lut_valid(lut) {
+            return;
+        }
+        let pre_sanitize = lut.srgb || lut.strength != 1.0;
+        let (chunks, tail) = pixels.as_chunks_mut::<4>();
+        for chunk in chunks {
+            let [r0, g0, b0, a] = load_rgba_soa_x4(chunk);
+            let (r, g, b) = if pre_sanitize {
+                (
+                    sanitize_finite_x4(r0),
+                    sanitize_finite_x4(g0),
+                    sanitize_finite_x4(b0),
+                )
+            } else {
+                (r0, g0, b0)
+            };
+            // SAFETY: `grade_lut_valid(lut)` was checked above.
+            unsafe { eval_lut3d_store_x4(chunk, r, g, b, a, lut) };
+        }
+        if !tail.is_empty() {
+            scalar::cube_lut_3d_tetra_rgba_f32(tail, lut);
+        }
+    }
+
+    pub(crate) fn pointwise_grade_rgba_f32(pixels: &mut [[f32; 4]], params: &SimdGradeParams<'_>) {
+        if params
+            .curves
+            .iter()
+            .any(|c| c.len() > GRADE_MAX_SIMD_CURVE_LEN)
+        {
+            scalar::pointwise_grade_rgba_f32(pixels, params);
+            return;
+        }
+        let active_lut = scalar::grade_active_lut(params);
+        let (chunks, tail) = pixels.as_chunks_mut::<4>();
+        for chunk in chunks {
+            let [r0, g0, b0, a] = load_rgba_soa_x4(chunk);
+            let mut rgb = [
+                sanitize_finite_x4(r0),
+                sanitize_finite_x4(g0),
+                sanitize_finite_x4(b0),
+            ];
+            if let Some(m) = params.matrix {
+                let [r, g, b] = rgb;
+                rgb = [
+                    clamp_finite_x4(blend3_x4(r, g, b, m[0][0], m[0][1], m[0][2])),
+                    clamp_finite_x4(blend3_x4(r, g, b, m[1][0], m[1][1], m[1][2])),
+                    clamp_finite_x4(blend3_x4(r, g, b, m[2][0], m[2][1], m[2][2])),
+                ];
+            }
+            if let Some(z) = params.zones {
+                rgb = eval_zones_x4(rgb, z);
+            }
+            if let Some(hb) = params.hue_bands {
+                rgb = eval_hue_bands_x4(rgb, hb);
+            }
+            for (c, ch) in rgb.iter_mut().enumerate() {
+                let tbl = params.curves[c];
+                if tbl.len() >= 2 {
+                    let u = clamp01_pos_x4(*ch);
+                    *ch = if params.curves_srgb {
+                        let enc = linear_to_srgb_unit_x4(u);
+                        // SAFETY: `2 <= tbl.len() <= GRADE_MAX_SIMD_CURVE_LEN` checked above/on entry.
+                        let mapped = unsafe { eval_lut1d_x4(tbl, enc) };
+                        srgb_to_linear_clamped_x4(mapped, 0b1111)
+                    } else {
+                        // SAFETY: `2 <= tbl.len() <= GRADE_MAX_SIMD_CURVE_LEN` checked above/on entry.
+                        unsafe { eval_lut1d_x4(tbl, u) }
+                    };
+                }
+            }
+            if let Some(lut) = active_lut {
+                // SAFETY: `grade_active_lut` verified `grade_lut_valid(lut)`.
+                unsafe { eval_lut3d_store_x4(chunk, rgb[0], rgb[1], rgb[2], a, lut) };
+            } else {
+                store_rgba_soa_x4(chunk, rgb[0], rgb[1], rgb[2], a);
+            }
+        }
+        if !tail.is_empty() {
+            scalar::pointwise_grade_rgba_f32(tail, params);
+        }
+    }
+}

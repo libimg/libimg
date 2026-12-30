@@ -4947,6 +4947,183 @@ pub fn gif_composite_indexed_row(
     scalar::gif_composite_indexed_row(dst, indices, lut, transparent);
 }
 
+/// Per-channel lift, gamma, gain, and additive RGB offset for [`SimdZoneGrade`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimdLiftGammaGain {
+    /// Black-point lift applied as `x + lift * (1.0 - clamp01(x))`.
+    pub lift: [f32; 3],
+    /// Power exponent applied to strictly positive values (`1.0` = identity).
+    pub gamma: [f32; 3],
+    /// Multiplicative gain (`1.0` = identity).
+    pub gain: [f32; 3],
+    /// Additive RGB offset (`0.0` = identity).
+    pub offset: [f32; 3],
+}
+
+/// Precomputed 3-zone (shadow / midtone / highlight) plus global grading
+/// parameters for [`pointwise_grade_rgba_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimdZoneGrade {
+    /// Whether any of `shadows`, `midtones`, or `highlights` is active.
+    pub has_zoned: bool,
+    /// Whether any of `shadows`, `midtones`, or `highlights` has `gamma != 1.0`.
+    pub has_zoned_gamma: bool,
+    /// Whether `global` is active.
+    pub has_global: bool,
+    /// Whether `global` has `gamma != 1.0`.
+    pub has_global_gamma: bool,
+    /// Lower edge of the shadow-to-midtone smoothstep (`shadow_crossover - feather`).
+    pub shadow_edge0: f32,
+    /// Lower edge of the midtone-to-highlight smoothstep (`highlight_crossover - feather`).
+    pub highlight_edge0: f32,
+    /// Reciprocal transition width (`0.5 / feather`).
+    pub inv_span: f32,
+    /// Luminance pivot shift (`0.5 * balance`).
+    pub balance_shift: f32,
+    /// Shadow-zone parameters.
+    pub shadows: SimdLiftGammaGain,
+    /// Midtone-zone parameters.
+    pub midtones: SimdLiftGammaGain,
+    /// Highlight-zone parameters.
+    pub highlights: SimdLiftGammaGain,
+    /// Global parameters applied after the 3-zone blend.
+    pub global: SimdLiftGammaGain,
+}
+
+/// Precomputed 8-sector OKLCh raised-cosine hue/saturation/lightness band
+/// parameters for [`pointwise_grade_rgba_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimdHueBands {
+    /// Per-sector hue rotation in radians (expected in `[-PI, PI]`).
+    pub hue_shift_rad: [f32; 8],
+    /// Per-sector multiplicative OKLCh chroma scale.
+    pub sat_scale: [f32; 8],
+    /// Per-sector additive OKLab lightness (`L`) delta.
+    pub luma_shift: [f32; 8],
+    /// `1.0 / chroma_gate` when `chroma_gate > 1e-6`, else `0.0`.
+    pub inv_chroma_gate: f32,
+}
+
+/// Borrowed 3D RGB lookup table (red fastest, green middle, blue slowest) for
+/// [`cube_lut_3d_tetra_rgba_f32`] and [`pointwise_grade_rgba_f32`].
+#[derive(Debug, Clone, Copy)]
+pub struct SimdCubeLut3D<'a> {
+    /// Grid size per axis (`N`); valid when `2 <= N <= 1024` and
+    /// `entries.len() >= N * N * N`.
+    pub size: usize,
+    /// Red-fastest RGB lattice entries (`idx = r + N * (g + N * b)`).
+    pub entries: &'a [[f32; 3]],
+    /// Lower input domain bound per channel.
+    pub domain_min: [f32; 3],
+    /// Upper input domain bound per channel.
+    pub domain_max: [f32; 3],
+    /// Precomputed `1.0 / (domain_max[c] - domain_min[c])` in `f64`.
+    pub inv_span: [f64; 3],
+    /// `true` when `domain_min == [0.0; 3]` and `domain_max == [1.0; 3]`.
+    pub unit_domain: bool,
+    /// When `true`, wrap lookup in IEC 61966-2-1 linear↔sRGB conversion.
+    pub srgb: bool,
+    /// Blend strength in `[0.0, 1.0]` (`0.0` = sanitize-only bypass, `1.0` = full).
+    pub strength: f32,
+}
+
+/// Borrowed, zero-allocation parameter bundle for [`pointwise_grade_rgba_f32`].
+#[derive(Debug, Clone, Copy)]
+pub struct SimdGradeParams<'a> {
+    /// Optional fused row-major `2^exposure_ev * matrix_3x3`.
+    pub matrix: Option<&'a [[f32; 3]; 3]>,
+    /// Optional 3-zone + global lift/gamma/gain/offset stage.
+    pub zones: Option<&'a SimdZoneGrade>,
+    /// Optional 8-sector OKLCh hue/saturation/lightness stage.
+    pub hue_bands: Option<&'a SimdHueBands>,
+    /// When `true`, wrap each active (`len >= 2`) curve channel in linear↔sRGB.
+    pub curves_srgb: bool,
+    /// Per-channel uniform `[0, 1]` 1D LUTs (`len < 2` bypasses that channel).
+    pub curves: [&'a [f32]; 3],
+    /// Optional trailing 3D tetrahedral LUT (skipped when `strength == 0.0` or invalid).
+    pub lut: Option<&'a SimdCubeLut3D<'a>>,
+}
+
+/// Evaluate a 3D RGB lookup table with 6-simplex tetrahedral interpolation in
+/// place over `pixels`, preserving alpha (`[3]`) bit-identically.
+///
+/// Strictly FMA-free and bit-exact with [`scalar::cube_lut_3d_tetra_rgba_f32`]
+/// across `x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`. When
+/// `!lut.srgb && lut.strength == 1.0`, non-finite RGB channels skip
+/// pre-sanitization and normalize directly to `u = 0.0` (`domain_min`),
+/// matching native full-strength `CubeLut` evaluation (including when
+/// `domain_min[c] < 0.0`); otherwise non-finite RGB channels are sanitized to
+/// `0.0` before sRGB encoding and blending. Returns without modifying `pixels`
+/// when `lut.size` is outside `2..=1024`, `lut.entries.len() < size^3`, or
+/// `lut.strength` is non-finite.
+#[inline]
+pub fn cube_lut_3d_tetra_rgba_f32(pixels: &mut [[f32; 4]], lut: &SimdCubeLut3D<'_>) {
+    if pixels.is_empty() || !scalar::grade_lut_valid(lut) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above and
+            // `grade_lut_valid(lut)` guarantees `2 <= size <= 1024` and `entries.len() >= size^3`.
+            unsafe { x86_64::grade_kernels::cube_lut_3d_tetra_rgba_f32(pixels, lut) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above and
+            // `grade_lut_valid(lut)` guarantees `2 <= size <= 1024` and `entries.len() >= size^3`.
+            unsafe { aarch64::grade_kernels::cube_lut_3d_tetra_rgba_f32(pixels, lut) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::grade_kernels::cube_lut_3d_tetra_rgba_f32(pixels, lut);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::cube_lut_3d_tetra_rgba_f32(pixels, lut);
+}
+
+/// Execute a fused single-pass pointwise color-grading chain (3×3 matrix →
+/// 3-zone + global lift/gamma/gain → 8-sector OKLCh hue bands → per-channel 1D
+/// curves → optional 3D tetrahedral LUT) in place over `pixels` with zero heap
+/// allocations, preserving alpha (`[3]`) bit-identically.
+///
+/// Strictly FMA-free and bit-exact with [`scalar::pointwise_grade_rgba_f32`]
+/// across `x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`. When no stage
+/// is active, returns immediately in `O(1)` without modifying `pixels`.
+#[inline]
+pub fn pointwise_grade_rgba_f32(pixels: &mut [[f32; 4]], params: &SimdGradeParams<'_>) {
+    if pixels.is_empty() || scalar::grade_params_is_noop(params) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 runtime availability checked immediately above.
+            unsafe { x86_64::grade_kernels::pointwise_grade_rgba_f32(pixels, params) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON runtime availability checked immediately above.
+            unsafe { aarch64::grade_kernels::pointwise_grade_rgba_f32(pixels, params) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm32::grade_kernels::pointwise_grade_rgba_f32(pixels, params);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    scalar::pointwise_grade_rgba_f32(pixels, params);
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod crx_fast {
     use crate::scalar::{

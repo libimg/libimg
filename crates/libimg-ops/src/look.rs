@@ -269,7 +269,7 @@ impl LookBounds {
     }
 }
 
-mod serde_clut_interp {
+pub(crate) mod serde_clut_interp {
     use super::{ClutInterpolation, Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(val: &ClutInterpolation, s: S) -> Result<S::Ok, S::Error> {

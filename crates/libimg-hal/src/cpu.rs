@@ -1876,3 +1876,291 @@ impl CpuBackend {
         Ok((dw_u32, dh_u32, dst))
     }
 }
+
+// Appended at EOF so `wasm32` panic-location line numbers and codegen remain
+// byte-identical (`+0 B`).
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_lgg(v: libimg_ops::LiftGammaGain) -> libimg_simd::SimdLiftGammaGain {
+    libimg_simd::SimdLiftGammaGain {
+        lift: v.lift,
+        gamma: v.gamma,
+        gain: v.gain,
+        offset: v.offset,
+    }
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_zones(z: &libimg_ops::PreparedZoneGrade) -> libimg_simd::SimdZoneGrade {
+    libimg_simd::SimdZoneGrade {
+        has_zoned: z.has_zoned,
+        has_zoned_gamma: z.has_zoned_gamma,
+        has_global: z.has_global,
+        has_global_gamma: z.has_global_gamma,
+        shadow_edge0: z.shadow_edge0,
+        highlight_edge0: z.highlight_edge0,
+        inv_span: z.inv_span,
+        balance_shift: z.balance_shift,
+        shadows: to_simd_lgg(z.shadows),
+        midtones: to_simd_lgg(z.midtones),
+        highlights: to_simd_lgg(z.highlights),
+        global: to_simd_lgg(z.global),
+    }
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_simd_hue_bands(h: &libimg_ops::PreparedHueBands) -> libimg_simd::SimdHueBands {
+    libimg_simd::SimdHueBands {
+        hue_shift_rad: h.hue_shift_rad,
+        sat_scale: h.sat_scale,
+        luma_shift: h.luma_shift,
+        inv_chroma_gate: h.inv_chroma_gate,
+    }
+}
+
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
+#[inline]
+fn to_simd_cube_lut_3d(
+    lut: &libimg_ops::CubeLut,
+    opts: libimg_ops::LutApplyOptions,
+) -> Option<libimg_simd::SimdCubeLut3D<'_>> {
+    if lut.kind() != libimg_ops::CubeLutKind::ThreeD
+        || opts.interpolation != libimg_ops::ClutInterpolation::Tetrahedral
+    {
+        return None;
+    }
+    Some(libimg_simd::SimdCubeLut3D {
+        size: lut.size(),
+        entries: lut.entries(),
+        domain_min: lut.domain_min(),
+        domain_max: lut.domain_max(),
+        inv_span: lut.inv_span(),
+        unit_domain: lut.is_unit_domain(),
+        srgb: opts.color_space == libimg_ops::LutColorSpace::Srgb,
+        strength: opts.strength,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CpuBackend {
+    /// Apply a compiled [`libimg_ops::PreparedGradeChain`] in place to `rgba`
+    /// in a single fused pass with zero heap allocations, preserving alpha
+    /// bit-identically.
+    ///
+    /// Dispatches to `libimg_simd::pointwise_grade_rgba_f32` when compiled with
+    /// `feature = "simd"`, [`Self::simd_enabled`] is `true`, and any attached
+    /// trailing LUT is 3D tetrahedral (1D and trilinear trailing LUTs fall back
+    /// seamlessly to the safe scalar path). Output is bit-exact with
+    /// [`libimg_ops::PreparedGradeChain::apply_rgba_f32`].
+    pub fn apply_pointwise_grade_rgba_f32(
+        &self,
+        chain: &libimg_ops::PreparedGradeChain,
+        rgba: &mut [[f32; 4]],
+    ) {
+        if chain.is_identity() || rgba.is_empty() {
+            return;
+        }
+        #[cfg(feature = "simd")]
+        if self.simd_enabled {
+            let view = chain.as_view();
+            let simd_lut = match view.lut {
+                Some(lut) => match to_simd_cube_lut_3d(lut, view.lut_options) {
+                    Some(sl) => Some(sl),
+                    None => {
+                        chain.apply_rgba_f32(rgba);
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let simd_zones = view.zones.map(to_simd_zones);
+            let simd_hue = view.hue_bands.map(to_simd_hue_bands);
+            let params = libimg_simd::SimdGradeParams {
+                matrix: view.matrix,
+                zones: simd_zones.as_ref(),
+                hue_bands: simd_hue.as_ref(),
+                curves_srgb: view.curves_srgb,
+                curves: view.curves,
+                lut: simd_lut.as_ref(),
+            };
+            libimg_simd::pointwise_grade_rgba_f32(rgba, &params);
+            return;
+        }
+        chain.apply_rgba_f32(rgba);
+    }
+
+    /// Apply a compiled [`libimg_ops::PreparedGradeChain`] in place to `rgba`
+    /// using capped `std::thread::scope` parallelism
+    /// (`<= libimg_ops::MAX_GRADE_WORKERS`) and optional SIMD dispatch,
+    /// returning the number of participating workers.
+    ///
+    /// Output is bit-exact with [`Self::apply_pointwise_grade_rgba_f32`].
+    pub fn apply_pointwise_grade_parallel_rgba_f32(
+        &self,
+        chain: &libimg_ops::PreparedGradeChain,
+        rgba: &mut [[f32; 4]],
+        max_workers: Option<usize>,
+    ) -> ImgResult<usize> {
+        if chain.is_identity() {
+            if max_workers == Some(0) {
+                return Err(ImgError::malformed_bounds(
+                    "grade max_workers must be at least 1",
+                    None,
+                    1,
+                    0,
+                ));
+            }
+            return Ok(1);
+        }
+        libimg_ops::for_each_rgba_chunk_parallel(rgba, max_workers, |chunk| {
+            self.apply_pointwise_grade_rgba_f32(chain, chunk);
+        })
+    }
+
+    /// Apply a compiled [`libimg_ops::PreparedGradeChain`] in place to `rgba`
+    /// across disjoint 64-pixel-aligned bands using `executor` (capped at
+    /// [`libimg_ops::MAX_GRADE_WORKERS`] bands, zero heap allocations).
+    pub fn apply_pointwise_grade_with_executor<E: TileExecutor + ?Sized>(
+        &self,
+        chain: &libimg_ops::PreparedGradeChain,
+        rgba: &mut [[f32; 4]],
+        executor: &E,
+    ) {
+        if chain.is_identity() || rgba.is_empty() {
+            return;
+        }
+        let workers = executor
+            .max_workers()
+            .clamp(1, libimg_ops::MAX_GRADE_WORKERS);
+        if workers <= 1 || rgba.len() < libimg_ops::DEFAULT_GRADE_PARALLEL_THRESHOLD_PX {
+            self.apply_pointwise_grade_rgba_f32(chain, rgba);
+            return;
+        }
+        let chunk_px = rgba
+            .len()
+            .div_ceil(workers)
+            .max(libimg_ops::MIN_GRADE_CHUNK_PX)
+            .next_multiple_of(64);
+        if chunk_px >= rgba.len() {
+            self.apply_pointwise_grade_rgba_f32(chain, rgba);
+            return;
+        }
+        let mut bands: [&mut [[f32; 4]]; libimg_ops::MAX_GRADE_WORKERS] =
+            core::array::from_fn(|_| &mut [][..]);
+        let mut n = 0usize;
+        for chunk in rgba.chunks_mut(chunk_px) {
+            if n < bands.len() {
+                bands[n] = chunk;
+                n += 1;
+            } else {
+                self.apply_pointwise_grade_rgba_f32(chain, chunk);
+            }
+        }
+        executor.for_each_mut_band(&mut bands[..n], &|_, band| {
+            self.apply_pointwise_grade_rgba_f32(chain, band);
+        });
+    }
+
+    /// Apply a compiled [`libimg_ops::PreparedGradeChain`] in place to a
+    /// strided `tile_w × tile_h` tile inside `rgba`, dispatching each row
+    /// through [`Self::apply_pointwise_grade_rgba_f32`].
+    pub fn apply_pointwise_grade_tile_rgba_f32(
+        &self,
+        chain: &libimg_ops::PreparedGradeChain,
+        tile_w: u32,
+        tile_h: u32,
+        row_stride_px: usize,
+        rgba: &mut [[f32; 4]],
+    ) -> ImgResult<()> {
+        if tile_w == 0 || tile_h == 0 {
+            return Err(ImgError::malformed(
+                "tile dimensions must be strictly positive",
+                None,
+            ));
+        }
+        let w = tile_w as usize;
+        let h = tile_h as usize;
+        if row_stride_px < w {
+            return Err(ImgError::malformed(
+                format!("tile row_stride_px {row_stride_px} < tile_w {w}"),
+                None,
+            ));
+        }
+        let needed = (h - 1)
+            .checked_mul(row_stride_px)
+            .and_then(|base| base.checked_add(w))
+            .ok_or_else(|| {
+                ImgError::overflow(
+                    "hal_grade_apply_tile",
+                    Some(h as u64),
+                    Some(row_stride_px as u64),
+                )
+            })?;
+        if rgba.len() < needed {
+            return Err(ImgError::malformed_bounds(
+                "tile buffer shorter than required stride * height",
+                None,
+                needed as u64,
+                rgba.len() as u64,
+            ));
+        }
+        if chain.is_identity() {
+            return Ok(());
+        }
+        for row in 0..h {
+            let off = row * row_stride_px;
+            self.apply_pointwise_grade_rgba_f32(chain, &mut rgba[off..off + w]);
+        }
+        Ok(())
+    }
+
+    /// Apply a [`libimg_ops::CubeLut`] in place to `rgba` using validated
+    /// `opts`, dispatching 3D tetrahedral lookups to
+    /// `libimg_simd::cube_lut_3d_tetra_rgba_f32` when [`Self::simd_enabled`]
+    /// is active (bit-exact with [`libimg_ops::CubeLut::apply_rgba_f32_with_options`]).
+    pub fn apply_cube_lut_rgba_f32(
+        &self,
+        lut: &libimg_ops::CubeLut,
+        opts: libimg_ops::LutApplyOptions,
+        rgba: &mut [[f32; 4]],
+    ) -> ImgResult<()> {
+        opts.validate()?;
+        if rgba.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "simd")]
+        if self.simd_enabled
+            && let Some(simd_lut) = to_simd_cube_lut_3d(lut, opts)
+        {
+            libimg_simd::cube_lut_3d_tetra_rgba_f32(rgba, &simd_lut);
+            return Ok(());
+        }
+        lut.apply_rgba_f32_with_options(rgba, opts)
+    }
+
+    /// Apply a [`libimg_ops::CubeLut`] in place to `rgba` using validated
+    /// `opts`, capped `std::thread::scope` parallelism
+    /// (`<= libimg_ops::MAX_GRADE_WORKERS`), and optional SIMD dispatch.
+    pub fn apply_cube_lut_parallel_rgba_f32(
+        &self,
+        lut: &libimg_ops::CubeLut,
+        opts: libimg_ops::LutApplyOptions,
+        rgba: &mut [[f32; 4]],
+        max_workers: Option<usize>,
+    ) -> ImgResult<usize> {
+        opts.validate()?;
+        #[cfg(feature = "simd")]
+        if self.simd_enabled
+            && let Some(simd_lut) = to_simd_cube_lut_3d(lut, opts)
+        {
+            return libimg_ops::for_each_rgba_chunk_parallel(rgba, max_workers, |chunk| {
+                libimg_simd::cube_lut_3d_tetra_rgba_f32(chunk, &simd_lut);
+            });
+        }
+        libimg_ops::for_each_rgba_chunk_parallel(rgba, max_workers, |chunk| {
+            let _ = lut.apply_rgba_f32_with_options(chunk, opts);
+        })
+    }
+}

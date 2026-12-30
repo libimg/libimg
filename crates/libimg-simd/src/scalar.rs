@@ -13,35 +13,15 @@ use crate::{
 pub(crate) const INV_255: f32 = 1.0 / 255.0;
 
 /// IEC 61966-2-1 sRGB EOTF linear-segment knee and reciprocal slope.
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const SRGB_TO_LINEAR_KNEE: f32 = 0.04045;
 pub(crate) const LINEAR_TO_SRGB_KNEE: f32 = 0.003_130_8;
 pub(crate) const SRGB_SLOPE: f32 = 12.92;
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const INV_SRGB_SLOPE: f32 = 1.0 / 12.92;
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const SRGB_OFFSET: f32 = 0.055;
 
 /// Clean-room degree-7 Remez minimax polynomial coefficients (ascending powers of `t`) for
 /// `t^0.8 / 1.055^2.4` on `t = sqrt(x + 0.055)`, `x in [0.04045, 1.0]`, so
 /// `((x + 0.055) / 1.055)^2.4 ≈ u * u * P(sqrt(u))` with max abs error `< 6e-7` in `f32`.
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 pub(crate) const S2L_POLY: [f32; 8] = [
     2.522_545_3e-2,
     1.250_356_8,
@@ -8114,5 +8094,586 @@ pub fn gif_composite_indexed_row(
                 *d = px;
             }
         }
+    }
+}
+
+// ============================================================================
+// Fused pointwise color grading & 3D tetrahedral LUT (strictly FMA-free)
+// ============================================================================
+
+pub(crate) const GRADE_MAX_LUT_SIZE: usize = 1024;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const GRADE_MAX_SIMD_CURVE_LEN: usize = 1 << 24;
+pub(crate) const GRADE_LUMA_R: f32 = 0.2126;
+pub(crate) const GRADE_LUMA_G: f32 = 0.7152;
+pub(crate) const GRADE_LUMA_B: f32 = 0.0722;
+pub(crate) const GRADE_HUE_NEUTRAL_EPS: f32 = 1.0e-6;
+pub(crate) const GRADE_CBRT_SMALL: f32 = 1.0e-12;
+pub(crate) const GRADE_CBRT_MAGIC: u32 = 0x2a51_7d3c;
+pub(crate) const GRADE_TWO_POW_24: f32 = f32::from_bits((127 + 24) << 23);
+pub(crate) const GRADE_TWO_POW_120: f32 = f32::from_bits((127 + 120) << 23);
+pub(crate) const GRADE_TWO_POW_NEG_40: f32 = f32::from_bits((127 - 40) << 23);
+pub(crate) const GRADE_SQRT_HALF_BITS: u32 = 0x3f35_04f3;
+pub(crate) const GRADE_LOG2_BIAS_BITS: u32 = 0x3f80_0000 - GRADE_SQRT_HALF_BITS;
+pub(crate) const GRADE_INV_THREE: f32 = 1.0 / 3.0;
+
+pub(crate) const GRADE_LOG2_POLY: [f32; 4] = [2.885_39, 0.961_798_85, 0.576_713_86, 0.431_748_2];
+pub(crate) const GRADE_EXP2_POLY: [f32; 7] = [
+    1.0,
+    core::f32::consts::LN_2,
+    0.240_226_5,
+    0.055_503_57,
+    0.009_618_031,
+    0.001_339_086_7,
+    0.000_154_697_18,
+];
+pub(crate) const GRADE_ATAN_OCT_POLY: [f32; 7] = [
+    1.273_238_8,
+    -0.424_332_7,
+    0.253_213_05,
+    -0.172_041_57,
+    0.107_401_386,
+    -0.047_672_46,
+    0.010_194_224,
+];
+pub(crate) const GRADE_SIN_POLY: [f32; 5] = [
+    1.0,
+    -0.166_666_66,
+    0.008_333_242_5,
+    -0.000_198_227_83,
+    2.634_874_6e-6,
+];
+pub(crate) const GRADE_COS_POLY: [f32; 5] = [
+    1.0,
+    -0.499_999_9,
+    0.041_665_673,
+    -0.001_386_866_7,
+    2.347_761e-5,
+];
+
+#[inline(always)]
+pub(crate) fn grade_lut_valid(lut: &crate::SimdCubeLut3D<'_>) -> bool {
+    if !(2..=GRADE_MAX_LUT_SIZE).contains(&lut.size) || !lut.strength.is_finite() {
+        return false;
+    }
+    let Some(needed) = lut
+        .size
+        .checked_mul(lut.size)
+        .and_then(|v| v.checked_mul(lut.size))
+    else {
+        return false;
+    };
+    lut.entries.len() >= needed
+}
+
+#[inline(always)]
+pub(crate) fn grade_active_lut<'a>(
+    params: &crate::SimdGradeParams<'a>,
+) -> Option<&'a crate::SimdCubeLut3D<'a>> {
+    params
+        .lut
+        .filter(|l| grade_lut_valid(l) && l.strength != 0.0)
+}
+
+#[inline(always)]
+pub(crate) fn grade_params_is_noop(params: &crate::SimdGradeParams<'_>) -> bool {
+    params.matrix.is_none()
+        && params.zones.is_none()
+        && params.hue_bands.is_none()
+        && params.curves[0].len() < 2
+        && params.curves[1].len() < 2
+        && params.curves[2].len() < 2
+        && grade_active_lut(params).is_none()
+}
+
+#[inline(always)]
+fn grade_sanitize_finite(v: f32) -> f32 {
+    if (v.to_bits() & 0x7fff_ffff) <= 0x7f7f_ffff {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+pub(crate) fn grade_clamp_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else if v.is_nan() {
+        0.0
+    } else if v.is_sign_positive() {
+        f32::MAX
+    } else {
+        f32::MIN
+    }
+}
+
+#[inline(always)]
+fn grade_max0_pos(v: f32) -> f32 {
+    if v > 0.0 { v } else { 0.0 }
+}
+
+#[inline(always)]
+fn grade_clamp01_pos(v: f32) -> f32 {
+    if v > 0.0 {
+        if v < 1.0 { v } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn grade_smoothstep01(t: f32) -> f32 {
+    let u = grade_clamp01_pos(t);
+    (u * u) * (3.0 - 2.0 * u)
+}
+
+#[inline(always)]
+fn grade_horner4(x: f32, c: &[f32; 4]) -> f32 {
+    let mut acc = c[3];
+    acc = acc * x + c[2];
+    acc = acc * x + c[1];
+    acc * x + c[0]
+}
+
+#[inline(always)]
+fn grade_horner5(x: f32, c: &[f32; 5]) -> f32 {
+    let mut acc = c[4];
+    acc = acc * x + c[3];
+    acc = acc * x + c[2];
+    acc = acc * x + c[1];
+    acc * x + c[0]
+}
+
+#[inline(always)]
+fn grade_horner7(x: f32, c: &[f32; 7]) -> f32 {
+    let mut acc = c[6];
+    acc = acc * x + c[5];
+    acc = acc * x + c[4];
+    acc = acc * x + c[3];
+    acc = acc * x + c[2];
+    acc = acc * x + c[1];
+    acc * x + c[0]
+}
+
+#[inline(always)]
+fn grade_horner8(x: f32, c: &[f32; 8]) -> f32 {
+    let mut acc = c[7];
+    acc = acc * x + c[6];
+    acc = acc * x + c[5];
+    acc = acc * x + c[4];
+    acc = acc * x + c[3];
+    acc = acc * x + c[2];
+    acc = acc * x + c[1];
+    acc * x + c[0]
+}
+
+#[inline(always)]
+pub(crate) fn grade_srgb_to_linear(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x <= SRGB_TO_LINEAR_KNEE {
+        x * INV_SRGB_SLOPE
+    } else if x <= 1.0 {
+        let u = x + SRGB_OFFSET;
+        let t = u.sqrt();
+        (u * u * grade_horner8(t, &S2L_POLY)).min(1.0)
+    } else {
+        ((x + SRGB_OFFSET) / 1.055).powf(2.4)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn grade_linear_to_srgb(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x <= LINEAR_TO_SRGB_KNEE {
+        x * SRGB_SLOPE
+    } else if x <= 1.0 {
+        let t = x.sqrt().sqrt();
+        grade_horner8(t, &L2S_POLY).min(1.0)
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - SRGB_OFFSET
+    }
+}
+
+#[inline(always)]
+fn grade_split_coord(u: f32, last: usize) -> (usize, f32) {
+    let u_pos = if u > 0.0 { u } else { 0.0 };
+    let scaled = u_pos * (last as f32);
+    let idx = scaled as usize;
+    if idx >= last {
+        (last - 1, 1.0)
+    } else {
+        (idx, grade_clamp01_pos(scaled - (idx as f32)))
+    }
+}
+
+#[inline(always)]
+pub(crate) fn grade_normalize_lut_channel(v: f32, c: usize, lut: &crate::SimdCubeLut3D<'_>) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if lut.unit_domain {
+        return grade_clamp01_pos(v);
+    }
+    let u = (f64::from(v) - f64::from(lut.domain_min[c])) * lut.inv_span[c];
+    if u.is_finite() {
+        grade_clamp01_pos(u.clamp(0.0, 1.0) as f32)
+    } else if v >= lut.domain_max[c] {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn grade_eval_lut1d(table: &[f32], x: f32) -> f32 {
+    let u = grade_clamp01_pos(grade_sanitize_finite(x));
+    let (idx, frac) = grade_split_coord(u, table.len() - 1);
+    grade_clamp_finite(table[idx] * (1.0 - frac) + table[idx + 1] * frac)
+}
+
+#[inline(always)]
+fn grade_eval_lut3d_native(rgb: [f32; 3], lut: &crate::SimdCubeLut3D<'_>) -> [f32; 3] {
+    let ur = grade_normalize_lut_channel(rgb[0], 0, lut);
+    let ug = grade_normalize_lut_channel(rgb[1], 1, lut);
+    let ub = grade_normalize_lut_channel(rgb[2], 2, lut);
+    let n = lut.size;
+    let last = n - 1;
+    let (ir, dx) = grade_split_coord(ur, last);
+    let (ig, dy) = grade_split_coord(ug, last);
+    let (ib, dz) = grade_split_coord(ub, last);
+    let ox = 1usize;
+    let oy = n;
+    let oz = n * n;
+    let base = ir + ig * oy + ib * oz;
+    let (i1, i2, w0, w1, w2, w3) = if dx >= dy {
+        if dy >= dz {
+            (ox, ox + oy, 1.0 - dx, dx - dy, dy - dz, dz)
+        } else if dx >= dz {
+            (ox, ox + oz, 1.0 - dx, dx - dz, dz - dy, dy)
+        } else {
+            (oz, ox + oz, 1.0 - dz, dz - dx, dx - dy, dy)
+        }
+    } else if dx >= dz {
+        (oy, ox + oy, 1.0 - dy, dy - dx, dx - dz, dz)
+    } else if dy >= dz {
+        (oy, oy + oz, 1.0 - dy, dy - dz, dz - dx, dx)
+    } else {
+        (oz, oy + oz, 1.0 - dz, dz - dy, dy - dx, dx)
+    };
+    let e = lut.entries;
+    let a = e[base];
+    let b = e[base + i1];
+    let c = e[base + i2];
+    let d = e[base + ox + oy + oz];
+    [
+        grade_clamp_finite(((w0 * a[0] + w1 * b[0]) + w2 * c[0]) + w3 * d[0]),
+        grade_clamp_finite(((w0 * a[1] + w1 * b[1]) + w2 * c[1]) + w3 * d[1]),
+        grade_clamp_finite(((w0 * a[2] + w1 * b[2]) + w2 * c[2]) + w3 * d[2]),
+    ]
+}
+
+#[inline(always)]
+fn grade_eval_lut3d_rgb(rgb: [f32; 3], lut: &crate::SimdCubeLut3D<'_>) -> [f32; 3] {
+    let src = [
+        grade_sanitize_finite(rgb[0]),
+        grade_sanitize_finite(rgb[1]),
+        grade_sanitize_finite(rgb[2]),
+    ];
+    if lut.strength == 0.0 {
+        return src;
+    }
+    let mapped = if lut.srgb {
+        let enc = [
+            grade_linear_to_srgb(src[0]),
+            grade_linear_to_srgb(src[1]),
+            grade_linear_to_srgb(src[2]),
+        ];
+        let out = grade_eval_lut3d_native(enc, lut);
+        [
+            grade_clamp_finite(grade_srgb_to_linear(out[0])),
+            grade_clamp_finite(grade_srgb_to_linear(out[1])),
+            grade_clamp_finite(grade_srgb_to_linear(out[2])),
+        ]
+    } else {
+        grade_eval_lut3d_native(src, lut)
+    };
+    if lut.strength == 1.0 {
+        mapped
+    } else {
+        let s = lut.strength;
+        let oms = 1.0 - s;
+        [
+            grade_clamp_finite(src[0] * oms + mapped[0] * s),
+            grade_clamp_finite(src[1] * oms + mapped[1] * s),
+            grade_clamp_finite(src[2] * oms + mapped[2] * s),
+        ]
+    }
+}
+
+#[inline(always)]
+fn grade_fast_pow_pos(x: f32, p: f32) -> f32 {
+    if x <= 0.0 || x.is_nan() || p == 1.0 {
+        return x;
+    }
+    let sub = x < f32::MIN_POSITIVE;
+    let xn = if sub { x * GRADE_TWO_POW_24 } else { x };
+    let e_bias = if sub { -24i32 } else { 0i32 };
+    let adj = xn.to_bits().wrapping_add(GRADE_LOG2_BIAS_BITS);
+    let e = ((adj >> 23) as i32) - 127 + e_bias;
+    let m = f32::from_bits((adj & 0x007f_ffff) + GRADE_SQRT_HALF_BITS);
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let l2 = (e as f32) + u * grade_horner4(u2, &GRADE_LOG2_POLY);
+    let y = p * l2;
+    if y >= 128.0 {
+        return f32::MAX;
+    }
+    if y.is_nan() || y < -150.0 {
+        return 0.0;
+    }
+    let kf = (y + 0.5).floor();
+    let r = y - kf;
+    let poly = grade_horner7(r, &GRADE_EXP2_POLY);
+    let k = kf as i32;
+    let k_hi = k >> 1;
+    let k_lo = k - k_hi;
+    let s_hi = f32::from_bits(((k_hi + 127) as u32) << 23);
+    let s_lo = f32::from_bits(((k_lo + 127) as u32) << 23);
+    grade_clamp_finite((poly * s_hi) * s_lo)
+}
+
+#[inline(always)]
+fn grade_fast_cbrt_nonneg(x: f32) -> f32 {
+    if x <= 0.0 || x.is_nan() {
+        return 0.0;
+    }
+    let small = x < GRADE_CBRT_SMALL;
+    let xs = if small { x * GRADE_TWO_POW_120 } else { x };
+    let mut y = f32::from_bits(xs.to_bits() / 3 + GRADE_CBRT_MAGIC);
+    y = (2.0 * y + xs / (y * y)) * GRADE_INV_THREE;
+    y = (2.0 * y + xs / (y * y)) * GRADE_INV_THREE;
+    if small { y * GRADE_TWO_POW_NEG_40 } else { y }
+}
+
+#[inline(always)]
+fn grade_atan2_octants(b: f32, a: f32) -> f32 {
+    let ax = f32::from_bits(a.to_bits() & 0x7fff_ffff);
+    let ay = f32::from_bits(b.to_bits() & 0x7fff_ffff);
+    let swap = ay > ax;
+    let mn = if swap { ax } else { ay };
+    let mx = if swap { ay } else { ax };
+    let z = if mx > 0.0 { mn / mx } else { 0.0 };
+    let z2 = z * z;
+    let mut t = grade_clamp01_pos(z * grade_horner7(z2, &GRADE_ATAN_OCT_POLY));
+    if swap {
+        t = 2.0 - t;
+    }
+    if a < 0.0 {
+        t = 4.0 - t;
+    }
+    if b < 0.0 {
+        t = 8.0 - t;
+    }
+    if t >= 8.0 { 0.0 } else { t }
+}
+
+#[inline(always)]
+fn grade_sincos_poly(angle: f32) -> (f32, f32) {
+    let abs_a = f32::from_bits(angle.to_bits() & 0x7fff_ffff);
+    let flip = abs_a > core::f32::consts::FRAC_PI_2;
+    let signed_pi =
+        f32::from_bits(core::f32::consts::PI.to_bits() | (angle.to_bits() & 0x8000_0000));
+    let r = if flip { signed_pi - angle } else { angle };
+    let r2 = r * r;
+    let s = r * grade_horner5(r2, &GRADE_SIN_POLY);
+    let c0 = grade_horner5(r2, &GRADE_COS_POLY);
+    let c = if flip { -c0 } else { c0 };
+    (s, c)
+}
+
+#[inline(always)]
+fn grade_apply_lgg(x: f32, lift: f32, gain: f32, offset: f32, gamma: f32, do_gamma: bool) -> f32 {
+    let lifted = x + lift * (1.0 - grade_clamp01_pos(x));
+    let x1 = grade_clamp_finite(gain * lifted + offset);
+    if do_gamma {
+        grade_fast_pow_pos(x1, gamma)
+    } else {
+        x1
+    }
+}
+
+/// Scalar reference for [`crate::cube_lut_3d_tetra_rgba_f32`].
+pub fn cube_lut_3d_tetra_rgba_f32(pixels: &mut [[f32; 4]], lut: &crate::SimdCubeLut3D<'_>) {
+    if pixels.is_empty() || !grade_lut_valid(lut) {
+        return;
+    }
+    if !lut.srgb && lut.strength == 1.0 {
+        for px in pixels.iter_mut() {
+            let out = grade_eval_lut3d_native([px[0], px[1], px[2]], lut);
+            px[0] = out[0];
+            px[1] = out[1];
+            px[2] = out[2];
+        }
+        return;
+    }
+    for px in pixels.iter_mut() {
+        let out = grade_eval_lut3d_rgb([px[0], px[1], px[2]], lut);
+        px[0] = out[0];
+        px[1] = out[1];
+        px[2] = out[2];
+    }
+}
+
+/// Scalar reference for [`crate::pointwise_grade_rgba_f32`].
+pub fn pointwise_grade_rgba_f32(pixels: &mut [[f32; 4]], params: &crate::SimdGradeParams<'_>) {
+    if pixels.is_empty() || grade_params_is_noop(params) {
+        return;
+    }
+    let active_lut = grade_active_lut(params);
+    for px in pixels.iter_mut() {
+        let mut v = [
+            grade_sanitize_finite(px[0]),
+            grade_sanitize_finite(px[1]),
+            grade_sanitize_finite(px[2]),
+        ];
+        if let Some(m) = params.matrix {
+            let [r, g, b] = v;
+            v = [
+                grade_clamp_finite((m[0][0] * r + m[0][1] * g) + m[0][2] * b),
+                grade_clamp_finite((m[1][0] * r + m[1][1] * g) + m[1][2] * b),
+                grade_clamp_finite((m[2][0] * r + m[2][1] * g) + m[2][2] * b),
+            ];
+        }
+        if let Some(z) = params.zones {
+            if z.has_zoned {
+                let y = (GRADE_LUMA_R * v[0] + GRADE_LUMA_G * v[1]) + GRADE_LUMA_B * v[2];
+                let yc = grade_clamp01_pos(y);
+                let yb = grade_clamp01_pos(yc + z.balance_shift);
+                let mut ws = 1.0 - grade_smoothstep01((yb - z.shadow_edge0) * z.inv_span);
+                let mut wh = grade_smoothstep01((yb - z.highlight_edge0) * z.inv_span);
+                let sh = ws + wh;
+                let wm = if sh > 1.0 {
+                    let inv = 1.0 / sh;
+                    ws *= inv;
+                    wh *= inv;
+                    0.0
+                } else {
+                    1.0 - sh
+                };
+                for (c, ch) in v.iter_mut().enumerate() {
+                    let lift = (ws * z.shadows.lift[c] + wm * z.midtones.lift[c])
+                        + wh * z.highlights.lift[c];
+                    let gain = (ws * z.shadows.gain[c] + wm * z.midtones.gain[c])
+                        + wh * z.highlights.gain[c];
+                    let off = (ws * z.shadows.offset[c] + wm * z.midtones.offset[c])
+                        + wh * z.highlights.offset[c];
+                    let gamma = if z.has_zoned_gamma {
+                        (ws * z.shadows.gamma[c] + wm * z.midtones.gamma[c])
+                            + wh * z.highlights.gamma[c]
+                    } else {
+                        1.0
+                    };
+                    *ch = grade_apply_lgg(*ch, lift, gain, off, gamma, z.has_zoned_gamma);
+                }
+            }
+            if z.has_global {
+                for (c, ch) in v.iter_mut().enumerate() {
+                    *ch = grade_apply_lgg(
+                        *ch,
+                        z.global.lift[c],
+                        z.global.gain[c],
+                        z.global.offset[c],
+                        z.global.gamma[c],
+                        z.has_global_gamma,
+                    );
+                }
+            }
+        }
+        if let Some(hb) = params.hue_bands {
+            let r = grade_max0_pos(v[0]);
+            let g = grade_max0_pos(v[1]);
+            let b = grade_max0_pos(v[2]);
+            let l = grade_clamp_finite((0.412_221_46 * r + 0.536_332_55 * g) + 0.051_445_995 * b);
+            let m = grade_clamp_finite((0.211_903_5 * r + 0.680_699_5 * g) + 0.107_396_96 * b);
+            let s = grade_clamp_finite((0.088_302_46 * r + 0.281_718_85 * g) + 0.629_978_7 * b);
+            let l_ = grade_fast_cbrt_nonneg(l);
+            let m_ = grade_fast_cbrt_nonneg(m);
+            let s_ = grade_fast_cbrt_nonneg(s);
+            let ok_l = (0.210_454_26 * l_ + 0.793_617_8 * m_) - 0.004_072_047 * s_;
+            let ok_a = (1.977_998_5 * l_ - 2.428_592_2 * m_) + 0.450_593_7 * s_;
+            let ok_b = (0.025_904_037 * l_ + 0.782_771_77 * m_) - 0.808_675_77 * s_;
+            let chroma = (ok_a * ok_a + ok_b * ok_b).sqrt();
+            let (nl, na, nb) = if chroma > GRADE_HUE_NEUTRAL_EPS {
+                let oct = grade_atan2_octants(ok_b, ok_a);
+                let kf = oct.floor();
+                let k0 = (kf as usize) & 7;
+                let k1 = (k0 + 1) & 7;
+                let frac = oct - kf;
+                let sr = (frac - 0.5) * core::f32::consts::PI;
+                let sr2 = sr * sr;
+                let w1 = grade_clamp01_pos(0.5 + 0.5 * (sr * grade_horner5(sr2, &GRADE_SIN_POLY)));
+                let w0 = 1.0 - w1;
+                let dh = hb.hue_shift_rad[k0] * w0 + hb.hue_shift_rad[k1] * w1;
+                let sat = hb.sat_scale[k0] * w0 + hb.sat_scale[k1] * w1;
+                let dl = hb.luma_shift[k0] * w0 + hb.luma_shift[k1] * w1;
+                let gate = if hb.inv_chroma_gate > 0.0 {
+                    grade_smoothstep01(chroma * hb.inv_chroma_gate)
+                } else {
+                    1.0
+                };
+                let (sin_dh, cos_dh) = grade_sincos_poly(dh);
+                let ra = (ok_a * cos_dh - ok_b * sin_dh) * sat;
+                let rb = (ok_a * sin_dh + ok_b * cos_dh) * sat;
+                let rl = grade_max0_pos(ok_l + dl * gate);
+                (rl, ra, rb)
+            } else {
+                (ok_l, ok_a, ok_b)
+            };
+            let il_ = grade_max0_pos((nl + 0.396_337_78 * na) + 0.215_803_76 * nb);
+            let im_ = grade_max0_pos((nl - 0.105_561_346 * na) - 0.063_854_17 * nb);
+            let is_ = grade_max0_pos((nl - 0.089_484_18 * na) - 1.291_485_5 * nb);
+            let il = grade_clamp_finite((il_ * il_) * il_);
+            let im = grade_clamp_finite((im_ * im_) * im_);
+            let is = grade_clamp_finite((is_ * is_) * is_);
+            v = [
+                grade_max0_pos(grade_clamp_finite(
+                    (4.076_741_7 * il - 3.307_711_6 * im) + 0.230_969_94 * is,
+                )),
+                grade_max0_pos(grade_clamp_finite(
+                    (-1.268_438 * il + 2.609_757_4 * im) - 0.341_319_38 * is,
+                )),
+                grade_max0_pos(grade_clamp_finite(
+                    (-0.004_196_086_3 * il - 0.703_418_6 * im) + 1.707_614_7 * is,
+                )),
+            ];
+        }
+        for (c, ch) in v.iter_mut().enumerate() {
+            let tbl = params.curves[c];
+            if tbl.len() >= 2 {
+                let u = grade_clamp01_pos(*ch);
+                *ch = if params.curves_srgb {
+                    let enc = grade_linear_to_srgb(u);
+                    let mapped = grade_eval_lut1d(tbl, enc);
+                    grade_clamp_finite(grade_srgb_to_linear(mapped))
+                } else {
+                    grade_eval_lut1d(tbl, u)
+                };
+            }
+        }
+        if let Some(lut) = active_lut {
+            v = grade_eval_lut3d_rgb(v, lut);
+        }
+        px[0] = v[0];
+        px[1] = v[1];
+        px[2] = v[2];
     }
 }

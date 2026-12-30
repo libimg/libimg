@@ -1648,3 +1648,25 @@ pub use libimg_io::{
     StripedReport, TransportContext, copy_file_fast, default_transport_workers,
     stream_header_then_tee, stream_header_then_tee_source,
 };
+
+// M26 Wave 1 pointwise color grading & extended LUT re-exports (appended at EOF
+// so `wasm32` panic-location line numbers remain byte-identical).
+#[cfg(not(target_arch = "wasm32"))]
+pub use libimg_ops::{
+    ChannelCurves, ColorGradeParams, Curve1D, DEFAULT_BAKE_LUT_SIZE,
+    DEFAULT_GRADE_PARALLEL_THRESHOLD_PX, DEFAULT_GRADE_WORKERS, DEFAULT_HUE_CHROMA_GATE,
+    GRADE_CURVE_LUT_SIZE, HUE_BAND_COUNT, HueBandAdjust, HueBandDelta, IDENTITY_MATRIX_3X3,
+    LiftGammaGain, Lut3dlOptions, LutBakeOptions, LutChainStage, LutShaper1D, MAX_3DL_BIT_DEPTH,
+    MAX_BAKE_LUT_SIZE, MAX_CSP_METADATA_BYTES, MAX_CSP_PRELUT_LINE_BYTES, MAX_CSP_PRELUT_SIZE,
+    MAX_GRADE_WORKERS, MAX_HUE_CHROMA_GATE, MAX_HUE_LUMA_SHIFT, MAX_HUE_SAT_SCALE,
+    MAX_HUE_SHIFT_DEG, MAX_LUT_CHAIN_STAGES, MAX_ZONE_GAIN, MAX_ZONE_GAMMA, MAX_ZONE_OFFSET,
+    MIN_3DL_BIT_DEPTH, MIN_BAKE_LUT_SIZE, MIN_GRADE_CHUNK_PX, MIN_ZONE_FEATHER, MIN_ZONE_GAMMA,
+    PointwiseGradeChain, PreparedGradeChain, PreparedGradeView, PreparedHueBands,
+    PreparedZoneGrade, ShapedLut, ZoneGrade, apply_pointwise_grade_rgba_f32,
+    apply_pointwise_grade_rgba_f32_parallel, bake_lut_chain, bake_lut_chain_with_options,
+    default_grade_workers, for_each_rgba_chunk_parallel, parse_3dl_lut, parse_3dl_lut_with_options,
+    parse_3dl_shaped_lut, parse_3dl_shaped_lut_with_options, parse_csp_lut, validate_lut_chain,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = assert!(DEFAULT_GRADE_WORKERS == DEFAULT_TRANSPORT_WORKERS);

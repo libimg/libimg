@@ -672,3 +672,24 @@ pub use geometry::{
     apply_geometry_plan_rgba_f32_into, apply_geometry_rgba_f32, compute_auto_crop, plan_geometry,
     resolve_crop,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub mod grade;
+#[cfg(not(target_arch = "wasm32"))]
+pub use grade::{
+    ChannelCurves, ColorGradeParams, Curve1D, DEFAULT_GRADE_PARALLEL_THRESHOLD_PX,
+    DEFAULT_GRADE_WORKERS, DEFAULT_HUE_CHROMA_GATE, GRADE_CURVE_LUT_SIZE, HUE_BAND_COUNT,
+    HueBandAdjust, HueBandDelta, IDENTITY_MATRIX_3X3, LiftGammaGain, MAX_GRADE_WORKERS,
+    MAX_HUE_CHROMA_GATE, MAX_HUE_LUMA_SHIFT, MAX_HUE_SAT_SCALE, MAX_HUE_SHIFT_DEG, MAX_ZONE_GAIN,
+    MAX_ZONE_GAMMA, MAX_ZONE_OFFSET, MIN_GRADE_CHUNK_PX, MIN_ZONE_FEATHER, MIN_ZONE_GAMMA,
+    PointwiseGradeChain, PreparedGradeChain, PreparedGradeView, PreparedHueBands,
+    PreparedZoneGrade, ZoneGrade, apply_pointwise_grade_rgba_f32,
+    apply_pointwise_grade_rgba_f32_parallel, default_grade_workers, for_each_rgba_chunk_parallel,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use lut::{
+    DEFAULT_BAKE_LUT_SIZE, Lut3dlOptions, LutBakeOptions, LutChainStage, LutShaper1D,
+    MAX_3DL_BIT_DEPTH, MAX_BAKE_LUT_SIZE, MAX_CSP_METADATA_BYTES, MAX_CSP_PRELUT_LINE_BYTES,
+    MAX_CSP_PRELUT_SIZE, MAX_LUT_CHAIN_STAGES, MIN_3DL_BIT_DEPTH, MIN_BAKE_LUT_SIZE, ShapedLut,
+    bake_lut_chain, bake_lut_chain_with_options, parse_3dl_lut, parse_3dl_lut_with_options,
+    parse_3dl_shaped_lut, parse_3dl_shaped_lut_with_options, parse_csp_lut, validate_lut_chain,
+};

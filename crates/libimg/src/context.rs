@@ -2286,4 +2286,57 @@ impl ImgContext {
             Some((executor.max_workers(), &run)),
         )
     }
+
+    /// Apply a compiled [`libimg_ops::PreparedGradeChain`] in place to `rgba`
+    /// in a single fused pass, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_pointwise_grade_rgba_f32(
+        &self,
+        chain: &libimg_ops::PreparedGradeChain,
+        rgba: &mut [[f32; 4]],
+    ) {
+        self.backend.apply_pointwise_grade_rgba_f32(chain, rgba);
+    }
+
+    /// Apply a compiled [`libimg_ops::PreparedGradeChain`] in place to `rgba`
+    /// across up to `max_workers` (capped at [`libimg_ops::MAX_GRADE_WORKERS`])
+    /// scoped threads, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_pointwise_grade_parallel_rgba_f32(
+        &self,
+        chain: &libimg_ops::PreparedGradeChain,
+        rgba: &mut [[f32; 4]],
+        max_workers: Option<usize>,
+    ) -> ImgResult<usize> {
+        self.backend
+            .apply_pointwise_grade_parallel_rgba_f32(chain, rgba, max_workers)
+    }
+
+    /// Apply a [`libimg_ops::CubeLut`] in place to `rgba` using validated
+    /// `opts`, honoring [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_cube_lut_rgba_f32(
+        &self,
+        lut: &libimg_ops::CubeLut,
+        opts: libimg_ops::LutApplyOptions,
+        rgba: &mut [[f32; 4]],
+    ) -> ImgResult<()> {
+        self.backend.apply_cube_lut_rgba_f32(lut, opts, rgba)
+    }
+
+    /// Apply a [`libimg_ops::CubeLut`] in place to `rgba` using validated
+    /// `opts` across up to `max_workers` (capped at
+    /// [`libimg_ops::MAX_GRADE_WORKERS`]) scoped threads, honoring
+    /// [`Self::simd_enabled`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_cube_lut_parallel_rgba_f32(
+        &self,
+        lut: &libimg_ops::CubeLut,
+        opts: libimg_ops::LutApplyOptions,
+        rgba: &mut [[f32; 4]],
+        max_workers: Option<usize>,
+    ) -> ImgResult<usize> {
+        self.backend
+            .apply_cube_lut_parallel_rgba_f32(lut, opts, rgba, max_workers)
+    }
 }

@@ -2842,3 +2842,414 @@ fn m25_av1_rgb8_to_yuv_and_sequence_kernels_parity() {
         assert!(dst.iter().all(|&b| b == 0xAB), "stride={stride} len={len}");
     }
 }
+
+fn m26_next_f32(rng: &mut u64) -> f32 {
+    ((m25_next_u64(rng) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn m26_assert_bits_eq(got: &[[f32; 4]], exp: &[[f32; 4]], ctx: &str) {
+    assert_eq!(got.len(), exp.len(), "{ctx}: len");
+    for (i, (g, e)) in got.iter().zip(exp.iter()).enumerate() {
+        for c in 0..4 {
+            assert_eq!(
+                g[c].to_bits(),
+                e[c].to_bits(),
+                "{ctx}: px[{i}][{c}] got {:?} ({:#010x}) exp {:?} ({:#010x})",
+                g[c],
+                g[c].to_bits(),
+                e[c],
+                e[c].to_bits()
+            );
+        }
+    }
+}
+
+fn m26_edge_pixels(rng: &mut u64, len: usize) -> Vec<[f32; 4]> {
+    let qnan = f32::from_bits(0x7fc1_2345);
+    let snan = f32::from_bits(0x7f80_0001);
+    let neg_nan = f32::from_bits(0xffc0_cafe);
+    let fixed: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 1.0],
+        [-0.0, -0.0, -0.0, -0.0],
+        [1.0, 1.0, 1.0, qnan], // final LUT corner
+        [0.999_999_9, 1.0, 1.0, neg_nan],
+        [qnan, snan, f32::INFINITY, f32::NEG_INFINITY],
+        [f32::NEG_INFINITY, f32::INFINITY, qnan, 0.5],
+        [
+            f32::from_bits(1),
+            f32::from_bits(0x007f_ffff),
+            f32::MIN_POSITIVE,
+            0.0,
+        ],
+        [1e-13, 1e-12, 1e-11, 1.0],
+        [1e-30, 1e20, 1e30, 0.25],
+        [f32::MAX, f32::MAX, f32::MAX, 1.0],
+        [f32::MIN, f32::MAX, -1e30, 0.75],
+        [-0.5, 0.5, 2.5, 1.0],
+        [0.003_130_8, 0.04045, 1.5, 1.0], // sRGB knees + HDR
+        // All 6 tetrahedral simplices + ties
+        [0.7, 0.5, 0.2, 1.0],
+        [0.7, 0.2, 0.5, 1.0],
+        [0.5, 0.2, 0.7, 1.0],
+        [0.5, 0.7, 0.2, 1.0],
+        [0.2, 0.7, 0.5, 1.0],
+        [0.2, 0.5, 0.7, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+        [0.3, 0.3, 0.8, 1.0],
+        [0.2, 0.6, 0.6, 1.0],
+        [0.6, 0.2, 0.6, 1.0],
+        [0.3, 0.8, 0.3, 1.0],
+        [0.8, 0.3, 0.3, 1.0],
+        // Hue boundary / near-neutral probes
+        [0.5, 0.5 + 1e-6, 0.5, 1.0],
+        [0.8, 0.1, 0.3, 1.0],
+        [0.8, 0.1, 0.25, 1.0],
+        [0.1, 0.8, 0.2, 1.0],
+        [0.1, 0.2, 0.9, 1.0],
+        [0.9, 0.8, 0.1, 1.0],
+        [0.1, 0.9, 0.9, 1.0],
+    ];
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if i < fixed.len() {
+            out.push(fixed[i]);
+        } else {
+            let scale = if i % 7 == 0 { 3.0 } else { 1.0 };
+            let bias = if i % 11 == 0 { -0.4 } else { 0.0 };
+            out.push([
+                m26_next_f32(rng) * scale + bias,
+                m26_next_f32(rng) * scale + bias,
+                m26_next_f32(rng) * scale + bias,
+                m26_next_f32(rng),
+            ]);
+        }
+    }
+    out
+}
+
+#[test]
+fn m26_cube_lut_3d_tetra_bit_exact_parity() {
+    let mut rng = 0x2026_1230_0001u64;
+    for &size in &[2usize, 3, 5, 9, 17] {
+        let count = size * size * size;
+        let mut entries: Vec<[f32; 3]> = (0..count)
+            .map(|i| {
+                let s = if i % 13 == 0 { 1.6 } else { 1.0 };
+                [
+                    m26_next_f32(&mut rng) * s,
+                    m26_next_f32(&mut rng) * s,
+                    m26_next_f32(&mut rng) * s,
+                ]
+            })
+            .collect();
+        entries[0] = [-0.0, 0.0, -0.25];
+        if size == 3 {
+            entries[count - 1] = [f32::MAX, f32::MIN, 2.0];
+        }
+        let domains = [
+            ([0.0; 3], [1.0; 3], true),
+            ([-0.5, 0.1, -1.0], [2.5, 0.9, 4.0], false),
+            ([f32::MIN; 3], [f32::MAX; 3], false),
+        ];
+        for (dmin, dmax, unit) in domains {
+            let inv_span = [
+                1.0 / (f64::from(dmax[0]) - f64::from(dmin[0])),
+                1.0 / (f64::from(dmax[1]) - f64::from(dmin[1])),
+                1.0 / (f64::from(dmax[2]) - f64::from(dmin[2])),
+            ];
+            for srgb in [false, true] {
+                for strength in [0.0f32, 0.37, 1.0] {
+                    let lut = libimg_simd::SimdCubeLut3D {
+                        size,
+                        entries: &entries,
+                        domain_min: dmin,
+                        domain_max: dmax,
+                        inv_span,
+                        unit_domain: unit,
+                        srgb,
+                        strength,
+                    };
+                    for &len in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 64, 131] {
+                        let base = m26_edge_pixels(&mut rng, len);
+                        let mut got = base.clone();
+                        let mut exp = base;
+                        libimg_simd::cube_lut_3d_tetra_rgba_f32(&mut got, &lut);
+                        scalar::cube_lut_3d_tetra_rgba_f32(&mut exp, &lut);
+                        m26_assert_bits_eq(
+                            &got,
+                            &exp,
+                            &format!(
+                                "lut3d n={size} unit={unit} srgb={srgb} s={strength} len={len}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Negative domain_min: at !srgb && strength == 1.0, non-finite RGB maps
+    // directly to u = 0 (domain_min -> entries[0]), not pre-sanitized 0.0.
+    let neg_entries = [
+        [0.02, 0.01, 0.04],
+        [1.10, 0.12, 0.05],
+        [0.08, 0.95, 0.15],
+        [1.05, 0.98, 0.22],
+        [0.04, 0.18, 0.92],
+        [0.88, 0.24, 1.02],
+        [0.19, 0.89, 0.96],
+        [1.20, 1.08, 0.97],
+    ];
+    let neg_lut = libimg_simd::SimdCubeLut3D {
+        size: 2,
+        entries: &neg_entries,
+        domain_min: [-0.25, 0.0, -0.1],
+        domain_max: [1.75, 1.5, 2.0],
+        inv_span: [
+            1.0 / (1.75f64 - (-0.25f64)),
+            1.0 / 1.5f64,
+            1.0 / (2.0f64 - f64::from(-0.1f32)),
+        ],
+        unit_domain: false,
+        srgb: false,
+        strength: 1.0,
+    };
+    let mut nf_simd = vec![[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.42]; 11];
+    let mut nf_scalar = nf_simd.clone();
+    libimg_simd::cube_lut_3d_tetra_rgba_f32(&mut nf_simd, &neg_lut);
+    scalar::cube_lut_3d_tetra_rgba_f32(&mut nf_scalar, &neg_lut);
+    let nf_exp = vec![[0.02, 0.01, 0.04, 0.42]; 11];
+    m26_assert_bits_eq(&nf_scalar, &nf_exp, "neg domain non-finite scalar");
+    m26_assert_bits_eq(&nf_simd, &nf_exp, "neg domain non-finite simd");
+
+    // Invalid-grid and non-finite-strength no-op guards (must not modify pixels or panic).
+    let small = [[0.5f32; 3]; 7];
+    let valid8 = [[0.5f32; 3]; 8];
+    let orig = vec![[0.2, 0.3, 0.4, 0.9]; 16];
+    let bad_cases: [(usize, &[[f32; 3]], f32); 7] = [
+        (0, &small, 1.0),
+        (1, &small, 1.0),
+        (2, &small, 1.0),
+        (1025, &small, 1.0),
+        (2, &valid8, f32::NAN),
+        (2, &valid8, f32::INFINITY),
+        (2, &valid8, f32::NEG_INFINITY),
+    ];
+    for (size, entries, strength) in bad_cases {
+        let mut buf = orig.clone();
+        let lut = libimg_simd::SimdCubeLut3D {
+            size,
+            entries,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            inv_span: [1.0; 3],
+            unit_domain: true,
+            srgb: false,
+            strength,
+        };
+        libimg_simd::cube_lut_3d_tetra_rgba_f32(&mut buf, &lut);
+        m26_assert_bits_eq(&buf, &orig, "invalid lut guard");
+    }
+}
+
+#[test]
+fn m26_pointwise_grade_bit_exact_parity() {
+    let mut rng = 0x2026_1230_0002u64;
+    let matrix = [
+        [1.35, -0.22, 0.07],
+        [-0.11, 1.28, -0.05],
+        [0.04, -0.18, 1.42],
+    ];
+    let zones_full = libimg_simd::SimdZoneGrade {
+        has_zoned: true,
+        has_zoned_gamma: true,
+        has_global: true,
+        has_global_gamma: true,
+        shadow_edge0: 0.1,
+        highlight_edge0: 0.15, // intentionally overlapping so `ws + wh > 1` triggers
+        inv_span: 1.25,
+        balance_shift: -0.12,
+        shadows: libimg_simd::SimdLiftGammaGain {
+            lift: [0.08, -0.03, 0.12],
+            gamma: [0.75, 1.0, 1.35],
+            gain: [0.95, 1.05, 1.15],
+            offset: [0.01, -0.02, 0.03],
+        },
+        midtones: libimg_simd::SimdLiftGammaGain {
+            lift: [0.0, 0.02, -0.01],
+            gamma: [1.1, 1.0, 0.85],
+            gain: [1.08, 0.97, 1.02],
+            offset: [0.0, 0.01, -0.01],
+        },
+        highlights: libimg_simd::SimdLiftGammaGain {
+            lift: [-0.04, 0.01, 0.0],
+            gamma: [1.8, 1.0, 0.45],
+            gain: [1.25, 1.1, 0.88],
+            offset: [0.02, 0.0, -0.03],
+        },
+        global: libimg_simd::SimdLiftGammaGain {
+            lift: [0.01, 0.0, -0.01],
+            gamma: [0.92, 1.0, 1.12],
+            gain: [1.03, 1.0, 0.98],
+            offset: [0.0, 0.005, 0.0],
+        },
+    };
+    let zones_nogamma = libimg_simd::SimdZoneGrade {
+        has_zoned_gamma: false,
+        has_global_gamma: false,
+        shadow_edge0: 0.0,
+        highlight_edge0: 0.5,
+        inv_span: 2.0,
+        ..zones_full
+    };
+    let hue_gated = libimg_simd::SimdHueBands {
+        hue_shift_rad: [-2.8, -1.2, -0.3, 0.0, 0.45, 1.7, 2.9, 3.1],
+        sat_scale: [1.4, 0.7, 1.2, 0.0, 2.1, 1.0, 0.85, 1.6],
+        luma_shift: [0.12, -0.08, 0.05, -0.2, 0.15, 0.0, -0.05, 0.09],
+        inv_chroma_gate: 50.0,
+    };
+    let hue_step = libimg_simd::SimdHueBands {
+        inv_chroma_gate: 0.0,
+        ..hue_gated
+    };
+    let curve_r: Vec<f32> = (0..65).map(|i| ((i as f32) / 64.0).powf(0.8)).collect();
+    let curve_g: Vec<f32> = vec![0.05, 0.5, 1.35]; // > 1.0 triggers HDR sRGB slow path
+    let curve_b: Vec<f32> = (0..17).map(|i| ((i as f32) / 16.0).powf(1.3)).collect();
+    let lut_entries: Vec<[f32; 3]> = (0..125)
+        .map(|_| {
+            [
+                m26_next_f32(&mut rng),
+                m26_next_f32(&mut rng),
+                m26_next_f32(&mut rng),
+            ]
+        })
+        .collect();
+    let lut_lin = libimg_simd::SimdCubeLut3D {
+        size: 5,
+        entries: &lut_entries,
+        domain_min: [0.0; 3],
+        domain_max: [1.0; 3],
+        inv_span: [1.0; 3],
+        unit_domain: true,
+        srgb: false,
+        strength: 1.0,
+    };
+    let lut_srgb = libimg_simd::SimdCubeLut3D {
+        srgb: true,
+        strength: 0.65,
+        ..lut_lin
+    };
+
+    let configs = [
+        (
+            "noop",
+            libimg_simd::SimdGradeParams {
+                matrix: None,
+                zones: None,
+                hue_bands: None,
+                curves_srgb: false,
+                curves: [&[], &[], &[]],
+                lut: None,
+            },
+        ),
+        (
+            "matrix",
+            libimg_simd::SimdGradeParams {
+                matrix: Some(&matrix),
+                zones: None,
+                hue_bands: None,
+                curves_srgb: false,
+                curves: [&[], &[], &[]],
+                lut: None,
+            },
+        ),
+        (
+            "zones_nogamma",
+            libimg_simd::SimdGradeParams {
+                matrix: None,
+                zones: Some(&zones_nogamma),
+                hue_bands: None,
+                curves_srgb: false,
+                curves: [&[], &[], &[]],
+                lut: None,
+            },
+        ),
+        (
+            "zones_full",
+            libimg_simd::SimdGradeParams {
+                matrix: None,
+                zones: Some(&zones_full),
+                hue_bands: None,
+                curves_srgb: false,
+                curves: [&[], &[], &[]],
+                lut: None,
+            },
+        ),
+        (
+            "hue_gated",
+            libimg_simd::SimdGradeParams {
+                matrix: None,
+                zones: None,
+                hue_bands: Some(&hue_gated),
+                curves_srgb: false,
+                curves: [&[], &[], &[]],
+                lut: None,
+            },
+        ),
+        (
+            "hue_step",
+            libimg_simd::SimdGradeParams {
+                matrix: None,
+                zones: None,
+                hue_bands: Some(&hue_step),
+                curves_srgb: false,
+                curves: [&[], &[], &[]],
+                lut: None,
+            },
+        ),
+        (
+            "curves_srgb_partial",
+            libimg_simd::SimdGradeParams {
+                matrix: None,
+                zones: None,
+                hue_bands: None,
+                curves_srgb: true,
+                curves: [&curve_r, &curve_g, &[]],
+                lut: None,
+            },
+        ),
+        (
+            "full_lin",
+            libimg_simd::SimdGradeParams {
+                matrix: Some(&matrix),
+                zones: Some(&zones_full),
+                hue_bands: Some(&hue_gated),
+                curves_srgb: false,
+                curves: [&curve_r, &curve_g, &curve_b],
+                lut: Some(&lut_lin),
+            },
+        ),
+        (
+            "full_srgb_blend",
+            libimg_simd::SimdGradeParams {
+                matrix: Some(&matrix),
+                zones: Some(&zones_full),
+                hue_bands: Some(&hue_gated),
+                curves_srgb: true,
+                curves: [&curve_r, &curve_r, &curve_b],
+                lut: Some(&lut_srgb),
+            },
+        ),
+    ];
+
+    for (name, params) in &configs {
+        for &len in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 513] {
+            let base = m26_edge_pixels(&mut rng, len);
+            let mut got = base.clone();
+            let mut exp = base;
+            libimg_simd::pointwise_grade_rgba_f32(&mut got, params);
+            scalar::pointwise_grade_rgba_f32(&mut exp, params);
+            m26_assert_bits_eq(&got, &exp, &format!("grade {name} len={len}"));
+        }
+    }
+}
