@@ -940,3 +940,100 @@ fn cosine_similarity_direct_edge_cases() {
     assert!(sp[3].is_nan());
     assert!(sp[4].is_nan(), "0 * Inf must yield NaN in PreNormalized");
 }
+
+#[test]
+fn tight_live_reclaims_oversized_pool_buffer_and_prevalidates_helpers() {
+    let backend = Arc::new(WgpuBackend::new().expect("wgpu backend (Vulkan/Lavapipe)"));
+    let runner = GpuTensorRunner::with_tuning(
+        backend,
+        GpuTuning {
+            staging_mode: GpuStagingMode::Staged,
+            ..GpuTuning::default()
+        },
+    )
+    .expect("staged tensor runner");
+
+    // 64 KiB live input + 64 KiB dead pooled buffer fills max_live_bytes exactly,
+    // while max_total_bytes has plenty of headroom. A tiny GlobalAvgPool output
+    // must flush and reclaim the oversized pooled buffer rather than pinning it
+    // (which would starve both its uniform upload and a subsequent 96 KiB upload).
+    let buf_elems = 128 * 128; // 64 KiB
+    let buf_bytes = (buf_elems * 4) as u64;
+    let tight_live_budget = ResourceBudget {
+        max_live_bytes: 2 * buf_bytes,
+        max_total_bytes: 16 * 1024 * 1024,
+        ..ResourceBudget::strict()
+    };
+    let a_data = vec![1.0f32; buf_elems];
+    let b_data = vec![3.5f32; buf_elems];
+    let mut sess = runner.begin_session(&tight_live_budget).unwrap();
+    let a = sess.upload_f32(&a_data).unwrap();
+    let b = sess.upload_f32(&b_data).unwrap();
+    sess.release(a).unwrap();
+    let gap = sess
+        .dispatch(&GpuTensorDispatch::GlobalAvgPool {
+            input: b.into(),
+            input_nchw: [1, 1, 128, 128],
+        })
+        .expect("tight_live must reclaim oversized pooled buffer instead of pinning it");
+    sess.release(b).unwrap();
+    // 96 KiB fits alongside the tiny 4 B `gap` output, but would not fit if `gap` pinned 64 KiB.
+    let c = sess
+        .upload_f32(&vec![2.0f32; (buf_elems * 3) / 2])
+        .expect("96 KiB upload must fit alongside reclaimed tiny GlobalAvgPool slot");
+    sess.release(c).unwrap();
+    let (outs, stats) = sess.finish_and_read(&[gap]).unwrap();
+    assert_eq!(outs[0].len(), 1);
+    assert!((outs[0][0] - 3.5).abs() < 1e-6);
+    assert_eq!(stats.pool_reuses, 0);
+    assert!(stats.flushes >= 1);
+    assert_eq!(stats.transfer.vram_live_bytes, 0);
+
+    // Convenience helpers must validate dims/lengths before uploading (even with 0-byte budget).
+    let zero_budget = ResourceBudget {
+        max_live_bytes: 0,
+        max_total_bytes: 0,
+        ..ResourceBudget::strict()
+    };
+    let cos_err = runner
+        .cosine_similarity(
+            &[1.0, 2.0, 3.0],
+            &[1.0, 2.0],
+            GpuCosineParams {
+                num_queries: 1,
+                rows: 1,
+                dim: 2,
+                mode: GpuCosineMode::PreNormalized,
+            },
+            &zero_budget,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(cos_err, ImgError::MalformedContainer { .. }),
+        "expected Malformed before upload, got {cos_err:?}"
+    );
+    let warp_err = runner
+        .warp_rgb_to_nchw(
+            &[1.0, 2.0],
+            GpuWarpRgbToNchwParams {
+                src_width: 2,
+                src_height: 2,
+                src_channels: 3,
+                out_width: 2,
+                out_height: 2,
+                inv_affine: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                filter: GpuWarpFilter::Bilinear,
+                border: BorderMode::Clamp,
+                fill_rgb: [0.0; 3],
+                swap_rb: false,
+                mean: [0.0; 3],
+                std: [1.0; 3],
+            },
+            &zero_budget,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(warp_err, ImgError::MalformedContainer { .. }),
+        "expected Malformed before upload, got {warp_err:?}"
+    );
+}

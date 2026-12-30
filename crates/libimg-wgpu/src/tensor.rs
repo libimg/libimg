@@ -2350,6 +2350,9 @@ impl GpuTensorRunner {
         params: GpuCosineParams,
         budget: &ResourceBudget,
     ) -> ImgResult<(Vec<f32>, GpuTensorStats)> {
+        let (q_numel, m_numel, _) = validate_cosine_dims(params)?;
+        check_numel_eq(queries.len(), q_numel, "CosineSimilarity queries")?;
+        check_numel_eq(matrix.len(), m_numel, "CosineSimilarity matrix")?;
         let mut session = self.begin_session(budget)?;
         let q = session.upload_f32(queries)?;
         let m = session.upload_f32(matrix)?;
@@ -2375,7 +2378,8 @@ impl GpuTensorRunner {
         params: GpuWarpRgbToNchwParams,
         budget: &ResourceBudget,
     ) -> ImgResult<(Vec<f32>, GpuTensorStats)> {
-        params.validate()?;
+        let (src_numel, _) = validate_warp_dims(params, budget)?;
+        check_numel_eq(src.len(), src_numel, "WarpRgbToNchw src")?;
         let mut session = self.begin_session(budget)?;
         let s = session.upload_f32(src)?;
         let out = session.dispatch(&GpuTensorDispatch::WarpRgbToNchw {
@@ -3138,16 +3142,7 @@ impl<'a> GpuTensorSession<'a> {
     }
 
     fn expect_numel(&self, r: GpuTensorRef<'a>, expected: usize, label: &str) -> ImgResult<()> {
-        let got = self.ref_numel(r)?;
-        if got != expected {
-            return Err(ImgError::malformed_bounds(
-                format!("{label} element count mismatch"),
-                None,
-                expected as u64,
-                got as u64,
-            ));
-        }
-        Ok(())
+        check_numel_eq(self.ref_numel(r)?, expected, label)
     }
 
     fn reclaimable_bytes(&self) -> u64 {
@@ -3258,11 +3253,13 @@ impl<'a> GpuTensorSession<'a> {
             }
         }
         if let Some((idx, sz)) = best {
-            let tight_live =
-                self.ledger.live_bytes().saturating_add(needed) > self.budget.max_live_bytes;
+            // Only reuse a >2x oversized buffer when cumulative `max_total_bytes`
+            // cannot absorb a fresh allocation; when only `max_live_bytes` is tight,
+            // let `ensure_headroom` flush and reclaim it instead of pinning it to a
+            // tiny slot and starving subsequent uniforms or allocations.
             let tight_total =
                 self.ledger.total_bytes().saturating_add(needed) > self.budget.max_total_bytes;
-            if sz <= needed.saturating_mul(2) || tight_live || tight_total {
+            if sz <= needed.saturating_mul(2) || tight_total {
                 let buf = self.free_pool.swap_remove(idx);
                 self.pool_reuses = self.pool_reuses.saturating_add(1);
                 return Ok(self.push_slot(SlotEntry {
@@ -3350,10 +3347,14 @@ impl<'a> GpuTensorSession<'a> {
         wg: [u32; 3],
     ) -> ImgResult<()> {
         let uniform = self.upload_uniform_words(label, words)?;
+        // Track immediately so an early error below cannot drop `uniform` before
+        // its pending `queue.write_buffer` is flushed by `Drop` / `ensure_headroom`.
+        let uniform_idx = self.uniforms.len();
+        self.uniforms.push(uniform);
         let mut entries = Vec::with_capacity(ro.len() + 2);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: uniform.buffer.as_entire_binding(),
+            resource: self.uniforms[uniform_idx].buffer.as_entire_binding(),
         });
         for (i, &r) in ro.iter().enumerate() {
             let binding = resolve_binding(&self.slots, r, label)?;
@@ -3393,7 +3394,6 @@ impl<'a> GpuTensorSession<'a> {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
         }
-        self.uniforms.push(uniform);
         self.ledger.record_dispatch();
         Ok(())
     }
@@ -4078,9 +4078,7 @@ impl<'a> GpuTensorSession<'a> {
         matrix: GpuTensorRef<'a>,
         p: GpuCosineParams,
     ) -> ImgResult<GpuTensorSlot> {
-        let q_numel = checked_prod_u32(&[p.num_queries, p.dim], "cosine_queries")?;
-        let m_numel = checked_prod_u32(&[p.rows, p.dim], "cosine_matrix")?;
-        let out_numel = checked_prod_u32(&[p.num_queries, p.rows], "cosine_out")?;
+        let (q_numel, m_numel, out_numel) = validate_cosine_dims(p)?;
         self.expect_numel(queries, q_numel, "CosineSimilarity queries")?;
         self.expect_numel(matrix, m_numel, "CosineSimilarity matrix")?;
 
@@ -4133,21 +4131,7 @@ impl<'a> GpuTensorSession<'a> {
         src: GpuTensorRef<'a>,
         p: GpuWarpRgbToNchwParams,
     ) -> ImgResult<GpuTensorSlot> {
-        p.validate()?;
-        let _ = self.budget.check_dimensions(p.src_width, p.src_height)?;
-        let _ = self.budget.check_dimensions(p.out_width, p.out_height)?;
-        let src_numel = checked_prod_u32(
-            &[
-                p.src_width as usize,
-                p.src_height as usize,
-                p.src_channels as usize,
-            ],
-            "warp_src",
-        )?;
-        let out_numel = checked_prod_u32(
-            &[3, p.out_height as usize, p.out_width as usize],
-            "warp_out",
-        )?;
+        let (src_numel, out_numel) = validate_warp_dims(p, &self.budget)?;
         self.expect_numel(src, src_numel, "WarpRgbToNchw src")?;
 
         let dst = self.alloc_activation(out_numel, "libimg-tensor-warp-out")?;
@@ -4405,4 +4389,45 @@ fn bytes_to_f32_vec(raw: &[u8], numel: usize) -> ImgResult<Vec<f32>> {
         out.push(f32::from_le_bytes(*chunk));
     }
     Ok(out)
+}
+
+fn check_numel_eq(got: usize, expected: usize, label: &str) -> ImgResult<()> {
+    if got != expected {
+        return Err(ImgError::malformed_bounds(
+            format!("{label} element count mismatch"),
+            None,
+            expected as u64,
+            got as u64,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cosine_dims(p: GpuCosineParams) -> ImgResult<(usize, usize, usize)> {
+    let q_numel = checked_prod_u32(&[p.num_queries, p.dim], "cosine_queries")?;
+    let m_numel = checked_prod_u32(&[p.rows, p.dim], "cosine_matrix")?;
+    let out_numel = checked_prod_u32(&[p.num_queries, p.rows], "cosine_out")?;
+    Ok((q_numel, m_numel, out_numel))
+}
+
+fn validate_warp_dims(
+    p: GpuWarpRgbToNchwParams,
+    budget: &ResourceBudget,
+) -> ImgResult<(usize, usize)> {
+    p.validate()?;
+    let _ = budget.check_dimensions(p.src_width, p.src_height)?;
+    let _ = budget.check_dimensions(p.out_width, p.out_height)?;
+    let src_numel = checked_prod_u32(
+        &[
+            p.src_width as usize,
+            p.src_height as usize,
+            p.src_channels as usize,
+        ],
+        "warp_src",
+    )?;
+    let out_numel = checked_prod_u32(
+        &[3, p.out_height as usize, p.out_width as usize],
+        "warp_out",
+    )?;
+    Ok((src_numel, out_numel))
 }
