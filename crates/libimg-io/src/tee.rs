@@ -1392,7 +1392,7 @@ fn dispatch_sequential(
             }
         }
     }
-    Ok(failed
+    let failures: Vec<SinkFailure> = failed
         .into_iter()
         .enumerate()
         .filter_map(|(index, err)| {
@@ -1402,11 +1402,26 @@ fn dispatch_sequential(
                 error,
             })
         })
-        .collect())
+        .collect();
+    if let Some(c) = cancel
+        && c.is_cancelled()
+        && failures
+            .iter()
+            .any(|f| matches!(f.error, ImgError::Cancelled { .. }))
+    {
+        return Err(ImgError::Cancelled {
+            reason: "MultiSink::pump: cancelled".to_owned(),
+        });
+    }
+    Ok(failures)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const SEND_CANCEL_POLL: Duration = Duration::from_millis(1);
+const SEND_CANCEL_YIELDS: u32 = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const SEND_CANCEL_POLL_MIN: Duration = Duration::from_micros(50);
+#[cfg(not(target_arch = "wasm32"))]
+const SEND_CANCEL_POLL_MAX: Duration = Duration::from_millis(1);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
@@ -1425,16 +1440,24 @@ fn send_cancellable<'a>(
     let Some(token) = cancel else {
         return Ok(tx.send(msg).is_ok());
     };
+    let mut yields = 0u32;
+    let mut backoff = SEND_CANCEL_POLL_MIN;
     loop {
         token.check("MultiSink::pump")?;
         match tx.try_send(msg) {
             Ok(()) => return Ok(true),
             Err(TrySendError::Disconnected(_)) => return Ok(false),
             Err(TrySendError::Full(returned)) => {
-                if token.wait_timeout(SEND_CANCEL_POLL) {
-                    return Err(ImgError::Cancelled {
-                        reason: "MultiSink::pump: cancelled".to_owned(),
-                    });
+                if yields < SEND_CANCEL_YIELDS {
+                    yields += 1;
+                    std::thread::yield_now();
+                } else {
+                    if token.wait_timeout(backoff) {
+                        return Err(ImgError::Cancelled {
+                            reason: "MultiSink::pump: cancelled".to_owned(),
+                        });
+                    }
+                    backoff = backoff.saturating_mul(2).min(SEND_CANCEL_POLL_MAX);
                 }
                 msg = returned;
             }
@@ -1493,7 +1516,10 @@ fn dispatch_parallel<'a>(
         }
 
         let mut send = |msg: WorkerMsg<'a>| -> ImgResult<bool> {
-            for slot in &mut senders {
+            let Some(last_live) = senders.iter().rposition(Option::is_some) else {
+                return Ok(true);
+            };
+            for slot in &mut senders[..last_live] {
                 let Some(tx) = slot.as_ref() else {
                     continue;
                 };
@@ -1502,6 +1528,15 @@ fn dispatch_parallel<'a>(
                     if policy == TeeErrorPolicy::FailFast {
                         return Ok(false);
                     }
+                }
+            }
+            // Move into the final live sink to avoid an extra SharedSlab clone/drop lock.
+            if let Some(tx) = senders[last_live].as_ref()
+                && !send_cancellable(tx, msg, cancel)?
+            {
+                senders[last_live] = None;
+                if policy == TeeErrorPolicy::FailFast {
+                    return Ok(false);
                 }
             }
             Ok(true)

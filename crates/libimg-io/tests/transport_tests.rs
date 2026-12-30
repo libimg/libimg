@@ -306,15 +306,23 @@ fn slab_pool_priority_reservation_anti_starvation_and_cancel() -> ImgResult<()> 
     assert!(p1.is_some() && p2.is_some());
     assert!(pool.try_acquire(SlabPriority::Priority).is_none());
 
-    // Priority waiter wakes ahead of a queued bulk waiter when a bulk slot frees.
+    // Under bulk saturation (bulk_in_use == bulk_limit == 2), freeing a
+    // reserved priority slot strictly serves the priority waiter even with a
+    // concurrent bulk waiter; freeing a bulk slot then unblocks bulk.
+    // (Strict priority-before-bulk ordering when `b1` frees first is verified
+    // deterministically by polling `state.priority_waiters == 1` in
+    // `transport::tests::slab_pool_priority_waiter_precedes_bulk`.)
     let order = Arc::new(Mutex::new(Vec::new()));
     let prio_got = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Barrier::new(3));
     let cancel_bulk = CancellationToken::new();
     std::thread::scope(|scope| {
         let pool_b = pool.clone();
         let order_b = Arc::clone(&order);
+        let ready_b = Arc::clone(&ready);
         let cancel_b = cancel_bulk.clone();
         let bulk_th = scope.spawn(move || {
+            ready_b.wait();
             let res = pool_b.acquire_cancellable(SlabPriority::Bulk, &cancel_b);
             if let Ok(h) = res {
                 lock_ok(&order_b).push("bulk");
@@ -327,25 +335,26 @@ fn slab_pool_priority_reservation_anti_starvation_and_cancel() -> ImgResult<()> 
 
         let pool_p = pool.clone();
         let order_p = Arc::clone(&order);
+        let ready_p = Arc::clone(&ready);
         let prio_got_p = Arc::clone(&prio_got);
         let prio_th = scope.spawn(move || {
+            ready_p.wait();
             let h = pool_p.acquire(SlabPriority::Priority);
             lock_ok(&order_p).push("priority");
             prio_got_p.store(true, Ordering::Release);
             h
         });
 
-        // Allow both waiters to enter their condvars before releasing b1.
-        std::thread::sleep(Duration::from_millis(25));
-        drop(b1);
+        ready.wait();
+        drop(p1);
         let p3 = prio_th.join().ok();
         assert!(p3.is_some());
         assert!(prio_got.load(Ordering::Acquire));
         assert_eq!(*lock_ok(&order), vec!["priority"]);
 
-        // Now free p3 (and p1) so bulk waiter can acquire cleanly.
+        // Now free p3 and b1 so bulk waiter can acquire cleanly.
         drop(p3);
-        drop(p1);
+        drop(b1);
         assert_eq!(bulk_th.join().ok(), Some(true));
     });
     assert_eq!(*lock_ok(&order), vec!["priority", "bulk"]);
@@ -1605,5 +1614,240 @@ fn striped_reader_stream_range_order_no_deadlock_and_read_into() -> ImgResult<()
             .workers_used,
         0
     );
+    Ok(())
+}
+
+struct CancelOnFinishSink {
+    token: CancellationToken,
+    data: Vec<u8>,
+}
+
+impl ByteSink for CancelOnFinishSink {
+    fn write_chunk(&mut self, chunk: &[u8]) -> ImgResult<()> {
+        self.data.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> ImgResult<()> {
+        self.token.cancel();
+        Err(ImgError::Cancelled {
+            reason: "sink finish cancelled".to_owned(),
+        })
+    }
+
+    fn label(&self) -> &str {
+        "cancel-on-finish"
+    }
+}
+
+struct PanicFirstSpanSource {
+    data: Vec<u8>,
+    calls: AtomicUsize,
+}
+
+impl ByteSource for PanicFirstSpanSource {
+    fn len(&self) -> Option<u64> {
+        Some(self.data.len() as u64)
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel);
+        if call == 0 {
+            std::panic::panic_any("injected span worker panic");
+        }
+        let start = offset as usize;
+        let end = (start + dst.len()).min(self.data.len());
+        let n = end.saturating_sub(start);
+        dst[..n].copy_from_slice(&self.data[start..end]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn transport_backoff_finish_cancel_panic_abort_and_copy_mode() -> ImgResult<()> {
+    let budget = ResourceBudget::default();
+
+    // Sequential BestEffort surfaces Cancelled when the final sink's finish()
+    // cancels the token and returns Cancelled (matching parallel fan-out).
+    let payload = pattern_bytes(32 * 1024, 0x55);
+    for fanout in [TeeFanout::Sequential, TeeFanout::Parallel] {
+        let cancel = CancellationToken::new();
+        let mut ok_sink = VecSink::new("ok");
+        let mut fin_sink = CancelOnFinishSink {
+            token: cancel.clone(),
+            data: Vec::new(),
+        };
+        let mut sinks: [&mut dyn ByteSink; 2] = [&mut ok_sink, &mut fin_sink];
+        let tee = MultiSink::new(TeeOptions {
+            chunk_bytes: 4096,
+            in_flight_chunks: 1,
+            fanout,
+            error_policy: TeeErrorPolicy::BestEffort,
+        });
+        let res = tee.pump_reader_with_transport(
+            None,
+            &mut std::io::Cursor::new(&payload),
+            &mut sinks,
+            &budget,
+            &TransportContext {
+                cancel: Some(&cancel),
+                ..TransportContext::new()
+            },
+            None,
+        );
+        assert!(matches!(res, Err(ImgError::Cancelled { .. })), "{res:?}");
+    }
+
+    // Parallel fan-out with cancel token, depth=1 (exercises adaptive backoff),
+    // and last-live-sink move (including when the trailing sink fails early).
+    let pool = SlabPool::new(4096, 3, 0)?;
+    let cancel = CancellationToken::new();
+    let mut s0 = PtrRecordingSink::new("s0");
+    s0.delay = Duration::from_micros(150);
+    let mut s1 = PtrRecordingSink::new("s1");
+    s1.fail_after = Some(4096);
+    let mut sinks: [&mut dyn ByteSink; 2] = [&mut s0, &mut s1];
+    let tee = MultiSink::new(TeeOptions {
+        chunk_bytes: 4096,
+        in_flight_chunks: 1,
+        fanout: TeeFanout::Parallel,
+        error_policy: TeeErrorPolicy::BestEffort,
+    });
+    let rep = tee.pump_reader_with_transport(
+        None,
+        &mut std::io::Cursor::new(&payload),
+        &mut sinks,
+        &budget,
+        &TransportContext {
+            pool: Some(&pool),
+            cancel: Some(&cancel),
+            ..TransportContext::new()
+        },
+        None,
+    )?;
+    assert_eq!(rep.sink_errors.len(), 1);
+    assert_eq!(rep.sink_errors[0].index, 1);
+    assert_eq!(s0.data, payload);
+    assert_eq!(pool.stats().available, 3);
+    assert_eq!(
+        pool.stats().acquires_bulk + pool.stats().acquires_priority,
+        pool.stats().releases
+    );
+
+    // AbortOnPanic in read_spans_parallel wakes/aborts a rate-limited sibling
+    // promptly instead of waiting out the remaining spans.
+    let src = PanicFirstSpanSource {
+        data: pattern_bytes(16 * 1024, 0x77),
+        calls: AtomicUsize::new(0),
+    };
+    let ranges: Vec<ByteRange> = (0..8u64)
+        .map(|i| ByteRange::new(i * 1024, 512))
+        .collect::<ImgResult<_>>()?;
+    let slow = RateLimiter::new(IoBudget {
+        max_iops: Some(1),
+        burst_iops: Some(1),
+        ..IoBudget::default()
+    })?;
+    let reader = StripedReader::new(StripedOptions {
+        workers: Some(2),
+        max_in_flight: 4,
+        coalescer: RangeCoalescer::zero_copy(),
+        ..StripedOptions::default()
+    });
+    let t0 = Instant::now();
+    let res = reader.read_ranges(
+        &src,
+        &ranges,
+        &budget,
+        &TransportContext {
+            limiter: Some(&slow),
+            ..TransportContext::new()
+        },
+    );
+    assert!(matches!(res, Err(ImgError::IoError { .. })), "{res:?}");
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    assert!(src.calls.load(Ordering::Acquire) < ranges.len());
+
+    // On Unix, copy_file_buffered creates dst with src's mode immediately
+    // (never exposing a 0600 source as 0644 mid-copy before set_permissions)
+    // and also succeeds for a read-only 0400 source.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let src_priv = tmp.path().join("priv.bin");
+        fs::write(&src_priv, &payload)?;
+        fs::set_permissions(&src_priv, fs::Permissions::from_mode(0o600))?;
+
+        let dst_partial = tmp.path().join("priv_partial.bin");
+        let slow_copy = RateLimiter::new(IoBudget {
+            max_bytes_per_sec: Some(1024),
+            burst_bytes: Some(1024),
+            ..IoBudget::default()
+        })?;
+        let cancel_copy = CancellationToken::new();
+        std::thread::scope(|scope| -> ImgResult<()> {
+            let dst_ref = &dst_partial;
+            let cc = cancel_copy.clone();
+            let watcher = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !dst_ref.exists() && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let mode = fs::metadata(dst_ref).map(|m| m.permissions().mode() & 0o777);
+                cc.cancel();
+                mode
+            });
+            let copy_res = copy_file_fast(
+                &src_priv,
+                &dst_partial,
+                &budget,
+                &TransportContext {
+                    limiter: Some(&slow_copy),
+                    cancel: Some(&cancel_copy),
+                    ..TransportContext::new()
+                },
+            );
+            assert!(
+                matches!(copy_res, Err(ImgError::Cancelled { .. })),
+                "{copy_res:?}"
+            );
+            let mid_mode = watcher.join().ok().and_then(Result::ok);
+            assert!(
+                mid_mode.is_some_and(|m| m & 0o077 == 0),
+                "unexpected mid-copy mode: {mid_mode:?}"
+            );
+            Ok(())
+        })?;
+        assert_eq!(fs::metadata(&dst_partial)?.permissions().mode() & 0o077, 0);
+
+        let fast_lim = RateLimiter::new(IoBudget {
+            max_bytes_per_sec: Some(1024 * 1024 * 1024),
+            burst_bytes: Some(1024 * 1024 * 1024),
+            ..IoBudget::default()
+        })?;
+        let src_ro = tmp.path().join("ro.bin");
+        let dst_ro = tmp.path().join("ro_copy.bin");
+        fs::write(&src_ro, &payload)?;
+        fs::set_permissions(&src_ro, fs::Permissions::from_mode(0o400))?;
+        let crep = copy_file_fast(
+            &src_ro,
+            &dst_ro,
+            &budget,
+            &TransportContext {
+                limiter: Some(&fast_lim),
+                ..TransportContext::new()
+            },
+        )?;
+        assert_eq!(crep.method, CopyMethod::BufferedFallback);
+        assert_eq!(crep.bytes_copied, payload.len() as u64);
+        assert_eq!(fs::metadata(&dst_ro)?.permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::read(&dst_ro)?, payload);
+    }
+
     Ok(())
 }

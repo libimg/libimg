@@ -2,9 +2,10 @@
 //! [`RangeCoalescer`], [`SlabPool`], [`RateLimiter`](crate::RateLimiter),
 //! [`IoMeter`], and [`CancellationToken`].
 //!
-//! Automatically falls back to sequential execution on `wasm32`, on
-//! non-seekable sources, when `workers <= 1`, or when only a single
-//! span/stripe is planned.
+//! Exposed only on non-`wasm32` targets (`#[cfg(not(target_arch = "wasm32"))]`
+//! in `lib.rs`). Automatically falls back to sequential execution on
+//! non-seekable sources, when `workers <= 1`, when only a single span/stripe is
+//! planned, or on `wasm32` if compiled directly.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
@@ -800,6 +801,18 @@ fn worker_panic_err(context: &str) -> ImgError {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct AbortOnPanic<'a>(&'a CancellationToken);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_spans_parallel<S: ByteSource + ?Sized>(
     source: &S,
     spans: &[CoalescedSpan],
@@ -810,11 +823,13 @@ fn read_spans_parallel<S: ByteSource + ?Sized>(
     let next_span = AtomicUsize::new(0);
     let abort = CancellationToken::new();
     let results = std::thread::scope(|scope| {
+        let _spawn_abort = AbortOnPanic(&abort);
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let next_ref = &next_span;
             let abort_ref = &abort;
             handles.push(scope.spawn(move || {
+                let _abort_guard = AbortOnPanic(abort_ref);
                 let mut local = Vec::new();
                 let mut wasted = 0u64;
                 loop {
@@ -1019,6 +1034,13 @@ fn stream_range_parallel<S: ByteSource + ?Sized>(
     let window_u64 = plan.window as u64;
 
     std::thread::scope(|scope| {
+        // Install before spawning so a spawn failure on worker k still stops
+        // and drains workers 0..k before `thread::scope` joins them.
+        let stop_guard = ConsumerStopGuard {
+            coord: &coord,
+            cv: &cv,
+            abort: &abort,
+        };
         let mut handles = Vec::with_capacity(plan.workers);
         for _ in 0..plan.workers {
             let coord_ref = &coord;
@@ -1122,11 +1144,6 @@ fn stream_range_parallel<S: ByteSource + ?Sized>(
             }));
         }
 
-        let stop_guard = ConsumerStopGuard {
-            coord: &coord,
-            cv: &cv,
-            abort: &abort,
-        };
         let mut consumer_err: Option<ImgError> = None;
         let mut emitted = 0u64;
         while emitted < plan.total_stripes {

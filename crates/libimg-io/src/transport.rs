@@ -1183,25 +1183,35 @@ impl BucketPair {
         rem_ops: u64,
         now: Instant,
     ) -> (u64, u64, Duration) {
-        let (taken_b, wait_b) = match self.bytes.as_mut() {
+        let (taken_b, wait_b, over_b) = match self.bytes.as_mut() {
             Some(b) if rem_bytes > 0 => {
                 b.refill(now);
                 let taken = b.consume_up_to(rem_bytes);
-                let wait = b.wait_for(rem_bytes - taken);
-                (taken, wait)
+                let left = rem_bytes - taken;
+                (taken, b.wait_for(left), left > b.burst)
             }
-            _ => (rem_bytes, Duration::ZERO),
+            _ => (rem_bytes, Duration::ZERO, false),
         };
-        let (taken_o, wait_o) = match self.ops.as_mut() {
+        let (taken_o, wait_o, over_o) = match self.ops.as_mut() {
             Some(o) if rem_ops > 0 => {
                 o.refill(now);
                 let taken = o.consume_up_to(rem_ops);
-                let wait = o.wait_for(rem_ops - taken);
-                (taken, wait)
+                let left = rem_ops - taken;
+                (taken, o.wait_for(left), left > o.burst)
             }
-            _ => (rem_ops, Duration::ZERO),
+            _ => (rem_ops, Duration::ZERO, false),
         };
-        (taken_b, taken_o, wait_b.max(wait_o))
+        // Wake at the shorter non-zero wait when that bucket still exceeds its
+        // burst so it can drain instead of saturating and forfeiting refill.
+        let next_wait = if !wait_b.is_zero()
+            && !wait_o.is_zero()
+            && ((wait_b < wait_o && over_b) || (wait_o < wait_b && over_o))
+        {
+            wait_b.min(wait_o)
+        } else {
+            wait_b.max(wait_o)
+        };
+        (taken_b, taken_o, next_wait)
     }
 }
 
@@ -1510,7 +1520,16 @@ fn copy_file_buffered(
     opts.validate(budget)?;
 
     let mut reader = fs::File::open(src).map_err(|e| io_err(e, "copy_file_fast open src", None))?;
-    let writer = fs::File::create(dst).map_err(|e| io_err(e, "copy_file_fast create dst", None))?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        open_opts.mode(src_perms.mode());
+    }
+    let writer = open_opts
+        .open(dst)
+        .map_err(|e| io_err(e, "copy_file_fast create dst", None))?;
     let mut sink = WriterSink::new("copy_file_fast", writer);
     let mut sinks: [&mut dyn crate::tee::ByteSink; 1] = [&mut sink];
     let report = MultiSink::new(opts).pump_reader_with_transport(
@@ -1656,6 +1675,51 @@ mod tests {
         let (tb, _, _) = pair.acquire_step_at(1, 0, t0);
         assert_eq!(tb, 0);
 
+        // When the shorter-wait bucket still has `rem > burst`, wake at `min`
+        // so it drains incrementally instead of saturating and losing refill.
+        let mut asym = BucketPair {
+            bytes: Some(TokenBucket::new(1000, 100, t0)),
+            ops: Some(TokenBucket::new(1, 1, t0)),
+        };
+        assert!(asym.try_acquire_at(100, 1, t0));
+        assert_eq!(
+            asym.acquire_step_at(350, 1, t0),
+            (0, 0, Duration::from_millis(100))
+        );
+        assert_eq!(
+            asym.acquire_step_at(350, 1, t0 + Duration::from_millis(100)),
+            (100, 0, Duration::from_millis(100))
+        );
+        assert_eq!(
+            asym.acquire_step_at(250, 1, t0 + Duration::from_millis(200)),
+            (100, 0, Duration::from_millis(100))
+        );
+        // Once `left == 50 <= burst (100)`, fall back to `max(50ms, 700ms)`.
+        assert_eq!(
+            asym.acquire_step_at(150, 1, t0 + Duration::from_millis(300)),
+            (100, 0, Duration::from_millis(700))
+        );
+        assert_eq!(
+            asym.acquire_step_at(50, 1, t0 + Duration::from_millis(1000)),
+            (50, 1, Duration::ZERO)
+        );
+
+        // Symmetric case: ops has the shorter wait and `rem_ops > burst_ops`.
+        let mut asym_ops = BucketPair {
+            bytes: Some(TokenBucket::new(100, 100, t0)),
+            ops: Some(TokenBucket::new(10, 2, t0)),
+        };
+        assert!(asym_ops.try_acquire_at(100, 2, t0));
+        assert_eq!(
+            asym_ops.acquire_step_at(100, 5, t0),
+            (0, 0, Duration::from_millis(200))
+        );
+        // Exact `left == burst` does not forfeit refill, so `max` is kept.
+        assert_eq!(
+            asym_ops.acquire_step_at(100, 2, t0),
+            (0, 0, Duration::from_millis(1000))
+        );
+
         // Extreme u64::MAX rate/burst and 1 B/s huge burst never overflow.
         let mut huge = TokenBucket::new(u64::MAX, u64::MAX, t0);
         assert_eq!(huge.consume_up_to(u64::MAX), u64::MAX);
@@ -1685,5 +1749,92 @@ mod tests {
         ] {
             assert!(!is_fallback_copy_error(&std::io::Error::from(kind)));
         }
+    }
+
+    fn wait_for_priority_waiters(pool: &SlabPool, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock_unpoisoned(&pool.inner.state).priority_waiters != expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for priority_waiters == {expected}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn slab_pool_priority_waiter_precedes_bulk() -> ImgResult<()> {
+        // 4 total slabs, 2 reserved for priority => bulk_limit = 2.
+        let pool = SlabPool::new(256, 4, 2)?;
+        let b1 = pool.acquire(SlabPriority::Bulk);
+        let b2 = pool.acquire(SlabPriority::Bulk);
+        let p1 = pool.acquire(SlabPriority::Priority);
+        let p2 = pool.acquire(SlabPriority::Priority);
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let ready = Arc::new(std::sync::Barrier::new(3));
+        let cancel_bulk = CancellationToken::new();
+        std::thread::scope(|scope| {
+            let pool_b = pool.clone();
+            let order_b = Arc::clone(&order);
+            let ready_b = Arc::clone(&ready);
+            let cancel_b = cancel_bulk.clone();
+            let bulk_th = scope.spawn(move || {
+                ready_b.wait();
+                if let Ok(h) = pool_b.acquire_cancellable(SlabPriority::Bulk, &cancel_b) {
+                    lock_unpoisoned(&order_b).push("bulk");
+                    drop(h);
+                    true
+                } else {
+                    false
+                }
+            });
+
+            let pool_p = pool.clone();
+            let order_p = Arc::clone(&order);
+            let ready_p = Arc::clone(&ready);
+            let prio_th = scope.spawn(move || {
+                ready_p.wait();
+                let h = pool_p.acquire(SlabPriority::Priority);
+                lock_unpoisoned(&order_p).push("priority");
+                h
+            });
+
+            ready.wait();
+            // Deterministically wait until `prio_th` is registered in `state`
+            // before freeing `b1`; `bulk_th` cannot steal `b1` while
+            // `priority_waiters == 1` regardless of OS scheduling.
+            wait_for_priority_waiters(&pool, 1);
+            drop(b1);
+
+            let p3 = prio_th.join().ok();
+            assert!(p3.is_some());
+            assert_eq!(*lock_unpoisoned(&order), vec!["priority"]);
+
+            drop(p3);
+            drop(p1);
+            assert_eq!(bulk_th.join().ok(), Some(true));
+        });
+        assert_eq!(*lock_unpoisoned(&order), vec!["priority", "bulk"]);
+
+        // Cancelling a registered priority waiter restores `priority_waiters == 0`.
+        let b3 = pool.acquire(SlabPriority::Bulk);
+        let p4 = pool.acquire(SlabPriority::Priority);
+        let cancel_p = CancellationToken::new();
+        std::thread::scope(|scope| {
+            let pool_p = pool.clone();
+            let cp = cancel_p.clone();
+            let th = scope.spawn(move || pool_p.acquire_cancellable(SlabPriority::Priority, &cp));
+            wait_for_priority_waiters(&pool, 1);
+            cancel_p.cancel();
+            assert!(matches!(
+                th.join().ok(),
+                Some(Err(ImgError::Cancelled { .. }))
+            ));
+        });
+        assert_eq!(lock_unpoisoned(&pool.inner.state).priority_waiters, 0);
+        drop((b2, b3, p2, p4));
+        assert!(pool.try_acquire(SlabPriority::Bulk).is_some());
+        Ok(())
     }
 }

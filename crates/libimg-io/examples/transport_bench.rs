@@ -104,12 +104,16 @@ mod native {
         Ok(samples[samples.len() / 2])
     }
 
-    fn print_row(name: &str, ns: u128, read_bytes: u64, write_bytes: u64, note: &str) {
-        let ms = (ns as f64) / 1e6;
+    fn gib_per_s(bytes: u64, ns: u128) -> f64 {
         let secs = (ns as f64) / 1e9;
         let gib = (1024u64 * 1024 * 1024) as f64;
-        let r_gibs = (read_bytes as f64) / gib / secs;
-        let w_gibs = (write_bytes as f64) / gib / secs;
+        (bytes as f64) / gib / secs
+    }
+
+    fn print_row(name: &str, ns: u128, read_bytes: u64, write_bytes: u64, note: &str) {
+        let ms = (ns as f64) / 1e6;
+        let r_gibs = gib_per_s(read_bytes, ns);
+        let w_gibs = gib_per_s(write_bytes, ns);
         println!(
             "{name:<34} {ms:>8.2} ms  read={r_gibs:>6.2} GiB/s  write={w_gibs:>6.2} GiB/s  {note}"
         );
@@ -411,12 +415,16 @@ mod native {
                 phys = meter.bytes_read();
                 Ok(())
             })?;
+            let useful_gibs = gib_per_s(useful, ns);
             print_row(
                 label,
                 ns,
                 phys,
                 0,
-                &format!("ranges={} spans={spans} useful={useful}", ranges.len()),
+                &format!(
+                    "ranges={} spans={spans} useful={useful} ({useful_gibs:.2} GiB/s) phys={phys}",
+                    ranges.len()
+                ),
             );
         }
 
