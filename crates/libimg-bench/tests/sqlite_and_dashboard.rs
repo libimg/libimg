@@ -755,10 +755,24 @@ fn dashboard_export_and_serve_against_live_benchmarks_sqlite() {
             "sota-meta.json must omit heavy array {omitted}"
         );
     }
+    // `sota-meta.json` retains every append-only historical SOTA run for the
+    // run picker (6 runs / 2,308 rows at M25, up from 1 run / 487 rows in M21
+    // when the split was introduced: 9.90% at M24 -> 11.13% at M25, ~262 KiB
+    // gzipped). Keep total size <20% of `data.json` and non-`sota_results`
+    // metadata overhead strictly <5% so heavy trial arrays cannot creep back.
     assert!(
-        meta_raw.len() < raw_json.len() / 10,
-        "sota-meta.json ({}) should be <10% of data.json ({})",
+        meta_raw.len() < raw_json.len() / 5,
+        "sota-meta.json ({}) should be <20% of data.json ({})",
         meta_raw.len(),
+        raw_json.len()
+    );
+    let sota_bytes = serde_json::to_string(&meta_val["sota_results"])
+        .unwrap()
+        .len();
+    let meta_overhead = meta_raw.len().saturating_sub(sota_bytes);
+    assert!(
+        meta_overhead < raw_json.len() / 20,
+        "sota-meta.json non-sota_results overhead ({meta_overhead}) should be <5% of data.json ({})",
         raw_json.len()
     );
     assert_eq!(

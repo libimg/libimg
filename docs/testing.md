@@ -205,6 +205,14 @@ Each format family is isolated in its own feature-gated integration test binary:
   `RGBA_F16` ZIP/RLE/ZIPS/PIZ unpack) and AVIF/AV1 10-bit & 12-bit (native
   10-bit odd dims + optional `ffmpeg` `libaom-av1` 10/12-bit CDEF/LR/QM)
   `safe == SIMD` bit-exact determinism
+- `m25_w1_avif_seq_vp8.rs` — AV1/AVIF SIMD & multi-tile encoding
+  (`AvifTileGrid`, `encode_avif_with_simd` / `encode_avif_with_bands`,
+  wire-bit-exact `safe == SIMD` and `1T == MT`, tight-budget sequential
+  fallback), animated WebP/GIF/AVIF (`avis`) sequence SIMD/parallel
+  decode & encode (`encode_webp_frames_delta`, `decode_frames_with_bands`,
+  `encode_frames_with_bands`), and multi-threaded RFC 6386 §9.5 VP8
+  token-partition wavefront decode (`WebpTokenPartitions`,
+  `decode_webp_with_bands`) parity, deadlock-freedom, and adversarial bounds
 - `m25_w2_wgpu_style_geom_metal.rs` — GPU-resident `StyleProfile` Stages 2–6
   (`style_pointwise` & `style_spatial`, under `--features wgpu`) and single-pass
   `GeometryTransform` (`geometry_warp`) CPU↔GPU parity (`<= 1e-4`), `0.000e0`
@@ -235,6 +243,15 @@ Each format family is isolated in its own feature-gated integration test binary:
 - `common/mod.rs` and `common/fixtures.rs` — shared helpers placed under
   `tests/common/` (not `tests/common.rs`) so Cargo does not compile them as
   standalone test binaries
+
+*(Additional crate-local suites include `crates/libimg-io/tests/transport_tests.rs`
+for `SlabPool` priority reservation/anti-starvation, `CancellationToken`,
+`RateLimiter`, `MultiSink` finish-time cancellation & bounded fan-out,
+`stream_header_then_tee`, `copy_file_fast` incl. Unix `0600`/`0400` buffered
+creation modes, and `StripedReader` panic-abort/budget/deadlock-freedom — paired
+with `crates/libimg-io/examples/transport_bench.rs` — and the opt-in
+`libimg-bench sota --categories wasm_simd128` 21-kernel Chrome V8 parity/timing
+harness, `2,210` cases per toolchain.)*
 
 ## Fuzzing & Regression Replay (`fuzz/`)
 

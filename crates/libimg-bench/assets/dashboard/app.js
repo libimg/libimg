@@ -3866,7 +3866,9 @@ function buildScoreboardCards(rows, matchups, payload = null) {
 
   // 5. wgpu 51.1 MP
   const isWgTiled = (r) =>
-    r.engine_id === "libimg-wgpu-tiled" || r.engine_id === "libimg-wgpu-mega-tiled";
+    r.engine_id === "libimg-wgpu-tiled" ||
+    r.engine_id === "libimg-wgpu-mega-tiled" ||
+    r.engine_id === "libimg-sg-wgpu-tiled";
   const wgRows = byCat("wgpu_tiled").filter(isWgTiled);
   const wgHasCap = wgRows.some((r) => r.vram_cap_bytes);
   const wgFb = !wgHasCap
@@ -3885,20 +3887,26 @@ function buildScoreboardCards(rows, matchups, payload = null) {
     ? null
     : wgRows.some(
           (r) =>
-            r.engine_id === "libimg-wgpu-mega-tiled" ||
-            String(r.workload_id || "").startsWith("synth_mega_")
+            r.engine_id === "libimg-sg-wgpu-tiled" ||
+            r.workload_id === "wgpu_style_geom"
         )
-      ? 34
+      ? 38
       : wgRows.some(
             (r) =>
-              r.workload_id === "synth_cube_lut" ||
-              r.workload_id === "synth_icc_softproof" ||
-              r.workload_id === "synth_sharpen"
+              r.engine_id === "libimg-wgpu-mega-tiled" ||
+              String(r.workload_id || "").startsWith("synth_mega_")
           )
-        ? 32
-        : wgRows.some((r) => String(r.workload_id || "").startsWith("synth_xtrans_"))
-          ? 29
-          : 24;
+        ? 34
+        : wgRows.some(
+              (r) =>
+                r.workload_id === "synth_cube_lut" ||
+                r.workload_id === "synth_icc_softproof" ||
+                r.workload_id === "synth_sharpen"
+            )
+          ? 32
+          : wgRows.some((r) => String(r.workload_id || "").startsWith("synth_xtrans_"))
+            ? 29
+            : 24;
   cards.push({
     cat: "wgpu_tiled",
     badge: wgFb
@@ -5153,6 +5161,7 @@ function computeRowBaseline(row, groupRows, baselineMode) {
   if (row.category === "wgpu_tiled") {
     return timed.find((r) => r.engine_id === "libimg-cpu-1t") ||
       timed.find((r) => r.engine_id === "libimg-wgpu-mega-cpu-ref") ||
+      timed.find((r) => r.engine_id === "libimg-sg-cpu-1t") ||
       null;
   }
   const extSameT = timed.filter((r) => !r.is_libimg && r.threads === row.threads);
@@ -5561,7 +5570,8 @@ function renderColorAndGpuView(payload, root) {
         className: (
           r.engine_id === "libimg-wgpu-tiled" ||
           r.engine_id === "libimg-wgpu-mega-tiled" ||
-          r.engine_id === "libimg-wgpu-mega-ws"
+          r.engine_id === "libimg-wgpu-mega-ws" ||
+          String(r.engine_id || "").startsWith("libimg-sg-wgpu-")
         ) ? "sota-row-libimg" : ""
       },
         el("td", { className: "mono", text: r.workload_id }),
