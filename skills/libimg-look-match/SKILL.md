@@ -1,13 +1,13 @@
 ---
 name: libimg-look-match
-description: Fit a 6-stage pure-image StyleProfile from aligned (RAW, target) exemplar pairs and run a closed-loop single-image visual refinement workflow (preview inspection, editorial color/texture overrides, perspective/lens geometry, crop verification, and full-resolution export) using the libimg CLI or MCP server. Use when matching a camera/film look from RAW+JPEG pairs, tuning a single photo's exposure/WB/spatial stages, or straightening/keystoning/cropping an image with libimg-agent. Do not use for multi-photo catalog management, scene clustering, or batch sidecar orchestration (those belong in an external application layer such as Mudroom).
+description: Fit a 6-stage pure-image StyleProfile from aligned (RAW, target) exemplar pairs and run a closed-loop single-image visual refinement workflow (preview inspection, editorial color/texture overrides, perspective/lens geometry, crop verification, and full-resolution export) using the img CLI or MCP server. Use when matching a camera/film look from RAW+JPEG pairs, tuning a single photo's exposure/WB/spatial stages, or straightening/keystoning/cropping an image with libimg-agent. Do not use for multi-photo catalog management, scene clustering, or batch sidecar orchestration (those belong in an external application layer such as Mudroom).
 license: MIT OR Apache-2.0
 ---
 
 # `libimg` Single-Image Look Matching & Visual-Loop Editing
 
-This skill drives `libimg-agent`'s `libimg` binary (or its stdio JSON-RPC 2.0
-MCP server, `libimg mcp`) through a deterministic, closed-loop, **pure-image**
+This skill drives `libimg-agent`'s `img` binary (or its stdio JSON-RPC 2.0
+MCP server, `img mcp`) through a deterministic, closed-loop, **pure-image**
 workflow:
 
 1. **Probe** exemplar and target inputs (zero-pixel header check).
@@ -31,15 +31,17 @@ workflow:
 
 ## Running the CLI / MCP Server
 
-If `libimg` is not already on `PATH`, build it from the repository root:
+If `img` is not already on `PATH`, build it from the repository root:
 
 ```bash
-cargo build --locked --release -p libimg-agent
-# Binary: ./target/release/libimg
+cargo build --locked --release -p libimg-agent --bin img
+# Binary: ./target/release/img
 ```
 
-All commands emit structured JSON by default (compact when non-TTY or with
-`--agent` / `LIBIMG_AGENT=1`; pass `--format human` for concise text) and honor
+All commands emit human-readable text by default; pass `--agent` (or set
+`IMG_AGENT=1`, with `LIBIMG_AGENT=1` fallback) for compact, ANSI-free,
+schema-bound JSON/NDJSON, or `--json` / `--ndjson` for explicit structured
+output (`--format human` selects text). All commands honor
 global `ResourceBudget` flags: `--max-width`, `--max-height`, `--max-mem`
 (e.g. `512M`, `2G`), `--max-bytes-read`, and `--timeout-ms`. Budget violations
 exit with code `2` (`BUDGET_EXCEEDED`).
@@ -51,7 +53,7 @@ dimensions (transposed `W×H` vs `H×W` is rejected) and inspect the source
 container before fitting:
 
 ```bash
-libimg probe --exif --icc exemplar.dng exemplar_target.jpg subject.dng
+img probe --exif --icc exemplar.dng exemplar_target.jpg subject.dng
 ```
 
 ## Step 2 — Fit a `StyleProfile`
@@ -61,7 +63,7 @@ Stage 2 mode with stronger LUT regularization) or repeat `--pair` for `2..=64`
 pairs (defaults to `static` mode):
 
 ```bash
-libimg fit-style \
+img fit-style \
   --pair exemplar.dng exemplar_target.jpg \
   -o looks/warm.toml \
   --cube looks/warm.cube \
@@ -108,11 +110,11 @@ distinct output path — overwriting inputs, profiles, or `.cube` files is
 rejected), then render a bounded preview (`1..=1024` px long edge) to inspect:
 
 ```bash
-libimg apply-style subject.dng \
+img apply-style subject.dng \
   --profile looks/warm.toml \
   -o work/pass1.png
 
-libimg preview work/pass1.png --max-edge 768 -o work/pass1_preview.png
+img preview work/pass1.png --max-edge 768 -o work/pass1_preview.png
 ```
 
 Over MCP, `preview` returns inline base64 (capped at `64 KiB` raw encoded
@@ -192,7 +194,7 @@ scale`, followed by optional inscribed `auto_crop` and editorial `crop`.
 Example refinement pass:
 
 ```bash
-libimg apply-style subject.dng \
+img apply-style subject.dng \
   --profile looks/warm.toml \
   --ev -0.35 --wb-temp 250 --wb-tint -4 \
   --vignette -0.18 --halation 0.06 --clarity 0.15 --sharpen 0.25 \
@@ -202,7 +204,7 @@ libimg apply-style subject.dng \
   --filter lanczos3 \
   -o work/pass2.png
 
-libimg preview work/pass2.png --max-edge 768 -o work/pass2_preview.png
+img preview work/pass2.png --max-edge 768 -o work/pass2_preview.png
 ```
 
 For geometry-only adjustments on an already-graded image (preserving pixel
@@ -210,7 +212,7 @@ format and color metadata, with a direct byte-copy fast path for identity-warp
 crops):
 
 ```bash
-libimg geometry graded.png -o final_crop.png \
+img geometry graded.png -o final_crop.png \
   --keystone-v 6.0 --rotate -0.8 --auto-crop --aspect 3:2 --anchor center
 ```
 
@@ -226,24 +228,24 @@ framing meet the goal (typically 1–3 passes).
   (`output_transfer: "linear"`).
 - Record the exact final command, `output_width`×`output_height`,
   `output_bytes`, `output_sha256`, and `grain_seed` for reproducibility. Use
-  `libimg diff a.png b.png` to verify exact/quantitative parity between two
-  renders, or `libimg export` for a single-decode responsive `srcset` pyramid.
+  `img diff a.png b.png` to verify exact/quantitative parity between two
+  renders, or `img export` for a single-decode responsive `srcset` pyramid.
 
 ## MCP & `libimg.dag@v1` Parity
 
-- **MCP tools (`libimg mcp`):** `fit_style`, `apply_style`, and `geometry`
+- **MCP tools (`img mcp`):** `fit_style`, `apply_style`, and `geometry`
   mirror the CLI flags above (snake_case keys, `mode` values `static` /
   `highlights_only` / `scene_adaptive`, `rotate_deg` instead of `rotate`, and
   `pairs: [{"raw": "...", "target": "..."}]`). Unknown keys are rejected and
   per-call budget fields can only tighten the server's `ResourceBudget`.
-- **DAG ops (`libimg ops --json-schema`, `plan`, `run`):**
+- **DAG ops (`img ops --json-schema`, `plan`, `run`):**
   - `geometry` (category `spatial`): accepts all `GeometrySpec` fields, with
-    zero-pixel `plan_geometry` preflight in `libimg plan`.
+    zero-pixel `plan_geometry` preflight in `img plan`.
   - `apply_style` (category `style`): strictly **path-free** and
     content-addressed — accepts an optional inline serialized `StyleProfile`
     JSON object (without an external `residual_lut` reference), `mode`, and
     editorial overrides. For profiles referencing an external `.cube` LUT, use
-    `libimg apply-style` or MCP `apply_style`.
+    `img apply-style` or MCP `apply_style`.
 
 ## Safety & Failure Modes
 

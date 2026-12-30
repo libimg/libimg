@@ -1613,6 +1613,16 @@ tbody tr:last-child td {
   gap: 0.65rem;
 }
 
+.ai-strip-head > div {
+  flex: 1 1 32rem;
+  min-width: 0;
+}
+
+.ai-strip-head > .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .ai-strip-title-row {
   display: flex;
   align-items: center;

@@ -5325,7 +5325,7 @@ function renderAiCompareSvg(aiRows) {
     const v = Math.pow(10, p);
     const tx = xOf(v);
     svg.appendChild(svgEl("line", { x1: tx.toFixed(1), y1: padT, x2: tx.toFixed(1), y2: H - padB, stroke: "var(--chart-grid)" }));
-    const lbl = v >= 1000 ? `${(v / 1000).toFixed(0)} s` : (v >= 1 ? `${v} ms` : `${v.toFixed(1)} ms`);
+    const lbl = v >= 1000 ? `${(v / 1000).toFixed(0)} s` : (v >= 1 ? `${v} ms` : `${v.toFixed(-p)} ms`);
     svg.appendChild(svgEl("text", { x: tx.toFixed(1), y: H - 8, "text-anchor": "middle", "font-size": "9.5", class: "svg-mono", fill: "var(--muted)" }, lbl));
   }
   items.forEach((it, i) => {
@@ -5407,11 +5407,35 @@ function buildAiTensorPanel(rows) {
 
   const shaderPill = makePill("41 image + 16 tensor = 57 WGSL", "accent");
   shaderPill.classList.add("pill-sm");
+  const uniqPosSorted = (vals) =>
+    [...new Set(vals.map(Number).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b);
+  const fmtRange = (xs) => (xs.length === 1 ? `${xs[0]}` : `${xs[0]}–${xs[xs.length - 1]}`);
+  const isColdRow = (r) => String(r.engine_id || "").includes("cold");
+  const steadyRuns = uniqPosSorted(aiRows.filter((r) => !isColdRow(r)).map((r) => r.runs));
+  const coldRuns = uniqPosSorted(aiRows.filter(isColdRow).map((r) => r.runs));
+  const mtVals = uniqPosSorted(aiRows.map((r) => r.threads)).filter((t) => t > 1);
+  const ctxParts = [];
+  if (steadyRuns.length) ctxParts.push(`n=${fmtRange(steadyRuns)}`);
+  if (coldRuns.length && (steadyRuns.length !== 1 || coldRuns.length !== 1 || coldRuns[0] !== steadyRuns[0])) {
+    ctxParts.push(`cold n=${fmtRange(coldRuns)}`);
+  }
+  if (mtVals.length) ctxParts.push(`mt=${mtVals.join("/")}`);
+  const vramCaps = uniqPosSorted(aiRows.map((r) => r.vram_cap_bytes));
+  const vramText = vramCaps.length
+    ? `vram_cap_bytes = ${vramCaps.map(fmtBytes).join(", ")}`
+    : "vram_cap_bytes = NULL";
+  const adapterMeta = [];
+  if (wgpuKv.adapter && /llvmpipe|lavapipe|swiftshader/i.test(wgpuKv.adapter)) {
+    adapterMeta.push("software adapter");
+  }
+  if (wgpuKv.probed) adapterMeta.push(`probed: ${wgpuKv.probed}`);
+  adapterMeta.push(vramText);
   const noteText =
-    "libimg-bench ai --profile full (n=3, warmup=1, mt=12, taskset -c 0-11). " +
+    `libimg-bench ai${ctxParts.length ? ` (${ctxParts.join(", ")})` : ""}. ` +
     "parse_header reports zero-copy header validation only (headers/s, no payload scan); " +
     "parse_decode_f32 reports decoded f32 output MiB/s (2× packed wire size for F16/BF16). " +
-    (wgpuKv.adapter ? `wgpu adapter: ${wgpuKv.adapter} (software Vulkan; vram_cap_bytes = NULL).` : "vram_cap_bytes = NULL.");
+    (wgpuKv.adapter ? `wgpu adapter: ${wgpuKv.adapter} (${adapterMeta.join("; ")}).` : `${vramText}.`);
+  const mtLegend = mtVals.length === 1 ? `CPU SIMD ${mtVals[0]}T` : "CPU SIMD MT";
 
   return el(
     "section",
@@ -5432,7 +5456,7 @@ function buildAiTensorPanel(rows) {
       el("div", { className: "sota-chart-head" },
         el("div", null,
           el("h3", { className: "sota-chart-title", text: "Multi-Variant Latency (log10 scale, lower is faster)" }),
-          el("p", { className: "sota-chart-sub", text: "CPU 1T (teal) · CPU SIMD 12T (blue) · wgpu compute (violet)" })
+          el("p", { className: "sota-chart-sub", text: `CPU 1T (teal) · ${mtLegend} (blue) · wgpu compute (violet)` })
         )
       ),
       el("div", { className: "sota-svg-wrap" }, renderAiCompareSvg(aiRows))

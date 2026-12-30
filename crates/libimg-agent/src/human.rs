@@ -2221,4 +2221,21 @@ mod tests {
         assert!(err_plain.starts_with("✗ error [INVALID_INPUT]: bad [31m arg"));
         assert!(err_plain.contains("hint: try --help"));
     }
+
+    #[test]
+    fn format_shutter_rejects_subnormal_overflow_and_non_positive() {
+        let shutter = |s: f64| {
+            format_shutter(&ProbeExif {
+                shutter_speed_s: Some(s),
+                ..ProbeExif::default()
+            })
+        };
+        assert_eq!(shutter(1e-320), None);
+        assert_eq!(shutter(0.0), None);
+        assert_eq!(shutter(-0.01), None);
+        assert_eq!(shutter(f64::NAN), None);
+        assert_eq!(shutter(f64::INFINITY), None);
+        assert_eq!(shutter(0.004).as_deref(), Some("1/250 s"));
+        assert_eq!(shutter(1.5).as_deref(), Some("1.5 s"));
+    }
 }

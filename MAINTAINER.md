@@ -12,7 +12,8 @@ work queue.
 - Architecture, testing, and benchmark contracts live in
   [`specs/architecture.md`](specs/architecture.md),
   [`specs/benchmarks.md`](specs/benchmarks.md),
-  [`docs/api.md`](docs/api.md), and [`docs/testing.md`](docs/testing.md).
+  [`docs/api.md`](docs/api.md), [`docs/benchmarks.md`](docs/benchmarks.md), and
+  [`docs/testing.md`](docs/testing.md).
 
 ## Role Split & Document Boundaries
 
@@ -111,7 +112,8 @@ The maintainer balances six continuous tracks, prioritized via GitHub Issues:
    peer library ships a new version, read its public changelog for new format
    features, camera models, bug classes, and performance shifts; run pinned
    black-box `libimg-bench` sweeps; append verified results to
-   `data/benchmarks.sqlite`; and refresh `/bench` and `README.md` when material.
+   `data/benchmarks.sqlite`; and refresh `/bench` and `docs/benchmarks.md`
+   (plus `README.md` if headline scope changed) when material.
 3. **Coverage expansion:** Close real-world format, variant, color-space,
    metadata, and camera RAW gaps backed by public specs and locked `CC0-1.0` or
    synthetic fixtures. Fail closed with `UnsupportedFeature` for unimplemented
@@ -180,7 +182,7 @@ quality, determinism, or binary size). Keep **mechanisms** and
 
 ### Agent-Native Ergonomics
 
-- **Discoverability:** Keep `libimg ops --json-schema` (`libimg-agent` crate, Draft 2020-12),
+- **Discoverability:** Keep `img ops --json-schema` (`libimg-agent` crate, Draft 2020-12),
   capability flags, codec/format tables, and `docs/api.md` synchronized with
   every added or changed operator, format, or parameter.
 - **Safe preflight:** Preserve zero-pixel `probe` and `--dry-run` planning that

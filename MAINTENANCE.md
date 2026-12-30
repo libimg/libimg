@@ -14,11 +14,11 @@ completed fix, and rejected experiment lives as a searchable GitHub Issue.
 | Companion Artifact | Purpose |
 | :--- | :--- |
 | `MAINTENANCE.md` *(this file)* | End-to-end flywheel setup, wake/backoff, GitHub-issue-first loop, health checks, 4-track rotation, review, and shipping. |
-| [`scripts/maintain.sh`](scripts/maintain.sh) | Idempotent, zero-side-effect deterministic health check (`--fast` poll and `--full` pre-review ladder). |
+| [`scripts/maintain.sh`](scripts/maintain.sh) | Idempotent, zero-side-effect deterministic health check (`--fast` poll/pre-push check and `--full` deep local ladder). |
 | [`MAINTAINER.md`](MAINTAINER.md) | Steady-state 1-maintainer + 1-reviewer mission, clean-room policy, architectural taste, and terminology. |
 | [`specs/maintainer/RUNBOOK.md`](specs/maintainer/RUNBOOK.md) | Detailed label taxonomy, priority order, "come up for air" scan, release-watch benchmarking, and escalation rules. |
 | [`specs/maintainer/LIBRARIES.toml`](specs/maintainer/LIBRARIES.toml) | Machine-readable watchlist of peer and reference imaging libraries. |
-| [`docs/api.md`](docs/api.md) / [`docs/testing.md`](docs/testing.md) | Public API reference and offline test-subset / verification guide. |
+| [`docs/api.md`](docs/api.md) / [`docs/benchmarks.md`](docs/benchmarks.md) / [`docs/testing.md`](docs/testing.md) | Public API reference, verbatim benchmark snapshot & runner guide, and offline test-subset / verification guide. |
 | [`specs/architecture.md`](specs/architecture.md) / [`specs/benchmarks.md`](specs/benchmarks.md) | Workspace architecture and benchmark methodology contracts. |
 | [`specs/mudroom/SPEC.md`](specs/mudroom/SPEC.md) | Pure-image boundary between `libimg` and downstream application layers (e.g., Mudroom). |
 
@@ -200,7 +200,8 @@ Before claiming an issue or editing any file:
      ```
 2. **Enforce strict file disjointness:** Never edit any file claimed by an
    active feature task or sibling worktree — especially shared files such as
-   `Cargo.toml`, `Cargo.lock`, `README.md`, `data/benchmarks.sqlite`,
+   `Cargo.toml`, `Cargo.lock`, `README.md`, `docs/benchmarks.md`,
+   `data/benchmarks.sqlite`,
    `scripts/check-cleanroom`, and `scripts/test-subset`. If a candidate
    overlaps, keep its GitHub Issue open (do not add `in-progress`), leave a
    brief note stating which files overlap, and pick a strictly disjoint target.
@@ -321,13 +322,16 @@ gh issue edit <N> --repo libimg/libimg --remove-label in-progress --add-label in
 
 ### Step 6 — Close Only After CI + Pages Are Green (or `not planned`)
 
-Wait for both workflows triggered by the merged `HEAD` SHA:
+Do not block a push cycle waiting on asynchronous GitHub Actions runner queues.
+On the next maintenance/verification check cycle, inspect both workflows
+triggered by the merged `HEAD` SHA (and close `#<N>` once both conclude
+`success`):
 
 ```bash
 gh run list --repo libimg/libimg --branch main --commit <full-sha> \
   --json databaseId,workflowName,status,conclusion,url
-gh run watch <ci-run-id> --repo libimg/libimg --exit-status
-gh run watch <pages-run-id> --repo libimg/libimg --exit-status
+# Optional when actively diagnosing a run:
+# gh run watch <ci-run-id> --repo libimg/libimg --exit-status
 ```
 
 - **Shipped (`completed`):**
@@ -400,7 +404,7 @@ least one check failed, `2` = invalid CLI usage or missing Python 3.11+.
 | `cargo_fmt` | Yes | Yes | `cargo fmt --all -- --check` across workspace, `fuzz/Cargo.toml`, and every `plugins/*/Cargo.toml`. |
 | `wasm_bindgen_pin` | Yes | Yes | `.github/workflows/ci.yml` `wb_ver` matches `Cargo.lock` `wasm-bindgen`. |
 | `libraries_toml` | Yes | Yes | `specs/maintainer/LIBRARIES.toml` schema version, 12 required keys, unique IDs, enum values, `https://` URLs, and ISO-8601 `last_checked`. |
-| `sqlite_and_readme` | Yes | Yes | Read-only `data/benchmarks.sqlite` `quick_check` (`--fast`) / `integrity_check` (`--full`), `foreign_key_check == 0`, `journal_mode == delete`, `freelist_count == 0`, latest `sota_results` `run_id` present in `README.md`, and every latest `wasm_bundle` row within caps and matching `README.md` verbatim. |
+| `sqlite_and_readme` | Yes | Yes | Read-only `data/benchmarks.sqlite` `quick_check` (`--fast`) / `integrity_check` (`--full`), `foreign_key_check == 0`, `journal_mode == delete`, `freelist_count == 0`, `README.md` links to `docs/benchmarks.md` and `https://libimg.github.io/libimg/bench/`, latest `sota_results` `run_id` present in `docs/benchmarks.md`, and every latest `wasm_bundle` row within caps and matching `docs/benchmarks.md` verbatim. |
 | `doc_links` | Yes | Yes | Relative Markdown links (confined to the repository root) and `#anchor` headings across `MAINTENANCE.md`, `MAINTAINER.md`, `README.md`, `docs/*.md`, and `specs/maintainer/*.md`. |
 | `hygiene_scan` | Yes | Yes | Reads workspace members dynamically from `Cargo.toml`. Hard-fails on `unsafe` or missing `unsafe_code = "forbid"` outside `{libimg-simd, libimg-ffi, libimg-py}`, missing `#![deny(unsafe_op_in_unsafe_fn)]` / `#![forbid(clippy::undocumented_unsafe_blocks)]` on those three, `unsafe` in `libimg-simd/src/scalar.rs`, or any production `#[allow(...)]`. Reports production `.unwrap()`, `.expect()`, `.unwrap_or_default()`, and `panic!` counts per crate. |
 | `clippy_<tc>` | — | Yes | `cargo +<tc> clippy --offline --locked --workspace --all-targets -- -D warnings` (default toolchains: `1.93.0,1.101.0`). |
@@ -420,18 +424,31 @@ least one check failed, `2` = invalid CLI usage or missing Python 3.11+.
 - Unrelated changes must also preserve `+0 B` on `minimal` and `web_default`
   (compare against the base commit's WASM build).
 
-### 4.2 Additional Pre-Merge Gates (Code Changes)
+### 4.2 Fast Pre-Push & Targeted Gates (Code Changes)
 
-Before requesting review on any Rust/code change, also run the applicable gates
-from [`specs/maintainer/RUNBOOK.md`](specs/maintainer/RUNBOOK.md) §4 on the
-exact candidate `HEAD`:
+Before requesting review and pushing straight to `main`, run **fast, targeted
+local pre-push verifiers** on the exact candidate `HEAD` — `cargo fmt --check`,
+targeted `cargo clippy --all-targets -- -D warnings`, `./scripts/check-cleanroom`,
+`./scripts/maintain.sh --fast --offline`, and targeted tests for the touched
+crates/features — and let **GitHub Actions CI** handle full remote matrix
+verification asynchronously. Run the heavier domain-specific checks below (and
+`./scripts/maintain.sh --full` or
+[`specs/maintainer/RUNBOOK.md`](specs/maintainer/RUNBOOK.md) §4) when a change
+directly touches that surface or for release/milestone sweeps:
 
-- **Workspace & feature tests:** `cargo test --offline --locked --workspace --no-fail-fast`,
-  plus relevant `simd` / `parallel` / `wgpu` feature-matrix tests and plugin
-  tests.
-- **Package parity:** `cargo package --offline --locked` across all publishable
-  workspace crates (excluding crates with `publish = false`, such as
-  `libimg-test`), verifying reproducible archives and zero symlinks.
+- **Targeted tests (default pre-push):** `cargo test --offline --locked -p <crate>`
+  (or `./scripts/test-subset <subset>`) with relevant `simd` / `parallel` /
+  `wgpu` / `ai` features and plugin tests; reserve full
+  `cargo test --offline --locked --workspace --no-fail-fast` for cross-cutting
+  changes or async CI.
+- **Package parity (manifest/release changes):** `cargo package --offline --locked --workspace --exclude libimg-test`
+  across all publishable workspace crates (18 of 19; `libimg-test`, `fuzz`, and
+  `plugins/*` set `publish = false`), verifying reproducible archives and zero
+  symlinks. Run from a Git checkout using the `files` ref format (Cargo's `gix`
+  rejects `reftable` checkouts) on Linux/macOS or Windows with
+  `core.symlinks=true`; when bumping the release version, update both
+  [`Cargo.toml`](Cargo.toml) and the direct `libimg` dependency version in
+  [`crates/libimg-wasm/Cargo.toml`](crates/libimg-wasm/Cargo.toml).
 - **SIMD / WASM changes:** `libimg-wasm` and Chrome V8 `wasm32::simd128` parity
   (`libimg-bench sota --categories wasm_simd128`).
 - **`libimg-simd` / `libimg-codec` / `libimg-raw` changes:** `aarch64`
@@ -442,7 +459,8 @@ exact candidate `HEAD`:
   reference-library timings.
 - **Dashboard (`/bench/`) changes:** headless Chrome across all routes,
   light/dark themes, desktop/mobile viewports, strict CSP (0 violations), and
-  `axe-core` (0 WCAG 2 AA violations), plus live Pages check after push.
+  `axe-core` (0 WCAG 2 AA violations); verify live Pages on the next check cycle
+  after push.
 - **Docs/script-only changes:** `./scripts/maintain.sh --fast`,
   `--self-test` (and `bash -n` / `shellcheck` if installed for shell scripts).
 
@@ -527,9 +545,11 @@ workspace members declared in `Cargo.toml` (`libimg-core`, `libimg-io`,
   `.unwrap_or_default()`, and `panic!` counts reported by `hygiene_scan`;
   verify every codec/RAW/metadata parser has a `fuzz/` target and `B1–B10`
   adversarial budget tests.
-- **Agent-native & doc parity:** `libimg ops --json-schema`, `probe` (incl.
-  `--agent`), `--dry-run`, MCP tools, structured error remediations,
-  `docs/api.md`, `docs/testing.md`, and `README.md` match actual behavior.
+- **Agent-native & doc parity:** `img ops --json-schema` (`libimg-agent` binary
+  `img`, built at `./target/release/img`), `img probe` (incl. `--agent`),
+  `--dry-run`, MCP tools, structured error remediations, `docs/api.md`,
+  `docs/benchmarks.md`, `docs/testing.md`, and `README.md` match actual
+  behavior.
 
 ### 5.3 Track 4 — Post-Change Quality & Cohesion Audit
 
@@ -567,9 +587,12 @@ drive-by edit — file a scoped GitHub Issue for each real finding (§3).
 3. **Commit cleanly:** Commit on `maint/issue-<N>-<slug>` referencing `#<N>`
    (`Refs #<N>` for direct `--ff-only` push to `main`; `Fixes #<N>` for a
    CI-gated PR — see §3, Step 5).
-4. **Verify on the exact candidate `HEAD`:** Run
-   `./scripts/maintain.sh --full --target-dir /tmp/libimg-target-maint-<N>`
-   plus the applicable §4.2 gates. Save logs under
+4. **Verify on the exact candidate `HEAD`:** Run the fast local pre-push
+   verifiers — `./scripts/maintain.sh --fast --offline`, targeted `clippy` and
+   `cargo test` for touched crates, and any applicable §4.2 surface gates (use
+   `./scripts/maintain.sh --full --target-dir /tmp/libimg-target-maint-<N>` for
+   WASM-matrix, cross-cutting, or milestone sweeps; GitHub Actions CI runs the
+   full remote matrix asynchronously after push). Save logs under
    `/tmp/libimg-work-maint-<N>/` with `HEAD` SHA, UTC timestamp, and exit code
    (`log timestamp >= commit timestamp > max file mtime`). Never advance past a
    non-zero exit code (stop and escalate with `needs-human` after `>= 5` failed
@@ -586,8 +609,8 @@ drive-by edit — file a scoped GitHub Issue for each real finding (§3).
      re-review with an itemized resolution list.
    - **Shift-left rule:** encode any mechanical defect caught twice in review
      into `scripts/maintain.sh` or an automated test.
-7. **Fast-forward merge & push** (only after `1/1` `approve`; never force-push
-   `main`):
+7. **Fast-forward merge & push straight to `main`** (immediately after `1/1`
+   `approve` without piling up approved changes; never force-push `main`):
    ```bash
    git fetch origin main
    # If origin/main moved, rebase onto origin/main and re-run affected gates
@@ -597,9 +620,11 @@ drive-by edit — file a scoped GitHub Issue for each real finding (§3).
    git -C <repo-path> merge --ff-only maint/issue-<N>-<slug>
    git -C <repo-path> push origin main
    ```
-8. **Watch CI + Pages, close issue, and clean up:** Watch both workflows to
-   `success` and close `#<N>` per §3, Step 6. Then remove only this cycle's
-   temporary artifacts:
+8. **Clean up immediately & close issue after async CI:** Remove only this
+   cycle's temporary artifacts right after pushing and let GitHub Actions CI and
+   Pages verify the commit asynchronously (do not block workers on remote runner
+   queues). Close `#<N>` per §3, Step 6 once CI and Pages report `success` on
+   the next maintenance/check cycle:
    ```bash
    cd <repo-path>
    git worktree remove /tmp/libimg-wt-maint-<N>

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::config::AgentContext;
 use crate::error::{AgentError, AgentResult};
 
-/// Quantitative image comparison report produced by `libimg diff`.
+/// Quantitative image comparison report produced by `img diff`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffReport {
     pub width: u32,

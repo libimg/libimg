@@ -10,7 +10,7 @@ use crate::error::AgentError;
 /// Canonical JSON Schema Draft 2020-12 URI.
 pub const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/schema";
 
-/// Summary report returned by `libimg ops` / MCP `ops`.
+/// Summary report returned by `img ops` / MCP `ops`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OpsCatalogReport {
     pub ops: Vec<OpDescriptorSummary>,

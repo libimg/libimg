@@ -1,6 +1,6 @@
 //! Pure-image `StyleProfile` fitting, single-image style application with
 //! per-photo editorial overrides, and single-pass editorial geometry/crop
-//! helpers shared across the `libimg` CLI, `libimg.dag@v1`, and MCP server.
+//! helpers shared across the `img` CLI, `libimg.dag@v1`, and MCP server.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -1034,7 +1034,7 @@ pub struct StyleStagesSummary {
     pub grain: Option<Value>,
 }
 
-/// Structured report returned by `libimg fit-style` / MCP `fit_style`.
+/// Structured report returned by `img fit-style` / MCP `fit_style`.
 ///
 /// Accuracy metrics (`mean_de2000`, `p95_de2000`, `max_de2000`, `psnr_db`) are
 /// evaluated using the emitted profile's Stages 1–5 (including the Stage 4
@@ -1136,7 +1136,7 @@ impl From<&GeometryPlan> for GeometryPlanSummary {
     }
 }
 
-/// Structured report returned by `libimg apply-style` / MCP `apply_style`.
+/// Structured report returned by `img apply-style` / MCP `apply_style`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApplyStyleReport {
     pub schema_version: String,
@@ -1170,7 +1170,7 @@ pub struct ApplyStyleReport {
     pub elapsed_ms: u64,
 }
 
-/// Structured report returned by `libimg geometry` / MCP `geometry`.
+/// Structured report returned by `img geometry` / MCP `geometry`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GeometryReport {
     #[schemars(with = "crate::schema::ImageSpecSchema")]

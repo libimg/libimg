@@ -32,7 +32,8 @@ Modes:
                     GitHub CI/Pages status, GitHub issue/PR intake, clean-room
                     self-test + scan, test-subset partition, cargo fmt,
                     wasm-bindgen CI pin, LIBRARIES.toml schema, read-only
-                    SQLite quick_check + README parity, relative Markdown links,
+                    SQLite quick_check + docs/benchmarks.md & README parity,
+                    relative Markdown links,
                     and cross-crate unsafe/allow/unwrap hygiene scan.
   --full            Everything in --fast (with full SQLite integrity_check and
                     check-cleanroom --check-cargo-tree), plus per-toolchain
@@ -926,6 +927,10 @@ def run_self_test() -> int:
         assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
         (troot / "README.md").write_text("# libimg\n", encoding="utf-8")
         assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
+        (troot / "docs").mkdir()
+        bench_doc = troot / "docs/benchmarks.md"
+        bench_doc.write_text("# Benchmarks\n", encoding="utf-8")
+        assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
         (troot / "data").mkdir()
         db = troot / "data/benchmarks.sqlite"
         db.write_bytes(b"not a sqlite database")
@@ -933,6 +938,59 @@ def run_self_test() -> int:
         db.unlink()
         sqlite3.connect(db).close()
         assert check_sqlite_and_readme(troot, full=False)[0] == "fail"
+        con = sqlite3.connect(db)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE runs (run_id TEXT);
+                CREATE TABLE trials (trial_id TEXT);
+                CREATE TABLE results (result_id TEXT);
+                CREATE TABLE sota_results (
+                    run_id TEXT,
+                    category TEXT,
+                    input_id TEXT,
+                    engine_version TEXT,
+                    wasm_raw_bytes INTEGER,
+                    wasm_brotli_bytes INTEGER,
+                    wasm_cap_bytes INTEGER
+                );
+                INSERT INTO runs VALUES ('run-test-sota-1');
+                INSERT INTO sota_results VALUES (
+                    'run-test-sota-1', 'wasm_bundle', 'minimal_wasm_release',
+                    '1.93.0', 500000, 150000, 256000
+                );
+                """
+            )
+            con.commit()
+        finally:
+            con.close()
+        st, _, det, _ = check_sqlite_and_readme(troot, full=False)
+        assert st == "fail" and len(det["errors"]) == 4, (st, det)
+        bench_doc.write_text(
+            "# Benchmarks\n\n[README](../README.md)\n\nrun-test-sota-1\n\n"
+            "| `minimal_wasm_release` | `rustc 1.93.0` | 500,000 | 150,000 | 256,000 |\n",
+            encoding="utf-8",
+        )
+        (troot / "README.md").write_text(
+            "# libimg\n\n`docs/benchmarks.md` only in code\n",
+            encoding="utf-8",
+        )
+        st, _, det, _ = check_sqlite_and_readme(troot, full=False)
+        assert st == "fail" and len(det["errors"]) == 2, (st, det)
+        (troot / "README.md").write_text(
+            "# libimg\n\n- [`docs/benchmarks.md`](docs/benchmarks.md)\n"
+            "- <https://libimg.github.io/libimg/bench/>\n",
+            encoding="utf-8",
+        )
+        st, _, det, _ = check_sqlite_and_readme(troot, full=False)
+        assert st == "pass" and det["wasm_rows_checked"] == 1, (st, det)
+        assert check_doc_links(troot)[0] == "pass", check_doc_links(troot)
+        bench_doc.write_text(
+            bench_doc.read_text(encoding="utf-8") + "\n[broken](../missing.md)\n",
+            encoding="utf-8",
+        )
+        dl_st, _, dl_det = check_doc_links(troot)
+        assert dl_st == "fail" and any("docs/benchmarks.md" in e for e in dl_det["errors"]), dl_det
 
     print("ok: maintain self-test passed (6/6 test groups)")
     return 0
@@ -994,7 +1052,8 @@ def build_plan(
             "action": (
                 "read-only data/benchmarks.sqlite "
                 + ("integrity_check" if mode == "full" else "quick_check")
-                + " + FK/journal/freelist + README.md latest SOTA & WASM table parity"
+                + " + FK/journal/freelist + docs/benchmarks.md latest SOTA & WASM table parity"
+                + " + README.md benchmark links"
             ),
         },
         {
@@ -1304,9 +1363,26 @@ def check_sqlite_and_readme(
         readme_text = (root / "README.md").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return "fail", f"failed to read README.md: {exc}", {}, {}
+    try:
+        bench_doc_text = (root / "docs/benchmarks.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return "fail", f"failed to read docs/benchmarks.md: {exc}", {}, {}
     uri = f"file:{urllib.request.pathname2url(str(db_path))}?mode=ro"
     errors: list[str] = []
     wasm_baseline: dict[tuple[str, str], tuple[int, int]] = {}
+
+    readme_body = _strip_md_inline_code(_strip_md_fences(readme_text))
+    if not re.search(
+        r"\[[^\]]*\]\(\s*<?(?:\./)?docs/benchmarks\.md(?:#[^)\s>]*)?>?\s*\)",
+        readme_body,
+    ):
+        errors.append("README.md does not link to docs/benchmarks.md")
+    if not re.search(
+        r"(?:<https://libimg\.github\.io/libimg/bench/>"
+        r"|\[[^\]]*\]\(\s*<?https://libimg\.github\.io/libimg/bench/?>?\s*\))",
+        readme_body,
+    ):
+        errors.append("README.md does not link to https://libimg.github.io/libimg/bench/")
 
     con: sqlite3.Connection | None = None
     try:
@@ -1338,8 +1414,8 @@ def check_sqlite_and_readme(
         latest_sota = str(latest_sota_row[0]) if latest_sota_row else ""
         if not latest_sota:
             errors.append("sota_results is empty")
-        elif latest_sota not in readme_text:
-            errors.append(f"README.md does not reference latest SOTA run '{latest_sota}'")
+        elif latest_sota not in bench_doc_text:
+            errors.append(f"docs/benchmarks.md does not reference latest SOTA run '{latest_sota}'")
 
         latest_wasm_row = cur.execute(
             "SELECT run_id FROM sota_results WHERE category='wasm_bundle' ORDER BY rowid DESC LIMIT 1"
@@ -1367,8 +1443,10 @@ def check_sqlite_and_readme(
                     feat, prof = parsed
                     errors.extend(evaluate_wasm_cap(str(tc), prof, feat, br_i, cap_i))
                 expected_prefix = f"| `{input_id}` | `rustc {tc}` | {raw_i:,} | {br_i:,} |"
-                if expected_prefix not in readme_text:
-                    errors.append(f"README.md missing matching WASM row: {expected_prefix}")
+                if expected_prefix not in bench_doc_text:
+                    errors.append(
+                        f"docs/benchmarks.md missing matching WASM row: {expected_prefix}"
+                    )
     except (sqlite3.Error, OSError) as exc:
         return (
             "fail",
@@ -1392,11 +1470,11 @@ def check_sqlite_and_readme(
     }
     if errors:
         details["errors"] = errors
-        return "fail", f"{len(errors)} SQLite/README parity error(s)", details, wasm_baseline
+        return "fail", f"{len(errors)} SQLite/benchmarks-doc parity error(s)", details, wasm_baseline
     summary = (
         f"{pragma_name}=ok, FK=0, JM={journal_mode}, FL={freelist}, "
-        f"latest={latest_sota}, README matches {len(wasm_rows)} wasm_bundle rows "
-        f"(runs={counts['runs']}, sota={counts['sota_results']})"
+        f"latest={latest_sota}, docs/benchmarks.md matches {len(wasm_rows)} wasm_bundle rows, "
+        f"README links ok (runs={counts['runs']}, sota={counts['sota_results']})"
     )
     return "pass", summary, details, wasm_baseline
 

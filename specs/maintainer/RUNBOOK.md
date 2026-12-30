@@ -119,14 +119,14 @@ To avoid tunnel vision on single bugs, pause and run a high-level scan whenever
      more composable seam pays off.
 5. **Telemetry, WASM & `/bench` health:**
    - Inspect `data/benchmarks.sqlite` and the live `/bench/` dashboard for
-     regressions, stale claims in `README.md` / `docs/api.md`, WASM Brotli-9
+     regressions, stale claims in `README.md` / `docs/benchmarks.md` / `docs/api.md`, WASM Brotli-9
      headroom against caps, and `sota-meta.json` payload size.
    - Verify `sota_results` still discloses any `< 1.0×` matchups and
      `unsupported` rows accurately.
 6. **Fuzzing & coverage:** Review `fuzz/` targets and recent `fuzz-replay`
    coverage; ensure every newly added codec/RAW parser or metadata reader has a
    fuzz target and `B1–B10` adversarial budget tests.
-7. **Agent-native surface:** Verify `libimg ops --json-schema` (`libimg-agent`), `probe` (incl. `--agent`),
+7. **Agent-native surface:** Verify `img ops --json-schema` (`libimg-agent`), `img probe` (incl. `--agent`),
    `--dry-run`, MCP tools, and `docs/api.md` cover all recently shipped codecs,
    ops, and error remediations.
 8. **Publish scan outcome:** Open (or append to) a concise `scan-report` issue
@@ -164,7 +164,7 @@ To avoid tunnel vision on single bugs, pause and run a high-level scan whenever
    - Ingest atomically via `libimg-bench ingest` into `data/benchmarks.sqlite`.
    - Update `benchmarked_version` (and `last_checked`) in `LIBRARIES.toml`.
    - Export and sanity-check the dashboard (`libimg-bench dashboard`).
-   - Update `README.md` summary tables if headline numbers changed.
+   - Update `docs/benchmarks.md` summary tables if headline numbers changed.
    - File `bench-regression`, `coverage`, or `algo` issues for any newly
      discovered gaps or losses (never hide a loss).
 

@@ -662,7 +662,7 @@ fn bench_safetensors(
             ))
         })?;
         // Zero-copy header-only parse does not scan tensor payload bytes, so
-        // report `headers/s` rather than dividing by the full blob size.
+        // report `headers/s` rather than dividing the full blob size by elapsed time.
         rows.push(make_row(
             RowMeta {
                 workload,

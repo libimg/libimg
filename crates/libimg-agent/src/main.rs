@@ -1617,4 +1617,19 @@ mod tests {
         .expect("fallback");
         assert_eq!(fallback, Some(("LIBIMG_MAX_WIDTH", "64".to_owned())));
     }
+
+    #[test]
+    fn scan_raw_output_flags_skips_global_option_values_and_detects_mcp() {
+        let scan = |items: &[&str]| {
+            let args: Vec<OsString> = items.iter().map(OsString::from).collect();
+            scan_raw_output_flags(&args)
+        };
+        assert!(scan(&["img", "--config", "cfg.toml", "mcp", "--bogus"]).is_mcp);
+        assert!(scan(&["img", "--max-mem", "256M", "--timeout-ms", "500", "mcp"]).is_mcp);
+        assert!(!scan(&["img", "--config", "mcp", "probe", "--bogus"]).is_mcp);
+        assert!(!scan(&["img", "help", "mcp"]).is_mcp);
+        assert!(!scan(&["img", "--", "mcp"]).is_mcp);
+        let missing_cfg_val = scan(&["img", "--config", "--json", "probe"]);
+        assert!(missing_cfg_val.json && !missing_cfg_val.is_mcp);
+    }
 }

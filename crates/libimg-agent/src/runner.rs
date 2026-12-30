@@ -30,10 +30,10 @@ use crate::planner::{BudgetVerdict, dry_run_inner, dry_run_path};
 
 /// Strict upper bound on inline base64 preview payload size (`64 KiB` raw encoded bytes).
 pub const MAX_PREVIEW_INLINE_BYTES: usize = 64 * 1024;
-/// Maximum preview edge length allowed in `libimg preview`.
+/// Maximum preview edge length allowed in `img preview`.
 pub const MAX_PREVIEW_EDGE: u32 = 1024;
 
-/// Execution telemetry report returned by `libimg run`.
+/// Execution telemetry report returned by `img run`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunReport {
     pub content_hash: String,
@@ -59,7 +59,7 @@ pub struct RunReport {
     pub manifest: Option<ExportManifest>,
 }
 
-/// Execution telemetry report returned by `libimg convert`.
+/// Execution telemetry report returned by `img convert`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConvertReport {
     #[schemars(with = "crate::schema::ImageSpecSchema")]
@@ -75,7 +75,7 @@ pub struct ConvertReport {
     pub elapsed_ms: u64,
 }
 
-/// Bounded preview report returned by `libimg preview`.
+/// Bounded preview report returned by `img preview`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewReport {
     #[schemars(with = "crate::schema::ImageSpecSchema")]

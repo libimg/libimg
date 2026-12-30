@@ -1166,7 +1166,7 @@ impl AgentProbeOptions {
     }
 }
 
-/// Compact, schema-bound per-frame NDJSON record emitted by `libimg probe --agent`.
+/// Compact, schema-bound per-frame NDJSON record emitted by `img probe --agent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProbeRecord {
     pub v: String,
