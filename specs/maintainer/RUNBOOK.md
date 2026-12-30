@@ -192,6 +192,7 @@ the full verification matrix on the **exact candidate `HEAD`** (saving logs with
    - `cargo check --locked -p libimg-wasm --target wasm32-unknown-unknown`
      (`minimal`, `web_default`, `full_raw_hdr`)
    - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p libimg -p libimg-ffi -p libimg-py`
+   - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p libimg-ai --all-features`
 6. **Standalone fuzz & plugins:** `cargo check` / `clippy -D warnings` (and
    plugin tests) for `fuzz/` and `plugins/*`.
 7. **WASM size & V8 parity:** Build `minimal`, `web_default`, and `full_raw_hdr`
@@ -199,11 +200,11 @@ the full verification matrix on the **exact candidate `HEAD`** (saving logs with
    `web_default` code-section deltas (must remain `+0 B` for unrelated
    changes), and run `libimg-wasm` + Chrome V8 `wasm32::simd128` parity/bench
    when SIMD or WASM changes.
-8. **Package parity:** Verify `cargo package --offline --locked` across all 17
-   publishable crates (excluding `libimg-test`, which sets `publish = false`)
-   with reproducible archives and zero symlinks.
+8. **Package parity:** Verify `cargo package --offline --locked` across all 18
+   publishable crates of 19 (excluding `libimg-test`, which sets
+   `publish = false`) with reproducible archives and zero symlinks.
 9. **Tests:** Full `cargo test --offline --locked --workspace --no-fail-fast`,
-   plus `simd`/`parallel`/`wgpu` feature-matrix tests, and `aarch64`
+   plus `simd`/`parallel`/`wgpu`/`ai` feature-matrix tests, and `aarch64`
    cross-check/QEMU (plus FMA-delta check) when touching `libimg-simd`,
    `libimg-codec`, or `libimg-raw`.
 10. **Domain-specific checks:**

@@ -191,6 +191,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -224,6 +225,19 @@ UNSAFE_ALLOWED_CRATES = frozenset({"libimg-simd", "libimg-ffi", "libimg-py"})
 UNSAFE_BOUNDARY_ATTRS = (
     "#![deny(unsafe_op_in_unsafe_fn)]",
     "#![forbid(clippy::undocumented_unsafe_blocks)]",
+)
+
+# Workspace-root clippy and rustdoc command matrices (kept in parity with
+# .github/workflows/ci.yml; standalone --manifest-path crates run in fuzz_plugins_<tc>).
+CLIPPY_PROFILES: tuple[tuple[str, ...], ...] = (
+    ("--workspace",),
+    ("-p", "libimg-ai", "--all-features"),
+    ("-p", "libimg", "--features", "ai,wgpu,simd,parallel"),
+    ("-p", "libimg-bench", "--features", "ai"),
+)
+RUSTDOC_PROFILES: tuple[tuple[str, ...], ...] = (
+    ("-p", "libimg", "-p", "libimg-ffi", "-p", "libimg-py"),
+    ("-p", "libimg-ai", "--all-features"),
 )
 
 WASM_PROFILES = ("release", "wasm-release")
@@ -783,7 +797,7 @@ def parse_toolchains(raw: str) -> tuple[list[str], str | None]:
     return toolchains, None
 
 
-def run_self_test() -> int:
+def run_self_test(repo_root: pathlib.Path) -> int:
     # 1. Rust lexer: comments, raw strings, char literals (incl. '"', '{') vs lifetimes.
     sample = r'''
         // unsafe #[allow(dead_code)] .unwrap()
@@ -992,8 +1006,86 @@ def run_self_test() -> int:
         dl_st, _, dl_det = check_doc_links(troot)
         assert dl_st == "fail" and any("docs/benchmarks.md" in e for e in dl_det["errors"]), dl_det
 
-    print("ok: maintain self-test passed (6/6 test groups)")
+    # 7. Full-mode clippy/rustdoc command matrix & CI parity (11 + 4*N + 1 steps).
+    synth_ci = (
+        "      - run: cargo clippy --locked --workspace --all-targets -- -D warnings\n"
+        "        # cargo clippy --locked -p ignored\n"
+        "          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings\n"
+        "          cargo clippy --locked --manifest-path=plugins/p/Cargo.toml --all-targets -- -D warnings\n"
+        "          cargo clippy --locked -p extra --all-targets -- -D warnings # trailing note\n"
+    )
+    assert extract_ci_workspace_cargo_cmds(synth_ci, "clippy") == [
+        ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+        ["cargo", "clippy", "--locked", "-p", "extra", "--all-targets", "--", "-D", "warnings"],
+    ]
+    ci_text = (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    c_cmds = clippy_commands("1.93.0")
+    d_cmds = rustdoc_commands("1.93.0")
+    for cmd in c_cmds + d_cmds:
+        assert cmd[:2] == ["cargo", "+1.93.0"] and "--offline" in cmd and "--locked" in cmd, cmd
+    for cmd in d_cmds:
+        if any(pkg in cmd for pkg in ("libimg", "libimg-ffi", "libimg-py")):
+            assert "--all-features" not in cmd, cmd
+
+    def _strip_local(cmds: list[list[str]]) -> list[list[str]]:
+        return [[t for t in c if t not in ("+1.93.0", "--offline")] for c in cmds]
+
+    ci_clippy = extract_ci_workspace_cargo_cmds(ci_text, "clippy")
+    ci_doc = extract_ci_workspace_cargo_cmds(ci_text, "doc")
+    assert _strip_local(c_cmds) == ci_clippy, (_strip_local(c_cmds), ci_clippy)
+    assert _strip_local(d_cmds) == ci_doc, (_strip_local(d_cmds), ci_doc)
+    for tcs in (["1.93.0"], ["1.93.0", "1.101.0"]):
+        plan = build_plan(repo_root, "full", False, "libimg/libimg", "main", tcs)
+        assert len(plan) == 11 + 4 * len(tcs) + 1, (tcs, len(plan))
+        by_name = {s["name"]: s["action"] for s in plan}
+        for tc in tcs:
+            for prof in CLIPPY_PROFILES:
+                assert " ".join(prof) in by_name[f"clippy_{tc}"], (prof, by_name[f"clippy_{tc}"])
+            for prof in RUSTDOC_PROFILES:
+                assert " ".join(prof) in by_name[f"rustdoc_{tc}"], (prof, by_name[f"rustdoc_{tc}"])
+
+    print("ok: maintain self-test passed (7/7 test groups)")
     return 0
+
+
+def clippy_commands(tc: str) -> list[list[str]]:
+    return [
+        [
+            "cargo",
+            f"+{tc}",
+            "clippy",
+            "--offline",
+            "--locked",
+            *prof,
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ]
+        for prof in CLIPPY_PROFILES
+    ]
+
+
+def rustdoc_commands(tc: str) -> list[list[str]]:
+    return [
+        ["cargo", f"+{tc}", "doc", "--offline", "--locked", "--no-deps", *prof]
+        for prof in RUSTDOC_PROFILES
+    ]
+
+
+def extract_ci_workspace_cargo_cmds(ci_text: str, subcmd: str) -> list[list[str]]:
+    """Extract workspace-root `cargo <subcmd>` invocations from ci.yml (ignoring --manifest-path)."""
+    cmds: list[list[str]] = []
+    pat = re.compile(rf"^\s*(?:-\s*)?(?:run:\s*)?(cargo\s+{re.escape(subcmd)}\b.*)$")
+    for raw in ci_text.splitlines():
+        m = pat.match(raw)
+        if not m:
+            continue
+        tokens = shlex.split(m.group(1), comments=True)
+        if any(t == "--manifest-path" or t.startswith("--manifest-path=") for t in tokens):
+            continue
+        cmds.append(tokens)
+    return cmds
 
 
 def discover_plugin_manifests(root: pathlib.Path) -> list[pathlib.Path]:
@@ -1066,12 +1158,17 @@ def build_plan(
         },
     ]
     if mode == "full":
+        clippy_desc = "; ".join(" ".join(p) for p in CLIPPY_PROFILES)
+        rustdoc_desc = "; ".join(" ".join(p) for p in RUSTDOC_PROFILES)
         for tc in toolchains:
             plan.extend(
                 [
                     {
                         "name": f"clippy_{tc}",
-                        "action": f"cargo +{tc} clippy --offline --locked --workspace --all-targets -- -D warnings",
+                        "action": (
+                            f"cargo +{tc} clippy --offline --locked --all-targets -- -D warnings "
+                            f"({clippy_desc})"
+                        ),
                     },
                     {
                         "name": f"bindings_{tc}",
@@ -1079,7 +1176,10 @@ def build_plan(
                     },
                     {
                         "name": f"rustdoc_{tc}",
-                        "action": f"RUSTDOCFLAGS='-D warnings' cargo +{tc} doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py",
+                        "action": (
+                            f"RUSTDOCFLAGS='-D warnings' cargo +{tc} doc --offline --locked "
+                            f"--no-deps ({rustdoc_desc})"
+                        ),
                     },
                     {
                         "name": f"fuzz_plugins_{tc}",
@@ -1740,10 +1840,9 @@ def main(argv: list[str]) -> int:
         scratch_dir_s,
     ) = argv
 
-    if self_test_s == "1":
-        return run_self_test()
-
     root = pathlib.Path(repo_root_s).resolve()
+    if self_test_s == "1":
+        return run_self_test(root)
     json_out = json_out_s == "1"
     offline = offline_s == "1"
     dry_run = dry_run_s == "1"
@@ -1887,22 +1986,12 @@ def main(argv: list[str]) -> int:
                 f"clippy_{tc}",
                 lambda tc=tc, env=tc_env: check_cmd_sequence(
                     root,
-                    [
-                        [
-                            "cargo",
-                            f"+{tc}",
-                            "clippy",
-                            "--offline",
-                            "--locked",
-                            "--workspace",
-                            "--all-targets",
-                            "--",
-                            "-D",
-                            "warnings",
-                        ]
-                    ],
+                    clippy_commands(tc),
                     env=env,
-                    ok_summary=f"rustc {tc} workspace clippy clean",
+                    ok_summary=(
+                        f"rustc {tc} clippy clean "
+                        f"({len(CLIPPY_PROFILES)} profiles: workspace + opt-in ai/wgpu)"
+                    ),
                 ),
             )
             binding_cmds = [
@@ -1949,24 +2038,12 @@ def main(argv: list[str]) -> int:
                 f"rustdoc_{tc}",
                 lambda tc=tc, env=doc_env: check_cmd_sequence(
                     root,
-                    [
-                        [
-                            "cargo",
-                            f"+{tc}",
-                            "doc",
-                            "--offline",
-                            "--locked",
-                            "--no-deps",
-                            "-p",
-                            "libimg",
-                            "-p",
-                            "libimg-ffi",
-                            "-p",
-                            "libimg-py",
-                        ]
-                    ],
+                    rustdoc_commands(tc),
                     env=env,
-                    ok_summary=f"rustc {tc} rustdoc clean (libimg, libimg-ffi, libimg-py)",
+                    ok_summary=(
+                        f"rustc {tc} rustdoc clean "
+                        "(libimg, libimg-ffi, libimg-py, libimg-ai --all-features)"
+                    ),
                 ),
             )
             fp_dir = target_root / f"fuzz-plugins-{tc}"

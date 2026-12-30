@@ -407,9 +407,9 @@ least one check failed, `2` = invalid CLI usage or missing Python 3.11+.
 | `sqlite_and_readme` | Yes | Yes | Read-only `data/benchmarks.sqlite` `quick_check` (`--fast`) / `integrity_check` (`--full`), `foreign_key_check == 0`, `journal_mode == delete`, `freelist_count == 0`, `README.md` links to `docs/benchmarks.md` and `https://libimg.github.io/libimg/bench/`, latest `sota_results` `run_id` present in `docs/benchmarks.md`, and every latest `wasm_bundle` row within caps and matching `docs/benchmarks.md` verbatim. |
 | `doc_links` | Yes | Yes | Relative Markdown links (confined to the repository root) and `#anchor` headings across `MAINTENANCE.md`, `MAINTAINER.md`, `README.md`, `docs/*.md`, and `specs/maintainer/*.md`. |
 | `hygiene_scan` | Yes | Yes | Reads workspace members dynamically from `Cargo.toml`. Hard-fails on `unsafe` or missing `unsafe_code = "forbid"` outside `{libimg-simd, libimg-ffi, libimg-py}`, missing `#![deny(unsafe_op_in_unsafe_fn)]` / `#![forbid(clippy::undocumented_unsafe_blocks)]` on those three, `unsafe` in `libimg-simd/src/scalar.rs`, or any production `#[allow(...)]`. Reports production `.unwrap()`, `.expect()`, `.unwrap_or_default()`, and `panic!` counts per crate. |
-| `clippy_<tc>` | — | Yes | `cargo +<tc> clippy --offline --locked --workspace --all-targets -- -D warnings` (default toolchains: `1.93.0,1.101.0`). |
+| `clippy_<tc>` | — | Yes | `cargo +<tc> clippy --offline --locked --all-targets -- -D warnings` across `--workspace`, `-p libimg-ai --all-features`, `-p libimg --features ai,wgpu,simd,parallel`, and `-p libimg-bench --features ai`, matching `.github/workflows/ci.yml` (default toolchains: `1.93.0,1.101.0`). |
 | `bindings_<tc>` | — | Yes | `libimg-py --features extension-module` and `libimg-wasm` (`wasm32-unknown-unknown`) for `minimal`, `web_default`, and `full_raw_hdr`. |
-| `rustdoc_<tc>` | — | Yes | `RUSTDOCFLAGS="-D warnings" cargo +<tc> doc --offline --locked --no-deps -p libimg -p libimg-ffi -p libimg-py`. |
+| `rustdoc_<tc>` | — | Yes | `RUSTDOCFLAGS="-D warnings" cargo +<tc> doc --offline --locked --no-deps` for `-p libimg -p libimg-ffi -p libimg-py` and (separately) `-p libimg-ai --all-features`. |
 | `fuzz_plugins_<tc>` | — | Yes | `cargo check` / `clippy --all-targets -D warnings` for `fuzz/` and `plugins/*`. |
 | `wasm_matrix` | — | Yes | Canonical `12/12` `libimg-wasm` builds (`1.93.0,1.101.0` × `release,wasm-release` × `minimal,web_default,full_raw_hdr`) with `CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=<repo>=/libimg"` (`RUSTFLAGS` unset), Brotli q9 (Python `brotli` or `brotli` CLI), reporting SQLite deltas and enforcing caps below. |
 
@@ -520,7 +520,7 @@ weighing the observed effect size against added code complexity:
 Rotate deterministically through one crate or seam per idle cycle across the
 workspace members declared in `Cargo.toml` (`libimg-core`, `libimg-io`,
 `libimg-store`, `libimg-ir`, `libimg-ops`, `libimg-simd`, `libimg-hal`,
-`libimg-codec`, `libimg-raw`, `libimg-wgpu`, `libimg-ai` when present,
+`libimg-codec`, `libimg-raw`, `libimg-wgpu`, `libimg-ai`,
 `libimg`, `libimg-ffi`, `libimg-py`, `libimg-wasm`, `libimg-agent`,
 `libimg-bench-schema`, `libimg-bench`, `libimg-test`):
 
