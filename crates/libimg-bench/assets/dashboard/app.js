@@ -30,6 +30,7 @@ const state = {
   rawMeta: null,
   trialsLoaded: false,
   trialsPromise: null,
+  sotaRunPromises: new Map(),
   theme: "light",
   themeExplicit: false,
   activeSotaRun: null,
@@ -426,6 +427,45 @@ function normalizePayload(raw) {
     cList.push(sr);
     sotaByCategory.set(sr.category, cList);
   }
+  const sotaRunIndex = [];
+  const sotaRunIndexById = new Map();
+  const sotaRunOrder = [];
+  if (Array.isArray(raw.sota_run_index) && raw.sota_run_index.length > 0) {
+    for (const entry of raw.sota_run_index) {
+      if (!entry || typeof entry.run_id !== "string" || sotaRunIndexById.has(entry.run_id)) continue;
+      const norm = {
+        run_id: entry.run_id,
+        git_sha: typeof entry.git_sha === "string" ? entry.git_sha : "",
+        row_count: Number.isFinite(Number(entry.row_count)) ? Number(entry.row_count) : 0,
+        inline: Boolean(entry.inline),
+        url: isSafeSotaRunUrl(entry.url) ? entry.url : null,
+        categories: entry.categories && typeof entry.categories === "object" ? entry.categories : {},
+        has_raw: Boolean(entry.has_raw),
+        has_wgpu_vram_cap: Boolean(entry.has_wgpu_vram_cap),
+      };
+      sotaRunIndex.push(norm);
+      sotaRunIndexById.set(norm.run_id, norm);
+      sotaRunOrder.push(norm.run_id);
+    }
+  } else {
+    for (const [rid, rList] of sotaByRunId.entries()) {
+      const cats = {};
+      for (const sr of rList) cats[sr.category] = (cats[sr.category] || 0) + 1;
+      const norm = {
+        run_id: rid,
+        git_sha: String(rList[0]?.git_sha || ""),
+        row_count: rList.length,
+        inline: true,
+        url: null,
+        categories: cats,
+        has_raw: Boolean(cats.raw),
+        has_wgpu_vram_cap: rList.some((sr) => sr.category === "wgpu_tiled" && sr.vram_cap_bytes),
+      };
+      sotaRunIndex.push(norm);
+      sotaRunIndexById.set(rid, norm);
+      sotaRunOrder.push(rid);
+    }
+  }
 
   return {
     schema_version: raw.schema_version || "unknown",
@@ -463,6 +503,9 @@ function normalizePayload(raw) {
     sotaFacets,
     sotaByRunId,
     sotaByCategory,
+    sotaRunIndex,
+    sotaRunIndexById,
+    sotaRunOrder,
     bundleKind: raw.bundle_kind || "full",
     trialsUrl: typeof raw.trials_url === "string" ? raw.trials_url : "./trials.json",
     runTrialCounts,
@@ -617,7 +660,7 @@ function renderOverview(payload, root, notice = null) {
 
   // Flagship M20 Executive Scoreboard, Win/Loss Matrix & Inline SVG Charts
   if (payload.sotaResults.length > 0) {
-    blocks.push(...buildSotaExecutiveBlocks(payload, () => renderOverview(payload, root, notice)));
+    blocks.push(...buildSotaExecutiveBlocks(payload, renderCurrentRoute));
   } else if (payload.regressionSeries.length > 0 || (payload.trendSeries && payload.trendSeries.length > 0)) {
     blocks.push(buildLongitudinalTrendCard(payload));
   }
@@ -874,7 +917,9 @@ function renderOverview(payload, root, notice = null) {
   const runRows = visibleRuns.map((r) => {
     const rTrials = payload.trialsByRunId.get(r.run_id);
     const rTrialCount = rTrials ? rTrials.length : (payload.runTrialCounts.get(r.run_id) ?? 0);
-    const rSota = payload.sotaByRunId.get(r.run_id) || [];
+    const rSotaCount = payload.sotaByRunId.get(r.run_id)?.length
+      ?? payload.sotaRunIndexById.get(r.run_id)?.row_count
+      ?? 0;
     return el(
       "tr",
       null,
@@ -883,7 +928,7 @@ function renderOverview(payload, root, notice = null) {
       el("td", null, makePill(r.corpus_slice, r.corpus_slice === "adversarial" ? "warn" : "accent")),
       el("td", { className: "mono", text: r.git_sha }),
       el("td", { className: "num", text: fmtInt(rTrialCount) }),
-      el("td", { className: "num", text: fmtInt(rSota.length) }),
+      el("td", { className: "num", text: fmtInt(rSotaCount) }),
       el("td", { className: "muted mono", text: r.started_at_utc })
     );
   });
@@ -3228,13 +3273,24 @@ function fmtMemArch(row) {
   return parts.join(" · ");
 }
 
+function isSafeSotaRunUrl(url) {
+  return typeof url === "string" && /^\.\/sota-run-[A-Za-z0-9_-]{1,96}\.json$/.test(url);
+}
+
+function hasKnownSotaRun(payload, rid) {
+  return Boolean(rid && (payload.sotaRunIndexById.has(rid) || payload.sotaByRunId.has(rid)));
+}
+
 function getActiveSotaRunId(payload) {
-  if (state.activeSotaRun && payload.sotaByRunId.has(state.activeSotaRun)) {
+  if (hasKnownSotaRun(payload, state.activeSotaRun)) {
     return state.activeSotaRun;
   }
   const latest = payload.overview?.latest_sota_run_id;
-  if (latest && payload.sotaByRunId.has(latest)) {
+  if (hasKnownSotaRun(payload, latest)) {
     return latest;
+  }
+  if (payload.sotaRunOrder.length > 0) {
+    return payload.sotaRunOrder[payload.sotaRunOrder.length - 1];
   }
   const last = payload.sotaResults[payload.sotaResults.length - 1];
   return last ? last.run_id : null;
@@ -3243,7 +3299,7 @@ function getActiveSotaRunId(payload) {
 function getActiveSotaRows(payload) {
   const rid = getActiveSotaRunId(payload);
   if (!rid) return payload.sotaResults;
-  return payload.sotaByRunId.get(rid) || payload.sotaResults;
+  return payload.sotaByRunId.get(rid) || [];
 }
 
 function shortInputLabel(id) {
@@ -3742,7 +3798,9 @@ function makeQualityBadges(r) {
 
 function findPriorSotaRun(payload, activeRunId, predicate) {
   if (!payload || !payload.sotaByRunId) return null;
-  const entries = [...payload.sotaByRunId.entries()];
+  const entries = payload.sotaRunOrder?.length
+    ? payload.sotaRunOrder.map((rid) => [rid, payload.sotaByRunId.get(rid) || []])
+    : [...payload.sotaByRunId.entries()];
   const activeIdx = entries.findIndex(([rid]) => rid === activeRunId);
   const startIdx = activeIdx >= 0 ? activeIdx - 1 : entries.length - 1;
   for (let i = startIdx; i >= 0; i--) {
@@ -3869,7 +3927,8 @@ function buildScoreboardCards(rows, matchups, payload = null) {
     r.engine_id === "libimg-wgpu-tiled" ||
     r.engine_id === "libimg-wgpu-mega-tiled" ||
     r.engine_id === "libimg-sg-wgpu-tiled";
-  const wgRows = byCat("wgpu_tiled").filter(isWgTiled);
+  const allWgRows = byCat("wgpu_tiled");
+  const wgRows = allWgRows.filter(isWgTiled);
   const wgHasCap = wgRows.some((r) => r.vram_cap_bytes);
   const wgFb = !wgHasCap
     ? findPriorSotaRun(payload, activeRunId, (rs) =>
@@ -3883,14 +3942,20 @@ function buildScoreboardCards(rows, matchups, payload = null) {
   const seams = wgRows.map((r) => r.seam_max_err).filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
   const maxSeam = seams.length ? Math.max(...seams.map(Number)) : null;
   const allUnderCap = wgCapRows.length > 0 && wgCapRows.every((r) => !r.vram_cap_bytes || (r.peak_vram_bytes || 0) <= r.vram_cap_bytes);
-  const wgslCount = !wgRows.length
+  const wgslCount = !allWgRows.length
     ? null
-    : wgRows.some(
+    : allWgRows.some(
           (r) =>
-            r.engine_id === "libimg-sg-wgpu-tiled" ||
-            r.workload_id === "wgpu_style_geom"
+            r.workload_id === "wgpu_m26_ops" ||
+            String(r.engine_id || "").startsWith("libimg-m26-wgpu-")
         )
-      ? 38
+      ? 41
+      : wgRows.some(
+            (r) =>
+              r.engine_id === "libimg-sg-wgpu-tiled" ||
+              r.workload_id === "wgpu_style_geom"
+          )
+        ? 38
       : wgRows.some(
             (r) =>
               r.engine_id === "libimg-wgpu-mega-tiled" ||
@@ -5064,7 +5129,9 @@ function buildSotaExecutiveBlocks(payload, onRerender) {
   const rows = getActiveSotaRows(payload);
   const sample = rows[0];
   const matchups = computeSotaMatchups(rows);
-  const sotaRuns = [...payload.sotaByRunId.keys()];
+  const sotaRuns = payload.sotaRunOrder.length
+    ? payload.sotaRunOrder
+    : [...payload.sotaByRunId.keys()];
 
   const runPicker =
     sotaRuns.length > 1
@@ -5162,6 +5229,8 @@ function computeRowBaseline(row, groupRows, baselineMode) {
     return timed.find((r) => r.engine_id === "libimg-cpu-1t") ||
       timed.find((r) => r.engine_id === "libimg-wgpu-mega-cpu-ref") ||
       timed.find((r) => r.engine_id === "libimg-sg-cpu-1t") ||
+      timed.find((r) => r.engine_id === "libimg-m26-cpu-1t") ||
+      timed.find((r) => r.engine_id === "libimg-m26-wgpu-batch-seq") ||
       null;
   }
   const extSameT = timed.filter((r) => !r.is_libimg && r.threads === row.threads);
@@ -5306,6 +5375,10 @@ function renderLeaderboardView(payload, route, root) {
     }
     const qs = params.toString();
     setHashQuietly(qs ? `#/leaderboard?${qs}` : "#/leaderboard");
+    if (neededSotaRunsForRoute(payload, parseRoute(window.location.hash)).length > 0) {
+      renderCurrentRoute();
+      return;
+    }
 
     const needle = filters.search.trim().toLowerCase();
     const matched = [];
@@ -5571,7 +5644,8 @@ function renderColorAndGpuView(payload, root) {
           r.engine_id === "libimg-wgpu-tiled" ||
           r.engine_id === "libimg-wgpu-mega-tiled" ||
           r.engine_id === "libimg-wgpu-mega-ws" ||
-          String(r.engine_id || "").startsWith("libimg-sg-wgpu-")
+          String(r.engine_id || "").startsWith("libimg-sg-wgpu-") ||
+          String(r.engine_id || "").startsWith("libimg-m26-wgpu-")
         ) ? "sota-row-libimg" : ""
       },
         el("td", { className: "mono", text: r.workload_id }),
@@ -5782,6 +5856,7 @@ async function ensureTrialsLoaded() {
     const merged = {
       ...(state.rawMeta || {}),
       ...trialsRaw,
+      sota_results: state.payload ? state.payload.sotaResults : (state.rawMeta?.sota_results || []),
       bundle_kind: "full",
     };
     state.payload = normalizePayload(merged);
@@ -5794,6 +5869,126 @@ async function ensureTrialsLoaded() {
   } finally {
     state.trialsPromise = null;
   }
+}
+
+function findPriorSotaIndexId(payload, activeRunId, predicate) {
+  const order = payload.sotaRunOrder || [];
+  const activeIdx = order.indexOf(activeRunId);
+  const startIdx = activeIdx >= 0 ? activeIdx - 1 : order.length - 1;
+  for (let i = startIdx; i >= 0; i--) {
+    const entry = payload.sotaRunIndexById.get(order[i]);
+    if (entry && entry.run_id !== activeRunId && predicate(entry)) {
+      return entry.run_id;
+    }
+  }
+  return null;
+}
+
+function neededSotaRunsForRoute(payload, route) {
+  if (!payload || !payload.sotaRunIndexById || payload.sotaRunIndexById.size === 0) return [];
+  const wanted = [];
+  if (route.name === "overview") {
+    const activeId = getActiveSotaRunId(payload);
+    if (activeId) {
+      wanted.push(activeId);
+      const entry = payload.sotaRunIndexById.get(activeId);
+      if (entry && !entry.has_raw) {
+        const rawFb = findPriorSotaIndexId(payload, activeId, (e) => e.has_raw);
+        if (rawFb) wanted.push(rawFb);
+      }
+      if (entry && !entry.has_wgpu_vram_cap) {
+        const wgFb = findPriorSotaIndexId(payload, activeId, (e) => e.has_wgpu_vram_cap);
+        if (wgFb) wanted.push(wgFb);
+      }
+    }
+  } else if (route.name === "color" || route.name === "wasm") {
+    const activeId = getActiveSotaRunId(payload);
+    if (activeId) wanted.push(activeId);
+  } else if (route.name === "run") {
+    if (route.param && payload.sotaRunIndexById.has(route.param)) {
+      wanted.push(route.param);
+    }
+  } else if (route.name === "leaderboard") {
+    const qRun = route.query.get("run") || "";
+    const qCommit = route.query.get("commit") || "";
+    const qCat = route.query.get("category") || "";
+    if (qRun) {
+      if (payload.sotaRunIndexById.has(qRun)) wanted.push(qRun);
+    } else if (qCommit) {
+      for (const e of payload.sotaRunIndex) {
+        if (e.git_sha === qCommit) wanted.push(e.run_id);
+      }
+    } else if (qCat) {
+      for (const e of payload.sotaRunIndex) {
+        if ((e.categories[qCat] || 0) > 0) wanted.push(e.run_id);
+      }
+    } else {
+      for (const rid of payload.sotaRunOrder) wanted.push(rid);
+    }
+  }
+  const seen = new Set();
+  const missing = [];
+  for (const rid of wanted) {
+    if (seen.has(rid) || payload.sotaByRunId.has(rid)) continue;
+    const entry = payload.sotaRunIndexById.get(rid);
+    if (entry && entry.url) {
+      seen.add(rid);
+      missing.push(rid);
+    }
+  }
+  return missing;
+}
+
+function mergeSotaRunRows(payload, runId, rows) {
+  if (payload.sotaByRunId.has(runId)) return;
+  const filtered = rows.filter((sr) => sr && typeof sr === "object" && sr.run_id === runId);
+  payload.sotaByRunId.set(runId, filtered);
+  const ordered = [];
+  const byCat = new Map();
+  for (const rid of payload.sotaRunOrder) {
+    const rList = payload.sotaByRunId.get(rid);
+    if (!rList) continue;
+    for (const sr of rList) {
+      ordered.push(sr);
+      const cList = byCat.get(sr.category) || [];
+      cList.push(sr);
+      byCat.set(sr.category, cList);
+    }
+  }
+  payload.sotaResults = ordered;
+  payload.sotaByCategory = byCat;
+}
+
+async function ensureSotaRunLoaded(runId) {
+  const payload = state.payload;
+  if (!payload || payload.sotaByRunId.has(runId)) return;
+  const existing = state.sotaRunPromises.get(runId);
+  if (existing) return existing;
+  const entry = payload.sotaRunIndexById.get(runId);
+  if (!entry || !entry.url) return;
+  const prom = (async () => {
+    const resp = await fetch(entry.url, { cache: "no-cache" });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} loading ${entry.url}`);
+    }
+    const doc = await resp.json();
+    if (!doc || typeof doc !== "object" || !Array.isArray(doc.sota_results)) {
+      throw new Error(`${entry.url} must contain a sota_results array`);
+    }
+    if (state.payload) {
+      mergeSotaRunRows(state.payload, runId, doc.sota_results);
+    }
+  })();
+  state.sotaRunPromises.set(runId, prom);
+  try {
+    await prom;
+  } finally {
+    state.sotaRunPromises.delete(runId);
+  }
+}
+
+function ensureSotaRunsLoaded(runIds) {
+  return Promise.all(runIds.map((rid) => ensureSotaRunLoaded(rid)));
 }
 
 function renderCurrentRoute() {
@@ -5825,6 +6020,38 @@ function renderCurrentRoute() {
             "section",
             { className: "panel" },
             el("p", { className: "error-banner", text: `Failed to load historical trials: ${err.message}` }),
+            el("button", { type: "button", className: "btn btn-primary", text: "Retry", onClick: renderCurrentRoute })
+          )
+        );
+      });
+    return;
+  }
+
+  const missingSota = neededSotaRunsForRoute(payload, route);
+  if (missingSota.length > 0) {
+    const reqHash = window.location.hash;
+    const reqRun = state.activeSotaRun;
+    const label = missingSota.length === 1 ? missingSota[0] : `${missingSota.length} historical SOTA runs`;
+    root.replaceChildren(
+      el(
+        "section",
+        { className: "panel", "aria-busy": "true" },
+        el("p", { className: "muted", text: `Loading SOTA telemetry (${label})…` })
+      )
+    );
+    ensureSotaRunsLoaded(missingSota)
+      .then(() => {
+        if (window.location.hash === reqHash && state.activeSotaRun === reqRun) {
+          renderCurrentRoute();
+        }
+      })
+      .catch((err) => {
+        if (window.location.hash !== reqHash || state.activeSotaRun !== reqRun) return;
+        root.replaceChildren(
+          el(
+            "section",
+            { className: "panel" },
+            el("p", { className: "error-banner", text: `Failed to load SOTA run telemetry: ${err.message}` }),
             el("button", { type: "button", className: "btn btn-primary", text: "Retry", onClick: renderCurrentRoute })
           )
         );
@@ -5895,14 +6122,16 @@ async function loadDashboard() {
       statusPill.className = "pill pill-pass";
     }
     if (metaLine) {
-      const genShort = String(state.payload.generated_at_utc || "").replace(/\.\d+\+00:00$/, "Z");
-      const metaText = `Schema ${state.payload.schema_version} · DB: ${state.payload.db_path} · ${genShort}`;
-      metaLine.textContent = metaText;
-      metaLine.title = metaText;
+      const genShort = String(state.payload.generated_at_utc || "").replace(/\.\d+(?:\+00:00|Z)$/, "Z");
+      const fullMeta = `Schema ${state.payload.schema_version} · DB: ${state.payload.db_path} · ${genShort}`;
+      const dbShort = String(state.payload.db_path || "").replace(/^.*\/(data\/[^/]+)$/, "$1");
+      metaLine.textContent = `${state.payload.schema_version} · ${dbShort} · ${genShort}`;
+      metaLine.title = fullMeta;
     }
     if (footerProv) {
       const totalTrials = state.payload.overview.trial_count ?? state.payload.trials.length;
-      footerProv.textContent = `Schema ${state.payload.schema_version} · ${state.payload.sotaResults.length} SOTA rows · ${totalTrials} trials · Read-only SQLite export`;
+      const totalSota = state.payload.overview.sota_row_count ?? state.payload.sotaResults.length;
+      footerProv.textContent = `Schema ${state.payload.schema_version} · ${totalSota} SOTA rows · ${totalTrials} trials · Read-only SQLite export`;
     }
 
     if (!window.location.hash) {

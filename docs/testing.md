@@ -223,6 +223,17 @@ Each format family is isolated in its own feature-gated integration test binary:
   IEEE-754 RTNE subnormals) display texture export, exact `ResourceBudget` &
   fail-closed validation, and `MetalGpuFamily` (`Apple7`–`Apple10`) /
   `GpuDispatchProfile` HAL↔`GpuTuning` parity
+- `m26_w1_grade_and_lut.rs` — `ImgContext` facade tests for composable
+  `PointwiseGradeChain` (algebraic fusion, `safe == SIMD` and `1T == MT`
+  0-ULP parity), `.3dl`/`.csp` LUT parsing, and multi-LUT `CubeLut` baking
+- `m26_w2_blend_and_mask.rs` — `ImgContext` facade tests for all 24
+  mathematical `BlendMode`s, analytical/range/guided masks, and mask-sparse
+  `256×256` halo-tiled `safe == SIMD` / `1T == MT` execution
+- `m26_w3_spatial_and_wgpu.rs` — `ImgContext` / `WgpuBackend` facade tests for
+  `SpatialFx` (`GuidedFilter`, `BilateralFilter`, `BandpassDetail`,
+  `UnsharpMask`, `HighPass`, `MedianFilter`, `MotionBlur`, `RadialBlur`),
+  mask-sparse tile skipping, fused M26 WGSL mega-kernels, and
+  `BatchDoubleBuffer` (under `--features wgpu`)
 
 ### `crates/libimg-bench/tests/`
 
@@ -230,7 +241,9 @@ Each format family is isolated in its own feature-gated integration test binary:
   baseline/suite validation, `sync`, CLI aliases, and path/SSH boundary guards
 - `sqlite_and_dashboard.rs` — atomic SQLite ingest, report views, stratum
   separation/filtering, `libimg-bench sota` idempotent ingest round-trip, and
-  static `/bench` dashboard export/serve (paired with
+  static `/bench` dashboard export/serve (incl. lazy per-run
+  `sota-run-<slug>.json` bundles, `sota_run_index`, and `<10%`
+  `sota-meta.json`/`data.json` + `<5%` non-SOTA metadata bounds; paired with
   `embedded_dashboard_assets_are_zero_cdn_and_xss_safe` in `dashboard.rs` and
   backward-compatible migration / `TargetCapabilities` / `sota_results` tests
   in `crates/libimg-bench-schema/tests/schema_and_sqlite.rs`)
@@ -249,9 +262,14 @@ for `SlabPool` priority reservation/anti-starvation, `CancellationToken`,
 `RateLimiter`, `MultiSink` finish-time cancellation & bounded fan-out,
 `stream_header_then_tee`, `copy_file_fast` incl. Unix `0600`/`0400` buffered
 creation modes, and `StripedReader` panic-abort/budget/deadlock-freedom — paired
-with `crates/libimg-io/examples/transport_bench.rs` — and the opt-in
-`libimg-bench sota --categories wasm_simd128` 21-kernel Chrome V8 parity/timing
-harness, `2,210` cases per toolchain.)*
+with `crates/libimg-io/examples/transport_bench.rs` —
+`crates/libimg-ops/tests/{grade_and_lut_ext,blend_and_mask,spatial_fx}.rs`
+(incl. the `GuidedFilter` `row[0]=65504, row[1..60]` alternating `0/0.001`,
+`eps=1e-8` HDR-outlier regression and extreme `BilateralFilter` `sigma_range`
+guard), `crates/libimg-wgpu/tests/m26_w3_gpu_parity.rs` (M26 WGSL CPU↔GPU
+parity, HDR-outlier/bilateral guards, and `BatchDoubleBuffer` producer-panic
+precedence), and the opt-in `libimg-bench sota --categories wasm_simd128`
+28-kernel Chrome V8 parity/timing harness, `3,147` cases per toolchain.)*
 
 ## Fuzzing & Regression Replay (`fuzz/`)
 
