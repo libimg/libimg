@@ -1123,3 +1123,6 @@ pub(super) fn transform_quant_reconstruct_fast(
     }
     0
 }
+
+#[cfg(test)]
+mod tests;

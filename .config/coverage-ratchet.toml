@@ -7,17 +7,16 @@
 # top-level `configs/` because `AgentContext::load_config_dir` parses every
 # top-level TOML/JSON file in `configs/` as a runtime camera/format/bundle config.
 #
-# Wave 2 floors are set monotonically to the exact measured baseline in
-# `baselines/coverage-baseline.json` (base commit 4cac61eed0a4, rustc 1.101.0,
+# Wave 3 floors are set monotonically to the exact measured baseline in
+# `baselines/coverage-baseline.json` (base commit e5f65a9f3358, rustc 1.101.0,
 # cargo-llvm-cov 0.9.4, cargo-mutants 27.1.0, x86_64-unknown-linux-gnu) minus
-# `tolerance_pct = 0.5` (clamped to [0.0, 100.0], never lowered below Wave 1).
+# `tolerance_pct = 0.5` (clamped to [0.0, 100.0], never lowered below Wave 2).
 # Exact 100.0% discrete invariants remain pinned at 100.0.
-# Wave 3 tightens these floors monotonically toward `target = 100.0`.
 
 schema = "libimg.coverage-ratchet@v1"
 target = 100.0
 tolerance_pct = 0.5
-baseline_commit = "4cac61eed0a4"
+baseline_commit = "e5f65a9f3358"
 baseline_file = "baselines/coverage-baseline.json"
 baseline_rustc = "1.101.0"
 
@@ -28,148 +27,148 @@ baseline_rustc = "1.101.0"
 target = 100.0
 
 [code.workspace_total]
-lines = 83.96      # measured 84.46% (249371/295237)
-functions = 79.61  # measured 80.11% (13940/17400)
-regions = 82.02    # measured 82.52% (310910/376764)
+lines = 84.85  # measured 85.35% (251928/295181)
+functions = 80.32  # measured 80.82% (14068/17407)
+regions = 82.86  # measured 83.36% (313957/376609)
 
 [code.library_total]
-lines = 86.07      # measured 86.57% (216527/250107), 16 crates
-functions = 81.14  # measured 81.64% (11994/14691)
-regions = 84.09    # measured 84.59% (275052/325164)
+lines = 87.07  # measured 87.57% (218965/250051), 16 crates
+functions = 81.89  # measured 82.39% (12110/14698)
+regions = 85.02  # measured 85.52% (277962/325009)
 
 [code.cli_total]
-lines = 71.50      # measured 72.00% (31411/43624), 2 crates (libimg-agent, libimg-bench)
-functions = 70.55  # measured 71.05% (1860/2618)
-regions = 67.90    # measured 68.40% (33901/49565)
+lines = 71.78  # measured 72.28% (31530/43624), 2 crates (libimg-agent, libimg-bench)
+functions = 71.00  # measured 71.50% (1872/2618)
+regions = 68.17  # measured 68.67% (34038/49565)
 
 [code.crates.libimg]
-lines = 87.42      # measured 87.92% (6323/7192)
+lines = 87.42  # measured 87.92% (6323/7192)
 functions = 87.02  # measured 87.52% (463/529)
-regions = 84.13    # measured 84.63% (6926/8184)
+regions = 84.13  # measured 84.63% (6926/8184)
 
 [code.crates.libimg-agent]
-lines = 81.21      # measured 81.71% (10488/12836)
-functions = 71.91  # measured 72.41% (643/888)
-regions = 78.33    # measured 78.83% (11502/14590)
+lines = 82.23  # measured 82.73% (10619/12836)
+functions = 73.26  # measured 73.76% (655/888)
+regions = 79.34  # measured 79.84% (11648/14590)
 
 [code.crates.libimg-ai]
-lines = 81.14      # measured 81.64% (6763/8284)
-functions = 77.48  # measured 77.98% (464/595)
-regions = 79.30    # measured 79.80% (7215/9041)
+lines = 84.29  # measured 84.79% (7024/8284)
+functions = 80.51  # measured 81.01% (482/595)
+regions = 81.64  # measured 82.14% (7426/9041)
 
 [code.crates.libimg-bench]
-lines = 67.46      # measured 67.96% (20923/30788)
+lines = 67.46  # measured 67.92% (20911/30788); kept at prior floor 67.46 (monotonic)
 functions = 69.85  # measured 70.35% (1217/1730)
-regions = 63.54    # measured 64.04% (22399/34975)
+regions = 63.54  # measured 64.02% (22390/34975); kept at prior floor 63.54 (monotonic)
 
 [code.crates.libimg-bench-schema]
-lines = 83.67      # measured 84.17% (1420/1687)
+lines = 83.67  # measured 84.17% (1420/1687)
 functions = 94.12  # measured 94.62% (123/130)
-regions = 75.06    # measured 75.56% (1373/1817)
+regions = 75.06  # measured 75.56% (1373/1817)
 
 [code.crates.libimg-codec]
-lines = 84.55      # measured 85.05% (72799/85596)
-functions = 75.97  # measured 76.47% (3416/4467)
-regions = 82.51    # measured 83.01% (93555/112700)
+lines = 85.43  # measured 85.93% (73554/85596)
+functions = 76.40  # measured 76.90% (3435/4467)
+regions = 83.46  # measured 83.96% (94620/112700)
 
 [code.crates.libimg-core]
-lines = 84.72      # measured 85.22% (3899/4575)
-functions = 88.30  # measured 88.80% (317/357)
-regions = 81.79    # measured 82.29% (4321/5251)
+lines = 89.49  # measured 89.99% (4117/4575)
+functions = 91.38  # measured 91.88% (328/357)
+regions = 87.29  # measured 87.79% (4610/5251)
 
 [code.crates.libimg-ffi]
-lines = 93.71      # measured 94.21% (1140/1210)
-functions = 96.90  # measured 97.40% (150/154)
-regions = 93.58    # measured 94.08% (1304/1386)
+lines = 95.31  # measured 95.81% (1257/1312)
+functions = 97.15  # measured 97.65% (166/170)
+regions = 94.62  # measured 95.12% (1402/1474)
 
 [code.crates.libimg-hal]
-lines = 88.87      # measured 89.37% (3918/4384)
+lines = 88.96  # measured 89.46% (3922/4384)
 functions = 89.26  # measured 89.76% (263/293)
-regions = 88.95    # measured 89.45% (4288/4794)
+regions = 88.97  # measured 89.47% (4289/4794)
 
 [code.crates.libimg-io]
-lines = 84.03      # measured 84.53% (9358/11070)
-functions = 78.24  # measured 78.74% (611/776)
-regions = 83.22    # measured 83.71% (10905/13027); kept at prior floor 83.22 (monotonic)
+lines = 85.36  # measured 85.86% (9505/11070)
+functions = 80.30  # measured 80.80% (627/776)
+regions = 84.27  # measured 84.77% (11043/13027)
 
 [code.crates.libimg-ir]
-lines = 77.01      # measured 77.51% (4546/5865)
-functions = 77.76  # measured 78.26% (306/391)
-regions = 75.47    # measured 75.97% (5558/7316)
+lines = 87.97  # measured 88.47% (5189/5865)
+functions = 83.39  # measured 83.89% (328/391)
+regions = 85.83  # measured 86.33% (6316/7316)
 
 [code.crates.libimg-ops]
-lines = 89.34      # measured 89.84% (25334/28200)
-functions = 85.56  # measured 86.06% (1580/1836)
-regions = 86.98    # measured 87.48% (32486/37136)
+lines = 89.80  # measured 90.30% (25465/28200)
+functions = 85.83  # measured 86.33% (1585/1836)
+regions = 87.48  # measured 87.98% (32672/37136)
 
 [code.crates.libimg-py]
-lines = 92.25      # measured 92.75% (1229/1325)
+lines = 92.25  # measured 92.75% (1229/1325)
 functions = 89.20  # measured 89.70% (209/233)
-regions = 88.38    # measured 88.88% (1279/1439)
+regions = 88.38  # measured 88.88% (1279/1439)
 
 [code.crates.libimg-raw]
-lines = 83.10      # measured 83.60% (33889/40538)
-functions = 79.04  # measured 79.54% (1745/2194)
-regions = 79.81    # measured 80.31% (42236/52589)
+lines = 83.65  # measured 84.15% (34112/40538)
+functions = 79.40  # measured 79.90% (1753/2194)
+regions = 80.34  # measured 80.84% (42512/52589)
 
 [code.crates.libimg-simd]
-lines = 95.21      # measured 95.71% (23882/24953); aarch64.rs & wasm32.rs checked in --variants
+lines = 95.21  # measured 95.71% (23882/24953); aarch64.rs in aarch64-simd CI & wasm32.rs in --variants (wasmtime)
 functions = 99.12  # measured 99.62% (1053/1057)
-regions = 94.56    # measured 95.06% (40639/42752)
+regions = 94.56  # measured 95.06% (40639/42752)
 
 [code.crates.libimg-store]
-lines = 87.88      # measured 88.38% (1917/2169)
-functions = 74.50  # measured 75.00% (150/200)
-regions = 85.95    # measured 86.45% (2138/2473)
+lines = 91.49  # measured 91.99% (1850/2011)
+functions = 78.56  # measured 79.06% (151/191)
+regions = 89.81  # measured 90.31% (2014/2230)
 
 [code.crates.libimg-test]
-lines = 94.65      # measured 95.15% (1433/1506), test_support crate
+lines = 94.65  # measured 95.15% (1433/1506), test_support crate
 functions = 94.01  # measured 94.51% (86/91)
-regions = 95.67    # measured 96.17% (1957/2035)
+regions = 95.67  # measured 96.17% (1957/2035)
 
 [code.crates.libimg-wasm]
-lines = 82.68      # measured 83.18% (1380/1659)
+lines = 83.04  # measured 83.54% (1386/1659)
 functions = 77.66  # measured 78.16% (161/206)
-regions = 78.80    # measured 79.30% (1444/1821)
+regions = 79.46  # measured 79.96% (1456/1821)
 
 [code.crates.libimg-wgpu]
-lines = 87.02      # measured 87.52% (18730/21400)
+lines = 87.02  # measured 87.52% (18730/21400)
 functions = 76.72  # measured 77.22% (983/1273)
-regions = 82.21    # measured 82.71% (19385/23438)
+regions = 82.21  # measured 82.71% (19385/23438)
 
 [cli]
 target = 100.0
-img_subcommands = 100.0    # measured 100.00% (12/12)
-img_flags = 100.0          # measured 100.00% (109/109)
-img_output_modes = 100.0   # measured 100.00% (17/17)
-img_env_vars = 100.0       # measured 100.00% (12/12)
-img_mcp_tools = 100.0      # measured 100.00% (10/10)
-img_mcp_properties = 100.0 # measured 100.00% (138/138)
+img_subcommands = 100.0  # measured 100.00% (12/12)
+img_flags = 100.0  # measured 100.00% (109/109)
+img_output_modes = 100.0  # measured 100.00% (17/17)
+img_env_vars = 100.0  # measured 100.00% (12/12)
+img_mcp_tools = 100.0  # measured 100.00% (10/10)
+img_mcp_properties = 100.0  # measured 100.00% (138/138)
 bench_subcommands = 100.0  # measured 100.00% (12/12)
-bench_flags = 100.0        # measured 100.00% (96/96)
+bench_flags = 100.0  # measured 100.00% (96/96)
 
 [ui]
 target = 100.0
 require_wasm_live = true
-site_js_bytes = 90.26            # measured 90.76% (225674/248655)
-site_js_blocks = 73.65           # measured 74.15% (1615/2178)
-site_js_functions = 93.26        # measured 93.76% (481/513)
-app_js_bytes = 90.32             # measured 90.82% (225646/248453)
-app_js_functions = 93.26         # measured 93.76% (481/513)
-dom_surface_total = 99.50        # measured 100.00% (103/103)
-dom_routes = 100.0               # measured 100.00% (14/14)
-dom_themes = 100.0               # measured 100.00% (2/2)
-dom_viewports = 100.0            # measured 100.00% (2/2)
+site_js_bytes = 97.17  # measured 97.67% (242856/248655)
+site_js_blocks = 86.59  # measured 87.09% (2267/2603)
+site_js_functions = 99.50  # measured 100.00% (514/514)
+app_js_bytes = 97.17  # measured 97.67% (242654/248453)
+app_js_functions = 99.50  # measured 100.00% (514/514)
+dom_surface_total = 99.50  # measured 100.00% (103/103)
+dom_routes = 100.0  # measured 100.00% (14/14)
+dom_themes = 100.0  # measured 100.00% (2/2)
+dom_viewports = 100.0  # measured 100.00% (2/2)
 wasm_repo_native_or_raw = 100.0  # measured 100.00% (74/74)
-wasm_repo_browser_tested = 100.0 # measured 100.00% (74/74)
-wasm_exports_present = 100.0     # measured 100.00% (74/74)
-wasm_smoke_exercised = 100.0     # measured 100.00% (74/74)
+wasm_repo_browser_tested = 100.0  # measured 100.00% (74/74)
+wasm_exports_present = 100.0  # measured 100.00% (74/74)
+wasm_smoke_exercised = 100.0  # measured 100.00% (74/74)
 
 [fuzz]
 target = 100.0
-min_targets = 7          # measured 7
-min_corpus_seeds = 246   # measured 246
-boundaries_pct = 46.56   # measured 47.06% (8/17); GitHub Issue #3 gaps covered (Refs #3)
+min_targets = 10  # measured 10
+min_corpus_seeds = 307  # measured 307
+boundaries_pct = 100.0  # measured 100.00% (17/17)
 
 [mutants]
 target = 100.0
@@ -181,14 +180,44 @@ files = [
     "crates/libimg-core/src/registry.rs",
     "crates/libimg-core/src/spec.rs",
 ]
-kill_rate_pct = 96.56    # measured 97.06% (297/306 viable; 9 missed, 0 timeout, 193 unviable)
+kill_rate_pct = 96.56  # measured 97.06% (297/306) viable; 9 missed, 0 timeout, 193 unviable
+
+[mutants.slices.core_xmp]
+package = "libimg-core"
+test_package = "libimg-core"
+files = ["crates/libimg-core/src/xmp.rs"]
+re = "XmlParser|XmpMetadata::validate|CrsSettings::validate|XmpDocument::(parse|redact|to_xml)|parse_xmp_|split_qname|is_name_char|escape_xml_|find_rdf_root|is_xmp_"
+kill_rate_pct = 92.08  # measured 92.58% (262/283) viable; 15 missed, 6 timeout, 99 unviable
+
+[mutants.slices.ir_dag]
+package = "libimg-ir"
+test_package = "libimg-ir"
+files = ["crates/libimg-ir/src/dag.rs"]
+kill_rate_pct = 94.69  # measured 95.19% (178/187) viable; 9 missed, 0 timeout, 96 unviable
+
+[mutants.slices.store_core]
+package = "libimg-store"
+test_package = "libimg-store"
+files = [
+    "crates/libimg-store/src/idle_sync.rs",
+    "crates/libimg-store/src/pool.rs",
+    "crates/libimg-store/src/telemetry.rs",
+    "crates/libimg-store/src/tile.rs",
+]
+kill_rate_pct = 89.43  # measured 89.93% (268/298) viable; 28 missed, 2 timeout, 92 unviable
+
+[mutants.slices.ai_safetensors]
+package = "libimg-ai"
+test_package = "libimg-ai"
+files = ["crates/libimg-ai/src/safetensors.rs"]
+kill_rate_pct = 87.20  # measured 87.70% (107/122) viable; 15 missed, 0 timeout, 54 unviable
 
 [variants]
 target = 100.0
-min_proptest_suites = 6     # measured 6 (all 6 in test-subset prop)
-sample_types = 100.0        # measured 100.00% (4/4)
-channel_layouts = 100.0     # measured 100.00% (10/10)
-pixel_presets = 100.0       # measured 100.00% (9/9)
-codec_formats = 100.0       # measured 100.00% (19/19)
+min_proptest_suites = 6  # measured 6 (all 6 in test-subset prop)
+sample_types = 100.0  # measured 100.00% (4/4)
+channel_layouts = 100.0  # measured 100.00% (10/10)
+pixel_presets = 100.0  # measured 100.00% (9/9)
+codec_formats = 100.0  # measured 100.00% (19/19)
 raw_vendor_formats = 100.0  # measured 100.00% (13/13)
-execution_pct = 100.0       # measured 100.00% (26/26)
+execution_pct = 100.0  # measured 100.00% (28/28)

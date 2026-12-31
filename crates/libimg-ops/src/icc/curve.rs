@@ -1024,3 +1024,6 @@ impl CompiledCurve {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

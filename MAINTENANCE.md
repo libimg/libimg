@@ -169,7 +169,7 @@ Wake and run one flywheel cycle on any of:
 1. **Periodic heartbeat:** base `1800s` (30 min), backed off per §7 at
    `FIXED_POINT`.
 2. **GitHub events:** new or updated open issue or PR on `libimg/libimg`, or a
-   failed `CI` / `Deploy Docs and Benchmark Dashboard to GitHub Pages` run on
+   failed `CI` / `Coverage & Assurance` / `Deploy Docs and Benchmark Dashboard to GitHub Pages` run on
    `main`.
 3. **New commit on `origin/main`:** resets backoff to `30m` and queues a
    Track 4 post-change quality & cohesion audit over
@@ -396,7 +396,7 @@ least one check failed, `2` = invalid CLI usage or missing Python 3.11+.
 
 | Check | `--fast` | `--full` | What It Verifies |
 | :--- | :---: | :---: | :--- |
-| `github_ci` | Yes* | Yes* | Latest `push`/`workflow_dispatch`/`schedule` run on `main` for `CI` and `Deploy Docs and Benchmark Dashboard to GitHub Pages` (`success` → `pass`, non-completed → `warn`, failed/missing → `fail`). |
+| `github_ci` | Yes* | Yes* | Latest `push`/`workflow_dispatch`/`schedule` run on `main` for `CI`, `Coverage & Assurance`, and `Deploy Docs and Benchmark Dashboard to GitHub Pages` (`success` → `pass`, non-completed → `warn`, failed/missing → `fail`). |
 | `github_intake` | Yes* | Yes* | Open issues (plus `actionable` excluding `needs-human`/`needs-repro`), open PRs, and 20 recent closed issues by `stateReason`. Marked `untrusted: true`; omits bodies. Open items are reported as intake, not gate failures. |
 | `cleanroom_self_test` | Yes | Yes | `./scripts/check-cleanroom --self-test`. |
 | `cleanroom` | Yes | Yes | `./scripts/check-cleanroom` in `--fast`; `./scripts/check-cleanroom --check-cargo-tree` in `--full`. |

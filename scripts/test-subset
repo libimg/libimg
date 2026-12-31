@@ -40,8 +40,14 @@ FUZZ_REPLAY_TARGETS=(
   libimg-codec:fuzz_regressions
   libimg-ops:fuzz_lut_regressions
   libimg-ai:fuzz_ai_regressions
+  libimg-raw:fuzz_icc_xmp_dcp_regressions
+  libimg-store:fuzz_store_regressions
   libimg:fuzz_source_and_ops
   libimg-agent:fuzz_mcp_regressions
+  libimg-agent:fuzz_zip_style_regressions
+  libimg-ffi:fuzz_ffi_regressions
+  libimg-py:fuzz_py_regressions
+  libimg-wasm:fuzz_wasm_regressions
 )
 
 join_csv() {

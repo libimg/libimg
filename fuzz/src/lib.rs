@@ -24,6 +24,21 @@ pub const MAX_AI_FUZZ_INPUT_BYTES: usize = 64 * 1024;
 /// Hard input cap for `libimg-ops::lut` (`.cube`, `.3dl`, `.csp`) parser fuzzing.
 pub const MAX_LUT_FUZZ_INPUT_BYTES: usize = 128 * 1024;
 
+/// Hard input cap for ICC, XMP/sidecar, DCP, opcode-list, and ZIP/EIP fuzzing.
+pub const MAX_META_FUZZ_INPUT_BYTES: usize = 128 * 1024;
+
+/// Hard input cap for `libimg-wasm` / `libimg-ffi` / `libimg-py` boundary fuzzing.
+pub const MAX_BOUNDARY_FUZZ_INPUT_BYTES: usize = 64 * 1024;
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 char boundary (MSRV 1.90 safe).
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// All 19 container-capable codec formats (including `CodecFormat::Raw` for vendor camera RAW
 /// containers; headerless Bayer bytes return `UnsupportedFeature` from `decode_bytes_as`).
 pub const CONTAINER_FORMATS: [CodecFormat; 19] = [

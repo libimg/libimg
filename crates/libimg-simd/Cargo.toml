@@ -13,8 +13,11 @@ categories = ["multimedia::images", "algorithms", "hardware-support"]
 
 [dependencies]
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 proptest.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # Intentionally overrides `[workspace.lints.rust] unsafe_code = "forbid"` solely
 # for this audited SIMD intrinsic boundary crate. `src/lib.rs` enforces

@@ -800,6 +800,35 @@ fn three_fr_ss8_paired_k16_clamp_and_adversarial() {
     let dec = decode_camera_raw(&tiff, &b).unwrap();
     assert_eq!(dec.metadata.format, CameraRawFormat::ThreeFr);
     assert_eq!(dec.mosaic.samples.as_slice(), &px);
+    // Odd-origin ROI skips leading row and slices mid-pair inside SS=8 Hasselblad LJPEG.
+    let roi = decode_camera_raw_roi_source(&SliceSource::new(&tiff), (1, 1, 2, 1), &b).unwrap();
+    assert_eq!((roi.width(), roi.height()), (2, 1));
+    for rx in 0..2usize {
+        assert_eq!(roi.samples[rx], px[w + (1 + rx)]);
+    }
+    // Standard (non-SS=8) LJPEG-92 3FR full-strip and sub-rect ROI paths.
+    {
+        let mut std_ljpg = build_ljpeg_header(
+            (2, 4),
+            16,
+            (&[1, 2], &[1, 2]),
+            1,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[0],
+        );
+        std_ljpg.extend_from_slice(&[0, 0, 0xFF, 0xD9]);
+        let mut st = new_tiff(false, 42);
+        let sso = append_blob(&mut st, &std_ljpg);
+        let mut stags = base_cfa_tags(4, 4, 16, 7, sso, std_ljpg.len() as u32, false);
+        stags.push(Tag::ascii(271, "Hasselblad"));
+        stags.push(Tag::ascii(272, "Hasselblad H3D"));
+        let si0 = append_ifd(&mut st, false, 0, stags, 0);
+        write_u32(&mut st, 4, si0, false);
+        let sdec = decode_camera_raw(&st, &b).unwrap();
+        assert_eq!(sdec.mosaic.samples.as_slice(), &[32768u16; 16]);
+        let sroi = decode_camera_raw_roi_source(&SliceSource::new(&st), (1, 1, 2, 2), &b).unwrap();
+        assert_eq!(sroi.samples.as_slice(), &[32768u16; 4]);
+    }
     assert_dng_roundtrip(
         &three_fr_to_dng(&tiff, &b).unwrap(),
         &px,
@@ -889,8 +918,12 @@ fn mos_comp99_pkts_tiled_and_adversarial() {
 
     let neut = make_pkts("NeutObj_neutrals", b"1000 2000 2000 1500\0");
     let ser = make_pkts("CaptProf_serial_number", b"LEAF-42\0");
+    let bounds = make_pkts("CaptProf_image_bounds", b"0 0 4 4\0");
+    let pat = make_pkts("CaptProf_mosaic_pattern", b"1 3 2 0\0");
     let mut inner = neut;
     inner.extend_from_slice(&ser);
+    inner.extend_from_slice(&bounds);
+    inner.extend_from_slice(&pat);
     let pkts = make_pkts("camera_profile", &make_pkts("sub", &inner));
 
     let mut tiff = new_tiff(true, 42);
@@ -906,6 +939,8 @@ fn mos_comp99_pkts_tiled_and_adversarial() {
     assert_eq!(dec.mosaic.samples.as_slice(), vec![32768u16; 16].as_slice());
     assert!(dec.metadata.as_shot_neutral.is_some());
     assert_eq!(dec.metadata.serial_number.as_deref(), Some("LEAF-42"));
+    let mroi = decode_camera_raw_roi_source(&SliceSource::new(&tiff), (1, 1, 2, 2), &b).unwrap();
+    assert_eq!(mroi.samples.as_slice(), &[32768u16; 4]);
     assert_dng_roundtrip(&mos_to_dng(&tiff, &b).unwrap(), &[32768u16; 16], 4, 4);
     assert_dng_roundtrip(
         &mos_to_dng_with_options(&tiff, &DngWriteOptions::default(), &b).unwrap(),
@@ -1283,5 +1318,62 @@ fn plain_tiff_and_dng_are_not_missniffed_as_vendor_raw() {
             preflight_camera_raw_source(&SliceSource::new(&dng), &b).is_err(),
             "DNG from {make} must not sniff as vendor RAW"
         );
+    }
+}
+
+#[test]
+fn nikon_makernote_preview_ifd_jpeg_is_discovered_and_extracted() {
+    use libimg::codec::{DecodedImage, encode_format};
+    use libimg::core::{DecodeCapabilities, ImageSpec, PixelFormat};
+    use libimg::raw::{extract_raw_preview_entry, list_raw_previews};
+
+    let b = ResourceBudget::default();
+    let jspec = ImageSpec::new(8, 8, PixelFormat::RGB8).unwrap();
+    let jimg = DecodedImage {
+        spec: jspec,
+        data: vec![128u8; 8 * 8 * 3],
+        capabilities: DecodeCapabilities::default(),
+        gain_map: None,
+    };
+    let jpeg = encode_format(&jimg, CodecFormat::Jpeg).unwrap();
+
+    for be in [false, true] {
+        // Build embedded Nikon type-3 MakerNote: "Nikon\0\x02\x10\0\0" + mini-TIFF with tag 0x0011 -> PreviewIFD.
+        let mut mini = new_tiff(be, 42);
+        let joff = append_blob(&mut mini, &jpeg);
+        let prev_ifd = append_ifd(
+            &mut mini,
+            be,
+            0,
+            vec![
+                Tag::long(0x0201, joff, be),
+                Tag::long(0x0202, jpeg.len() as u32, be),
+            ],
+            0,
+        );
+        let mn_ifd0 = append_ifd(&mut mini, be, 0, vec![Tag::long(0x0011, prev_ifd, be)], 0);
+        write_u32(&mut mini, 4, mn_ifd0, be);
+        let mut mn = b"Nikon\0\x02\x10\0\0".to_vec();
+        mn.extend_from_slice(&mini);
+
+        // Wrap in a synthetic Nikon NEF TIFF with EXIF IFD (0x8769) carrying MakerNote (0x927C).
+        let mut nef = new_tiff(be, 42);
+        let so = append_blob(&mut nef, &[0u8; 32]);
+        let exif_ifd = append_ifd(&mut nef, be, 0, vec![Tag::undef(0x927C, &mn)], 0);
+        let mut tags = base_cfa_tags(4, 4, 16, 1, so, 32, be);
+        tags.push(Tag::ascii(271, "NIKON CORPORATION"));
+        tags.push(Tag::ascii(272, "NIKON Z 8"));
+        tags.push(Tag::long(0x8769, exif_ifd, be));
+        let i0 = append_ifd(&mut nef, be, 0, tags, 0);
+        write_u32(&mut nef, 4, i0, be);
+
+        let src = SliceSource::new(&nef);
+        let entries = list_raw_previews(&src, &b).unwrap();
+        assert!(
+            !entries.is_empty(),
+            "be={be}: expected Nikon PreviewIFD JPEG"
+        );
+        let extracted = extract_raw_preview_entry(&src, &entries[0], &b).unwrap();
+        assert_eq!(extracted.bytes.as_slice(), jpeg.as_slice());
     }
 }

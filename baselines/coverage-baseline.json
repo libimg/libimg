@@ -1,7 +1,7 @@
 {
   "schema": "libimg.coverage@v1",
-  "generated_at_utc": "2026-12-31T01:16:31Z",
-  "git_sha": "4cac61eed0a4400ffdf25d30cd91f57804e9d96a",
+  "generated_at_utc": "2026-12-31T02:20:31Z",
+  "git_sha": "e5f65a9f335852ce5e2d3a61e895a8344e5484ef",
   "overall": "pass",
   "target_pct": 100.0,
   "tools": {
@@ -20,6 +20,7 @@
       "armv7-unknown-linux-musleabihf",
       "armv7a-none-eabi",
       "wasm32-unknown-unknown",
+      "wasm32-wasip1",
       "x86_64-unknown-linux-gnu"
     ]
   },
@@ -29,7 +30,7 @@
       "mode": "live",
       "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
       "cargo_llvm_cov": "cargo-llvm-cov 0.9.4",
-      "duration_s": 1237.3,
+      "duration_s": 1331.8,
       "failures": [],
       "notes": "Aggregates crates/<name>/src/**/*.rs only (excludes external crates and tests/). libimg-py/extension-module is excluded from test linking and checked in --variants. Files compiled out by host #[cfg(target_arch)] or opt-in features are listed in uninstrumented_src_files.",
       "receipts": [
@@ -42,9 +43,9 @@
           "step": "workspace",
           "command": "cargo +1.101.0 llvm-cov --locked --no-cfg-coverage --workspace --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 769.6,
+          "duration_s": 849.0,
           "tests": {
-            "passed": 1197,
+            "passed": 1235,
             "failed": 0,
             "ignored": 0
           }
@@ -53,9 +54,9 @@
           "step": "libimg-ai-all-features",
           "command": "LIBIMG_REQUIRE_WGPU=1 cargo +1.101.0 llvm-cov --locked --no-cfg-coverage -p libimg-ai --all-features --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 42.6,
+          "duration_s": 21.8,
           "tests": {
-            "passed": 36,
+            "passed": 38,
             "failed": 0,
             "ignored": 0
           }
@@ -64,9 +65,9 @@
           "step": "libimg-ai-wgpu-simd-parallel",
           "command": "LIBIMG_REQUIRE_WGPU=1 cargo +1.101.0 llvm-cov --locked --no-cfg-coverage -p libimg --features ai,wgpu,simd,parallel --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 115.4,
+          "duration_s": 128.9,
           "tests": {
-            "passed": 261,
+            "passed": 262,
             "failed": 0,
             "ignored": 0
           }
@@ -75,7 +76,7 @@
           "step": "libimg-bench-ai",
           "command": "LIBIMG_REQUIRE_WGPU=1 cargo +1.101.0 llvm-cov --locked --no-cfg-coverage -p libimg-bench --features ai --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 275.4,
+          "duration_s": 296.5,
           "tests": {
             "passed": 98,
             "failed": 0,
@@ -91,73 +92,73 @@
       "workspace_total": {
         "crate_count": 19,
         "lines": {
-          "covered": 249371,
-          "total": 295237,
-          "percent": 84.46
+          "covered": 251928,
+          "total": 295181,
+          "percent": 85.35
         },
         "functions": {
-          "covered": 13940,
-          "total": 17400,
-          "percent": 80.11
+          "covered": 14068,
+          "total": 17407,
+          "percent": 80.82
         },
         "regions": {
-          "covered": 310910,
-          "total": 376764,
-          "percent": 82.52
+          "covered": 313957,
+          "total": 376609,
+          "percent": 83.36
         }
       },
       "production_total": {
         "crate_count": 18,
         "lines": {
-          "covered": 247938,
-          "total": 293731,
-          "percent": 84.41
+          "covered": 250495,
+          "total": 293675,
+          "percent": 85.3
         },
         "functions": {
-          "covered": 13854,
-          "total": 17309,
-          "percent": 80.04
+          "covered": 13982,
+          "total": 17316,
+          "percent": 80.75
         },
         "regions": {
-          "covered": 308953,
-          "total": 374729,
-          "percent": 82.45
+          "covered": 312000,
+          "total": 374574,
+          "percent": 83.29
         }
       },
       "library_total": {
         "crate_count": 16,
         "lines": {
-          "covered": 216527,
-          "total": 250107,
-          "percent": 86.57
+          "covered": 218965,
+          "total": 250051,
+          "percent": 87.57
         },
         "functions": {
-          "covered": 11994,
-          "total": 14691,
-          "percent": 81.64
+          "covered": 12110,
+          "total": 14698,
+          "percent": 82.39
         },
         "regions": {
-          "covered": 275052,
-          "total": 325164,
-          "percent": 84.59
+          "covered": 277962,
+          "total": 325009,
+          "percent": 85.52
         }
       },
       "cli_total": {
         "crate_count": 2,
         "lines": {
-          "covered": 31411,
+          "covered": 31530,
           "total": 43624,
-          "percent": 72.0
+          "percent": 72.28
         },
         "functions": {
-          "covered": 1860,
+          "covered": 1872,
           "total": 2618,
-          "percent": 71.05
+          "percent": 71.5
         },
         "regions": {
-          "covered": 33901,
+          "covered": 34038,
           "total": 49565,
-          "percent": 68.4
+          "percent": 68.67
         }
       },
       "excluded_external_files": 0,
@@ -279,19 +280,19 @@
         "libimg-agent": {
           "group": "cli",
           "lines": {
-            "covered": 10488,
+            "covered": 10619,
             "total": 12836,
-            "percent": 81.71
+            "percent": 82.73
           },
           "functions": {
-            "covered": 643,
+            "covered": 655,
             "total": 888,
-            "percent": 72.41
+            "percent": 73.76
           },
           "regions": {
-            "covered": 11502,
+            "covered": 11648,
             "total": 14590,
-            "percent": 78.83
+            "percent": 79.84
           },
           "instrumented_files": 13,
           "total_src_files": 14,
@@ -318,42 +319,6 @@
               }
             },
             {
-              "file": "crates/libimg-agent/src/error.rs",
-              "lines": {
-                "covered": 166,
-                "total": 231,
-                "percent": 71.86
-              },
-              "functions": {
-                "covered": 12,
-                "total": 19,
-                "percent": 63.16
-              },
-              "regions": {
-                "covered": 132,
-                "total": 190,
-                "percent": 69.47
-              }
-            },
-            {
-              "file": "crates/libimg-agent/src/config.rs",
-              "lines": {
-                "covered": 334,
-                "total": 457,
-                "percent": 73.09
-              },
-              "functions": {
-                "covered": 32,
-                "total": 40,
-                "percent": 80.0
-              },
-              "regions": {
-                "covered": 293,
-                "total": 440,
-                "percent": 66.59
-              }
-            },
-            {
               "file": "crates/libimg-agent/src/planner.rs",
               "lines": {
                 "covered": 780,
@@ -372,21 +337,57 @@
               }
             },
             {
-              "file": "crates/libimg-agent/src/diff.rs",
+              "file": "crates/libimg-agent/src/config.rs",
               "lines": {
-                "covered": 130,
-                "total": 171,
-                "percent": 76.02
+                "covered": 356,
+                "total": 457,
+                "percent": 77.9
               },
               "functions": {
-                "covered": 6,
-                "total": 11,
-                "percent": 54.55
+                "covered": 34,
+                "total": 40,
+                "percent": 85.0
               },
               "regions": {
-                "covered": 124,
+                "covered": 316,
+                "total": 440,
+                "percent": 71.82
+              }
+            },
+            {
+              "file": "crates/libimg-agent/src/probe.rs",
+              "lines": {
+                "covered": 1045,
+                "total": 1309,
+                "percent": 79.83
+              },
+              "functions": {
+                "covered": 88,
+                "total": 100,
+                "percent": 88.0
+              },
+              "regions": {
+                "covered": 1035,
+                "total": 1334,
+                "percent": 77.59
+              }
+            },
+            {
+              "file": "crates/libimg-agent/src/diff.rs",
+              "lines": {
+                "covered": 137,
+                "total": 171,
+                "percent": 80.12
+              },
+              "functions": {
+                "covered": 7,
+                "total": 11,
+                "percent": 63.64
+              },
+              "regions": {
+                "covered": 131,
                 "total": 179,
-                "percent": 69.27
+                "percent": 73.18
               }
             }
           ]
@@ -394,19 +395,19 @@
         "libimg-ai": {
           "group": "library",
           "lines": {
-            "covered": 6763,
+            "covered": 7024,
             "total": 8284,
-            "percent": 81.64
+            "percent": 84.79
           },
           "functions": {
-            "covered": 464,
+            "covered": 482,
             "total": 595,
-            "percent": 77.98
+            "percent": 81.01
           },
           "regions": {
-            "covered": 7215,
+            "covered": 7426,
             "total": 9041,
-            "percent": 79.8
+            "percent": 82.14
           },
           "instrumented_files": 13,
           "total_src_files": 13,
@@ -415,91 +416,91 @@
             {
               "file": "crates/libimg-ai/src/model.rs",
               "lines": {
-                "covered": 560,
+                "covered": 577,
                 "total": 794,
-                "percent": 70.53
+                "percent": 72.67
               },
               "functions": {
-                "covered": 28,
+                "covered": 29,
                 "total": 48,
-                "percent": 58.33
+                "percent": 60.42
               },
               "regions": {
-                "covered": 562,
+                "covered": 573,
                 "total": 858,
-                "percent": 65.5
+                "percent": 66.78
               }
             },
             {
               "file": "crates/libimg-ai/src/graph.rs",
               "lines": {
-                "covered": 1818,
+                "covered": 1860,
                 "total": 2349,
-                "percent": 77.39
+                "percent": 79.18
               },
               "functions": {
-                "covered": 98,
+                "covered": 102,
                 "total": 123,
-                "percent": 79.67
+                "percent": 82.93
               },
               "regions": {
-                "covered": 2099,
+                "covered": 2135,
                 "total": 2684,
-                "percent": 78.2
+                "percent": 79.55
+              }
+            },
+            {
+              "file": "crates/libimg-ai/src/wgpu_backend.rs",
+              "lines": {
+                "covered": 641,
+                "total": 764,
+                "percent": 83.9
+              },
+              "functions": {
+                "covered": 25,
+                "total": 43,
+                "percent": 58.14
+              },
+              "regions": {
+                "covered": 600,
+                "total": 777,
+                "percent": 77.22
               }
             },
             {
               "file": "crates/libimg-ai/src/provider.rs",
               "lines": {
-                "covered": 507,
+                "covered": 540,
                 "total": 643,
-                "percent": 78.85
+                "percent": 83.98
               },
               "functions": {
-                "covered": 61,
+                "covered": 66,
                 "total": 78,
-                "percent": 78.21
+                "percent": 84.62
               },
               "regions": {
-                "covered": 443,
+                "covered": 477,
                 "total": 586,
-                "percent": 75.6
+                "percent": 81.4
               }
             },
             {
-              "file": "crates/libimg-ai/src/align.rs",
+              "file": "crates/libimg-ai/src/parallel.rs",
               "lines": {
-                "covered": 423,
-                "total": 520,
-                "percent": 81.35
+                "covered": 111,
+                "total": 129,
+                "percent": 86.05
               },
               "functions": {
-                "covered": 26,
-                "total": 31,
-                "percent": 83.87
+                "covered": 8,
+                "total": 9,
+                "percent": 88.89
               },
               "regions": {
-                "covered": 533,
-                "total": 625,
-                "percent": 85.28
-              }
-            },
-            {
-              "file": "crates/libimg-ai/src/tokenizer.rs",
-              "lines": {
-                "covered": 951,
-                "total": 1166,
-                "percent": 81.56
-              },
-              "functions": {
-                "covered": 60,
-                "total": 81,
-                "percent": 74.07
-              },
-              "regions": {
-                "covered": 989,
-                "total": 1242,
-                "percent": 79.63
+                "covered": 105,
+                "total": 132,
+                "percent": 79.55
               }
             }
           ]
@@ -507,9 +508,9 @@
         "libimg-bench": {
           "group": "cli",
           "lines": {
-            "covered": 20923,
+            "covered": 20911,
             "total": 30788,
-            "percent": 67.96
+            "percent": 67.92
           },
           "functions": {
             "covered": 1217,
@@ -517,9 +518,9 @@
             "percent": 70.35
           },
           "regions": {
-            "covered": 22399,
+            "covered": 22390,
             "total": 34975,
-            "percent": 64.04
+            "percent": 64.02
           },
           "instrumented_files": 32,
           "total_src_files": 34,
@@ -738,99 +739,29 @@
         "libimg-codec": {
           "group": "library",
           "lines": {
-            "covered": 72799,
+            "covered": 73554,
             "total": 85596,
-            "percent": 85.05
+            "percent": 85.93
           },
           "functions": {
-            "covered": 3416,
+            "covered": 3435,
             "total": 4467,
-            "percent": 76.47
+            "percent": 76.9
           },
           "regions": {
-            "covered": 93555,
+            "covered": 94620,
             "total": 112700,
-            "percent": 83.01
+            "percent": 83.96
           },
           "instrumented_files": 90,
-          "total_src_files": 92,
+          "total_src_files": 94,
           "uninstrumented_src_files": [
+            "crates/libimg-codec/src/avif_codec/av1_enc/tx/tests.rs",
             "crates/libimg-codec/src/avif_codec/av1_tables/mod.rs",
+            "crates/libimg-codec/src/gif_codec/tests.rs",
             "crates/libimg-codec/src/webp_codec/vp8_tables.rs"
           ],
           "lowest_files": [
-            {
-              "file": "crates/libimg-codec/src/jpeg_codec/decode/scaled.rs",
-              "lines": {
-                "covered": 479,
-                "total": 871,
-                "percent": 54.99
-              },
-              "functions": {
-                "covered": 23,
-                "total": 42,
-                "percent": 54.76
-              },
-              "regions": {
-                "covered": 571,
-                "total": 1182,
-                "percent": 48.31
-              }
-            },
-            {
-              "file": "crates/libimg-codec/src/avif_codec/av1_enc/tx.rs",
-              "lines": {
-                "covered": 458,
-                "total": 771,
-                "percent": 59.4
-              },
-              "functions": {
-                "covered": 33,
-                "total": 40,
-                "percent": 82.5
-              },
-              "regions": {
-                "covered": 684,
-                "total": 1188,
-                "percent": 57.58
-              }
-            },
-            {
-              "file": "crates/libimg-codec/src/gif_codec/mod.rs",
-              "lines": {
-                "covered": 329,
-                "total": 542,
-                "percent": 60.7
-              },
-              "functions": {
-                "covered": 21,
-                "total": 39,
-                "percent": 53.85
-              },
-              "regions": {
-                "covered": 377,
-                "total": 660,
-                "percent": 57.12
-              }
-            },
-            {
-              "file": "crates/libimg-codec/src/ico_codec.rs",
-              "lines": {
-                "covered": 217,
-                "total": 331,
-                "percent": 65.56
-              },
-              "functions": {
-                "covered": 12,
-                "total": 22,
-                "percent": 54.55
-              },
-              "regions": {
-                "covered": 272,
-                "total": 433,
-                "percent": 62.82
-              }
-            },
             {
               "file": "crates/libimg-codec/src/plugin.rs",
               "lines": {
@@ -848,25 +779,97 @@
                 "total": 126,
                 "percent": 65.87
               }
+            },
+            {
+              "file": "crates/libimg-codec/src/avif_codec/av1_dec/inter.rs",
+              "lines": {
+                "covered": 398,
+                "total": 589,
+                "percent": 67.57
+              },
+              "functions": {
+                "covered": 9,
+                "total": 15,
+                "percent": 60.0
+              },
+              "regions": {
+                "covered": 550,
+                "total": 863,
+                "percent": 63.73
+              }
+            },
+            {
+              "file": "crates/libimg-codec/src/probe_meta.rs",
+              "lines": {
+                "covered": 996,
+                "total": 1445,
+                "percent": 68.93
+              },
+              "functions": {
+                "covered": 69,
+                "total": 105,
+                "percent": 65.71
+              },
+              "regions": {
+                "covered": 1332,
+                "total": 2049,
+                "percent": 65.01
+              }
+            },
+            {
+              "file": "crates/libimg-codec/src/sequence.rs",
+              "lines": {
+                "covered": 349,
+                "total": 506,
+                "percent": 68.97
+              },
+              "functions": {
+                "covered": 29,
+                "total": 41,
+                "percent": 70.73
+              },
+              "regions": {
+                "covered": 331,
+                "total": 512,
+                "percent": 64.65
+              }
+            },
+            {
+              "file": "crates/libimg-codec/src/webp_codec/mod.rs",
+              "lines": {
+                "covered": 799,
+                "total": 1146,
+                "percent": 69.72
+              },
+              "functions": {
+                "covered": 48,
+                "total": 73,
+                "percent": 65.75
+              },
+              "regions": {
+                "covered": 988,
+                "total": 1421,
+                "percent": 69.53
+              }
             }
           ]
         },
         "libimg-core": {
           "group": "library",
           "lines": {
-            "covered": 3899,
+            "covered": 4117,
             "total": 4575,
-            "percent": 85.22
+            "percent": 89.99
           },
           "functions": {
-            "covered": 317,
+            "covered": 328,
             "total": 357,
-            "percent": 88.8
+            "percent": 91.88
           },
           "regions": {
-            "covered": 4321,
+            "covered": 4610,
             "total": 5251,
-            "percent": 82.29
+            "percent": 87.79
           },
           "instrumented_files": 8,
           "total_src_files": 8,
@@ -875,37 +878,37 @@
             {
               "file": "crates/libimg-core/src/xmp.rs",
               "lines": {
-                "covered": 2401,
+                "covered": 2615,
                 "total": 2988,
-                "percent": 80.35
+                "percent": 87.52
               },
               "functions": {
-                "covered": 156,
+                "covered": 166,
                 "total": 180,
-                "percent": 86.67
+                "percent": 92.22
               },
               "regions": {
-                "covered": 2863,
+                "covered": 3142,
                 "total": 3659,
-                "percent": 78.25
+                "percent": 85.87
               }
             },
             {
               "file": "crates/libimg-core/src/sidecar.rs",
               "lines": {
-                "covered": 345,
+                "covered": 349,
                 "total": 388,
-                "percent": 88.92
+                "percent": 89.95
               },
               "functions": {
-                "covered": 28,
+                "covered": 29,
                 "total": 36,
-                "percent": 77.78
+                "percent": 80.56
               },
               "regions": {
-                "covered": 330,
+                "covered": 340,
                 "total": 400,
-                "percent": 82.5
+                "percent": 85.0
               }
             },
             {
@@ -967,19 +970,19 @@
         "libimg-ffi": {
           "group": "library",
           "lines": {
-            "covered": 1140,
-            "total": 1210,
-            "percent": 94.21
+            "covered": 1257,
+            "total": 1312,
+            "percent": 95.81
           },
           "functions": {
-            "covered": 150,
-            "total": 154,
-            "percent": 97.4
+            "covered": 166,
+            "total": 170,
+            "percent": 97.65
           },
           "regions": {
-            "covered": 1304,
-            "total": 1386,
-            "percent": 94.08
+            "covered": 1402,
+            "total": 1474,
+            "percent": 95.12
           },
           "instrumented_files": 2,
           "total_src_files": 3,
@@ -990,9 +993,9 @@
             {
               "file": "crates/libimg-ffi/src/types.rs",
               "lines": {
-                "covered": 320,
+                "covered": 322,
                 "total": 346,
-                "percent": 92.49
+                "percent": 93.06
               },
               "functions": {
                 "covered": 34,
@@ -1000,27 +1003,27 @@
                 "percent": 97.14
               },
               "regions": {
-                "covered": 320,
+                "covered": 322,
                 "total": 352,
-                "percent": 90.91
+                "percent": 91.48
               }
             },
             {
               "file": "crates/libimg-ffi/src/lib.rs",
               "lines": {
-                "covered": 820,
-                "total": 864,
-                "percent": 94.91
+                "covered": 935,
+                "total": 966,
+                "percent": 96.79
               },
               "functions": {
-                "covered": 116,
-                "total": 119,
-                "percent": 97.48
+                "covered": 132,
+                "total": 135,
+                "percent": 97.78
               },
               "regions": {
-                "covered": 984,
-                "total": 1034,
-                "percent": 95.16
+                "covered": 1080,
+                "total": 1122,
+                "percent": 96.26
               }
             }
           ]
@@ -1028,9 +1031,9 @@
         "libimg-hal": {
           "group": "library",
           "lines": {
-            "covered": 3918,
+            "covered": 3922,
             "total": 4384,
-            "percent": 89.37
+            "percent": 89.46
           },
           "functions": {
             "covered": 263,
@@ -1038,9 +1041,9 @@
             "percent": 89.76
           },
           "regions": {
-            "covered": 4288,
+            "covered": 4289,
             "total": 4794,
-            "percent": 89.45
+            "percent": 89.47
           },
           "instrumented_files": 3,
           "total_src_files": 4,
@@ -1069,9 +1072,9 @@
             {
               "file": "crates/libimg-hal/src/cpu.rs",
               "lines": {
-                "covered": 1746,
+                "covered": 1750,
                 "total": 2049,
-                "percent": 85.21
+                "percent": 85.41
               },
               "functions": {
                 "covered": 113,
@@ -1079,9 +1082,9 @@
                 "percent": 85.61
               },
               "regions": {
-                "covered": 1747,
+                "covered": 1748,
                 "total": 2093,
-                "percent": 83.47
+                "percent": 83.52
               }
             },
             {
@@ -1107,19 +1110,19 @@
         "libimg-io": {
           "group": "library",
           "lines": {
-            "covered": 9358,
+            "covered": 9505,
             "total": 11070,
-            "percent": 84.53
+            "percent": 85.86
           },
           "functions": {
-            "covered": 611,
+            "covered": 627,
             "total": 776,
-            "percent": 78.74
+            "percent": 80.8
           },
           "regions": {
-            "covered": 10905,
+            "covered": 11043,
             "total": 13027,
-            "percent": 83.71
+            "percent": 84.77
           },
           "instrumented_files": 14,
           "total_src_files": 16,
@@ -1131,55 +1134,19 @@
             {
               "file": "crates/libimg-io/src/zip.rs",
               "lines": {
-                "covered": 757,
+                "covered": 837,
                 "total": 1105,
-                "percent": 68.51
+                "percent": 75.75
               },
               "functions": {
-                "covered": 29,
+                "covered": 33,
                 "total": 63,
-                "percent": 46.03
+                "percent": 52.38
               },
               "regions": {
-                "covered": 774,
+                "covered": 833,
                 "total": 1164,
-                "percent": 66.49
-              }
-            },
-            {
-              "file": "crates/libimg-io/src/coalesce.rs",
-              "lines": {
-                "covered": 270,
-                "total": 363,
-                "percent": 74.38
-              },
-              "functions": {
-                "covered": 18,
-                "total": 32,
-                "percent": 56.25
-              },
-              "regions": {
-                "covered": 274,
-                "total": 377,
-                "percent": 72.68
-              }
-            },
-            {
-              "file": "crates/libimg-io/src/meter.rs",
-              "lines": {
-                "covered": 46,
-                "total": 61,
-                "percent": 75.41
-              },
-              "functions": {
-                "covered": 10,
-                "total": 12,
-                "percent": 83.33
-              },
-              "regions": {
-                "covered": 50,
-                "total": 72,
-                "percent": 69.44
+                "percent": 71.56
               }
             },
             {
@@ -1201,6 +1168,24 @@
               }
             },
             {
+              "file": "crates/libimg-io/src/coalesce.rs",
+              "lines": {
+                "covered": 284,
+                "total": 363,
+                "percent": 78.24
+              },
+              "functions": {
+                "covered": 20,
+                "total": 32,
+                "percent": 62.5
+              },
+              "regions": {
+                "covered": 289,
+                "total": 377,
+                "percent": 76.66
+              }
+            },
+            {
               "file": "crates/libimg-io/src/tee.rs",
               "lines": {
                 "covered": 1145,
@@ -1213,9 +1198,27 @@
                 "percent": 74.78
               },
               "regions": {
-                "covered": 1157,
+                "covered": 1158,
                 "total": 1503,
-                "percent": 76.98
+                "percent": 77.05
+              }
+            },
+            {
+              "file": "crates/libimg-io/src/isobmff.rs",
+              "lines": {
+                "covered": 976,
+                "total": 1190,
+                "percent": 82.02
+              },
+              "functions": {
+                "covered": 51,
+                "total": 76,
+                "percent": 67.11
+              },
+              "regions": {
+                "covered": 1069,
+                "total": 1379,
+                "percent": 77.52
               }
             }
           ]
@@ -1223,19 +1226,19 @@
         "libimg-ir": {
           "group": "library",
           "lines": {
-            "covered": 4546,
+            "covered": 5189,
             "total": 5865,
-            "percent": 77.51
+            "percent": 88.47
           },
           "functions": {
-            "covered": 306,
+            "covered": 328,
             "total": 391,
-            "percent": 78.26
+            "percent": 83.89
           },
           "regions": {
-            "covered": 5558,
+            "covered": 6316,
             "total": 7316,
-            "percent": 75.97
+            "percent": 86.33
           },
           "instrumented_files": 7,
           "total_src_files": 8,
@@ -1244,93 +1247,93 @@
           ],
           "lowest_files": [
             {
-              "file": "crates/libimg-ir/src/dag.rs",
+              "file": "crates/libimg-ir/src/mask.rs",
               "lines": {
-                "covered": 299,
-                "total": 450,
-                "percent": 66.44
+                "covered": 924,
+                "total": 1109,
+                "percent": 83.32
               },
               "functions": {
-                "covered": 18,
-                "total": 27,
-                "percent": 66.67
+                "covered": 91,
+                "total": 110,
+                "percent": 82.73
               },
               "regions": {
-                "covered": 306,
-                "total": 452,
-                "percent": 67.7
-              }
-            },
-            {
-              "file": "crates/libimg-ir/src/mask_ops.rs",
-              "lines": {
-                "covered": 418,
-                "total": 609,
-                "percent": 68.64
-              },
-              "functions": {
-                "covered": 26,
-                "total": 33,
-                "percent": 78.79
-              },
-              "regions": {
-                "covered": 513,
-                "total": 756,
-                "percent": 67.86
+                "covered": 994,
+                "total": 1217,
+                "percent": 81.68
               }
             },
             {
               "file": "crates/libimg-ir/src/mask_topology.rs",
               "lines": {
-                "covered": 692,
+                "covered": 834,
                 "total": 981,
-                "percent": 70.54
+                "percent": 85.02
               },
               "functions": {
-                "covered": 40,
+                "covered": 43,
                 "total": 52,
-                "percent": 76.92
+                "percent": 82.69
               },
               "regions": {
-                "covered": 923,
+                "covered": 1158,
                 "total": 1387,
-                "percent": 66.55
+                "percent": 83.49
+              }
+            },
+            {
+              "file": "crates/libimg-ir/src/pyramid.rs",
+              "lines": {
+                "covered": 938,
+                "total": 1095,
+                "percent": 85.66
+              },
+              "functions": {
+                "covered": 76,
+                "total": 100,
+                "percent": 76.0
+              },
+              "regions": {
+                "covered": 1138,
+                "total": 1350,
+                "percent": 84.3
               }
             },
             {
               "file": "crates/libimg-ir/src/mask_filters.rs",
               "lines": {
-                "covered": 874,
+                "covered": 1021,
                 "total": 1134,
-                "percent": 77.07
+                "percent": 90.04
               },
               "functions": {
-                "covered": 30,
+                "covered": 32,
                 "total": 35,
-                "percent": 85.71
+                "percent": 91.43
               },
               "regions": {
-                "covered": 1117,
+                "covered": 1292,
                 "total": 1499,
-                "percent": 74.52
+                "percent": 86.19
               }
             },
             {
-              "file": "crates/libimg-ir/src/mask.rs",
+              "file": "crates/libimg-ir/src/dag.rs",
               "lines": {
-                "covered": 861,
-                "total": 1109,
-                "percent": 77.64
+                "covered": 409,
+                "total": 450,
+                "percent": 90.89
               },
               "functions": {
-                "covered": 85,
-                "total": 110,
-                "percent": 77.27
+                "covered": 21,
+                "total": 27,
+                "percent": 77.78
               },
               "regions": {
-                "covered": 927,
-                "total": 1217,
-                "percent": 76.17
+                "covered": 398,
+                "total": 452,
+                "percent": 88.05
               }
             }
           ]
@@ -1338,60 +1341,26 @@
         "libimg-ops": {
           "group": "library",
           "lines": {
-            "covered": 25334,
+            "covered": 25465,
             "total": 28200,
-            "percent": 89.84
+            "percent": 90.3
           },
           "functions": {
-            "covered": 1580,
+            "covered": 1585,
             "total": 1836,
-            "percent": 86.06
+            "percent": 86.33
           },
           "regions": {
-            "covered": 32486,
+            "covered": 32672,
             "total": 37136,
-            "percent": 87.48
+            "percent": 87.98
           },
           "instrumented_files": 23,
-          "total_src_files": 23,
-          "uninstrumented_src_files": [],
+          "total_src_files": 24,
+          "uninstrumented_src_files": [
+            "crates/libimg-ops/src/icc/curve/tests.rs"
+          ],
           "lowest_files": [
-            {
-              "file": "crates/libimg-ops/src/icc/inspect.rs",
-              "lines": {
-                "covered": 161,
-                "total": 212,
-                "percent": 75.94
-              },
-              "functions": {
-                "covered": 19,
-                "total": 23,
-                "percent": 82.61
-              },
-              "regions": {
-                "covered": 215,
-                "total": 298,
-                "percent": 72.15
-              }
-            },
-            {
-              "file": "crates/libimg-ops/src/icc/curve.rs",
-              "lines": {
-                "covered": 449,
-                "total": 589,
-                "percent": 76.23
-              },
-              "functions": {
-                "covered": 39,
-                "total": 43,
-                "percent": 90.7
-              },
-              "regions": {
-                "covered": 563,
-                "total": 811,
-                "percent": 69.42
-              }
-            },
             {
               "file": "crates/libimg-ops/src/contact_sheet.rs",
               "lines": {
@@ -1411,24 +1380,6 @@
               }
             },
             {
-              "file": "crates/libimg-ops/src/icc/transform.rs",
-              "lines": {
-                "covered": 1290,
-                "total": 1523,
-                "percent": 84.7
-              },
-              "functions": {
-                "covered": 69,
-                "total": 79,
-                "percent": 87.34
-              },
-              "regions": {
-                "covered": 1874,
-                "total": 2322,
-                "percent": 80.71
-              }
-            },
-            {
               "file": "crates/libimg-ops/src/icc/parse.rs",
               "lines": {
                 "covered": 1131,
@@ -1444,6 +1395,60 @@
                 "covered": 1289,
                 "total": 1588,
                 "percent": 81.17
+              }
+            },
+            {
+              "file": "crates/libimg-ops/src/icc/mod.rs",
+              "lines": {
+                "covered": 926,
+                "total": 1075,
+                "percent": 86.14
+              },
+              "functions": {
+                "covered": 63,
+                "total": 76,
+                "percent": 82.89
+              },
+              "regions": {
+                "covered": 1025,
+                "total": 1275,
+                "percent": 80.39
+              }
+            },
+            {
+              "file": "crates/libimg-ops/src/icc/transform.rs",
+              "lines": {
+                "covered": 1316,
+                "total": 1523,
+                "percent": 86.41
+              },
+              "functions": {
+                "covered": 70,
+                "total": 79,
+                "percent": 88.61
+              },
+              "regions": {
+                "covered": 1922,
+                "total": 2322,
+                "percent": 82.77
+              }
+            },
+            {
+              "file": "crates/libimg-ops/src/icc/inspect.rs",
+              "lines": {
+                "covered": 184,
+                "total": 212,
+                "percent": 86.79
+              },
+              "functions": {
+                "covered": 21,
+                "total": 23,
+                "percent": 91.3
+              },
+              "regions": {
+                "covered": 247,
+                "total": 298,
+                "percent": 82.89
               }
             }
           ]
@@ -1548,19 +1553,19 @@
         "libimg-raw": {
           "group": "library",
           "lines": {
-            "covered": 33889,
+            "covered": 34112,
             "total": 40538,
-            "percent": 83.6
+            "percent": 84.15
           },
           "functions": {
-            "covered": 1745,
+            "covered": 1753,
             "total": 2194,
-            "percent": 79.54
+            "percent": 79.9
           },
           "regions": {
-            "covered": 42236,
+            "covered": 42512,
             "total": 52589,
-            "percent": 80.31
+            "percent": 80.84
           },
           "instrumented_files": 25,
           "total_src_files": 26,
@@ -1568,24 +1573,6 @@
             "crates/libimg-raw/src/lib.rs"
           ],
           "lowest_files": [
-            {
-              "file": "crates/libimg-raw/src/formats/three_fr.rs",
-              "lines": {
-                "covered": 362,
-                "total": 534,
-                "percent": 67.79
-              },
-              "functions": {
-                "covered": 17,
-                "total": 22,
-                "percent": 77.27
-              },
-              "regions": {
-                "covered": 431,
-                "total": 678,
-                "percent": 63.57
-              }
-            },
             {
               "file": "crates/libimg-raw/src/formats/cr3.rs",
               "lines": {
@@ -1605,42 +1592,6 @@
               }
             },
             {
-              "file": "crates/libimg-raw/src/formats/preview.rs",
-              "lines": {
-                "covered": 1006,
-                "total": 1448,
-                "percent": 69.48
-              },
-              "functions": {
-                "covered": 54,
-                "total": 70,
-                "percent": 77.14
-              },
-              "regions": {
-                "covered": 1188,
-                "total": 1798,
-                "percent": 66.07
-              }
-            },
-            {
-              "file": "crates/libimg-raw/src/formats/mos.rs",
-              "lines": {
-                "covered": 284,
-                "total": 401,
-                "percent": 70.82
-              },
-              "functions": {
-                "covered": 20,
-                "total": 30,
-                "percent": 66.67
-              },
-              "regions": {
-                "covered": 343,
-                "total": 523,
-                "percent": 65.58
-              }
-            },
-            {
               "file": "crates/libimg-raw/src/formats/rw2.rs",
               "lines": {
                 "covered": 1202,
@@ -1656,6 +1607,60 @@
                 "covered": 1447,
                 "total": 2129,
                 "percent": 67.97
+              }
+            },
+            {
+              "file": "crates/libimg-raw/src/formats/preview.rs",
+              "lines": {
+                "covered": 1067,
+                "total": 1448,
+                "percent": 73.69
+              },
+              "functions": {
+                "covered": 55,
+                "total": 70,
+                "percent": 78.57
+              },
+              "regions": {
+                "covered": 1261,
+                "total": 1798,
+                "percent": 70.13
+              }
+            },
+            {
+              "file": "crates/libimg-raw/src/formats/orf.rs",
+              "lines": {
+                "covered": 956,
+                "total": 1206,
+                "percent": 79.27
+              },
+              "functions": {
+                "covered": 51,
+                "total": 59,
+                "percent": 86.44
+              },
+              "regions": {
+                "covered": 1314,
+                "total": 1756,
+                "percent": 74.83
+              }
+            },
+            {
+              "file": "crates/libimg-raw/src/dng_opcodes.rs",
+              "lines": {
+                "covered": 1553,
+                "total": 1939,
+                "percent": 80.09
+              },
+              "functions": {
+                "covered": 80,
+                "total": 108,
+                "percent": 74.07
+              },
+              "regions": {
+                "covered": 1835,
+                "total": 2322,
+                "percent": 79.03
               }
             }
           ]
@@ -1744,115 +1749,116 @@
         "libimg-store": {
           "group": "library",
           "lines": {
-            "covered": 1917,
-            "total": 2169,
-            "percent": 88.38
+            "covered": 1850,
+            "total": 2011,
+            "percent": 91.99
           },
           "functions": {
-            "covered": 150,
-            "total": 200,
-            "percent": 75.0
+            "covered": 151,
+            "total": 191,
+            "percent": 79.06
           },
           "regions": {
-            "covered": 2138,
-            "total": 2473,
-            "percent": 86.45
+            "covered": 2014,
+            "total": 2230,
+            "percent": 90.31
           },
           "instrumented_files": 6,
-          "total_src_files": 8,
+          "total_src_files": 9,
           "uninstrumented_src_files": [
             "crates/libimg-store/src/lib.rs",
+            "crates/libimg-store/src/store/tests.rs",
             "crates/libimg-store/src/tests.rs"
           ],
           "lowest_files": [
             {
-              "file": "crates/libimg-store/src/rep.rs",
-              "lines": {
-                "covered": 346,
-                "total": 434,
-                "percent": 79.72
-              },
-              "functions": {
-                "covered": 18,
-                "total": 26,
-                "percent": 69.23
-              },
-              "regions": {
-                "covered": 443,
-                "total": 559,
-                "percent": 79.25
-              }
-            },
-            {
               "file": "crates/libimg-store/src/tile.rs",
               "lines": {
-                "covered": 195,
+                "covered": 210,
                 "total": 240,
-                "percent": 81.25
+                "percent": 87.5
               },
               "functions": {
-                "covered": 28,
+                "covered": 29,
                 "total": 34,
-                "percent": 82.35
+                "percent": 85.29
               },
               "regions": {
-                "covered": 222,
+                "covered": 236,
                 "total": 268,
-                "percent": 82.84
-              }
-            },
-            {
-              "file": "crates/libimg-store/src/telemetry.rs",
-              "lines": {
-                "covered": 95,
-                "total": 106,
-                "percent": 89.62
-              },
-              "functions": {
-                "covered": 15,
-                "total": 16,
-                "percent": 93.75
-              },
-              "regions": {
-                "covered": 127,
-                "total": 138,
-                "percent": 92.03
+                "percent": 88.06
               }
             },
             {
               "file": "crates/libimg-store/src/store.rs",
               "lines": {
-                "covered": 975,
-                "total": 1062,
-                "percent": 91.81
+                "covered": 816,
+                "total": 904,
+                "percent": 90.27
               },
               "functions": {
-                "covered": 58,
-                "total": 87,
-                "percent": 66.67
+                "covered": 49,
+                "total": 78,
+                "percent": 62.82
               },
               "regions": {
-                "covered": 1054,
-                "total": 1191,
-                "percent": 88.5
+                "covered": 822,
+                "total": 948,
+                "percent": 86.71
               }
             },
             {
-              "file": "crates/libimg-store/src/idle_sync.rs",
+              "file": "crates/libimg-store/src/rep.rs",
               "lines": {
-                "covered": 63,
-                "total": 68,
-                "percent": 92.65
+                "covered": 404,
+                "total": 434,
+                "percent": 93.09
               },
               "functions": {
-                "covered": 7,
-                "total": 7,
+                "covered": 25,
+                "total": 26,
+                "percent": 96.15
+              },
+              "regions": {
+                "covered": 518,
+                "total": 559,
+                "percent": 92.67
+              }
+            },
+            {
+              "file": "crates/libimg-store/src/pool.rs",
+              "lines": {
+                "covered": 247,
+                "total": 259,
+                "percent": 95.37
+              },
+              "functions": {
+                "covered": 25,
+                "total": 30,
+                "percent": 83.33
+              },
+              "regions": {
+                "covered": 248,
+                "total": 264,
+                "percent": 93.94
+              }
+            },
+            {
+              "file": "crates/libimg-store/src/telemetry.rs",
+              "lines": {
+                "covered": 105,
+                "total": 106,
+                "percent": 99.06
+              },
+              "functions": {
+                "covered": 16,
+                "total": 16,
                 "percent": 100.0
               },
               "regions": {
-                "covered": 50,
-                "total": 53,
-                "percent": 94.34
+                "covered": 137,
+                "total": 138,
+                "percent": 99.28
               }
             }
           ]
@@ -1957,9 +1963,9 @@
         "libimg-wasm": {
           "group": "library",
           "lines": {
-            "covered": 1380,
+            "covered": 1386,
             "total": 1659,
-            "percent": 83.18
+            "percent": 83.54
           },
           "functions": {
             "covered": 161,
@@ -1967,9 +1973,9 @@
             "percent": 78.16
           },
           "regions": {
-            "covered": 1444,
+            "covered": 1456,
             "total": 1821,
-            "percent": 79.3
+            "percent": 79.96
           },
           "instrumented_files": 2,
           "total_src_files": 2,
@@ -1996,9 +2002,9 @@
             {
               "file": "crates/libimg-wasm/src/lib.rs",
               "lines": {
-                "covered": 1069,
+                "covered": 1075,
                 "total": 1271,
-                "percent": 84.11
+                "percent": 84.58
               },
               "functions": {
                 "covered": 123,
@@ -2006,9 +2012,9 @@
                 "percent": 79.87
               },
               "regions": {
-                "covered": 1133,
+                "covered": 1145,
                 "total": 1417,
-                "percent": 79.96
+                "percent": 80.8
               }
             }
           ]
@@ -2559,13 +2565,13 @@
           "step": "build_img",
           "command": "cargo +1.101.0 build --locked -p libimg-agent --bin img",
           "exit_code": 0,
-          "duration_s": 52.2
+          "duration_s": 68.7
         },
         {
           "step": "build_libimg_bench",
           "command": "cargo +1.101.0 build --locked -p libimg-bench --features ai --bin libimg-bench",
           "exit_code": 0,
-          "duration_s": 28.4
+          "duration_s": 56.8
         },
         {
           "step": "img_mcp_tools_list",
@@ -2578,7 +2584,7 @@
       "status": "pass",
       "mode": "live",
       "chrome": "Google Chrome 159.0.8154.112",
-      "duration_s": 161.9,
+      "duration_s": 199.9,
       "manifest": {
         "primary_routes": [
           "overview",
@@ -2638,54 +2644,50 @@
       "v8_coverage": {
         "site_total": {
           "bytes": {
-            "covered": 225674,
+            "covered": 242856,
             "total": 248655,
-            "percent": 90.76
+            "percent": 97.67
           },
           "blocks": {
-            "covered": 1615,
-            "total": 2178,
-            "percent": 74.15
+            "covered": 2267,
+            "total": 2603,
+            "percent": 87.09
           },
           "functions": {
-            "covered": 481,
-            "total": 513,
-            "percent": 93.76
+            "covered": 514,
+            "total": 514,
+            "percent": 100.0
           }
         },
         "scripts": {
           "bench/app.js": {
             "bytes": {
-              "covered": 225646,
+              "covered": 242654,
               "total": 248453,
-              "percent": 90.82
+              "percent": 97.67
             },
             "blocks": {
-              "covered": 1614,
-              "total": 2175,
-              "percent": 74.21
+              "covered": 2262,
+              "total": 2598,
+              "percent": 87.07
             },
             "functions": {
-              "covered": 481,
-              "total": 513,
-              "percent": 93.76
+              "covered": 514,
+              "total": 514,
+              "percent": 100.0
             },
-            "uncovered_named_functions": [
-              "hideTip",
-              "onKeyDown",
-              "showTip"
-            ]
+            "uncovered_named_functions": []
           },
           "landing.js": {
             "bytes": {
-              "covered": 28,
+              "covered": 133,
               "total": 133,
-              "percent": 21.05
+              "percent": 100.0
             },
             "blocks": {
-              "covered": 1,
+              "covered": 3,
               "total": 3,
-              "percent": 33.33
+              "percent": 100.0
             },
             "functions": {
               "covered": 0,
@@ -2696,13 +2698,13 @@
           },
           "api/redirect.js": {
             "bytes": {
-              "covered": 0,
+              "covered": 69,
               "total": 69,
-              "percent": 0.0
+              "percent": 100.0
             },
             "blocks": {
-              "covered": 0,
-              "total": 0,
+              "covered": 2,
+              "total": 2,
               "percent": 100.0
             },
             "functions": {
@@ -2932,6 +2934,20 @@
           "smoke_unexercised": []
         }
       },
+      "isolated_probes": {
+        "checks": {
+          "redirect_api_hash": true,
+          "redirect_api_empty": true,
+          "redirect_landing_hash": true,
+          "meta_500_error_banner": true,
+          "data_json_null_rejected": true,
+          "data_json_empty_fallback": true,
+          "data_json_legacy_inline": true,
+          "trials_error_retry": true,
+          "sota_run_error_retry": true
+        },
+        "exceptions": []
+      },
       "runtime_errors": {
         "total": 0,
         "console_errors": [],
@@ -2951,7 +2967,7 @@
           "step": "build_libimg_wasm",
           "command": "cargo +1.101.0 build --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features full_raw_hdr",
           "exit_code": 0,
-          "duration_s": 25.9
+          "duration_s": 23.6
         },
         {
           "step": "wasm_bindgen",
@@ -2959,15 +2975,15 @@
           "exit_code": 0
         }
       ],
-      "notes": "V8 precise coverage merges snapshots taken before each navigation; scripts that immediately execute window.location.replace() (api/redirect.js and the redirect branch of landing.js) tear down their V8 execution context before takePreciseCoverage runs, while both redirects are verified end-to-end in dom_surface.categories.routes. /api/libimg/index.html is a minimal redirect-target stub (rustdoc is built in CI/Pages)."
+      "notes": "V8 precise coverage merges snapshots from the clean primary pass (0-error /bench/, landing, redirects, and WASM smoke) plus a fresh isolated CDP BrowserContext run strictly afterward using Fetch.enable to capture api/redirect.js and landing.js before window.location.replace() commits and to exercise mocked error/retry, empty-state, and legacy data.json fallback branches. /api/libimg/index.html is a minimal redirect-target stub (rustdoc is built in CI/Pages)."
     },
     "fuzz": {
       "status": "pass",
       "mode": "live",
       "cargo_fuzz": null,
-      "target_count": 7,
-      "total_corpus_seeds": 246,
-      "total_corpus_bytes": 191202,
+      "target_count": 10,
+      "total_corpus_seeds": 307,
+      "total_corpus_bytes": 204938,
       "targets": [
         {
           "name": "fuzz_ai_and_ops",
@@ -2994,6 +3010,12 @@
           "corpus_bytes": 38499
         },
         {
+          "name": "fuzz_icc_xmp_dcp",
+          "path": "fuzz/fuzz_targets/fuzz_icc_xmp_dcp.rs",
+          "corpus_seeds": 21,
+          "corpus_bytes": 10527
+        },
+        {
           "name": "fuzz_lut_and_color",
           "path": "fuzz/fuzz_targets/fuzz_lut_and_color.rs",
           "corpus_seeds": 19,
@@ -3010,14 +3032,32 @@
           "path": "fuzz/fuzz_targets/fuzz_probe.rs",
           "corpus_seeds": 75,
           "corpus_bytes": 62438
+        },
+        {
+          "name": "fuzz_wasm_ffi_py",
+          "path": "fuzz/fuzz_targets/fuzz_wasm_ffi_py.rs",
+          "corpus_seeds": 20,
+          "corpus_bytes": 759
+        },
+        {
+          "name": "fuzz_zip_style_store",
+          "path": "fuzz/fuzz_targets/fuzz_zip_style_store.rs",
+          "corpus_seeds": 20,
+          "corpus_bytes": 2450
         }
       ],
       "replay_targets": [
         "libimg-codec:fuzz_regressions",
         "libimg-ops:fuzz_lut_regressions",
         "libimg-ai:fuzz_ai_regressions",
+        "libimg-raw:fuzz_icc_xmp_dcp_regressions",
+        "libimg-store:fuzz_store_regressions",
         "libimg:fuzz_source_and_ops",
-        "libimg-agent:fuzz_mcp_regressions"
+        "libimg-agent:fuzz_mcp_regressions",
+        "libimg-agent:fuzz_zip_style_regressions",
+        "libimg-ffi:fuzz_ffi_regressions",
+        "libimg-py:fuzz_py_regressions",
+        "libimg-wasm:fuzz_wasm_regressions"
       ],
       "in_crate_fuzz_tests": [
         "libimg-codec:adversarial_fuzz",
@@ -3025,9 +3065,9 @@
         "libimg-store:fuzz_store"
       ],
       "boundaries": {
-        "covered": 8,
+        "covered": 17,
         "total": 17,
-        "percent": 47.06
+        "percent": 100.0
       },
       "boundary_ledger": [
         {
@@ -3098,86 +3138,76 @@
           "id": "ops_icc_profile",
           "crate": "libimg-ops",
           "surface": "ColorProfile::from_icc (direct binary ICC v2/v4 parser & LUT transform)",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "Only indirect embedded iCCP bytes via codec probes; no direct libFuzzer target."
+          "notes": "Covered by fuzz_icc_xmp_dcp."
         },
         {
           "id": "core_xmp_and_sidecar",
           "crate": "libimg-core",
           "surface": "XmpDocument::parse, merge_xmp_disjoint, sidecar hierarchical keywords",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No direct libFuzzer target for XML/XMP/sidecar parsing."
+          "notes": "Covered by fuzz_icc_xmp_dcp."
         },
         {
           "id": "raw_dcp_and_opcodes",
           "crate": "libimg-raw",
           "surface": "DngCameraProfile::from_dcp_bytes, LensCorrectionProfile TOML, parse_opcode_list",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No direct libFuzzer target for binary .dcp or standalone opcode lists."
+          "notes": "Covered by fuzz_icc_xmp_dcp."
         },
         {
           "id": "io_zip_eip_index",
           "crate": "libimg-io",
           "surface": "inspect_zip_bytes / inspect_zip_source (ZIP/EIP archive index)",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No direct libFuzzer target (libimg-io has deterministic fuzz_coalesce test)."
+          "notes": "Covered by fuzz_zip_style_store (plus deterministic libimg-io fuzz_coalesce test)."
         },
         {
           "id": "agent_style_profile",
           "crate": "libimg-agent",
           "surface": "StyleProfile TOML/JSON & CLI geometry parsers (crop/homography/aspect)",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No direct libFuzzer target for StyleProfile deserialization."
+          "notes": "Covered by fuzz_zip_style_store."
         },
         {
           "id": "store_multirep_tiles",
           "crate": "libimg-store",
           "surface": "Multi-rep tile store, pool eviction, ROI/proxy invariants",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "Has deterministic in-crate tests/fuzz_store.rs; no libFuzzer target in fuzz/."
+          "notes": "Covered by fuzz_zip_style_store (plus deterministic in-crate tests/fuzz_store.rs)."
         },
         {
           "id": "wasm_json_and_api",
           "crate": "libimg-wasm",
           "surface": "WasmResourceBudget JSON, apply_op_chain_rgba8_raw JSON, wasm32 API boundary",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No libFuzzer target in fuzz/."
+          "notes": "Covered by fuzz_wasm_ffi_py."
         },
         {
           "id": "ffi_c_abi",
           "crate": "libimg-ffi",
           "surface": "C ABI boundary (null/length/JSON/UTF-8 validation)",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No libFuzzer target in fuzz/ (keep fuzz/ unsafe-free; separate or safe wrapper)."
+          "notes": "Covered by fuzz_wasm_ffi_py via safe libimg_ffi::boundary validators (fuzz/ stays unsafe-free) plus extern \"C\" replay in fuzz_ffi_regressions."
         },
         {
           "id": "py_pyo3_boundary",
           "crate": "libimg-py",
           "surface": "PyO3 / PEP 3118 buffer-protocol conversion boundary",
-          "covered": false,
+          "covered": true,
           "issue": null,
-          "notes": "No libFuzzer target in fuzz/."
+          "notes": "Covered by fuzz_wasm_ffi_py via safe PyO3 module registration & memoryview buffer-protocol export."
         }
       ],
-      "uncovered_boundaries": [
-        "ops_icc_profile",
-        "core_xmp_and_sidecar",
-        "raw_dcp_and_opcodes",
-        "io_zip_eip_index",
-        "agent_style_profile",
-        "store_multirep_tiles",
-        "wasm_json_and_api",
-        "ffi_c_abi",
-        "py_pyo3_boundary"
-      ],
+      "uncovered_boundaries": [],
       "issue_3_open_boundaries": [],
       "errors": [],
       "receipts": [
@@ -3185,9 +3215,9 @@
           "step": "fuzz_replay",
           "command": "./scripts/test-subset fuzz-replay",
           "exit_code": 0,
-          "duration_s": 56.0,
+          "duration_s": 71.7,
           "tests": {
-            "passed": 22,
+            "passed": 31,
             "failed": 0,
             "ignored": 0
           }
@@ -3196,7 +3226,7 @@
           "step": "in_crate_fuzz_smoke",
           "command": "cargo +1.101.0 test --locked -p libimg-codec --test adversarial_fuzz -p libimg-io --test fuzz_coalesce -p libimg-store --test fuzz_store",
           "exit_code": 0,
-          "duration_s": 22.8,
+          "duration_s": 26.5,
           "tests": {
             "passed": 11,
             "failed": 0,
@@ -3207,7 +3237,7 @@
           "step": "fuzz_cargo_check",
           "command": "cargo +1.101.0 check --locked --manifest-path fuzz/Cargo.toml --all-targets",
           "exit_code": 0,
-          "duration_s": 33.2
+          "duration_s": 38.0
         }
       ]
     },
@@ -3349,27 +3379,29 @@
         "libimg-wasm:full_raw_hdr",
         "libimg-simd:aarch64-neon",
         "libimg-simd:wasm32-simd128",
+        "libimg-simd:wasm32-wasip1-simd128-run",
+        "libimg-io:wasm32-wasip1-deflate-run",
         "libimg-codec:format_edge_matrix",
         "libimg-wgpu:wgpu_graph_and_shaders"
       ],
-      "proptest_cases": 64,
-      "duration_s": 352.1,
+      "proptest_cases": 128,
+      "duration_s": 379.4,
       "execution": {
         "summary": {
-          "covered": 26,
-          "total": 26,
+          "covered": 28,
+          "total": 28,
           "percent": 100.0
         },
-        "passed": 26,
+        "passed": 28,
         "failed": 0,
         "skipped": 0,
         "checks": [
           {
             "id": "proptest:libimg:pipeline_proptest",
             "kind": "proptest",
-            "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg --test pipeline_proptest",
+            "command": "PROPTEST_CASES=128 cargo +1.101.0 test --locked -p libimg --test pipeline_proptest",
             "exit_code": 0,
-            "duration_s": 56.4,
+            "duration_s": 60.1,
             "tests": {
               "passed": 7,
               "failed": 0,
@@ -3380,9 +3412,9 @@
           {
             "id": "proptest:libimg-agent:tool_call_boundary",
             "kind": "proptest",
-            "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-agent --test tool_call_boundary",
+            "command": "PROPTEST_CASES=128 cargo +1.101.0 test --locked -p libimg-agent --test tool_call_boundary",
             "exit_code": 0,
-            "duration_s": 10.3,
+            "duration_s": 15.8,
             "tests": {
               "passed": 9,
               "failed": 0,
@@ -3393,9 +3425,9 @@
           {
             "id": "proptest:libimg-ai:vision_pre_post_and_vector",
             "kind": "proptest",
-            "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-ai --test vision_pre_post_and_vector",
+            "command": "PROPTEST_CASES=128 cargo +1.101.0 test --locked -p libimg-ai --test vision_pre_post_and_vector",
             "exit_code": 0,
-            "duration_s": 11.0,
+            "duration_s": 5.1,
             "tests": {
               "passed": 7,
               "failed": 0,
@@ -3406,9 +3438,9 @@
           {
             "id": "proptest:libimg-ops:op_matrix_and_proptest",
             "kind": "proptest",
-            "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-ops --test op_matrix_and_proptest",
+            "command": "PROPTEST_CASES=128 cargo +1.101.0 test --locked -p libimg-ops --test op_matrix_and_proptest",
             "exit_code": 0,
-            "duration_s": 3.3,
+            "duration_s": 3.7,
             "tests": {
               "passed": 14,
               "failed": 0,
@@ -3419,9 +3451,9 @@
           {
             "id": "proptest:libimg-simd:simd_parity",
             "kind": "proptest",
-            "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-simd --test simd_parity",
+            "command": "PROPTEST_CASES=128 cargo +1.101.0 test --locked -p libimg-simd --test simd_parity",
             "exit_code": 0,
-            "duration_s": 6.8,
+            "duration_s": 8.1,
             "tests": {
               "passed": 36,
               "failed": 0,
@@ -3432,9 +3464,9 @@
           {
             "id": "proptest:libimg-store:proxy_roi_invariants",
             "kind": "proptest",
-            "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-store --test proxy_roi_invariants",
+            "command": "PROPTEST_CASES=128 cargo +1.101.0 test --locked -p libimg-store --test proxy_roi_invariants",
             "exit_code": 0,
-            "duration_s": 1.1,
+            "duration_s": 2.4,
             "tests": {
               "passed": 6,
               "failed": 0,
@@ -3447,7 +3479,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --no-default-features",
             "exit_code": 0,
-            "duration_s": 15.3,
+            "duration_s": 20.2,
             "status": "pass"
           },
           {
@@ -3455,7 +3487,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg",
             "exit_code": 0,
-            "duration_s": 10.6,
+            "duration_s": 12.5,
             "status": "pass"
           },
           {
@@ -3463,7 +3495,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --features ai",
             "exit_code": 0,
-            "duration_s": 3.3,
+            "duration_s": 3.5,
             "status": "pass"
           },
           {
@@ -3471,7 +3503,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --features wgpu",
             "exit_code": 0,
-            "duration_s": 26.7,
+            "duration_s": 17.3,
             "status": "pass"
           },
           {
@@ -3479,7 +3511,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --all-features",
             "exit_code": 0,
-            "duration_s": 20.7,
+            "duration_s": 26.8,
             "status": "pass"
           },
           {
@@ -3487,7 +3519,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-ai --no-default-features",
             "exit_code": 0,
-            "duration_s": 2.2,
+            "duration_s": 3.0,
             "status": "pass"
           },
           {
@@ -3495,7 +3527,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-ai --all-features",
             "exit_code": 0,
-            "duration_s": 19.8,
+            "duration_s": 9.5,
             "status": "pass"
           },
           {
@@ -3503,7 +3535,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-codec --no-default-features",
             "exit_code": 0,
-            "duration_s": 0.1,
+            "duration_s": 0.2,
             "status": "pass"
           },
           {
@@ -3511,7 +3543,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-hal --no-default-features",
             "exit_code": 0,
-            "duration_s": 1.0,
+            "duration_s": 1.9,
             "status": "pass"
           },
           {
@@ -3519,7 +3551,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-hal --all-features",
             "exit_code": 0,
-            "duration_s": 1.0,
+            "duration_s": 1.7,
             "status": "pass"
           },
           {
@@ -3527,7 +3559,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-bench --no-default-features",
             "exit_code": 0,
-            "duration_s": 36.0,
+            "duration_s": 46.0,
             "status": "pass"
           },
           {
@@ -3535,7 +3567,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-bench --all-features",
             "exit_code": 0,
-            "duration_s": 29.0,
+            "duration_s": 35.2,
             "status": "pass"
           },
           {
@@ -3543,7 +3575,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-py --features extension-module",
             "exit_code": 0,
-            "duration_s": 26.8,
+            "duration_s": 30.9,
             "status": "pass"
           },
           {
@@ -3551,7 +3583,7 @@
             "kind": "target",
             "command": "cargo +1.101.0 check --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features minimal",
             "exit_code": 0,
-            "duration_s": 10.3,
+            "duration_s": 14.1,
             "status": "pass"
           },
           {
@@ -3559,7 +3591,7 @@
             "kind": "target",
             "command": "cargo +1.101.0 check --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features web_default",
             "exit_code": 0,
-            "duration_s": 4.6,
+            "duration_s": 5.7,
             "status": "pass"
           },
           {
@@ -3567,7 +3599,7 @@
             "kind": "target",
             "command": "cargo +1.101.0 check --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features full_raw_hdr",
             "exit_code": 0,
-            "duration_s": 13.6,
+            "duration_s": 11.0,
             "status": "pass"
           },
           {
@@ -3575,7 +3607,7 @@
             "kind": "isa",
             "command": "cargo +1.101.0 check --locked -p libimg-simd --target aarch64-unknown-linux-gnu",
             "exit_code": 0,
-            "duration_s": 3.3,
+            "duration_s": 2.4,
             "status": "pass"
           },
           {
@@ -3583,15 +3615,41 @@
             "kind": "isa",
             "command": "CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+simd128 cargo +1.101.0 check --locked -p libimg-simd --target wasm32-unknown-unknown",
             "exit_code": 0,
-            "duration_s": 1.5,
+            "duration_s": 1.8,
             "status": "pass"
+          },
+          {
+            "id": "libimg-simd:wasm32-wasip1-simd128-run",
+            "kind": "isa_test",
+            "command": "CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+simd128 cargo +1.101.0 test --locked -p libimg-simd --target wasm32-wasip1 --test simd_parity",
+            "exit_code": 0,
+            "duration_s": 9.6,
+            "status": "pass",
+            "tests": {
+              "passed": 36,
+              "failed": 0,
+              "ignored": 0
+            }
+          },
+          {
+            "id": "libimg-io:wasm32-wasip1-deflate-run",
+            "kind": "isa_test",
+            "command": "cargo +1.101.0 test --locked -p libimg-io --target wasm32-wasip1 --lib --test deflate_rfc_e2e",
+            "exit_code": 0,
+            "duration_s": 11.4,
+            "status": "pass",
+            "tests": {
+              "passed": 14,
+              "failed": 0,
+              "ignored": 0
+            }
           },
           {
             "id": "libimg-codec:format_edge_matrix",
             "kind": "matrix_test",
             "command": "cargo +1.101.0 test --locked -p libimg-codec --test format_edge_matrix",
             "exit_code": 0,
-            "duration_s": 10.7,
+            "duration_s": 6.8,
             "status": "pass",
             "tests": {
               "passed": 15,
@@ -3604,7 +3662,7 @@
             "kind": "isa_test",
             "command": "cargo +1.101.0 test --locked -p libimg-wgpu --test wgpu_graph_and_shaders",
             "exit_code": 0,
-            "duration_s": 26.5,
+            "duration_s": 12.8,
             "status": "pass",
             "tests": {
               "passed": 5,
@@ -3627,16 +3685,16 @@
       ],
       "cargo_mutants": "cargo-mutants 27.1.0",
       "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-      "duration_s": 109.7,
+      "duration_s": 136.9,
       "receipts": [
         {
           "step": "mutants_core_slice",
           "command": "cargo +1.101.0 mutants --config .config/mutants.toml --colors never --no-shuffle -j 16 -o <scratch>/mutants-out -p libimg-core --test-package libimg-core -f crates/libimg-core/src/budget.rs -f crates/libimg-core/src/error.rs -f crates/libimg-core/src/registry.rs -f crates/libimg-core/src/spec.rs",
           "exit_code": 2,
-          "duration_s": 109.7
+          "duration_s": 136.9
         }
       ],
-      "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. core_slice runs --test-package libimg-core (crate-local tests; cross-crate tests in libimg are excluded from this slice).",
+      "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. Scoped slices run crate-local --test-package tests (cross-crate tests in libimg are excluded).",
       "total": 499,
       "viable": 306,
       "caught": 297,
@@ -3693,15 +3751,315 @@
       },
       "survived_sample": [
         "crates/libimg-core/src/budget.rs:95: crates/libimg-core/src/budget.rs:95:32: replace > with >= in ResourceBudget::clamped_for_wasm32",
-        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:37: replace * with / in ResourceBudget::check_alloc_bytes",
-        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:37: replace * with + in ResourceBudget::check_alloc_bytes",
         "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:18: replace >= with < in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:37: replace * with / in ResourceBudget::check_alloc_bytes",
         "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:23: replace * with / in ResourceBudget::check_alloc_bytes",
         "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:30: replace * with / in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:37: replace * with + in ResourceBudget::check_alloc_bytes",
         "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:23: replace * with + in ResourceBudget::check_alloc_bytes",
         "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:30: replace * with + in ResourceBudget::check_alloc_bytes",
         "crates/libimg-core/src/budget.rs:234: crates/libimg-core/src/budget.rs:234:23: replace > with >= in ResourceBudget::check_spec"
-      ]
+      ],
+      "slices": {
+        "ai_safetensors": {
+          "status": "pass",
+          "mode": "live",
+          "scope": "slice:ai_safetensors",
+          "scope_files": [
+            "crates/libimg-ai/src/safetensors.rs"
+          ],
+          "cargo_mutants": "cargo-mutants 27.1.0",
+          "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+          "duration_s": 94.7,
+          "receipts": [
+            {
+              "step": "mutants_slice:ai_safetensors",
+              "command": "cargo +1.101.0 mutants --config .config/mutants.toml --colors never --no-shuffle -j 16 -o <scratch>/mutants-out -p libimg-ai --test-package libimg-ai -f crates/libimg-ai/src/safetensors.rs",
+              "exit_code": 2,
+              "duration_s": 94.7
+            }
+          ],
+          "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. Scoped slices run crate-local --test-package tests (cross-crate tests in libimg are excluded).",
+          "total": 176,
+          "viable": 122,
+          "caught": 107,
+          "missed": 15,
+          "timeout": 0,
+          "unviable": 54,
+          "kill_rate": {
+            "covered": 107,
+            "total": 122,
+            "percent": 87.7
+          },
+          "kill_rate_excl_timeout": {
+            "covered": 107,
+            "total": 122,
+            "percent": 87.7
+          },
+          "per_file": {
+            "crates/libimg-ai/src/safetensors.rs": {
+              "caught": 107,
+              "missed": 15,
+              "timeout": 0,
+              "unviable": 54,
+              "viable": 122,
+              "total": 176,
+              "kill_rate_pct": 87.7
+            }
+          },
+          "survived_sample": [
+            "crates/libimg-ai/src/safetensors.rs:105: crates/libimg-ai/src/safetensors.rs:105:48: replace || with && in TensorView<'a>::as_f32_slice",
+            "crates/libimg-ai/src/safetensors.rs:255: crates/libimg-ai/src/safetensors.rs:255:27: replace > with == in SafeTensorsFile<'a>::from_bytes",
+            "crates/libimg-ai/src/safetensors.rs:255: crates/libimg-ai/src/safetensors.rs:255:27: replace > with >= in SafeTensorsFile<'a>::from_bytes",
+            "crates/libimg-ai/src/safetensors.rs:408: crates/libimg-ai/src/safetensors.rs:408:21: replace > with >= in SafeTensorsFile<'a>::from_bytes",
+            "crates/libimg-ai/src/safetensors.rs:534: crates/libimg-ai/src/safetensors.rs:534:22: replace > with == in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:534: crates/libimg-ai/src/safetensors.rs:534:22: replace > with >= in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:615: crates/libimg-ai/src/safetensors.rs:615:36: replace - with / in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:615: crates/libimg-ai/src/safetensors.rs:615:36: replace - with + in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:663: crates/libimg-ai/src/safetensors.rs:663:29: replace > with >= in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:678: crates/libimg-ai/src/safetensors.rs:678:45: replace % with + in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:704: crates/libimg-ai/src/safetensors.rs:704:22: replace < with == in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:704: crates/libimg-ai/src/safetensors.rs:704:22: replace < with <= in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:704: crates/libimg-ai/src/safetensors.rs:704:22: replace < with > in serialize_safetensors",
+            "crates/libimg-ai/src/safetensors.rs:768: crates/libimg-ai/src/safetensors.rs:768:17: replace <impl Deserialize<'de> for RawTensorEntry>::deserialize::<impl Visi",
+            "crates/libimg-ai/src/safetensors.rs:824: crates/libimg-ai/src/safetensors.rs:824:17: replace <impl Deserialize<'de> for RawHeader>::deserialize::<impl Visitor<'"
+          ],
+          "package": "libimg-ai"
+        },
+        "core_xmp": {
+          "status": "pass",
+          "mode": "live",
+          "scope": "slice:core_xmp",
+          "scope_files": [
+            "crates/libimg-core/src/xmp.rs"
+          ],
+          "cargo_mutants": "cargo-mutants 27.1.0",
+          "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+          "duration_s": 125.9,
+          "receipts": [
+            {
+              "step": "mutants_slice:core_xmp",
+              "command": "cargo +1.101.0 mutants --config .config/mutants.toml --colors never --no-shuffle -j 16 -o <scratch>/mutants-out -p libimg-core --test-package libimg-core -f crates/libimg-core/src/xmp.rs --re 'XmlParser|XmpMetadata::validate|CrsSettings::validate|XmpDocument::(parse|redact|to_xml)|parse_xmp_|split_qname|is_name_char|escape_xml_|find_rdf_root|is_xmp_'",
+              "exit_code": 3,
+              "duration_s": 125.9
+            }
+          ],
+          "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. Scoped slices run crate-local --test-package tests (cross-crate tests in libimg are excluded).",
+          "total": 382,
+          "viable": 283,
+          "caught": 262,
+          "missed": 15,
+          "timeout": 6,
+          "unviable": 99,
+          "kill_rate": {
+            "covered": 262,
+            "total": 283,
+            "percent": 92.58
+          },
+          "kill_rate_excl_timeout": {
+            "covered": 262,
+            "total": 277,
+            "percent": 94.58
+          },
+          "per_file": {
+            "crates/libimg-core/src/xmp.rs": {
+              "caught": 262,
+              "missed": 15,
+              "timeout": 6,
+              "unviable": 99,
+              "viable": 283,
+              "total": 382,
+              "kill_rate_pct": 92.58
+            }
+          },
+          "survived_sample": [
+            "crates/libimg-core/src/xmp.rs:638: crates/libimg-core/src/xmp.rs:638:24: replace > with >= in XmpDocument::parse",
+            "crates/libimg-core/src/xmp.rs:638: crates/libimg-core/src/xmp.rs:638:24: replace > with == in XmpDocument::parse",
+            "crates/libimg-core/src/xmp.rs:901: crates/libimg-core/src/xmp.rs:901:17: replace match guard !qname.is_empty() with true in split_qname",
+            "crates/libimg-core/src/xmp.rs:1003: crates/libimg-core/src/xmp.rs:1003:12: delete ! in XmlParser<'a>::skip_pi",
+            "crates/libimg-core/src/xmp.rs:1047: crates/libimg-core/src/xmp.rs:1047:36: replace + with - in XmlParser<'a>::decode_entities",
+            "crates/libimg-core/src/xmp.rs:1044: crates/libimg-core/src/xmp.rs:1044:33: replace > with == in XmlParser<'a>::decode_entities",
+            "crates/libimg-core/src/xmp.rs:1047: crates/libimg-core/src/xmp.rs:1047:36: replace + with * in XmlParser<'a>::decode_entities",
+            "crates/libimg-core/src/xmp.rs:1044: crates/libimg-core/src/xmp.rs:1044:33: replace > with >= in XmlParser<'a>::decode_entities",
+            "crates/libimg-core/src/xmp.rs:1152: crates/libimg-core/src/xmp.rs:1152:23: replace > with == in XmlParser<'a>::parse_open_tag",
+            "crates/libimg-core/src/xmp.rs:1152: crates/libimg-core/src/xmp.rs:1152:23: replace > with >= in XmlParser<'a>::parse_open_tag",
+            "crates/libimg-core/src/xmp.rs:1206: crates/libimg-core/src/xmp.rs:1206:34: replace + with * in XmlParser<'a>::parse_open_tag",
+            "crates/libimg-core/src/xmp.rs:1206: crates/libimg-core/src/xmp.rs:1206:34: replace + with - in XmlParser<'a>::parse_open_tag",
+            "crates/libimg-core/src/xmp.rs:1227: crates/libimg-core/src/xmp.rs:1227:28: replace < with <= in XmlParser<'a>::parse_open_tag",
+            "crates/libimg-core/src/xmp.rs:1264: crates/libimg-core/src/xmp.rs:1264:49: replace - with / in XmlParser<'a>::parse_element_iterative",
+            "crates/libimg-core/src/xmp.rs:1264: crates/libimg-core/src/xmp.rs:1264:49: replace - with + in XmlParser<'a>::parse_element_iterative"
+          ],
+          "package": "libimg-core",
+          "re": "XmlParser|XmpMetadata::validate|CrsSettings::validate|XmpDocument::(parse|redact|to_xml)|parse_xmp_|split_qname|is_name_char|escape_xml_|find_rdf_root|is_xmp_"
+        },
+        "ir_dag": {
+          "status": "pass",
+          "mode": "live",
+          "scope": "slice:ir_dag",
+          "scope_files": [
+            "crates/libimg-ir/src/dag.rs"
+          ],
+          "cargo_mutants": "cargo-mutants 27.1.0",
+          "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+          "duration_s": 96.9,
+          "receipts": [
+            {
+              "step": "mutants_slice:ir_dag",
+              "command": "cargo +1.101.0 mutants --config .config/mutants.toml --colors never --no-shuffle -j 16 -o <scratch>/mutants-out -p libimg-ir --test-package libimg-ir -f crates/libimg-ir/src/dag.rs",
+              "exit_code": 2,
+              "duration_s": 96.9
+            }
+          ],
+          "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. Scoped slices run crate-local --test-package tests (cross-crate tests in libimg are excluded).",
+          "total": 283,
+          "viable": 187,
+          "caught": 178,
+          "missed": 9,
+          "timeout": 0,
+          "unviable": 96,
+          "kill_rate": {
+            "covered": 178,
+            "total": 187,
+            "percent": 95.19
+          },
+          "kill_rate_excl_timeout": {
+            "covered": 178,
+            "total": 187,
+            "percent": 95.19
+          },
+          "per_file": {
+            "crates/libimg-ir/src/dag.rs": {
+              "caught": 178,
+              "missed": 9,
+              "timeout": 0,
+              "unviable": 96,
+              "viable": 187,
+              "total": 283,
+              "kill_rate_pct": 95.19
+            }
+          },
+          "survived_sample": [
+            "crates/libimg-ir/src/dag.rs:102: crates/libimg-ir/src/dag.rs:102:39: replace - with / in StencilSpec::halo_radius",
+            "crates/libimg-ir/src/dag.rs:109: crates/libimg-ir/src/dag.rs:109:34: replace - with / in StencilSpec::halo_radius",
+            "crates/libimg-ir/src/dag.rs:110: crates/libimg-ir/src/dag.rs:110:34: replace - with / in StencilSpec::halo_radius",
+            "crates/libimg-ir/src/dag.rs:594: crates/libimg-ir/src/dag.rs:594:26: replace || with && in project_active_codec_tiles",
+            "crates/libimg-ir/src/dag.rs:594: crates/libimg-ir/src/dag.rs:594:36: replace == with != in project_active_codec_tiles",
+            "crates/libimg-ir/src/dag.rs:605: crates/libimg-ir/src/dag.rs:605:54: replace - with / in project_active_codec_tiles",
+            "crates/libimg-ir/src/dag.rs:605: crates/libimg-ir/src/dag.rs:605:54: replace - with + in project_active_codec_tiles",
+            "crates/libimg-ir/src/dag.rs:609: crates/libimg-ir/src/dag.rs:609:62: replace - with + in project_active_codec_tiles",
+            "crates/libimg-ir/src/dag.rs:609: crates/libimg-ir/src/dag.rs:609:62: replace - with / in project_active_codec_tiles"
+          ],
+          "package": "libimg-ir"
+        },
+        "store_core": {
+          "status": "pass",
+          "mode": "live",
+          "scope": "slice:store_core",
+          "scope_files": [
+            "crates/libimg-store/src/idle_sync.rs",
+            "crates/libimg-store/src/pool.rs",
+            "crates/libimg-store/src/telemetry.rs",
+            "crates/libimg-store/src/tile.rs"
+          ],
+          "cargo_mutants": "cargo-mutants 27.1.0",
+          "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+          "duration_s": 132.4,
+          "receipts": [
+            {
+              "step": "mutants_slice:store_core",
+              "command": "cargo +1.101.0 mutants --config .config/mutants.toml --colors never --no-shuffle -j 16 -o <scratch>/mutants-out -p libimg-store --test-package libimg-store -f crates/libimg-store/src/idle_sync.rs -f crates/libimg-store/src/pool.rs -f crates/libimg-store/src/telemetry.rs -f crates/libimg-store/src/tile.rs",
+              "exit_code": 3,
+              "duration_s": 132.4
+            }
+          ],
+          "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. Scoped slices run crate-local --test-package tests (cross-crate tests in libimg are excluded).",
+          "total": 390,
+          "viable": 298,
+          "caught": 268,
+          "missed": 28,
+          "timeout": 2,
+          "unviable": 92,
+          "kill_rate": {
+            "covered": 268,
+            "total": 298,
+            "percent": 89.93
+          },
+          "kill_rate_excl_timeout": {
+            "covered": 268,
+            "total": 296,
+            "percent": 90.54
+          },
+          "per_file": {
+            "crates/libimg-store/src/idle_sync.rs": {
+              "caught": 12,
+              "missed": 0,
+              "timeout": 0,
+              "unviable": 6,
+              "viable": 12,
+              "total": 18,
+              "kill_rate_pct": 100.0
+            },
+            "crates/libimg-store/src/pool.rs": {
+              "caught": 65,
+              "missed": 5,
+              "timeout": 2,
+              "unviable": 13,
+              "viable": 72,
+              "total": 85,
+              "kill_rate_pct": 90.28
+            },
+            "crates/libimg-store/src/telemetry.rs": {
+              "caught": 35,
+              "missed": 5,
+              "timeout": 0,
+              "unviable": 0,
+              "viable": 40,
+              "total": 40,
+              "kill_rate_pct": 87.5
+            },
+            "crates/libimg-store/src/tile.rs": {
+              "caught": 156,
+              "missed": 18,
+              "timeout": 0,
+              "unviable": 73,
+              "viable": 174,
+              "total": 247,
+              "kill_rate_pct": 89.66
+            }
+          },
+          "survived_sample": [
+            "crates/libimg-store/src/pool.rs:182: crates/libimg-store/src/pool.rs:182:43: replace > with >= in StorePool::register_target",
+            "crates/libimg-store/src/pool.rs:239: crates/libimg-store/src/pool.rs:239:21: replace > with >= in StorePool::reserve",
+            "crates/libimg-store/src/pool.rs:263: crates/libimg-store/src/pool.rs:263:26: replace > with >= in StorePool::reserve",
+            "crates/libimg-store/src/pool.rs:276: crates/libimg-store/src/pool.rs:276:26: replace > with >= in StorePool::reserve",
+            "crates/libimg-store/src/pool.rs:378: crates/libimg-store/src/pool.rs:378:26: replace > with >= in StorePool::evict_up_to_tier",
+            "crates/libimg-store/src/telemetry.rs:83: crates/libimg-store/src/telemetry.rs:83:28: replace > with >= in AtomicStoreTelemetry::record_fg_conversion",
+            "crates/libimg-store/src/telemetry.rs:91: crates/libimg-store/src/telemetry.rs:91:15: replace > with >= in AtomicStoreTelemetry::record_fg_ns",
+            "crates/libimg-store/src/telemetry.rs:114: crates/libimg-store/src/telemetry.rs:114:25: replace > with >= in AtomicStoreTelemetry::record_idle_aborted_cas",
+            "crates/libimg-store/src/telemetry.rs:122: crates/libimg-store/src/telemetry.rs:122:15: replace > with >= in AtomicStoreTelemetry::record_idle_ns",
+            "crates/libimg-store/src/telemetry.rs:129: crates/libimg-store/src/telemetry.rs:129:18: replace > with >= in AtomicStoreTelemetry::record_bytes_copied",
+            "crates/libimg-store/src/tile.rs:80: crates/libimg-store/src/tile.rs:80:24: replace || with && in TileCoord::pixel_rect",
+            "crates/libimg-store/src/tile.rs:98: crates/libimg-store/src/tile.rs:98:14: replace | with ^ in f16_bits_to_f32",
+            "crates/libimg-store/src/tile.rs:101: crates/libimg-store/src/tile.rs:101:19: replace < with <= in f16_bits_to_f32",
+            "crates/libimg-store/src/tile.rs:106: crates/libimg-store/src/tile.rs:106:20: replace | with ^ in f16_bits_to_f32",
+            "crates/libimg-store/src/tile.rs:106: crates/libimg-store/src/tile.rs:106:14: replace | with ^ in f16_bits_to_f32",
+            "crates/libimg-store/src/tile.rs:109: crates/libimg-store/src/tile.rs:109:28: replace | with ^ in f16_bits_to_f32",
+            "crates/libimg-store/src/tile.rs:109: crates/libimg-store/src/tile.rs:109:14: replace | with ^ in f16_bits_to_f32",
+            "crates/libimg-store/src/tile.rs:122: crates/libimg-store/src/tile.rs:122:38: replace < with <= in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:125: crates/libimg-store/src/tile.rs:125:21: replace | with ^ in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:127: crates/libimg-store/src/tile.rs:127:12: replace < with <= in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:132: crates/libimg-store/src/tile.rs:132:40: replace | with ^ in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:128: crates/libimg-store/src/tile.rs:128:16: replace < with <= in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:137: crates/libimg-store/src/tile.rs:137:14: replace | with ^ in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:140: crates/libimg-store/src/tile.rs:140:14: replace | with ^ in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:142: crates/libimg-store/src/tile.rs:142:14: replace | with ^ in f32_to_f16_bits",
+            "crates/libimg-store/src/tile.rs:280: crates/libimg-store/src/tile.rs:280:46: replace || with && in MipDamage::mask_for_rect",
+            "crates/libimg-store/src/tile.rs:280: crates/libimg-store/src/tile.rs:280:31: replace || with && in MipDamage::mask_for_rect",
+            "crates/libimg-store/src/tile.rs:280: crates/libimg-store/src/tile.rs:280:20: replace || with && in MipDamage::mask_for_rect"
+          ],
+          "package": "libimg-store"
+        }
+      }
     }
   },
   "ratchet": {

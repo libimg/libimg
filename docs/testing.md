@@ -61,7 +61,7 @@ test profiles:
 | `fast` | `core` + `ops` + `codecs` + `raw` + `libimg-bench-schema` | Pure-Rust inner loop (13 crates) excluding `gpu`, `bindings`, and `libimg-bench`. |
 | `diff` | `libimg-codec:{diff_oracles,format_edge_matrix}`, `libimg-raw:raw_edge_and_diff` | Differential oracles (`image`, `zune-jpeg`, plus optional runtime-probed `magick`/`ffmpeg`) and 14-format + RAW/DNG edge suites. |
 | `prop` | `libimg-ops:op_matrix_and_proptest`, `libimg-simd:simd_parity`, `libimg-ai:vision_pre_post_and_vector`, `libimg:pipeline_proptest`, `libimg-store:proxy_roi_invariants`, `libimg-agent:tool_call_boundary` | `proptest` invariants, 30-op matrix, SIMD parity, AI vision pre/post & vector, store proxy/ROI, and agent tool-call boundary suites. |
-| `fuzz-replay` | `libimg-codec:fuzz_regressions`, `libimg-ops:fuzz_lut_regressions`, `libimg-ai:fuzz_ai_regressions`, `libimg:fuzz_source_and_ops`, `libimg-agent:fuzz_mcp_regressions` | Fast deterministic replay of all `fuzz/corpus/` seeds and crash regressions. (Standalone `adversarial_fuzz`, `fuzz_coalesce`, and `fuzz_store` run in `codecs`/`core`.) |
+| `fuzz-replay` | `libimg-codec:fuzz_regressions`, `libimg-ops:fuzz_lut_regressions`, `libimg-ai:fuzz_ai_regressions`, `libimg-raw:fuzz_icc_xmp_dcp_regressions`, `libimg-store:fuzz_store_regressions`, `libimg:fuzz_source_and_ops`, `libimg-agent:fuzz_mcp_regressions`, `libimg-agent:fuzz_zip_style_regressions`, `libimg-ffi:fuzz_ffi_regressions`, `libimg-py:fuzz_py_regressions`, `libimg-wasm:fuzz_wasm_regressions` | Fast deterministic replay of all `fuzz/corpus/` seeds and crash regressions. (Standalone `adversarial_fuzz`, `fuzz_coalesce`, and `fuzz_store` run in `codecs`/`core`.) |
 | `all` | `--workspace` | Full workspace; Cargo feature unification also enables `libimg/{parallel,simd,wgpu}` and `libimg-hal/{parallel,simd}` via `libimg-bench`. |
 
 ## Modular Integration Test Targets
@@ -293,7 +293,7 @@ without `derive_arbitrary`.
 
 ### Targets
 
-All seven targets run under strict `ResourceBudget` caps (`fuzz_budget`:
+All ten targets run under strict `ResourceBudget` caps (`fuzz_budget`:
 `<= 2048x2048`, `<= 512*512` pixels, `<= 16 MiB` live, `<= 256 KiB` metadata;
 `tight_fuzz_budget`: `<= 256x256`, `<= 512 KiB` live, `<= 1024 B` metadata;
 `pipeline_fuzz_budget`: `<= 128x128`, `<= 8 MiB` live;
@@ -309,6 +309,9 @@ All seven targets run under strict `ResourceBudget` caps (`fuzz_budget`:
 | `fuzz_pipeline_and_agent` | Structured `Arbitrary` `Pipeline` op chains (point, color, spatial, mask, compose), raw & structured `DagDocument` (JSON/TOML) validation/canonicalization/dry-run, and `libimg_agent::run_mcp_stdio` (with all file-path arguments for path-taking MCP tools rewritten into a per-call `tempfile::TempDir` sandbox so fuzzing never reads or writes arbitrary host paths). |
 | `fuzz_ai_and_ops` | `SafeTensorsFile::{from_bytes,from_bytes_verified}`, `TensorView::{to_f32_tensor,to_f32_tensor_dequant}`, `ModelManifest` JSON deserialization/validation/digest & I/O-shape checks, and `ClipBpeTokenizer::from_json_vocab_and_merges_str` + `encode`/`encode_batch`/`decode` (plus synthetic byte-level & `unk_token` tokenizers stressing UTF-8 and `> 64`-byte BPE heap-threshold tokens) under `parser_fuzz_budget` and `clamped_parser_budget`. |
 | `fuzz_lut_and_color` | `libimg_ops::lut::{parse_cube_lut,parse_cube_comments,parse_3dl_lut,parse_3dl_lut_with_options,parse_3dl_shaped_lut,parse_3dl_shaped_lut_with_options,parse_csp_lut}`; asserts `validate()`, `ResourceBudget` & `MAX_CSP_METADATA_BYTES` bounds, finite `eval_rgb` (tetrahedral & trilinear, incl. `NaN`/`±Inf` inputs), alpha preservation, and `ShapedLut::{to_cube_lut,try_into_cube_lut}`. |
+| `fuzz_icc_xmp_dcp` | `ColorProfile::{from_icc,from_cicp}`, `inspect_icc_profile`, `ColorTransform::new_with_options` (RGB/Gray/CMYK, tetrahedral & trilinear, all 4 rendering intents), `XmpDocument::{parse,to_xml_with_budget,redact}`, `merge_xmp_disjoint`, `scrub_xmp`, `scrub_xmp_preserving_gain_map`, hierarchical keyword & `ColorLabelMap` sidecar helpers, `DngCameraProfile::{from_dcp_bytes,from_toml_str,resolve_transform_with_tone_curve}`, `LensCorrectionProfile::from_toml_str`, and `parse_opcode_list` / `validate_opcode_list_header` / `encode_opcode_list` / `apply_opcode_list_{raw_u16,rgba_f32}`. |
+| `fuzz_zip_style_store` | `inspect_zip_bytes`, `inspect_zip_source`, `inspect_zip_source_with_options` (incl. `ChunkedByteSource` with forged lengths, short reads, and `EINTR`; asserts non-overlapping spans and `SliceSource` parity), `StyleProfile` TOML/JSON + `validate` + `apply_rgba_f32`, `StyleOverrides`/`GeometrySpec` JSON, `parse_{crop,aspect,anchor,pair_f64,output_size,homography}_cli`, and `libimg_store` multi-rep tile store op streams (asserts `live_bytes <= hard_budget` and `0` on drop). |
+| `fuzz_wasm_ffi_py` | `libimg_wasm` (`full_raw_hdr`: `WasmResourceBudget::from_json_str`, `WasmEngine::*_raw`, `apply_op_chain_rgba8_raw`, `WasmImageFrame`/`WasmImageSequence` `*_raw`), `libimg_ffi::boundary` safe C-ABI null/alignment/length/overflow/UTF-8/NUL-sanitization validators & `Libimg*` enum/budget/preflight/color-space conversions (keeping `fuzz/` `#![forbid(unsafe_code)]`), and `libimg_py::libimg` PyO3 module registration (`ResourceBudget` kwargs, `bytes`/`bytearray`/`memoryview`/sliced-`memoryview` inputs, `probe`/`decode`/`decode_as`/`decode_frames`/`encode`/`convert_icc`, and PEP 3118 `memoryview` export/release). |
 
 ### Running `fuzz/` Offline
 
@@ -368,6 +371,20 @@ Curated, 100% synthetic/clean-room seeds and minimized crash regressions
 - `crates/libimg-ops/tests/fuzz_lut_regressions.rs` — `.cube`/`.3dl`/`.csp`
   dimension, shaper-knot, `NaN`/`Inf`, NUL/UTF-8, and `BEGIN METADATA` bombs,
   `mutate_bytes` sweeps, and replay of `fuzz/corpus/fuzz_lut_and_color`.
+- `crates/libimg-raw/tests/fuzz_icc_xmp_dcp_regressions.rs` — ICC v2/v4
+  (RGB/Gray/CMYK), XMP/3-way merge/sidecar, DCP, lens TOML, and DNG opcode-list
+  contract checks, `mutate_bytes` sweeps, and replay of
+  `fuzz/corpus/fuzz_icc_xmp_dcp`.
+- `crates/libimg-agent/tests/fuzz_zip_style_regressions.rs` &
+  `crates/libimg-store/tests/fuzz_store_regressions.rs` — ZIP/EIP span/bomb
+  checks, `StyleProfile` & CLI geometry parsers, multi-rep tile-store
+  accounting, `mutate_bytes` sweeps, and replay of
+  `fuzz/corpus/fuzz_zip_style_store`.
+- `crates/libimg-ffi/tests/fuzz_ffi_regressions.rs`,
+  `crates/libimg-py/tests/fuzz_py_regressions.rs`, &
+  `crates/libimg-wasm/tests/fuzz_wasm_regressions.rs` — C-ABI (`boundary` +
+  `extern "C"`), PyO3/PEP 3118 `memoryview`, and `libimg-wasm` `*_raw` replay of
+  `fuzz/corpus/fuzz_wasm_ffi_py`.
 
 When a fuzz run finds a bug, minimize the input, commit it as
 `fuzz/corpus/<target>/reg_<short_name>.<ext>`, and add a targeted assertion to

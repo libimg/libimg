@@ -1182,7 +1182,7 @@ fn save(py: Python<'_>, image: &PyImage, path: PathBuf) -> PyResult<()> {
 
 /// Python extension module `libimg` (exports `PyInit_libimg`).
 #[pymodule]
-fn libimg(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub fn libimg(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyResourceBudget>()?;
     m.add_class::<PyPreflightReport>()?;

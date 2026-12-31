@@ -677,3 +677,6 @@ fn to_rgba8(layout: ChannelLayout, data: &[u8]) -> ImgResult<Cow<'_, [u8]>> {
 mod anim_fast;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use anim_fast::{decode_gif_sequence_with_simd, encode_gif_sequence_with_bands};
+
+#[cfg(test)]
+mod tests;

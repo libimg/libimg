@@ -51,14 +51,251 @@ const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 // ---- Internal boundary helpers ----
 
+/// Safe, non-dereferencing C-ABI boundary validators shared directly by the
+/// `extern "C"` entrypoints and `#![forbid(unsafe_code)]` fuzz/test harnesses.
+#[doc(hidden)]
+pub mod boundary {
+    use super::{
+        BudgetKind, CStr, CString, FfiError, ImgError, LibimgFrame, LibimgStatus, ResourceBudget,
+        loop_count_from_u32 as raw_loop_count_from_u32, loop_count_to_u32 as raw_loop_count_to_u32,
+        size_of,
+    };
+
+    /// Convert `message` into a NUL-terminated [`CString`], replacing any
+    /// interior NUL byte with `U+FFFD`.
+    pub fn sanitize_c_string(message: &str) -> Result<CString, std::ffi::NulError> {
+        if message.as_bytes().contains(&0) {
+            CString::new(message.replace('\0', "\u{FFFD}"))
+        } else {
+            CString::new(message)
+        }
+    }
+
+    pub(super) fn check_ptr(is_null: bool, is_aligned: bool, name: &str) -> Result<(), FfiError> {
+        if is_null {
+            return Err(FfiError::null_arg(name));
+        }
+        if !is_aligned {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `{name}` is not properly aligned"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_input_span(
+        is_null: bool,
+        len: usize,
+        budget: &ResourceBudget,
+        name: &str,
+    ) -> Result<(), FfiError> {
+        if is_null {
+            return Err(FfiError::null_arg(name));
+        }
+        if len == 0 {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `{name}` length must be greater than 0"
+            )));
+        }
+        if len > isize::MAX as usize {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `{name}` length {len} exceeds maximum slice size ({})",
+                isize::MAX
+            )));
+        }
+        budget.check_bytes_read(len as u64)?;
+        Ok(())
+    }
+
+    pub(super) fn check_optional_slice_span(
+        is_null: bool,
+        is_aligned: bool,
+        len: usize,
+        elem_size: usize,
+        name: &str,
+    ) -> Result<(), FfiError> {
+        if len == 0 {
+            return Ok(());
+        }
+        check_ptr(is_null, is_aligned, name)?;
+        let total_bytes = len.checked_mul(elem_size).ok_or_else(|| {
+            FfiError::invalid_arg(format!("argument `{name}` byte length overflows usize"))
+        })?;
+        if total_bytes > isize::MAX as usize {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `{name}` byte length {total_bytes} exceeds maximum slice size ({})",
+                isize::MAX
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_utf8_cstr<'a>(
+        cstr: Option<&'a CStr>,
+        name: &str,
+    ) -> Result<&'a str, FfiError> {
+        let Some(cstr) = cstr else {
+            return Err(FfiError::null_arg(name));
+        };
+        cstr.to_str().map_err(|err| {
+            FfiError::new(
+                LibimgStatus::InvalidUtf8,
+                format!("argument `{name}` is not valid UTF-8: {err}"),
+            )
+        })
+    }
+
+    pub(super) fn check_metadata_span(
+        is_null: bool,
+        len: usize,
+        budget: &ResourceBudget,
+        name: &str,
+    ) -> Result<(), FfiError> {
+        if is_null {
+            return Err(FfiError::null_arg(name));
+        }
+        if len == 0 {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `{name}` length must be greater than zero"
+            )));
+        }
+        if len > isize::MAX as usize {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `{name}` length {len} exceeds maximum slice size ({})",
+                isize::MAX
+            )));
+        }
+        let len_u64 = len as u64;
+        budget.check_metadata_bytes(len_u64)?;
+        budget.check_alloc_bytes(len_u64)?;
+        budget.check_bytes_read(len_u64)?;
+        Ok(())
+    }
+
+    pub(super) fn check_frames_span(
+        is_null: bool,
+        is_aligned: bool,
+        frames_len: usize,
+        budget: &ResourceBudget,
+    ) -> Result<(), FfiError> {
+        if is_null {
+            return Err(FfiError::null_arg("frames"));
+        }
+        if frames_len == 0 {
+            return Err(FfiError::invalid_arg(
+                "argument `frames_len` must be greater than 0",
+            ));
+        }
+        if !is_aligned {
+            return Err(FfiError::invalid_arg(
+                "argument `frames` is not properly aligned",
+            ));
+        }
+        let total_bytes = frames_len
+            .checked_mul(size_of::<LibimgFrame>())
+            .ok_or_else(|| {
+                FfiError::invalid_arg("argument `frames` byte length overflows usize")
+            })?;
+        if total_bytes > isize::MAX as usize {
+            return Err(FfiError::invalid_arg(format!(
+                "argument `frames` byte length {total_bytes} exceeds maximum slice size ({})",
+                isize::MAX
+            )));
+        }
+        let count = match u32::try_from(frames_len) {
+            Ok(c) => c,
+            Err(_) => {
+                return Err(ImgError::budget_exceeded(
+                    BudgetKind::Frames,
+                    u64::from(budget.max_frames),
+                    frames_len as u64,
+                )
+                .into());
+            }
+        };
+        budget.check_frames(count)?;
+        Ok(())
+    }
+
+    fn into_status(err: FfiError) -> (LibimgStatus, String) {
+        (err.status, err.message)
+    }
+
+    /// Validate pointer nullability and alignment without dereferencing.
+    pub fn validate_ptr(
+        is_null: bool,
+        is_aligned: bool,
+        name: &str,
+    ) -> Result<(), (LibimgStatus, String)> {
+        check_ptr(is_null, is_aligned, name).map_err(into_status)
+    }
+
+    /// Validate a required, non-empty input byte span against `isize::MAX` and
+    /// `budget.max_bytes_read`.
+    pub fn validate_input_span(
+        is_null: bool,
+        len: usize,
+        budget: &ResourceBudget,
+        name: &str,
+    ) -> Result<(), (LibimgStatus, String)> {
+        check_input_span(is_null, len, budget, name).map_err(into_status)
+    }
+
+    /// Validate a possibly-empty typed slice span (`len * elem_size <= isize::MAX`).
+    pub fn validate_optional_slice_span(
+        is_null: bool,
+        is_aligned: bool,
+        len: usize,
+        elem_size: usize,
+        name: &str,
+    ) -> Result<(), (LibimgStatus, String)> {
+        check_optional_slice_span(is_null, is_aligned, len, elem_size, name).map_err(into_status)
+    }
+
+    /// Validate an optional NUL-terminated C string as UTF-8.
+    pub fn validate_utf8_cstr<'a>(
+        cstr: Option<&'a CStr>,
+        name: &str,
+    ) -> Result<&'a str, (LibimgStatus, String)> {
+        check_utf8_cstr(cstr, name).map_err(into_status)
+    }
+
+    /// Validate a non-empty metadata byte span against `isize::MAX` and
+    /// `budget`'s metadata, allocation, and read caps.
+    pub fn validate_metadata_span(
+        is_null: bool,
+        len: usize,
+        budget: &ResourceBudget,
+        name: &str,
+    ) -> Result<(), (LibimgStatus, String)> {
+        check_metadata_span(is_null, len, budget, name).map_err(into_status)
+    }
+
+    /// Validate a non-empty [`LibimgFrame`] array span against nullability,
+    /// alignment, `isize::MAX` byte size, and `budget.max_frames`.
+    pub fn validate_frames_span(
+        is_null: bool,
+        is_aligned: bool,
+        frames_len: usize,
+        budget: &ResourceBudget,
+    ) -> Result<(), (LibimgStatus, String)> {
+        check_frames_span(is_null, is_aligned, frames_len, budget).map_err(into_status)
+    }
+
+    /// Convert a raw C `loop_count` (`0` = infinite) into a [`libimg::LoopCount`].
+    pub const fn loop_count_from_u32(raw: u32) -> libimg::LoopCount {
+        raw_loop_count_from_u32(raw)
+    }
+
+    /// Convert a [`libimg::LoopCount`] into its raw C `u32` representation.
+    pub const fn loop_count_to_u32(loop_count: libimg::LoopCount) -> u32 {
+        raw_loop_count_to_u32(loop_count)
+    }
+}
+
 /// Allocate a NUL-terminated `CString`, replacing any interior NUL byte with `U+FFFD`.
 fn into_c_string_ptr(message: &str) -> *mut c_char {
-    let cstr = if message.as_bytes().contains(&0) {
-        CString::new(message.replace('\0', "\u{FFFD}"))
-    } else {
-        CString::new(message)
-    };
-    match cstr {
+    match boundary::sanitize_c_string(message) {
         Ok(s) => s.into_raw(),
         Err(_) => ptr::null_mut(),
     }
@@ -153,14 +390,7 @@ where
 }
 
 fn require_out_ptr<T>(out: *mut T, name: &str) -> Result<*mut T, FfiError> {
-    if out.is_null() {
-        return Err(FfiError::null_arg(name));
-    }
-    if !out.is_aligned() {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` is not properly aligned"
-        )));
-    }
+    boundary::check_ptr(out.is_null(), out.is_aligned(), name)?;
     Ok(out)
 }
 
@@ -170,14 +400,7 @@ fn require_out_ptr<T>(out: *mut T, name: &str) -> Result<*mut T, FfiError> {
 /// If `ptr` is non-null and aligned, it must point to a valid, initialized `T`
 /// that remains alive and unmutated for `'a`.
 unsafe fn borrow_ref<'a, T>(ptr: *const T, name: &str) -> Result<&'a T, FfiError> {
-    if ptr.is_null() {
-        return Err(FfiError::null_arg(name));
-    }
-    if !ptr.is_aligned() {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` is not properly aligned"
-        )));
-    }
+    boundary::check_ptr(ptr.is_null(), ptr.is_aligned(), name)?;
     // SAFETY: `ptr` is verified non-null and aligned; caller guarantees validity for `'a`.
     Ok(unsafe { &*ptr })
 }
@@ -195,21 +418,7 @@ unsafe fn borrow_input_bytes<'a>(
     budget: &ResourceBudget,
     name: &str,
 ) -> Result<&'a [u8], FfiError> {
-    if data.is_null() {
-        return Err(FfiError::null_arg(name));
-    }
-    if len == 0 {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` length must be greater than 0"
-        )));
-    }
-    if len > isize::MAX as usize {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` length {len} exceeds maximum slice size ({})",
-            isize::MAX
-        )));
-    }
-    budget.check_bytes_read(len as u64)?;
+    boundary::check_input_span(data.is_null(), len, budget, name)?;
     // SAFETY: `data` is non-null, `u8` has alignment 1, `0 < len <= isize::MAX`,
     // and caller guarantees `[data, data + len)` is initialized and live for `'a`.
     Ok(unsafe { slice::from_raw_parts(data, len) })
@@ -227,25 +436,15 @@ unsafe fn borrow_optional_slice<'a, T>(
     len: usize,
     name: &str,
 ) -> Result<&'a [T], FfiError> {
+    boundary::check_optional_slice_span(
+        ptr.is_null(),
+        ptr.is_aligned(),
+        len,
+        size_of::<T>(),
+        name,
+    )?;
     if len == 0 {
         return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(FfiError::null_arg(name));
-    }
-    if !ptr.is_aligned() {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` is not properly aligned"
-        )));
-    }
-    let total_bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| {
-        FfiError::invalid_arg(format!("argument `{name}` byte length overflows usize"))
-    })?;
-    if total_bytes > isize::MAX as usize {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` byte length {total_bytes} exceeds maximum slice size ({})",
-            isize::MAX
-        )));
     }
     // SAFETY: `ptr` is non-null and aligned, `len * size_of::<T>() <= isize::MAX`,
     // and caller guarantees `[ptr, ptr + len)` is initialized and live for `'a`.
@@ -258,17 +457,13 @@ unsafe fn borrow_optional_slice<'a, T>(
 /// If `ptr` is non-null, it must point to a valid NUL-terminated byte sequence
 /// of length `<= isize::MAX` within a single allocation, unmutated for `'a`.
 unsafe fn borrow_utf8_cstr<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, FfiError> {
-    if ptr.is_null() {
-        return Err(FfiError::null_arg(name));
-    }
-    // SAFETY: `ptr` is non-null; caller guarantees a valid NUL-terminated C string for `'a`.
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    cstr.to_str().map_err(|err| {
-        FfiError::new(
-            LibimgStatus::InvalidUtf8,
-            format!("argument `{name}` is not valid UTF-8: {err}"),
-        )
-    })
+    let cstr = if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `ptr` is non-null; caller guarantees a valid NUL-terminated C string for `'a`.
+        Some(unsafe { CStr::from_ptr(ptr) })
+    };
+    boundary::check_utf8_cstr(cstr, name)
 }
 
 /// Validate a non-empty metadata byte slice against `isize::MAX` and `budget`'s
@@ -284,24 +479,7 @@ unsafe fn borrow_metadata_bytes<'a>(
     budget: &ResourceBudget,
     name: &str,
 ) -> Result<&'a [u8], FfiError> {
-    if data.is_null() {
-        return Err(FfiError::null_arg(name));
-    }
-    if len == 0 {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` length must be greater than zero"
-        )));
-    }
-    if len > isize::MAX as usize {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `{name}` length {len} exceeds maximum slice size ({})",
-            isize::MAX
-        )));
-    }
-    let len_u64 = len as u64;
-    budget.check_metadata_bytes(len_u64)?;
-    budget.check_alloc_bytes(len_u64)?;
-    budget.check_bytes_read(len_u64)?;
+    boundary::check_metadata_span(data.is_null(), len, budget, name)?;
     // SAFETY: `data` is non-null, `u8` has alignment 1, `0 < len <= isize::MAX`,
     // and caller guarantees `[data, data + len)` is initialized and live for `'a`.
     Ok(unsafe { slice::from_raw_parts(data, len) })
@@ -340,40 +518,7 @@ unsafe fn borrow_frames_slice<'a>(
     frames_len: usize,
     budget: &ResourceBudget,
 ) -> Result<&'a [LibimgFrame], FfiError> {
-    if frames.is_null() {
-        return Err(FfiError::null_arg("frames"));
-    }
-    if frames_len == 0 {
-        return Err(FfiError::invalid_arg(
-            "argument `frames_len` must be greater than 0",
-        ));
-    }
-    if !frames.is_aligned() {
-        return Err(FfiError::invalid_arg(
-            "argument `frames` is not properly aligned",
-        ));
-    }
-    let total_bytes = frames_len
-        .checked_mul(size_of::<LibimgFrame>())
-        .ok_or_else(|| FfiError::invalid_arg("argument `frames` byte length overflows usize"))?;
-    if total_bytes > isize::MAX as usize {
-        return Err(FfiError::invalid_arg(format!(
-            "argument `frames` byte length {total_bytes} exceeds maximum slice size ({})",
-            isize::MAX
-        )));
-    }
-    let count = match u32::try_from(frames_len) {
-        Ok(c) => c,
-        Err(_) => {
-            return Err(ImgError::budget_exceeded(
-                BudgetKind::Frames,
-                u64::from(budget.max_frames),
-                frames_len as u64,
-            )
-            .into());
-        }
-    };
-    budget.check_frames(count)?;
+    boundary::check_frames_span(frames.is_null(), frames.is_aligned(), frames_len, budget)?;
     // SAFETY: `frames` is non-null, aligned, `0 < frames_len <= budget.max_frames`,
     // `frames_len * size_of::<LibimgFrame>() <= isize::MAX`, and caller guarantees
     // `[frames, frames + frames_len)` is initialized and live for `'a`.

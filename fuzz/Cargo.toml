@@ -19,10 +19,15 @@ libimg-agent = { path = "../crates/libimg-agent" }
 libimg-ai = { path = "../crates/libimg-ai" }
 libimg-codec = { path = "../crates/libimg-codec" }
 libimg-core = { path = "../crates/libimg-core" }
+libimg-ffi = { path = "../crates/libimg-ffi" }
 libimg-io = { path = "../crates/libimg-io" }
 libimg-ir = { path = "../crates/libimg-ir" }
 libimg-ops = { path = "../crates/libimg-ops" }
+libimg-py = { path = "../crates/libimg-py" }
 libimg-raw = { path = "../crates/libimg-raw" }
+libimg-store = { path = "../crates/libimg-store" }
+libimg-wasm = { path = "../crates/libimg-wasm", features = ["full_raw_hdr"] }
+pyo3 = "0.30"
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 tempfile = "3.27"
 
@@ -78,6 +83,27 @@ bench = false
 [[bin]]
 name = "fuzz_lut_and_color"
 path = "fuzz_targets/fuzz_lut_and_color.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_icc_xmp_dcp"
+path = "fuzz_targets/fuzz_icc_xmp_dcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_zip_style_store"
+path = "fuzz_targets/fuzz_zip_style_store.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wasm_ffi_py"
+path = "fuzz_targets/fuzz_wasm_ffi_py.rs"
 test = false
 doc = false
 bench = false

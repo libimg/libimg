@@ -15,6 +15,7 @@ RUN_FUZZ=0
 RUN_MUTANTS=0
 MUTANTS_FULL=0
 MUTANTS_DIFF=""
+MUTANTS_SLICE=""
 MUTANTS_JOBS=""
 RUN_VARIANTS=0
 RUN_ALL=0
@@ -75,6 +76,8 @@ Pillars:
   --mutants-full        Run cargo-mutants across the full workspace (excluding
                         globs configured in .config/mutants.toml).
   --mutants-diff PATH   Run cargo-mutants --in-diff PATH (for PR diff checks).
+  --mutants-slice NAME  Run a named [mutants.slices.<NAME>] entry (or "all" for
+                        core_slice plus every configured expanded slice).
   --variants            Inventory and run all proptest suites, format/SIMD/wgpu
                         matrix tests, and feature-flag + cross-ISA cargo checks
                         (scalar, x86_64 AVX2, aarch64 NEON, wasm32 SIMD128, wgpu).
@@ -133,6 +136,12 @@ while [[ $# -gt 0 ]]; do
       MUTANTS_DIFF="$2"
       shift 2
       ;;
+    --mutants-slice)
+      require_value "$1" "$#" "${2:-}"
+      RUN_MUTANTS=1
+      MUTANTS_SLICE="$2"
+      shift 2
+      ;;
     --mutants-jobs)
       require_value "$1" "$#" "${2:-}"
       if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
@@ -174,8 +183,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${MUTANTS_FULL}" -eq 1 && -n "${MUTANTS_DIFF}" ]]; then
-  echo "error: --mutants-full and --mutants-diff are mutually exclusive" >&2
+mut_modes="${MUTANTS_FULL}"
+if [[ -n "${MUTANTS_DIFF}" ]]; then mut_modes=$(( mut_modes + 1 )); fi
+if [[ -n "${MUTANTS_SLICE}" ]]; then mut_modes=$(( mut_modes + 1 )); fi
+if [[ "${mut_modes}" -gt 1 ]]; then
+  echo "error: --mutants-full, --mutants-diff, and --mutants-slice are mutually exclusive" >&2
   exit 2
 fi
 
@@ -224,6 +236,7 @@ EFFECTIVE_TARGET_DIR="${TARGET_DIR:-${SCRATCH_DIR}/target}"
   "${RUN_MUTANTS}" \
   "${MUTANTS_FULL}" \
   "${MUTANTS_DIFF}" \
+  "${MUTANTS_SLICE}" \
   "${MUTANTS_JOBS}" \
   "${RUN_VARIANTS}" \
   "${JSON_OUT}" \
@@ -237,6 +250,7 @@ EFFECTIVE_TARGET_DIR="${TARGET_DIR:-${SCRATCH_DIR}/target}"
   ${MERGE_FILES[@]+"${MERGE_FILES[@]}"} <<'PY'
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import functools
 import http.server
@@ -350,7 +364,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "ColorProfile::from_icc (direct binary ICC v2/v4 parser & LUT transform)",
         "markers": ("from_icc",),
         "issue": None,
-        "notes": "Only indirect embedded iCCP bytes via codec probes; no direct libFuzzer target.",
+        "notes": "Covered by fuzz_icc_xmp_dcp.",
     },
     {
         "id": "core_xmp_and_sidecar",
@@ -358,7 +372,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "XmpDocument::parse, merge_xmp_disjoint, sidecar hierarchical keywords",
         "markers": ("XmpDocument", "merge_xmp_disjoint"),
         "issue": None,
-        "notes": "No direct libFuzzer target for XML/XMP/sidecar parsing.",
+        "notes": "Covered by fuzz_icc_xmp_dcp.",
     },
     {
         "id": "raw_dcp_and_opcodes",
@@ -366,7 +380,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "DngCameraProfile::from_dcp_bytes, LensCorrectionProfile TOML, parse_opcode_list",
         "markers": ("from_dcp_bytes", "parse_opcode_list"),
         "issue": None,
-        "notes": "No direct libFuzzer target for binary .dcp or standalone opcode lists.",
+        "notes": "Covered by fuzz_icc_xmp_dcp.",
     },
     {
         "id": "io_zip_eip_index",
@@ -374,7 +388,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "inspect_zip_bytes / inspect_zip_source (ZIP/EIP archive index)",
         "markers": ("inspect_zip_bytes", "inspect_zip_source"),
         "issue": None,
-        "notes": "No direct libFuzzer target (libimg-io has deterministic fuzz_coalesce test).",
+        "notes": "Covered by fuzz_zip_style_store (plus deterministic libimg-io fuzz_coalesce test).",
     },
     {
         "id": "agent_style_profile",
@@ -382,7 +396,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "StyleProfile TOML/JSON & CLI geometry parsers (crop/homography/aspect)",
         "markers": ("StyleProfile", "parse_homography_cli"),
         "issue": None,
-        "notes": "No direct libFuzzer target for StyleProfile deserialization.",
+        "notes": "Covered by fuzz_zip_style_store.",
     },
     {
         "id": "store_multirep_tiles",
@@ -390,7 +404,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "Multi-rep tile store, pool eviction, ROI/proxy invariants",
         "markers": ("libimg_store",),
         "issue": None,
-        "notes": "Has deterministic in-crate tests/fuzz_store.rs; no libFuzzer target in fuzz/.",
+        "notes": "Covered by fuzz_zip_style_store (plus deterministic in-crate tests/fuzz_store.rs).",
     },
     {
         "id": "wasm_json_and_api",
@@ -398,7 +412,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "WasmResourceBudget JSON, apply_op_chain_rgba8_raw JSON, wasm32 API boundary",
         "markers": ("libimg_wasm",),
         "issue": None,
-        "notes": "No libFuzzer target in fuzz/.",
+        "notes": "Covered by fuzz_wasm_ffi_py.",
     },
     {
         "id": "ffi_c_abi",
@@ -406,7 +420,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "C ABI boundary (null/length/JSON/UTF-8 validation)",
         "markers": ("libimg_ffi",),
         "issue": None,
-        "notes": "No libFuzzer target in fuzz/ (keep fuzz/ unsafe-free; separate or safe wrapper).",
+        "notes": "Covered by fuzz_wasm_ffi_py via safe libimg_ffi::boundary validators (fuzz/ stays unsafe-free) plus extern \"C\" replay in fuzz_ffi_regressions.",
     },
     {
         "id": "py_pyo3_boundary",
@@ -414,7 +428,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "PyO3 / PEP 3118 buffer-protocol conversion boundary",
         "markers": ("libimg_py",),
         "issue": None,
-        "notes": "No libFuzzer target in fuzz/.",
+        "notes": "Covered by fuzz_wasm_ffi_py via safe PyO3 module registration & memoryview buffer-protocol export.",
     },
 )
 
@@ -469,6 +483,23 @@ VARIANT_CHECKS: tuple[dict[str, Any], ...] = (
         "target": "wasm32-unknown-unknown",
         "rustflags": "-Ctarget-feature=+simd128",
         "args": ("check", "--locked", "-p", "libimg-simd", "--target", "wasm32-unknown-unknown"),
+    },
+    {
+        "id": "libimg-simd:wasm32-wasip1-simd128-run",
+        "kind": "isa_test",
+        "target": "wasm32-wasip1",
+        "runner_tool": "wasmtime",
+        "rustflags": "-Ctarget-feature=+simd128",
+        "env": {"CARGO_TARGET_WASM32_WASIP1_RUNNER": "wasmtime run --env PROPTEST_CASES=32"},
+        "args": ("test", "--locked", "-p", "libimg-simd", "--target", "wasm32-wasip1", "--test", "simd_parity"),
+    },
+    {
+        "id": "libimg-io:wasm32-wasip1-deflate-run",
+        "kind": "isa_test",
+        "target": "wasm32-wasip1",
+        "runner_tool": "wasmtime",
+        "env": {"CARGO_TARGET_WASM32_WASIP1_RUNNER": "wasmtime run"},
+        "args": ("test", "--locked", "-p", "libimg-io", "--target", "wasm32-wasip1", "--lib", "--test", "deflate_rfc_e2e"),
     },
     {
         "id": "libimg-codec:format_edge_matrix",
@@ -2186,7 +2217,15 @@ class V8CoverageAccumulator:
         blk_map = self.blocks.get(rel, {})
         cov_bytes = mask.count(1)
         cov_fns = sum(1 for c in fn_map.values() if c > 0)
-        cov_blks = sum(1 for c in blk_map.values() if c > 0)
+        # V8 elides a child range in a snapshot when its count equals its
+        # enclosing range's count, so a sub-range emitted with count=0 in a
+        # partial snapshot (e.g. an isolated error-path page) is still covered
+        # when every UTF-16 code unit of [s, e) was executed in the merged mask.
+        cov_blks = sum(
+            1
+            for (s, e), c in blk_map.items()
+            if c > 0 or (0 <= s < e <= len(mask) and 0 not in mask[s:e])
+        )
         uncov_named = sorted({name for (name, _, _), c in fn_map.items() if c == 0 and name})
         return {
             "bytes": metric_obj(cov_bytes, len(mask)),
@@ -2621,10 +2660,14 @@ _CRAWL_ROUTE_JS = r"""
       }
     } else {
       const orig = inp.value;
-      inp.value = 'png';
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      inp.dispatchEvent(new Event('change', { bubbles: true }));
-      await waitReady();
+      for (const probe of ['png', '__no_match_xyz__']) {
+        const cur = document.querySelectorAll('#view-root input')[i];
+        if (!cur) break;
+        cur.value = probe;
+        cur.dispatchEvent(new Event('input', { bubbles: true }));
+        cur.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitReady();
+      }
       const back = document.querySelectorAll('#view-root input')[i];
       if (back) {
         back.value = orig;
@@ -2684,7 +2727,7 @@ _CRAWL_ROUTE_JS = r"""
     clicked++;
   }
 
-  // 4b. If the view renders expandable table rows (tr[role="button"]), toggle the first row open & closed.
+  // 4b. If the view renders expandable table rows (tr[role="button"]), toggle via click & keyboard (Enter/Space/Escape).
   const firstRow = document.querySelector('#view-root tr[role="button"]');
   if (firstRow && isVisible(firstRow)) {
     const rk = `${routeKey}|tr-expand|first`;
@@ -2696,10 +2739,17 @@ _CRAWL_ROUTE_JS = r"""
       rowAgain.click();
       await waitReady();
     }
+    for (const key of ['Enter', ' ', 'Escape']) {
+      const rKey = document.querySelector('#view-root tr[role="button"]');
+      if (rKey) {
+        rKey.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+        await waitReady();
+      }
+    }
     stats.toggles.e.add(rk);
   }
 
-  // 5. Inspect SVG/canvas charts and hover sample interactive marks for tooltips.
+  // 5. Inspect SVG/canvas charts and hover interactive data markers (prioritizing .svg-clickable) for tooltips.
   const charts = Array.from(document.querySelectorAll('#view-root svg, #view-root canvas'));
   for (let i = 0; i < charts.length; i++) {
     const ch = charts[i];
@@ -2708,7 +2758,10 @@ _CRAWL_ROUTE_JS = r"""
     const rect = ch.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
       if (ch.tagName.toLowerCase() === 'svg') {
-        const marks = Array.from(ch.querySelectorAll('circle, rect, polygon, path, text')).slice(0, 12);
+        const marks = Array.from(new Set([
+          ...ch.querySelectorAll('.svg-clickable, .pareto-marker, .pareto-label, circle, polygon'),
+          ...ch.querySelectorAll('rect, path, text'),
+        ])).slice(0, 80);
         for (const mk of marks) {
           const mr = mk.getBoundingClientRect();
           const opts = { bubbles: true, clientX: mr.left + mr.width / 2, clientY: mr.top + mr.height / 2 };
@@ -2718,6 +2771,16 @@ _CRAWL_ROUTE_JS = r"""
         }
       }
       stats.charts.e.add(k);
+    }
+  }
+  // 5b. Exercise click-to-navigate on the first clickable SVG marker (after inspecting all charts), then restore route.
+  const clickableMark = document.querySelector('#view-root svg circle.svg-clickable, #view-root svg .svg-clickable');
+  if (clickableMark) {
+    clickableMark.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await sleep(20);
+    if (window.location.hash !== baseHash) {
+      window.location.hash = baseHash;
+      await waitReady();
     }
   }
 
@@ -2736,6 +2799,413 @@ _CRAWL_ROUTE_JS = r"""
   };
 })
 """
+
+
+def _synthetic_legacy_dashboard_payload(with_sota: bool) -> dict[str, Any]:
+    """Minimal synthetic legacy inline `data.json` exercising fallback, edge, and empty branches."""
+    reg = [
+        {"trial_id": "t_bad", "valid_for_ranking": False, "src_mp_s": 0, "git_sha": "aaa", "trial_date_utc": "2026-01-01"},
+        {"trial_id": "t_lib", "valid_for_ranking": True, "src_mp_s": 100.0, "median_ns": 1000, "git_sha": "aaa1111", "trial_date_utc": "2026-01-01T00:00:00Z", "run_id": "r1", "binary_id": "b1", "library_name": "libimg"},
+        {"trial_id": "t_lib", "valid_for_ranking": True, "src_mp_s": 120.0, "median_ns": 800, "git_sha": "bbb2222", "trial_date_utc": "2026-01-02T00:00:00Z", "run_id": "r1", "binary_id": "b1", "library_name": "libimg"},
+        {"trial_id": "t_ref", "valid_for_ranking": True, "src_mp_s": 80.0, "median_ns": 1200, "git_sha": "aaa1111", "trial_date_utc": "2026-01-01T00:00:00Z", "run_id": "r1", "binary_id": "b2", "library_name": "ref"},
+        {"trial_id": "t_ref", "valid_for_ranking": True, "src_mp_s": 85.0, "median_ns": 1150, "git_sha": "bbb2222", "trial_date_utc": "2026-01-02T00:00:00Z", "run_id": "r1", "binary_id": "b2", "library_name": "ref"},
+        {"trial_id": "t_ref2", "valid_for_ranking": True, "src_mp_s": 90.0, "median_ns": 1100, "git_sha": "aaa1111", "trial_date_utc": "2026-01-01T00:00:00Z", "run_id": "r1", "binary_id": "b2", "library_name": "ref"},
+        {"trial_id": "t_ref2", "valid_for_ranking": True, "src_mp_s": 90.0, "median_ns": 1100, "git_sha": "bbb2222", "trial_date_utc": "2026-01-02T00:00:00Z", "run_id": "r1", "binary_id": "b2", "library_name": "ref"},
+    ]
+    if not with_sota:
+        return {"schema_version": "legacy", "regression_series": reg}
+
+    sota: list[dict[str, Any]] = []
+    # 12 tightly clustered Pareto points at identical coordinates to exercise label repulsion.
+    for i in range(12):
+        sota.append({
+            "sota_id": f"cs_cluster_{i}", "run_id": "r1", "git_sha": "bbb2222",
+            "category": "color_science", "workload_id": "demosaic_bayer_512",
+            "input_id": "synth_bayer_512", "engine_id": f"libimg-c{i}" if i % 2 == 0 else f"other-c{i}",
+            "engine_label": f"SynthClusterEngineLongLabel-{i:02d}", "is_libimg": i % 2 == 0,
+            "threads": 1, "median_ns": 1_000_000 + i * 10, "src_mp_s": 2_500_000.0 + i * 100.0,
+            "psnr_db": 40.0 + (i % 3) * 0.001, "parity_status": "verified" if i == 0 else ("within_tol" if i == 1 else "custom_state"),
+        })
+    # Color-science matchup pairing branches (cc24_dcp, highlight_recovery, xtrans 1T fallback, generic fallback).
+    for sid, wl, inp, eid, is_lib, thr, med, ps in [
+        ("m1", "cc24_dcp", "cc24", "libimg-dcp-amaze", True, 1, 500_000, "verified"),
+        ("m2", "cc24_dcp", "cc24", "rawtherapee-dcp", False, 1, 400_000, "verified"),
+        ("m3", "highlight_recovery", "synth_hl_warm_128", "libimg-hl-guided", True, 1, 500_000, "within_tol"),
+        ("m4", "highlight_recovery", "synth_hl_warm_128", "darktable-hl", False, 1, 500_000, "within_tol"),
+        ("m5", "demosaic_xtrans_516", "xt", "libimg-xtrans-mk", True, 1, 500_000, "verified"),
+        ("m6", "demosaic_xtrans_516", "xt", "rawtherapee-xtrans", False, 4, 800_000, "verified"),
+        ("m7", "other_cs", "oc", "libimg-generic", True, 1, 500_000, "verified"),
+        ("m8", "other_cs", "oc", "darktable-generic", False, 1, 600_000, "verified"),
+    ]:
+        sota.append({
+            "sota_id": sid, "run_id": "r1", "git_sha": "bbb2222", "category": "color_science",
+            "workload_id": wl, "input_id": inp, "engine_id": eid, "engine_label": eid,
+            "is_libimg": is_lib, "threads": thr, "median_ns": med, "src_mp_s": 10.0,
+            "parity_status": ps,
+        })
+    # wgpu_tiled with vram_cap_bytes (under & over cap) + unified memory + Apple GPU.
+    for sid, pk, cap, um, umb, apple in [
+        ("wg1", 64 * 1024 * 1024, 128 * 1024 * 1024, True, 16 * 1024**3, True),
+        ("wg2", 160 * 1024 * 1024, 128 * 1024 * 1024, True, 0, False),
+        ("wg3", 32 * 1024 * 1024, 0, False, 0, False),
+    ]:
+        sota.append({
+            "sota_id": sid, "run_id": "r1", "git_sha": "bbb2222", "category": "wgpu_tiled",
+            "workload_id": "tiled_very_long_workload_identifier_for_truncation_check",
+            "input_id": "gfx_50s", "engine_id": "libimg-wgpu", "engine_label": "libimg-wgpu",
+            "is_libimg": True, "threads": 1, "width": 8256, "height": 6192,
+            "median_ns": 2_000_000, "src_mp_s": 25.0, "peak_vram_bytes": pk, "vram_cap_bytes": cap,
+            "memory_architecture": "unified" if um else "discrete",
+            "unified_memory": um, "unified_memory_bytes": umb, "is_apple_gpu": apple,
+            "max_seam_diff": 0.0001, "parity_status": "verified",
+        })
+    # Single JXL row + single AI row to exercise non-empty fallback subtitles.
+    sota.append({
+        "sota_id": "jxl1", "run_id": "r1", "git_sha": "bbb2222", "category": "jxl",
+        "workload_id": "jxl_dec", "input_id": "j1", "engine_id": "libimg-jxl",
+        "engine_label": "libimg-jxl", "is_libimg": True, "threads": 1,
+        "median_ns": 1_000_000, "src_mp_s": 12.0, "parity_status": "verified",
+    })
+    sota.append({
+        "sota_id": "ai1", "run_id": "r1", "git_sha": "bbb2222", "category": "ai",
+        "workload_id": "ai_solo", "input_id": "a1", "engine_id": "libimg-ai",
+        "engine_label": "libimg-ai", "is_libimg": True, "threads": 1,
+        "median_ns": 500_000, "src_mp_s": 1.0, "parity_status": "verified",
+    })
+    return {
+        "schema_version": "legacy",
+        "generated_at_utc": "2026-01-02T00:00:00.123Z",
+        "db_path": "data/benchmarks.sqlite",
+        "runs": [{"run_id": "r1", "suite_id": "s1", "corpus_slice": "synthetic", "git_sha": "bbb2222", "host_env_sha256": "h1", "started_at_utc": "2026-01-02T00:00:00Z"}],
+        "host_envs": [{
+            "host_env_sha256": "h1", "os_kernel": "Linux", "cpu_model": "Synth",
+            "physical_cores": 8, "logical_cores": 8, "ram_bytes": 16 * 1024**3,
+            "cpu_features": [f"f{i}" for i in range(10)],
+            "target_capabilities": {"memory_architecture": "uma", "unified_memory": True, "is_apple_gpu": True},
+            "stream_triad_gb_s": 120.5, "governor": "performance", "allocator": "system",
+        }],
+        "binaries": [
+            {"binary_id": "b1", "binary_sha256": "bs1", "library_name": "libimg", "version": "0.1.0", "tier": "safe"},
+            {"binary_id": "b2", "binary_sha256": "bs2", "library_name": "ref", "version": "1.0.0", "tier": "baseline"},
+        ],
+        "inputs": [{"input_id": "very_long_synthetic_input_identifier_exceeding_label_cap_jpg", "format_family": "jpeg", "size_class": "S2", "corpus_slice": "synthetic"}],
+        "tests": [{"test_id": "ts1", "operation": {"kind": "custom_op"}, "transport_profile": "T_range_http", "threads": 1}],
+        "trials": [
+            {
+                "trial_id": "t1", "run_id": "r1", "test_id": "ts1", "binary_id": "b1", "binary_sha256": "bs1",
+                "input_id": "very_long_synthetic_input_identifier_exceeding_label_cap_jpg",
+                "format_family": "jpeg", "size_class": "S2", "corpus_slice": "synthetic",
+                "transport_profile": "T_range_http", "threads": 1,
+                "valid_for_ranking": False, "invalid_reason": "synthetic warmup outlier",
+                "timing": {"median_ns": 1000, "samples_ns": []},
+                "throughput": {"src_mp_s": 2_500_000.0},
+                "memory": {"vm_hwm_bytes": 1024 * 1024},
+                "energy": {"total_energy_uj": 4200, "edp_j_s": 0.0012},
+                "fidelity": {"passed": True},
+                "pitfall_guards_passed": ["g1"],
+            },
+            {
+                "trial_id": "t2", "run_id": "r1", "test_id": "ts1", "binary_id": "b2", "binary_sha256": "bs2",
+                "input_id": "very_long_synthetic_input_identifier_exceeding_label_cap_jpg",
+                "format_family": "jpeg", "size_class": "S2", "corpus_slice": "synthetic",
+                "transport_profile": "T_range_http", "threads": 1,
+                "valid_for_ranking": True,
+                "timing": {"median_ns": 1000, "samples_ns": [1000, 1000, 1000]},
+                "throughput": {"src_mp_s": 2_500_000.0},
+                "memory": {"vm_hwm_bytes": 1024 * 1024},
+                "fidelity": {"passed": True},
+            },
+        ],
+        "leaderboard": [
+            {"trial_id": "t1", "binary_id": "b1", "input_id": "j1", "format_family": "jpeg", "size_class": "S2", "corpus_slice": "synthetic", "transport_profile": "T_mem", "src_mp_s": 200.0},
+            {"trial_id": "t2", "binary_id": "b2", "input_id": "j2", "format_family": "jpeg", "size_class": "S1", "corpus_slice": "synthetic", "transport_profile": "T_mem", "src_mp_s": 100.0},
+            {"trial_id": "t3", "binary_id": "b1", "input_id": "uialpha_1", "format_family": "png", "size_class": "S1", "corpus_slice": "synthetic", "transport_profile": "T_range_http", "src_mp_s": 50.0},
+            {"trial_id": "t4", "binary_id": "b2", "input_id": "p2", "format_family": "png", "size_class": "S1", "corpus_slice": "synthetic", "transport_profile": "T_range_http", "src_mp_s": 30.0},
+        ],
+        "regression_series": reg,
+        "safety_rows": [
+            {"binary_id": "b1", "input_id": "b1_png_deflate", "bomb_class": "b1_png_deflate", "corpus_slice": "adversarial", "crash_or_ub": True, "leaked_bytes": 0, "budget_honored": True, "fidelity_passed": False},
+            {"binary_id": "b1", "input_id": "b2_extreme_aspect_overflow", "bomb_class": "b2_extreme_aspect_overflow", "corpus_slice": "adversarial", "crash_or_ub": False, "leaked_bytes": 64, "budget_honored": True, "fidelity_passed": False},
+            {"binary_id": "b1", "input_id": "b3_jpeg_scan_bomb", "bomb_class": "b3_jpeg_scan_bomb", "corpus_slice": "adversarial", "crash_or_ub": False, "leaked_bytes": 0, "budget_honored": False, "fidelity_passed": False},
+            {"binary_id": "b1", "input_id": "b99_custom", "bomb_class": "b99_custom", "corpus_slice": "adversarial", "crash_or_ub": False, "leaked_bytes": 0, "budget_honored": True, "fidelity_passed": True},
+        ],
+        "hypothesis_gates": [
+            {"gate_id": "H1", "verdict": "FAIL", "summary": "synth fail"},
+            {"gate_id": "H2", "verdict": "WARN", "summary": "synth warn"},
+        ],
+        "sota_results": sota,
+    }
+
+
+def _run_isolated_ui_edge_probes(
+    cdp: CdpPipeClient,
+    base_url: str,
+    snapshot_v8: Any,
+) -> dict[str, Any]:
+    """Exercise redirect V8 capture, error/retry, empty-state, and data.json fallback
+    branches inside a fresh, isolated CDP BrowserContext after the clean 0-error pass."""
+    ctx_id = cdp.call("Target.createBrowserContext")["browserContextId"]
+    tid: str | None = None
+    sid = ""
+    exceptions: list[str] = []
+    checks: dict[str, bool] = {}
+
+    def _fulfill_json(req_id: str, code: int, body_text: str) -> None:
+        cdp.call(
+            "Fetch.fulfillRequest",
+            {
+                "requestId": req_id,
+                "responseCode": code,
+                "responseHeaders": [
+                    {"name": "Content-Type", "value": "application/json; charset=utf-8"},
+                    {"name": "Cache-Control", "value": "no-store"},
+                ],
+                "body": base64.b64encode(body_text.encode("utf-8")).decode("ascii"),
+            },
+            session_id=sid,
+        )
+
+    def _drain(handler: Any = None) -> list[dict[str, Any]]:
+        paused: list[dict[str, Any]] = []
+        pending = cdp.events[:]
+        cdp.events.clear()
+        for ev in pending:
+            if ev.get("sessionId") != sid:
+                continue
+            method = ev.get("method")
+            params = ev.get("params") or {}
+            if method == "Runtime.exceptionThrown":
+                det = params.get("exceptionDetails") or {}
+                desc = (det.get("exception") or {}).get("description") or det.get("text") or "exception"
+                exceptions.append(str(desc)[:300])
+            elif method == "Fetch.requestPaused":
+                if handler is not None:
+                    handler(params)
+                else:
+                    paused.append(params)
+        return paused
+
+    def _wait_with_fetch(predicate: str, handler: Any, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _drain(handler)
+            try:
+                if cdp.eval_js(sid, predicate, await_promise=False, timeout=5.0):
+                    _drain(handler)
+                    return
+            except (RuntimeError, TimeoutError):
+                pass
+            cdp.pump_events(0.03)
+        raise TimeoutError(f"isolated UI probe timed out waiting for: {predicate}")
+
+    def _capture_redirect(src_path: str, pause_pattern: str) -> bool:
+        cdp.call("Page.navigate", {"url": "about:blank"}, session_id=sid)
+        cdp.call("Fetch.enable", {"patterns": [{"urlPattern": pause_pattern, "resourceType": "Document"}]}, session_id=sid)
+        cdp.call("Page.navigate", {"url": f"{base_url}{src_path}"}, session_id=sid)
+        held: list[str] = []
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not held:
+            cdp.pump_events(0.03)
+            for p in _drain():
+                held.append(p["requestId"])
+        # Fulfill intercepted redirect navigations with 204 No Content so Chrome
+        # cancels the pending navigation without unloading the source document,
+        # keeping the renderer unblocked and its V8 execution context intact.
+        for rid in held:
+            try:
+                cdp.call("Fetch.fulfillRequest", {"requestId": rid, "responseCode": 204}, session_id=sid)
+            except RuntimeError:
+                pass
+        cdp.pump_events(0.05)
+        for p in _drain():
+            held.append(p["requestId"])
+            try:
+                cdp.call("Fetch.fulfillRequest", {"requestId": p["requestId"], "responseCode": 204}, session_id=sid)
+            except RuntimeError:
+                pass
+        snapshot_v8(sid)
+        cdp.call("Fetch.disable", session_id=sid)
+        return bool(held)
+
+    try:
+        tid = cdp.call("Target.createTarget", {"url": "about:blank", "browserContextId": ctx_id})["targetId"]
+        sid = cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+        for domain in ("Page", "Runtime", "Profiler"):
+            cdp.call(f"{domain}.enable", session_id=sid)
+        cdp.call("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True}, session_id=sid)
+
+        # 1. Capture api/redirect.js (with & without hash) and landing.js (hash redirect) via Fetch.enable pause.
+        log("ui: isolated context — capturing Fetch-paused redirects & error/retry/fallback branches")
+        checks["redirect_api_hash"] = _capture_redirect("/api/#top", f"{base_url}/api/libimg/*")
+        checks["redirect_api_empty"] = _capture_redirect("/api/", f"{base_url}/api/libimg/*")
+        checks["redirect_landing_hash"] = _capture_redirect("/#/overview", f"{base_url}/bench/*")
+
+        # 2. Seed saved localStorage theme and test sota-meta.json 500 + data.json invalid-root + empty + legacy fallbacks.
+        cdp.call("Fetch.enable", {"patterns": [{"urlPattern": f"{base_url}/bench/*.json"}]}, session_id=sid)
+
+        def _nav_bench(url_suffix: str, handler: Any, ready_pred: str) -> None:
+            cdp.call("Page.navigate", {"url": "about:blank"}, session_id=sid)
+            _drain(handler)
+            cdp.call("Page.navigate", {"url": f"{base_url}/bench/{url_suffix}"}, session_id=sid)
+            _wait_with_fetch(ready_pred, handler)
+
+        # 2a. HTTP 500 on sota-meta.json -> Error pill + visible #error-banner.
+        def _h_500(p: dict[str, Any]) -> None:
+            _fulfill_json(p["requestId"], 500, "{}")
+
+        _nav_bench("", _h_500, "document.getElementById('status-pill')?.textContent?.trim() === 'Error'")
+        checks["meta_500_error_banner"] = bool(cdp.eval_js(sid, "!document.getElementById('error-banner')?.hidden"))
+        cdp.eval_js(sid, "window.localStorage.setItem('libimg_dash_theme', 'dark')")
+        snapshot_v8(sid)
+
+        # 2b. 404 sota-meta.json -> data.json fallback with invalid JSON root (`null`).
+        def _h_null(p: dict[str, Any]) -> None:
+            url = p["request"]["url"]
+            if url.endswith("/sota-meta.json"):
+                _fulfill_json(p["requestId"], 404, "{}")
+            else:
+                _fulfill_json(p["requestId"], 200, "null")
+
+        _nav_bench("", _h_null, "document.getElementById('status-pill')?.textContent?.trim() === 'Error'")
+        checks["data_json_null_rejected"] = bool(
+            cdp.eval_js(sid, "document.getElementById('error-banner')?.textContent?.includes('JSON object')")
+        )
+        snapshot_v8(sid)
+
+        # 2c. 404 sota-meta.json -> data.json fallback with empty `{}` (all empty-state & not-found branches).
+        def _make_data_handler(payload_json: str) -> Any:
+            def _h(p: dict[str, Any]) -> None:
+                url = p["request"]["url"]
+                if url.endswith("/sota-meta.json"):
+                    _fulfill_json(p["requestId"], 404, "{}")
+                elif url.endswith("/data.json"):
+                    _fulfill_json(p["requestId"], 200, payload_json)
+                else:
+                    cdp.call("Fetch.continueRequest", {"requestId": p["requestId"]}, session_id=sid)
+            return _h
+
+        h_empty = _make_data_handler("{}")
+        _nav_bench("", h_empty, "document.getElementById('status-pill')?.textContent?.trim() === 'Ready'")
+        for h in [
+            *(f"#/{r}" for r in PRIMARY_DASHBOARD_ROUTES),
+            "#/",
+            "#/trial/%E0%A4%A",
+            "#/trial/missing-trial",
+            "#/run/missing-run",
+            "#/library/missing-lib",
+        ]:
+            cdp.eval_js(sid, f"window.location.hash = {json.dumps(h)}")
+            cdp.pump_events(0.03)
+            _drain(h_empty)
+        checks["data_json_empty_fallback"] = True
+        snapshot_v8(sid)
+
+        # 2d. Legacy data.json with regression_series only (no sota_results) -> L664 + L5022.
+        h_reg = _make_data_handler(json.dumps(_synthetic_legacy_dashboard_payload(False)))
+        _nav_bench("#/overview", h_reg, "document.getElementById('status-pill')?.textContent?.trim() === 'Ready'")
+        cdp.pump_events(0.05)
+        snapshot_v8(sid)
+
+        # 2e. Legacy data.json with inline sota_results, overlapping Pareto points, VRAM caps, trials, safety outcomes.
+        h_leg = _make_data_handler(json.dumps(_synthetic_legacy_dashboard_payload(True)))
+        _nav_bench("#/overview", h_leg, "document.getElementById('status-pill')?.textContent?.trim() === 'Ready'")
+        for h in [
+            "#/color", "#/leaderboard", "#/wasm", "#/cut", "#/compare", "#/safety",
+            "#/run/r1", "#/trial/t1?run=r1", "#/trial/t2", "#/library/b1",
+        ]:
+            cdp.eval_js(sid, f"window.location.hash = {json.dumps(h)}")
+            cdp.pump_events(0.03)
+            _drain(h_leg)
+        checks["data_json_legacy_inline"] = True
+        snapshot_v8(sid)
+
+        # 2f. Real sota-meta.json with injected trials.json (500 -> null -> OK) and sota-run (500 -> {} -> OK) Retry flows.
+        trials_hits = 0
+        sota_hits = 0
+        sota_phase = 0  # 0 -> HTTP 500, 1 -> invalid {}, 2 -> pass-through (safe under parallel shard fetches)
+
+        def _h_retry(p: dict[str, Any]) -> None:
+            nonlocal trials_hits, sota_hits
+            url = p["request"]["url"]
+            if url.endswith("/trials.json"):
+                trials_hits += 1
+                if trials_hits == 1:
+                    _fulfill_json(p["requestId"], 500, "{}")
+                    return
+                if trials_hits == 2:
+                    _fulfill_json(p["requestId"], 200, "null")
+                    return
+            elif "/sota-run-" in url or "/sota-runs/" in url:
+                sota_hits += 1
+                if sota_phase == 0:
+                    _fulfill_json(p["requestId"], 500, "{}")
+                    return
+                if sota_phase == 1:
+                    _fulfill_json(p["requestId"], 200, "{}")
+                    return
+            cdp.call("Fetch.continueRequest", {"requestId": p["requestId"]}, session_id=sid)
+
+        _nav_bench("#/cut", _h_retry, "document.getElementById('view-root')?.textContent?.includes('Failed to load historical trials')")
+        cdp.eval_js(sid, "document.querySelector('#view-root button.btn-primary')?.click()")
+        _wait_with_fetch("document.getElementById('view-root')?.textContent?.includes('JSON object')", _h_retry)
+        cdp.eval_js(sid, "document.querySelector('#view-root button.btn-primary')?.click()")
+        _wait_with_fetch("Boolean(document.querySelector('#view-root select'))", _h_retry)
+        checks["trials_error_retry"] = trials_hits >= 3
+
+        # Exercise sota-run error + Retry on #/leaderboard (either triggered directly
+        # when #/leaderboard fetches a non-inline run shard, or after switching runs).
+        cdp.eval_js(sid, "window.location.hash = '#/leaderboard'")
+        _wait_with_fetch(
+            "Boolean(document.querySelector('#view-root select')) || "
+            "Boolean(document.getElementById('view-root')?.textContent?.includes('Failed to load SOTA run telemetry'))",
+            _h_retry,
+        )
+        triggered = bool(
+            cdp.eval_js(
+                sid,
+                "Boolean(document.getElementById('view-root')?.textContent?.includes('Failed to load SOTA run telemetry'))",
+                await_promise=False,
+            )
+        )
+        if not triggered:
+            triggered = bool(
+                cdp.eval_js(
+                    sid,
+                    """(() => {
+                      const sels = Array.from(document.querySelectorAll('#view-root select'));
+                      for (const s of sels) {
+                        const alt = Array.from(s.options).find(o => o.value && o.value !== s.value && o.value.startsWith('run-'));
+                        if (alt) { s.value = alt.value; s.dispatchEvent(new Event('change', { bubbles: true })); return true; }
+                      }
+                      return false;
+                    })()""",
+                )
+            )
+        if triggered:
+            _wait_with_fetch("document.getElementById('view-root')?.textContent?.includes('Failed to load SOTA run telemetry')", _h_retry)
+            sota_phase = 1
+            cdp.eval_js(sid, "document.querySelector('#view-root button.btn-primary')?.click()")
+            _wait_with_fetch("document.getElementById('view-root')?.textContent?.includes('sota_results array')", _h_retry)
+            sota_phase = 2
+            cdp.eval_js(sid, "document.querySelector('#view-root button.btn-primary')?.click()")
+            _wait_with_fetch("Boolean(document.querySelector('#view-root table'))", _h_retry)
+        checks["sota_run_error_retry"] = bool(triggered and sota_hits >= 3)
+
+        snapshot_v8(sid)
+        cdp.call("Fetch.disable", session_id=sid)
+        cdp.call("Profiler.stopPreciseCoverage", session_id=sid)
+        _drain()
+    finally:
+        if tid is not None:
+            try:
+                cdp.call("Target.closeTarget", {"targetId": tid})
+            except Exception:
+                pass
+        try:
+            cdp.call("Target.disposeBrowserContext", {"browserContextId": ctx_id})
+        except Exception:
+            pass
+    return {"checks": checks, "exceptions": exceptions}
 
 
 def run_ui_pillar(
@@ -3016,7 +3486,14 @@ def run_ui_pillar(
         routes_visited.add("/#/overview->redirect")
         _snapshot_v8(sid)
 
-        # 4. Theme toggle (real #theme-toggle button click, verifying data-theme flips).
+        # 4. System color-scheme listener (before explicit toggle) + real #theme-toggle button click.
+        for scheme in ("dark", "light"):
+            cdp.call(
+                "Emulation.setEmulatedMedia",
+                {"features": [{"name": "prefers-color-scheme", "value": scheme}]},
+                session_id=sid,
+            )
+            cdp.pump_events(0.02)
         dom_disc["toggles"].add("header|button|theme-toggle")
         t_before = cdp.eval_js(sid, "document.documentElement.getAttribute('data-theme')")
         if t_before in UI_THEMES:
@@ -3113,7 +3590,13 @@ def run_ui_pillar(
 
         cdp.pump_events(0.1)
         _collect_events()
+        clean_http_errors = list(http_errors)
         cdp.call("Profiler.stopPreciseCoverage", session_id=sid)
+        cdp.call("Target.closeTarget", {"targetId": target_id})
+
+        # 9. Isolated second BrowserContext for Fetch.enable-paused redirects & mocked error/retry/fallback states.
+        # Runs strictly after the clean 0-error pass above is finalized and closed.
+        isolated_probes = _run_isolated_ui_edge_probes(cdp, base_url, _snapshot_v8)
     finally:
         cdp.close()
         server.shutdown()
@@ -3168,8 +3651,21 @@ def run_ui_pillar(
         (wasm_live is not None and (not wasm_live.get("ok") or bool(wasm_live.get("missing"))))
         or (wasm_skip_reason is not None and "failed" in wasm_skip_reason)
     )
-    error_count = len(console_errors) + len(page_exceptions) + len(log_errors) + len(net_errors) + len(http_errors) + len(banner_errors)
-    status = "fail" if (error_count > 0 or wasm_failed) else "pass"
+    isolated_exceptions = isolated_probes["exceptions"]
+    isolated_checks_ok = bool(isolated_probes["checks"]) and all(isolated_probes["checks"].values())
+    error_count = (
+        len(console_errors)
+        + len(page_exceptions)
+        + len(log_errors)
+        + len(net_errors)
+        + len(clean_http_errors)
+        + len(banner_errors)
+    )
+    status = (
+        "fail"
+        if (error_count > 0 or wasm_failed or bool(isolated_exceptions) or not isolated_checks_ok)
+        else "pass"
+    )
 
     return {
         "status": status,
@@ -3189,21 +3685,22 @@ def run_ui_pillar(
             "horizontal_overflows": overflows,
         },
         "wasm_bindings": wasm_out,
+        "isolated_probes": isolated_probes,
         "runtime_errors": {
             "total": error_count,
             "console_errors": console_errors,
             "page_exceptions": page_exceptions,
             "log_errors": log_errors,
             "network_errors": net_errors,
-            "http_errors": http_errors,
+            "http_errors": clean_http_errors,
             "error_banners": banner_errors,
         },
         "receipts": receipts,
         "notes": (
-            "V8 precise coverage merges snapshots taken before each navigation; scripts that "
-            "immediately execute window.location.replace() (api/redirect.js and the redirect branch "
-            "of landing.js) tear down their V8 execution context before takePreciseCoverage runs, "
-            "while both redirects are verified end-to-end in dom_surface.categories.routes. "
+            "V8 precise coverage merges snapshots from the clean primary pass (0-error /bench/, landing, "
+            "redirects, and WASM smoke) plus a fresh isolated CDP BrowserContext run strictly afterward "
+            "using Fetch.enable to capture api/redirect.js and landing.js before window.location.replace() "
+            "commits and to exercise mocked error/retry, empty-state, and legacy data.json fallback branches. "
             "/api/libimg/index.html is a minimal redirect-target stub (rustdoc is built in CI/Pages)."
         ),
     }
@@ -3473,6 +3970,7 @@ def run_mutants_pillar(
     full: bool,
     diff_path: str,
     jobs_override: str,
+    slice_name: str = "",
 ) -> dict[str, Any]:
     if not tools["cargo_mutants"]:
         return {
@@ -3486,9 +3984,24 @@ def run_mutants_pillar(
         return {"status": "fail", "mode": "live", "reason": "missing .config/mutants.toml"}
 
     mut_cfg = ratchet.get("mutants") or {}
+    if slice_name == "all":
+        base = run_mutants_pillar(
+            root, scratch, toolchain, tools, ratchet,
+            full=False, diff_path="", jobs_override=jobs_override, slice_name="",
+        )
+        for sname in sorted((mut_cfg.get("slices") or {}).keys()):
+            sub = run_mutants_pillar(
+                root, scratch, toolchain, tools, ratchet,
+                full=False, diff_path="", jobs_override=jobs_override, slice_name=sname,
+            )
+            base = merge_mutants_pillars(base, sub)
+        return base
+    if slice_name and not isinstance((mut_cfg.get("slices") or {}).get(slice_name), dict):
+        return {"status": "fail", "mode": "live", "scope": f"slice:{slice_name}", "reason": f"unknown mutants slice: {slice_name}"}
     jobs = int(jobs_override) if jobs_override else min(4, os.cpu_count() or 1)
-    out_dir = scratch / "mutants-out"
-    tmp_dir = scratch / "mutants-tmp"
+    suffix = f"-{slice_name}" if slice_name else ""
+    out_dir = scratch / f"mutants-out{suffix}"
+    tmp_dir = scratch / f"mutants-tmp{suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3525,6 +4038,20 @@ def run_mutants_pillar(
         for f in scope_files:
             cmd.extend(["-f", f])
         cmd.extend(["--in-diff", str(dp)])
+    elif slice_name:
+        slices_cfg = mut_cfg.get("slices") or {}
+        scfg = slices_cfg.get(slice_name)
+        if not isinstance(scfg, dict):
+            return {"status": "fail", "mode": "live", "scope": f"slice:{slice_name}", "reason": f"unknown mutants slice: {slice_name}"}
+        scope = f"slice:{slice_name}"
+        pkg = scfg["package"]
+        test_pkg = scfg.get("test_package", pkg)
+        scope_files = list(scfg.get("files") or [])
+        cmd.extend(["-p", pkg, "--test-package", test_pkg])
+        for f in scope_files:
+            cmd.extend(["-f", f])
+        if scfg.get("re"):
+            cmd.extend(["--re", str(scfg["re"])])
     else:
         scope = "core_slice"
         pkg = mut_cfg.get("package", "libimg-core")
@@ -3581,7 +4108,7 @@ def run_mutants_pillar(
         }
 
     parsed = parse_mutants_outcomes(json.loads(outcomes_path.read_text(encoding="utf-8")))
-    return {
+    res = {
         "status": "pass",
         "mode": "live",
         "scope": scope,
@@ -3592,10 +4119,45 @@ def run_mutants_pillar(
         "receipts": [{"step": f"mutants_{scope}", "command": display_cmd, "exit_code": rc, "duration_s": dur}],
         "notes": (
             "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. "
-            "core_slice runs --test-package libimg-core (crate-local tests; cross-crate tests in libimg are excluded from this slice)."
+            "Scoped slices run crate-local --test-package tests (cross-crate tests in libimg are excluded)."
         ),
         **parsed,
     }
+    if slice_name:
+        res["package"] = (mut_cfg.get("slices") or {})[slice_name]["package"]
+        if (mut_cfg.get("slices") or {})[slice_name].get("re"):
+            res["re"] = str((mut_cfg.get("slices") or {})[slice_name]["re"])
+    return res
+
+
+def merge_mutants_pillars(prev: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge a core_slice mutants pillar with one or more slice:<name> reports."""
+    p_scope = str(prev.get("scope") or "")
+    i_scope = str(incoming.get("scope") or "")
+    if p_scope.startswith("slice:") and not i_scope.startswith("slice:"):
+        return merge_mutants_pillars(incoming, prev)
+    if i_scope.startswith("slice:"):
+        sname = i_scope.split(":", 1)[1]
+        merged = dict(prev)
+        slices = dict(merged.get("slices") or {})
+        if p_scope.startswith("slice:"):
+            psname = p_scope.split(":", 1)[1]
+            slices.setdefault(psname, {k: v for k, v in prev.items() if k != "slices"})
+        slices[sname] = {k: v for k, v in incoming.items() if k != "slices"}
+        for k, v in (incoming.get("slices") or {}).items():
+            slices[k] = v
+        merged["slices"] = {k: slices[k] for k in sorted(slices)}
+        if incoming.get("status") == "fail" or prev.get("status") == "fail":
+            merged["status"] = "fail"
+        return merged
+    if incoming.get("slices") or prev.get("slices"):
+        merged = dict(incoming)
+        slices = {**(prev.get("slices") or {}), **(incoming.get("slices") or {})}
+        merged["slices"] = {k: slices[k] for k in sorted(slices)}
+        if incoming.get("status") == "fail" or prev.get("status") == "fail":
+            merged["status"] = "fail"
+        return merged
+    return incoming
 
 
 # ---------------------------------------------------------------------------
@@ -3758,8 +4320,22 @@ def run_variants_pillar(
                     }
                 )
                 continue
+            req_tool = chk.get("runner_tool")
+            if req_tool and shutil.which(req_tool) is None:
+                skipped += 1
+                results.append(
+                    {
+                        "id": chk["id"],
+                        "kind": chk["kind"],
+                        "status": "skip",
+                        "reason": f"missing runner tool {req_tool}",
+                    }
+                )
+                continue
             cmd = [*cp, *chk["args"]]
             cenv = dict(env)
+            for ek, ev in (chk.get("env") or {}).items():
+                cenv[ek] = ev
             if "rustflags" in chk:
                 cenv.pop("RUSTFLAGS", None)
                 cenv["CARGO_ENCODED_RUSTFLAGS"] = chk["rustflags"]
@@ -3901,6 +4477,21 @@ def validate_ratchet_and_configs(
     for f in (ratchet.get("mutants") or {}).get("files", []):
         if not (root / f).is_file():
             errors.append(f"ratchet mutants.files entry missing on disk: {f}")
+    for sname, scfg in sorted(((ratchet.get("mutants") or {}).get("slices") or {}).items()):
+        if not isinstance(scfg, dict):
+            errors.append(f"ratchet mutants.slices.{sname} must be a table")
+            continue
+        _chk_pct(f"mutants.slices.{sname}.kill_rate_pct", scfg.get("kill_rate_pct"))
+        if not scfg.get("package"):
+            errors.append(f"ratchet mutants.slices.{sname} missing package")
+        for f in scfg.get("files") or []:
+            if not (root / f).is_file():
+                errors.append(f"ratchet mutants.slices.{sname}.files entry missing on disk: {f}")
+        if scfg.get("re"):
+            try:
+                re.compile(str(scfg["re"]))
+            except re.error as exc:
+                errors.append(f"ratchet mutants.slices.{sname}.re invalid regex: {exc}")
 
     # 3b. Verify coverage-and-assurance.yml wasm-bindgen pin(s) match Cargo.lock.
     cov_wf = root / ".github" / "workflows" / "coverage-and-assurance.yml"
@@ -4035,10 +4626,22 @@ def evaluate_ratchet(
     mut = pillars.get("mutants")
     if mut and "kill_rate" in mut:
         rm = ratchet.get("mutants") or {}
-        if mut.get("scope") == "core_slice":
+        mscope = str(mut.get("scope") or "")
+        rslices = rm.get("slices") or {}
+        if mscope == "core_slice":
             _floor("mutants.core_slice.kill_rate", mut["kill_rate"], rm.get("kill_rate_pct"))
-        elif mut.get("scope") == "full":
+        elif mscope == "full":
             _floor("mutants.full.kill_rate", mut["kill_rate"], rm.get("full_kill_rate_pct"))
+        elif mscope.startswith("slice:"):
+            sname = mscope.split(":", 1)[1]
+            if sname in rslices:
+                _floor(f"mutants.slices.{sname}.kill_rate", mut["kill_rate"], rslices[sname].get("kill_rate_pct"))
+        for sname, sv in sorted((mut.get("slices") or {}).items()):
+            if sname in rslices and isinstance(sv, dict):
+                if sv.get("status") == "fail":
+                    failures.append(f"mutants.slices.{sname}: status=fail ({sv.get('reason', 'failed')})")
+                elif "kill_rate" in sv:
+                    _floor(f"mutants.slices.{sname}.kill_rate", sv["kill_rate"], rslices[sname].get("kill_rate_pct"))
 
     var = pillars.get("variants")
     if var and "matrices" in var:
@@ -4155,6 +4758,19 @@ def render_summary_md(report: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    if "mutants" in pillars and pillars["mutants"].get("slices"):
+        lines.append("| Expanded Mutation Slice | Package | Caught | Missed | Timeout | Unviable | Kill Rate |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |")
+        for sname, sv in sorted(pillars["mutants"]["slices"].items()):
+            if "kill_rate" in sv:
+                lines.append(
+                    f"| `{sname}` | `{sv.get('package', '-')}` | {sv['caught']} | {sv['missed']} | "
+                    f"{sv['timeout']} | {sv['unviable']} | {_fmt_m(sv['kill_rate'])} |"
+                )
+            else:
+                lines.append(f"| `{sname}` | `{sv.get('package', '-')}` | - | - | - | - | {sv.get('status', 'fail')} |")
+        lines.append("")
+
     r_fails = (report.get("ratchet") or {}).get("failures") or []
     if r_fails:
         lines.append("### Ratchet Failures")
@@ -4194,6 +4810,11 @@ def run_self_test(root: pathlib.Path) -> int:
     assert s2["bytes"] == {"covered": 7, "total": 10, "percent": 70.0}, s2
     assert s2["functions"] == {"covered": 1, "total": 2, "percent": 50.0}, s2
     assert s2["uncovered_named_functions"] == ["bar"], s2
+    # A count=0 sub-range from a later partial snapshot that was fully covered
+    # (and elided into its parent range) in an earlier snapshot stays covered.
+    acc.add_snapshot("a.js", {"functions": [{"functionName": "", "ranges": [{"startOffset": 0, "endOffset": 10, "count": 1}, {"startOffset": 0, "endOffset": 2, "count": 0}, {"startOffset": 5, "endOffset": 8, "count": 0}]}]})
+    s3 = acc.summarize("a.js")
+    assert s3["blocks"]["covered"] == s2["blocks"]["covered"] + 1, (s2["blocks"], s3["blocks"])
 
     # 2. llvm-cov aggregation excludes external & non-src files and tracks uninstrumented src.
     with tempfile.TemporaryDirectory() as td:
@@ -4381,7 +5002,18 @@ def run_self_test(root: pathlib.Path) -> int:
     )
     assert "Ratchet Failures" in md and "abcdef123456" in md
 
-    print("ok: coverage self-test passed (6/6 test groups)")
+    # 7. Expanded mutation slice merging & ratchet enforcement.
+    m_core = {"mode": "live", "status": "pass", "scope": "core_slice", "kill_rate": metric_obj(9, 10), "caught": 9, "missed": 1, "timeout": 0, "unviable": 0}
+    m_sub = {"mode": "live", "status": "pass", "scope": "slice:ir_dag", "package": "libimg-ir", "kill_rate": metric_obj(7, 10), "caught": 7, "missed": 3, "timeout": 0, "unviable": 0}
+    m_merged = merge_mutants_pillars(m_sub, m_core)
+    assert m_merged["scope"] == "core_slice" and "ir_dag" in m_merged["slices"]
+    m_fb = merge_mutants_pillars(dict(m_merged, status="fail"), dict(m_core, status="pass"))
+    assert m_fb["status"] == "fail" and "ir_dag" in m_fb["slices"]
+    s_fails = evaluate_ratchet({"mutants": m_merged}, {"mutants": {"kill_rate_pct": 85.0, "slices": {"ir_dag": {"kill_rate_pct": 80.0}}}})
+    assert len(s_fails) == 1 and "mutants.slices.ir_dag.kill_rate" in s_fails[0], s_fails
+    assert "Expanded Mutation Slice" in render_summary_md({"git_sha": "abcdef123456", "overall": "fail", "pillars": {"mutants": m_merged}})
+
+    print("ok: coverage self-test passed (7/7 test groups)")
     return 0
 
 
@@ -4398,6 +5030,7 @@ def main(argv: list[str]) -> int:
         run_mutants_s,
         mutants_full_s,
         mutants_diff,
+        mutants_slice,
         mutants_jobs,
         run_variants_s,
         json_out_s,
@@ -4466,8 +5099,10 @@ def main(argv: list[str]) -> int:
             return 2
         for pk, pv in (mdata.get("pillars") or {}).items():
             prev = pillars.get(pk)
+            if pk == "mutants" and prev is not None and prev.get("mode") == "live" and pv.get("mode") == "live":
+                pillars[pk] = merge_mutants_pillars(prev, pv)
             # Prefer live results over static results when merging.
-            if prev is None or pv.get("mode") == "live" or prev.get("mode") != "live":
+            elif prev is None or pv.get("mode") == "live" or prev.get("mode") != "live":
                 pillars[pk] = pv
 
     if run_fast:
@@ -4505,6 +5140,7 @@ def main(argv: list[str]) -> int:
             full=mutants_full,
             diff_path=mutants_diff,
             jobs_override=mutants_jobs,
+            slice_name=mutants_slice,
         )
     if run_variants:
         pillars["variants"] = run_variants_pillar(root, scratch, target_dir, toolchain, tools, live=True)

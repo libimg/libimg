@@ -161,6 +161,10 @@ fn active_isa_is_consistent_and_exhaustive_u8_conversions_are_exact() {
             assert_eq!(isa, SimdIsa::Scalar);
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    assert_eq!(isa, SimdIsa::Neon);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    assert_eq!(isa, SimdIsa::WasmSimd128);
     assert!(matches!(
         isa,
         SimdIsa::Scalar | SimdIsa::Sse42 | SimdIsa::Avx2Fma | SimdIsa::Neon | SimdIsa::WasmSimd128

@@ -1185,6 +1185,23 @@ fn e2e_sof0_sof1_subsampling_and_odd_dims_vs_oracles() {
             }
             ms.extend_from_slice(&[0xFF, 0xD9]);
             assert_eq!(decode_jpeg(&ms, &budget).unwrap().data, base.data);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use libimg_codec::jpeg_codec::{
+                    JpegScale, JpegScaledDecodeOptions, decode_jpeg_scaled,
+                };
+                for scale in [JpegScale::Half, JpegScale::Quarter, JpegScale::Eighth] {
+                    let opts = JpegScaledDecodeOptions {
+                        scale,
+                        apply_orientation: false,
+                    };
+                    let sc = decode_jpeg_scaled(&ms, opts, &budget).unwrap();
+                    assert_eq!(
+                        (sc.spec.width, sc.spec.height),
+                        scale.scaled_dims(u32::from(w), u32::from(h))
+                    );
+                }
+            }
         }
     }
 }

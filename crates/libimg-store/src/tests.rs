@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, mpsc};
 
 use libimg_core::{
     BitDepth, BudgetKind, CfaPattern, ChannelLayout, ImageSpec, ImgError, PixelFormat,
@@ -481,12 +481,11 @@ fn deterministic_fg_write_preempts_inflight_idle_cas() {
     store.hint_prepare(RepKind::Interleaved).unwrap();
 
     // Pause idle worker right after converting epoch 2 and right before CAS publication.
-    let b_entered = Arc::new(Barrier::new(2));
-    let b_proceed = Arc::new(Barrier::new(2));
-    let b_entered_idle = Arc::clone(&b_entered);
-    let b_proceed_idle = Arc::clone(&b_proceed);
-    let hooked_once = Arc::new(AtomicBool::new(false));
-    let hooked_once_idle = Arc::clone(&hooked_once);
+    // Use channels rather than Barriers so an early return or panic disconnects and fails
+    // immediately instead of deadlocking the peer thread.
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+    let hooked_once_idle = Arc::new(AtomicBool::new(false));
 
     let store_idle = store.clone();
     std::thread::scope(|s| {
@@ -494,14 +493,16 @@ fn deterministic_fg_write_preempts_inflight_idle_cas() {
             store_idle
                 .step_idle_sync_internal(100_000, &|| {
                     if !hooked_once_idle.swap(true, Ordering::AcqRel) {
-                        b_entered_idle.wait();
-                        b_proceed_idle.wait();
+                        let _ = entered_tx.send(());
+                        let _ = proceed_rx.recv();
                     }
                 })
                 .unwrap()
         });
 
-        b_entered.wait();
+        entered_rx
+            .recv()
+            .expect("idle sync must reach pre-CAS publication hook");
         // Foreground overwrites with 99 while idle worker holds converted epoch-2 scratch buffer!
         store
             .write_tile(
@@ -510,7 +511,7 @@ fn deterministic_fg_write_preempts_inflight_idle_cas() {
                 TileData::from_u8(vec![99u8; tile_bytes]),
             )
             .unwrap();
-        b_proceed.wait();
+        let _ = proceed_tx.send(());
 
         let report = idle_handle.join().unwrap();
         assert!(report.tiles_aborted_cas >= 1);
