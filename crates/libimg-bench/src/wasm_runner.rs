@@ -343,8 +343,30 @@ pub fn ensure_libimg_wasm_bundle(
         .arg(feat)
         .env("CARGO_TARGET_DIR", &target_dir);
 
+    // Strip host cargo-llvm-cov instrumentation from the nested wasm32-unknown-unknown
+    // build: wasm32 lacks `profiler_builtins`, and coverage flags would skew H7 bundle size.
+    if std::env::var_os("CARGO_LLVM_COV").is_some()
+        || std::env::var_os("__CARGO_LLVM_COV_RUSTC_WRAPPER").is_some()
+    {
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| {
+                k.starts_with("__CARGO_LLVM_COV_") || k.starts_with("CARGO_LLVM_COV")
+            }) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("LLVM_PROFILE_FILE");
+    }
+
     let existing_flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let mut cleaned = existing_flags.trim().to_string();
+    let mut cleaned = existing_flags
+        .replace("-C instrument-coverage", "")
+        .replace("-Cinstrument-coverage", "")
+        .trim()
+        .to_string();
     if !cleaned.is_empty() {
         cleaned.push(' ');
     }

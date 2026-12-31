@@ -51,11 +51,18 @@ fn ensure_built_extension() -> &'static PathBuf {
             .parent()
             .expect("profile dir in target dir")
             .to_path_buf();
-        let (target_dir, target_triple) = match std::env::var_os("CARGO_TARGET_DIR")
+        // Prefer CARGO_LLVM_COV_TARGET_DIR so cargo-llvm-cov's `llvm-cov-target`
+        // subdirectory is never mistaken for a `--target` triple.
+        let (target_dir, target_triple) = match std::env::var_os("CARGO_LLVM_COV_TARGET_DIR")
+            .or_else(|| std::env::var_os("CARGO_TARGET_DIR"))
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
         {
-            Some(td) if profile_parent.parent() == Some(td.as_path()) => {
+            Some(td)
+                if profile_parent.parent() == Some(td.as_path())
+                    && profile_parent.file_name().and_then(|s| s.to_str())
+                        != Some("llvm-cov-target") =>
+            {
                 let triple = profile_parent
                     .file_name()
                     .and_then(|s| s.to_str())

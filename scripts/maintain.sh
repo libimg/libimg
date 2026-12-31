@@ -30,7 +30,8 @@ from the repository root without modifying tracked files or Cargo.lock.
 Modes:
   --fast            Lightweight poll mode (default; no Cargo compilation):
                     GitHub CI/Pages status, GitHub issue/PR intake, clean-room
-                    self-test + scan, test-subset partition, cargo fmt,
+                    self-test + scan, test-subset partition, fast coverage
+                    ratchet & manifest check, cargo fmt,
                     wasm-bindgen CI pin, LIBRARIES.toml schema, read-only
                     SQLite quick_check + docs/benchmarks.md & README parity,
                     relative Markdown links,
@@ -1006,7 +1007,7 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         dl_st, _, dl_det = check_doc_links(troot)
         assert dl_st == "fail" and any("docs/benchmarks.md" in e for e in dl_det["errors"]), dl_det
 
-    # 7. Full-mode clippy/rustdoc command matrix & CI parity (11 + 4*N + 1 steps).
+    # 7. Full-mode clippy/rustdoc command matrix & CI parity (12 + 4*N + 1 steps).
     synth_ci = (
         "      - run: cargo clippy --locked --workspace --all-targets -- -D warnings\n"
         "        # cargo clippy --locked -p ignored\n"
@@ -1036,8 +1037,9 @@ def run_self_test(repo_root: pathlib.Path) -> int:
     assert _strip_local(d_cmds) == ci_doc, (_strip_local(d_cmds), ci_doc)
     for tcs in (["1.93.0"], ["1.93.0", "1.101.0"]):
         plan = build_plan(repo_root, "full", False, "libimg/libimg", "main", tcs)
-        assert len(plan) == 11 + 4 * len(tcs) + 1, (tcs, len(plan))
+        assert len(plan) == 12 + 4 * len(tcs) + 1, (tcs, len(plan))
         by_name = {s["name"]: s["action"] for s in plan}
+        assert "coverage_fast" in by_name, by_name
         for tc in tcs:
             for prof in CLIPPY_PROFILES:
                 assert " ".join(prof) in by_name[f"clippy_{tc}"], (prof, by_name[f"clippy_{tc}"])
@@ -1125,6 +1127,7 @@ def build_plan(
             else "./scripts/check-cleanroom",
         },
         {"name": "test_subset", "action": "./scripts/test-subset --check"},
+        {"name": "coverage_fast", "action": "./scripts/coverage.sh --fast --check --json"},
         {
             "name": "cargo_fmt",
             "action": "cargo fmt --all -- --check (workspace, fuzz/Cargo.toml, "
@@ -1941,6 +1944,14 @@ def main(argv: list[str]) -> int:
     record(
         "test_subset",
         lambda: check_cmd_sequence(root, [["./scripts/test-subset", "--check"]]),
+    )
+    record(
+        "coverage_fast",
+        lambda: check_cmd_sequence(
+            root,
+            [["./scripts/coverage.sh", "--fast", "--check", "--json"]],
+            ok_summary="coverage fast ratchet, configs, baseline & static manifests ok",
+        ),
     )
 
     plugin_manifests = [p.relative_to(root).as_posix() for p in discover_plugin_manifests(root)]

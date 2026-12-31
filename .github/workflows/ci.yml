@@ -42,6 +42,11 @@ jobs:
           ./scripts/test-subset --list
           ./scripts/test-subset --check
 
+      - name: Verify coverage harness & fast ratchet
+        run: |
+          ./scripts/coverage.sh --self-test
+          ./scripts/coverage.sh --fast --check
+
       - name: Check formatting (workspace, fuzz, and standalone plugins)
         run: |
           cargo fmt --all -- --check

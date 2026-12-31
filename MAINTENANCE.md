@@ -401,6 +401,7 @@ least one check failed, `2` = invalid CLI usage or missing Python 3.11+.
 | `cleanroom_self_test` | Yes | Yes | `./scripts/check-cleanroom --self-test`. |
 | `cleanroom` | Yes | Yes | `./scripts/check-cleanroom` in `--fast`; `./scripts/check-cleanroom --check-cargo-tree` in `--full`. |
 | `test_subset` | Yes | Yes | `./scripts/test-subset --check` (domain subsets strictly partition `Cargo.toml` workspace members). |
+| `coverage_fast` | Yes | Yes | `./scripts/coverage.sh --fast --check --json` (zero-compilation script syntax, `configs/coverage-ratchet.toml` & `.config/mutants.toml` validity, `baselines/coverage-baseline.json` consistency, fuzz/variants inventory, and static CLI/UI/WASM manifest ratchet). |
 | `cargo_fmt` | Yes | Yes | `cargo fmt --all -- --check` across workspace, `fuzz/Cargo.toml`, and every `plugins/*/Cargo.toml`. |
 | `wasm_bindgen_pin` | Yes | Yes | `.github/workflows/ci.yml` `wb_ver` matches `Cargo.lock` `wasm-bindgen`. |
 | `libraries_toml` | Yes | Yes | `specs/maintainer/LIBRARIES.toml` schema version, 12 required keys, unique IDs, enum values, `https://` URLs, and ISO-8601 `last_checked`. |

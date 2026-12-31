@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# cargo-mutants configuration for libimg.
+#
+# Note: cargo-mutants auto-loads `.cargo/mutants.toml` by default; invoke with
+# `cargo mutants --config .config/mutants.toml` (scripts/coverage.sh passes this
+# automatically).
+
+# Force a relative `--target-dir=target` inside each cargo-mutants scratch copy
+# so a global `[build] target-dir` in `$HOME/.cargo/config.toml` cannot cause
+# parallel mutant workers to contend on or reuse a shared build directory.
+additional_cargo_args = ["--locked", "--target-dir=target"]
+gitignore = true
+timeout_multiplier = 3.0
+minimum_test_timeout = 45
+
+# Exclude benchmark harness, test-support crate, examples, standalone fuzz/plugin
+# workspaces, and in-crate test modules from mutation runs.
+exclude_globs = [
+    "crates/libimg-bench/**",
+    "crates/libimg-test/**",
+    "crates/*/tests/**",
+    "crates/*/src/tests.rs",
+    "crates/*/src/**/tests.rs",
+    "crates/*/examples/**",
+    "fuzz/**",
+    "plugins/**",
+]
