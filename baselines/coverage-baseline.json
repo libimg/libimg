@@ -1,7 +1,7 @@
 {
   "schema": "libimg.coverage@v1",
-  "generated_at_utc": "2026-12-31T00:23:25Z",
-  "git_sha": "e33a96f60e9f9f2a8395196dd4aff9e1bbc7c530",
+  "generated_at_utc": "2026-12-31T01:16:31Z",
+  "git_sha": "4cac61eed0a4400ffdf25d30cd91f57804e9d96a",
   "overall": "pass",
   "target_pct": 100.0,
   "tools": {
@@ -29,7 +29,7 @@
       "mode": "live",
       "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
       "cargo_llvm_cov": "cargo-llvm-cov 0.9.4",
-      "duration_s": 1063.0,
+      "duration_s": 1237.3,
       "failures": [],
       "notes": "Aggregates crates/<name>/src/**/*.rs only (excludes external crates and tests/). libimg-py/extension-module is excluded from test linking and checked in --variants. Files compiled out by host #[cfg(target_arch)] or opt-in features are listed in uninstrumented_src_files.",
       "receipts": [
@@ -42,9 +42,9 @@
           "step": "workspace",
           "command": "cargo +1.101.0 llvm-cov --locked --no-cfg-coverage --workspace --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 627.3,
+          "duration_s": 769.6,
           "tests": {
-            "passed": 1172,
+            "passed": 1197,
             "failed": 0,
             "ignored": 0
           }
@@ -53,9 +53,9 @@
           "step": "libimg-ai-all-features",
           "command": "LIBIMG_REQUIRE_WGPU=1 cargo +1.101.0 llvm-cov --locked --no-cfg-coverage -p libimg-ai --all-features --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 11.7,
+          "duration_s": 42.6,
           "tests": {
-            "passed": 33,
+            "passed": 36,
             "failed": 0,
             "ignored": 0
           }
@@ -64,7 +64,7 @@
           "step": "libimg-ai-wgpu-simd-parallel",
           "command": "LIBIMG_REQUIRE_WGPU=1 cargo +1.101.0 llvm-cov --locked --no-cfg-coverage -p libimg --features ai,wgpu,simd,parallel --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 106.7,
+          "duration_s": 115.4,
           "tests": {
             "passed": 261,
             "failed": 0,
@@ -75,9 +75,9 @@
           "step": "libimg-bench-ai",
           "command": "LIBIMG_REQUIRE_WGPU=1 cargo +1.101.0 llvm-cov --locked --no-cfg-coverage -p libimg-bench --features ai --no-fail-fast --no-report",
           "exit_code": 0,
-          "duration_s": 279.5,
+          "duration_s": 275.4,
           "tests": {
-            "passed": 95,
+            "passed": 98,
             "failed": 0,
             "ignored": 0
           }
@@ -91,73 +91,73 @@
       "workspace_total": {
         "crate_count": 19,
         "lines": {
-          "covered": 248072,
-          "total": 295073,
-          "percent": 84.07
+          "covered": 249371,
+          "total": 295237,
+          "percent": 84.46
         },
         "functions": {
-          "covered": 13852,
-          "total": 17391,
-          "percent": 79.65
+          "covered": 13940,
+          "total": 17400,
+          "percent": 80.11
         },
         "regions": {
-          "covered": 309462,
-          "total": 376515,
-          "percent": 82.19
+          "covered": 310910,
+          "total": 376764,
+          "percent": 82.52
         }
       },
       "production_total": {
         "crate_count": 18,
         "lines": {
-          "covered": 246639,
-          "total": 293567,
-          "percent": 84.01
+          "covered": 247938,
+          "total": 293731,
+          "percent": 84.41
         },
         "functions": {
-          "covered": 13766,
-          "total": 17300,
-          "percent": 79.57
+          "covered": 13854,
+          "total": 17309,
+          "percent": 80.04
         },
         "regions": {
-          "covered": 307505,
-          "total": 374480,
-          "percent": 82.12
+          "covered": 308953,
+          "total": 374729,
+          "percent": 82.45
         }
       },
       "library_total": {
         "crate_count": 16,
         "lines": {
-          "covered": 215868,
-          "total": 249943,
-          "percent": 86.37
+          "covered": 216527,
+          "total": 250107,
+          "percent": 86.57
         },
         "functions": {
-          "covered": 11930,
-          "total": 14682,
-          "percent": 81.26
+          "covered": 11994,
+          "total": 14691,
+          "percent": 81.64
         },
         "regions": {
-          "covered": 274330,
-          "total": 324915,
-          "percent": 84.43
+          "covered": 275052,
+          "total": 325164,
+          "percent": 84.59
         }
       },
       "cli_total": {
         "crate_count": 2,
         "lines": {
-          "covered": 30771,
+          "covered": 31411,
           "total": 43624,
-          "percent": 70.54
+          "percent": 72.0
         },
         "functions": {
-          "covered": 1836,
+          "covered": 1860,
           "total": 2618,
-          "percent": 70.13
+          "percent": 71.05
         },
         "regions": {
-          "covered": 33175,
+          "covered": 33901,
           "total": 49565,
-          "percent": 66.93
+          "percent": 68.4
         }
       },
       "excluded_external_files": 0,
@@ -166,9 +166,9 @@
         "libimg": {
           "group": "library",
           "lines": {
-            "covered": 6320,
+            "covered": 6323,
             "total": 7192,
-            "percent": 87.88
+            "percent": 87.92
           },
           "functions": {
             "covered": 463,
@@ -223,9 +223,9 @@
             {
               "file": "crates/libimg/src/stream.rs",
               "lines": {
-                "covered": 1073,
+                "covered": 1076,
                 "total": 1237,
-                "percent": 86.74
+                "percent": 86.98
               },
               "functions": {
                 "covered": 51,
@@ -279,19 +279,19 @@
         "libimg-agent": {
           "group": "cli",
           "lines": {
-            "covered": 10441,
+            "covered": 10488,
             "total": 12836,
-            "percent": 81.34
+            "percent": 81.71
           },
           "functions": {
-            "covered": 642,
+            "covered": 643,
             "total": 888,
-            "percent": 72.3
+            "percent": 72.41
           },
           "regions": {
-            "covered": 11430,
+            "covered": 11502,
             "total": 14590,
-            "percent": 78.34
+            "percent": 78.83
           },
           "instrumented_files": 13,
           "total_src_files": 14,
@@ -312,9 +312,9 @@
                 "percent": 73.4
               },
               "regions": {
-                "covered": 1277,
+                "covered": 1278,
                 "total": 1773,
-                "percent": 72.02
+                "percent": 72.08
               }
             },
             {
@@ -348,9 +348,9 @@
                 "percent": 80.0
               },
               "regions": {
-                "covered": 292,
+                "covered": 293,
                 "total": 440,
-                "percent": 66.36
+                "percent": 66.59
               }
             },
             {
@@ -394,19 +394,19 @@
         "libimg-ai": {
           "group": "library",
           "lines": {
-            "covered": 6719,
+            "covered": 6763,
             "total": 8284,
-            "percent": 81.11
+            "percent": 81.64
           },
           "functions": {
-            "covered": 456,
+            "covered": 464,
             "total": 595,
-            "percent": 76.64
+            "percent": 77.98
           },
           "regions": {
-            "covered": 7158,
+            "covered": 7215,
             "total": 9041,
-            "percent": 79.17
+            "percent": 79.8
           },
           "instrumented_files": 13,
           "total_src_files": 13,
@@ -467,29 +467,11 @@
               }
             },
             {
-              "file": "crates/libimg-ai/src/tokenizer.rs",
-              "lines": {
-                "covered": 936,
-                "total": 1166,
-                "percent": 80.27
-              },
-              "functions": {
-                "covered": 58,
-                "total": 81,
-                "percent": 71.6
-              },
-              "regions": {
-                "covered": 966,
-                "total": 1242,
-                "percent": 77.78
-              }
-            },
-            {
               "file": "crates/libimg-ai/src/align.rs",
               "lines": {
-                "covered": 424,
+                "covered": 423,
                 "total": 520,
-                "percent": 81.54
+                "percent": 81.35
               },
               "functions": {
                 "covered": 26,
@@ -497,9 +479,27 @@
                 "percent": 83.87
               },
               "regions": {
-                "covered": 534,
+                "covered": 533,
                 "total": 625,
-                "percent": 85.44
+                "percent": 85.28
+              }
+            },
+            {
+              "file": "crates/libimg-ai/src/tokenizer.rs",
+              "lines": {
+                "covered": 951,
+                "total": 1166,
+                "percent": 81.56
+              },
+              "functions": {
+                "covered": 60,
+                "total": 81,
+                "percent": 74.07
+              },
+              "regions": {
+                "covered": 989,
+                "total": 1242,
+                "percent": 79.63
               }
             }
           ]
@@ -507,19 +507,19 @@
         "libimg-bench": {
           "group": "cli",
           "lines": {
-            "covered": 20330,
+            "covered": 20923,
             "total": 30788,
-            "percent": 66.03
+            "percent": 67.96
           },
           "functions": {
-            "covered": 1194,
+            "covered": 1217,
             "total": 1730,
-            "percent": 69.02
+            "percent": 70.35
           },
           "regions": {
-            "covered": 21745,
+            "covered": 22399,
             "total": 34975,
-            "percent": 62.17
+            "percent": 64.04
           },
           "instrumented_files": 32,
           "total_src_files": 34,
@@ -528,42 +528,6 @@
             "crates/libimg-bench/src/lib.rs"
           ],
           "lowest_files": [
-            {
-              "file": "crates/libimg-bench/src/adapters/masks.rs",
-              "lines": {
-                "covered": 0,
-                "total": 360,
-                "percent": 0.0
-              },
-              "functions": {
-                "covered": 0,
-                "total": 11,
-                "percent": 0.0
-              },
-              "regions": {
-                "covered": 0,
-                "total": 469,
-                "percent": 0.0
-              }
-            },
-            {
-              "file": "crates/libimg-bench/src/adapters/streaming.rs",
-              "lines": {
-                "covered": 8,
-                "total": 138,
-                "percent": 5.8
-              },
-              "functions": {
-                "covered": 1,
-                "total": 11,
-                "percent": 9.09
-              },
-              "regions": {
-                "covered": 5,
-                "total": 124,
-                "percent": 4.03
-              }
-            },
             {
               "file": "crates/libimg-bench/src/adapters/wgpu.rs",
               "lines": {
@@ -603,19 +567,55 @@
             {
               "file": "crates/libimg-bench/src/sota.rs",
               "lines": {
-                "covered": 4724,
+                "covered": 4726,
                 "total": 10027,
-                "percent": 47.11
+                "percent": 47.13
               },
               "functions": {
-                "covered": 198,
+                "covered": 199,
                 "total": 380,
-                "percent": 52.11
+                "percent": 52.37
               },
               "regions": {
-                "covered": 5015,
+                "covered": 5017,
                 "total": 11291,
-                "percent": 44.42
+                "percent": 44.43
+              }
+            },
+            {
+              "file": "crates/libimg-bench/src/wasm_runner.rs",
+              "lines": {
+                "covered": 428,
+                "total": 867,
+                "percent": 49.37
+              },
+              "functions": {
+                "covered": 25,
+                "total": 51,
+                "percent": 49.02
+              },
+              "regions": {
+                "covered": 376,
+                "total": 856,
+                "percent": 43.93
+              }
+            },
+            {
+              "file": "crates/libimg-bench/src/adapters/agent.rs",
+              "lines": {
+                "covered": 128,
+                "total": 248,
+                "percent": 51.61
+              },
+              "functions": {
+                "covered": 8,
+                "total": 18,
+                "percent": 44.44
+              },
+              "regions": {
+                "covered": 120,
+                "total": 259,
+                "percent": 46.33
               }
             }
           ]
@@ -623,19 +623,19 @@
         "libimg-bench-schema": {
           "group": "library",
           "lines": {
-            "covered": 1383,
+            "covered": 1420,
             "total": 1687,
-            "percent": 81.98
+            "percent": 84.17
           },
           "functions": {
-            "covered": 121,
+            "covered": 123,
             "total": 130,
-            "percent": 93.08
+            "percent": 94.62
           },
           "regions": {
-            "covered": 1339,
+            "covered": 1373,
             "total": 1817,
-            "percent": 73.69
+            "percent": 75.56
           },
           "instrumented_files": 5,
           "total_src_files": 6,
@@ -643,24 +643,6 @@
             "crates/libimg-bench-schema/src/error.rs"
           ],
           "lowest_files": [
-            {
-              "file": "crates/libimg-bench-schema/src/bin/libimg-bench-schema.rs",
-              "lines": {
-                "covered": 0,
-                "total": 39,
-                "percent": 0.0
-              },
-              "functions": {
-                "covered": 0,
-                "total": 4,
-                "percent": 0.0
-              },
-              "regions": {
-                "covered": 0,
-                "total": 44,
-                "percent": 0.0
-              }
-            },
             {
               "file": "crates/libimg-bench-schema/src/types.rs",
               "lines": {
@@ -716,6 +698,24 @@
               }
             },
             {
+              "file": "crates/libimg-bench-schema/src/bin/libimg-bench-schema.rs",
+              "lines": {
+                "covered": 37,
+                "total": 39,
+                "percent": 94.87
+              },
+              "functions": {
+                "covered": 2,
+                "total": 4,
+                "percent": 50.0
+              },
+              "regions": {
+                "covered": 34,
+                "total": 44,
+                "percent": 77.27
+              }
+            },
+            {
               "file": "crates/libimg-bench-schema/src/lib.rs",
               "lines": {
                 "covered": 30,
@@ -748,7 +748,7 @@
             "percent": 76.47
           },
           "regions": {
-            "covered": 93554,
+            "covered": 93555,
             "total": 112700,
             "percent": 83.01
           },
@@ -854,19 +854,19 @@
         "libimg-core": {
           "group": "library",
           "lines": {
-            "covered": 3837,
+            "covered": 3899,
             "total": 4575,
-            "percent": 83.87
+            "percent": 85.22
           },
           "functions": {
-            "covered": 314,
+            "covered": 317,
             "total": 357,
-            "percent": 87.96
+            "percent": 88.8
           },
           "regions": {
-            "covered": 4252,
+            "covered": 4321,
             "total": 5251,
-            "percent": 80.98
+            "percent": 82.29
           },
           "instrumented_files": 8,
           "total_src_files": 8,
@@ -875,9 +875,9 @@
             {
               "file": "crates/libimg-core/src/xmp.rs",
               "lines": {
-                "covered": 2400,
+                "covered": 2401,
                 "total": 2988,
-                "percent": 80.32
+                "percent": 80.35
               },
               "functions": {
                 "covered": 156,
@@ -885,53 +885,17 @@
                 "percent": 86.67
               },
               "regions": {
-                "covered": 2862,
+                "covered": 2863,
                 "total": 3659,
-                "percent": 78.22
-              }
-            },
-            {
-              "file": "crates/libimg-core/src/registry.rs",
-              "lines": {
-                "covered": 227,
-                "total": 266,
-                "percent": 85.34
-              },
-              "functions": {
-                "covered": 33,
-                "total": 35,
-                "percent": 94.29
-              },
-              "regions": {
-                "covered": 266,
-                "total": 307,
-                "percent": 86.64
-              }
-            },
-            {
-              "file": "crates/libimg-core/src/metadata.rs",
-              "lines": {
-                "covered": 45,
-                "total": 52,
-                "percent": 86.54
-              },
-              "functions": {
-                "covered": 8,
-                "total": 8,
-                "percent": 100.0
-              },
-              "regions": {
-                "covered": 40,
-                "total": 47,
-                "percent": 85.11
+                "percent": 78.25
               }
             },
             {
               "file": "crates/libimg-core/src/sidecar.rs",
               "lines": {
-                "covered": 344,
+                "covered": 345,
                 "total": 388,
-                "percent": 88.66
+                "percent": 88.92
               },
               "functions": {
                 "covered": 28,
@@ -939,17 +903,17 @@
                 "percent": 77.78
               },
               "regions": {
-                "covered": 329,
+                "covered": 330,
                 "total": 400,
-                "percent": 82.25
+                "percent": 82.5
               }
             },
             {
               "file": "crates/libimg-core/src/spec.rs",
               "lines": {
-                "covered": 279,
+                "covered": 284,
                 "total": 307,
-                "percent": 90.88
+                "percent": 92.51
               },
               "functions": {
                 "covered": 40,
@@ -957,9 +921,45 @@
                 "percent": 86.96
               },
               "regions": {
-                "covered": 252,
+                "covered": 257,
                 "total": 294,
-                "percent": 85.71
+                "percent": 87.41
+              }
+            },
+            {
+              "file": "crates/libimg-core/src/budget.rs",
+              "lines": {
+                "covered": 359,
+                "total": 381,
+                "percent": 94.23
+              },
+              "functions": {
+                "covered": 27,
+                "total": 29,
+                "percent": 93.1
+              },
+              "regions": {
+                "covered": 323,
+                "total": 349,
+                "percent": 92.55
+              }
+            },
+            {
+              "file": "crates/libimg-core/src/registry.rs",
+              "lines": {
+                "covered": 265,
+                "total": 266,
+                "percent": 99.62
+              },
+              "functions": {
+                "covered": 35,
+                "total": 35,
+                "percent": 100.0
+              },
+              "regions": {
+                "covered": 306,
+                "total": 307,
+                "percent": 99.67
               }
             }
           ]
@@ -967,19 +967,19 @@
         "libimg-ffi": {
           "group": "library",
           "lines": {
-            "covered": 1067,
+            "covered": 1140,
             "total": 1210,
-            "percent": 88.18
+            "percent": 94.21
           },
           "functions": {
-            "covered": 141,
+            "covered": 150,
             "total": 154,
-            "percent": 91.56
+            "percent": 97.4
           },
           "regions": {
-            "covered": 1251,
+            "covered": 1304,
             "total": 1386,
-            "percent": 90.26
+            "percent": 94.08
           },
           "instrumented_files": 2,
           "total_src_files": 3,
@@ -987,24 +987,6 @@
             "crates/libimg-ffi/src/tests.rs"
           ],
           "lowest_files": [
-            {
-              "file": "crates/libimg-ffi/src/lib.rs",
-              "lines": {
-                "covered": 747,
-                "total": 864,
-                "percent": 86.46
-              },
-              "functions": {
-                "covered": 107,
-                "total": 119,
-                "percent": 89.92
-              },
-              "regions": {
-                "covered": 931,
-                "total": 1034,
-                "percent": 90.04
-              }
-            },
             {
               "file": "crates/libimg-ffi/src/types.rs",
               "lines": {
@@ -1022,25 +1004,43 @@
                 "total": 352,
                 "percent": 90.91
               }
+            },
+            {
+              "file": "crates/libimg-ffi/src/lib.rs",
+              "lines": {
+                "covered": 820,
+                "total": 864,
+                "percent": 94.91
+              },
+              "functions": {
+                "covered": 116,
+                "total": 119,
+                "percent": 97.48
+              },
+              "regions": {
+                "covered": 984,
+                "total": 1034,
+                "percent": 95.16
+              }
             }
           ]
         },
         "libimg-hal": {
           "group": "library",
           "lines": {
-            "covered": 3883,
+            "covered": 3918,
             "total": 4384,
-            "percent": 88.57
+            "percent": 89.37
           },
           "functions": {
-            "covered": 260,
+            "covered": 263,
             "total": 293,
-            "percent": 88.74
+            "percent": 89.76
           },
           "regions": {
-            "covered": 4250,
+            "covered": 4288,
             "total": 4794,
-            "percent": 88.65
+            "percent": 89.45
           },
           "instrumented_files": 3,
           "total_src_files": 4,
@@ -1051,37 +1051,37 @@
             {
               "file": "crates/libimg-hal/src/exec.rs",
               "lines": {
-                "covered": 59,
+                "covered": 65,
                 "total": 84,
-                "percent": 70.24
+                "percent": 77.38
               },
               "functions": {
-                "covered": 12,
+                "covered": 14,
                 "total": 18,
-                "percent": 66.67
+                "percent": 77.78
               },
               "regions": {
-                "covered": 44,
+                "covered": 50,
                 "total": 70,
-                "percent": 62.86
+                "percent": 71.43
               }
             },
             {
               "file": "crates/libimg-hal/src/cpu.rs",
               "lines": {
-                "covered": 1717,
+                "covered": 1746,
                 "total": 2049,
-                "percent": 83.8
+                "percent": 85.21
               },
               "functions": {
-                "covered": 112,
+                "covered": 113,
                 "total": 132,
-                "percent": 84.85
+                "percent": 85.61
               },
               "regions": {
-                "covered": 1715,
+                "covered": 1747,
                 "total": 2093,
-                "percent": 81.94
+                "percent": 83.47
               }
             },
             {
@@ -1117,9 +1117,9 @@
             "percent": 78.74
           },
           "regions": {
-            "covered": 10906,
+            "covered": 10905,
             "total": 13027,
-            "percent": 83.72
+            "percent": 83.71
           },
           "instrumented_files": 14,
           "total_src_files": 16,
@@ -1213,9 +1213,9 @@
                 "percent": 74.78
               },
               "regions": {
-                "covered": 1158,
+                "covered": 1157,
                 "total": 1503,
-                "percent": 77.05
+                "percent": 76.98
               }
             }
           ]
@@ -1338,19 +1338,19 @@
         "libimg-ops": {
           "group": "library",
           "lines": {
-            "covered": 25244,
+            "covered": 25334,
             "total": 28200,
-            "percent": 89.52
+            "percent": 89.84
           },
           "functions": {
-            "covered": 1576,
+            "covered": 1580,
             "total": 1836,
-            "percent": 85.84
+            "percent": 86.06
           },
           "regions": {
-            "covered": 32404,
+            "covered": 32486,
             "total": 37136,
-            "percent": 87.26
+            "percent": 87.48
           },
           "instrumented_files": 23,
           "total_src_files": 23,
@@ -1393,24 +1393,6 @@
               }
             },
             {
-              "file": "crates/libimg-ops/src/lut.rs",
-              "lines": {
-                "covered": 2200,
-                "total": 2633,
-                "percent": 83.55
-              },
-              "functions": {
-                "covered": 149,
-                "total": 205,
-                "percent": 72.68
-              },
-              "regions": {
-                "covered": 2544,
-                "total": 3180,
-                "percent": 80.0
-              }
-            },
-            {
               "file": "crates/libimg-ops/src/contact_sheet.rs",
               "lines": {
                 "covered": 435,
@@ -1444,6 +1426,24 @@
                 "covered": 1874,
                 "total": 2322,
                 "percent": 80.71
+              }
+            },
+            {
+              "file": "crates/libimg-ops/src/icc/parse.rs",
+              "lines": {
+                "covered": 1131,
+                "total": 1323,
+                "percent": 85.49
+              },
+              "functions": {
+                "covered": 54,
+                "total": 88,
+                "percent": 61.36
+              },
+              "regions": {
+                "covered": 1289,
+                "total": 1588,
+                "percent": 81.17
               }
             }
           ]
@@ -1744,19 +1744,19 @@
         "libimg-store": {
           "group": "library",
           "lines": {
-            "covered": 1657,
-            "total": 2005,
-            "percent": 82.64
+            "covered": 1917,
+            "total": 2169,
+            "percent": 88.38
           },
           "functions": {
-            "covered": 133,
-            "total": 191,
-            "percent": 69.63
+            "covered": 150,
+            "total": 200,
+            "percent": 75.0
           },
           "regions": {
-            "covered": 1804,
-            "total": 2224,
-            "percent": 81.12
+            "covered": 2138,
+            "total": 2473,
+            "percent": 86.45
           },
           "instrumented_files": 6,
           "total_src_files": 8,
@@ -1768,19 +1768,19 @@
             {
               "file": "crates/libimg-store/src/rep.rs",
               "lines": {
-                "covered": 340,
+                "covered": 346,
                 "total": 434,
-                "percent": 78.34
+                "percent": 79.72
               },
               "functions": {
-                "covered": 16,
+                "covered": 18,
                 "total": 26,
-                "percent": 61.54
+                "percent": 69.23
               },
               "regions": {
-                "covered": 436,
+                "covered": 443,
                 "total": 559,
-                "percent": 78.0
+                "percent": 79.25
               }
             },
             {
@@ -1802,42 +1802,6 @@
               }
             },
             {
-              "file": "crates/libimg-store/src/store.rs",
-              "lines": {
-                "covered": 744,
-                "total": 898,
-                "percent": 82.85
-              },
-              "functions": {
-                "covered": 45,
-                "total": 78,
-                "percent": 57.69
-              },
-              "regions": {
-                "covered": 746,
-                "total": 942,
-                "percent": 79.19
-              }
-            },
-            {
-              "file": "crates/libimg-store/src/pool.rs",
-              "lines": {
-                "covered": 220,
-                "total": 259,
-                "percent": 84.94
-              },
-              "functions": {
-                "covered": 22,
-                "total": 30,
-                "percent": 73.33
-              },
-              "regions": {
-                "covered": 223,
-                "total": 264,
-                "percent": 84.47
-              }
-            },
-            {
               "file": "crates/libimg-store/src/telemetry.rs",
               "lines": {
                 "covered": 95,
@@ -1853,6 +1817,42 @@
                 "covered": 127,
                 "total": 138,
                 "percent": 92.03
+              }
+            },
+            {
+              "file": "crates/libimg-store/src/store.rs",
+              "lines": {
+                "covered": 975,
+                "total": 1062,
+                "percent": 91.81
+              },
+              "functions": {
+                "covered": 58,
+                "total": 87,
+                "percent": 66.67
+              },
+              "regions": {
+                "covered": 1054,
+                "total": 1191,
+                "percent": 88.5
+              }
+            },
+            {
+              "file": "crates/libimg-store/src/idle_sync.rs",
+              "lines": {
+                "covered": 63,
+                "total": 68,
+                "percent": 92.65
+              },
+              "functions": {
+                "covered": 7,
+                "total": 7,
+                "percent": 100.0
+              },
+              "regions": {
+                "covered": 50,
+                "total": 53,
+                "percent": 94.34
               }
             }
           ]
@@ -1957,19 +1957,19 @@
         "libimg-wasm": {
           "group": "library",
           "lines": {
-            "covered": 1325,
+            "covered": 1380,
             "total": 1659,
-            "percent": 79.87
+            "percent": 83.18
           },
           "functions": {
-            "covered": 143,
+            "covered": 161,
             "total": 206,
-            "percent": 69.42
+            "percent": 78.16
           },
           "regions": {
-            "covered": 1389,
+            "covered": 1444,
             "total": 1821,
-            "percent": 76.28
+            "percent": 79.3
           },
           "instrumented_files": 2,
           "total_src_files": 2,
@@ -1978,37 +1978,37 @@
             {
               "file": "crates/libimg-wasm/src/frames.rs",
               "lines": {
-                "covered": 298,
+                "covered": 311,
                 "total": 388,
-                "percent": 76.8
+                "percent": 80.15
               },
               "functions": {
-                "covered": 34,
+                "covered": 38,
                 "total": 52,
-                "percent": 65.38
+                "percent": 73.08
               },
               "regions": {
-                "covered": 298,
+                "covered": 311,
                 "total": 404,
-                "percent": 73.76
+                "percent": 76.98
               }
             },
             {
               "file": "crates/libimg-wasm/src/lib.rs",
               "lines": {
-                "covered": 1027,
+                "covered": 1069,
                 "total": 1271,
-                "percent": 80.8
+                "percent": 84.11
               },
               "functions": {
-                "covered": 109,
+                "covered": 123,
                 "total": 154,
-                "percent": 70.78
+                "percent": 79.87
               },
               "regions": {
-                "covered": 1091,
+                "covered": 1133,
                 "total": 1417,
-                "percent": 76.99
+                "percent": 79.96
               }
             }
           ]
@@ -2134,7 +2134,7 @@
       "status": "pass",
       "mode": "live",
       "img": {
-        "invocation_count": 128,
+        "invocation_count": 146,
         "subcommands": {
           "covered": 12,
           "total": 12,
@@ -2147,151 +2147,88 @@
           "percent": 100.0
         },
         "global_flags": {
-          "covered": 8,
+          "covered": 11,
           "total": 11,
-          "percent": 72.73
+          "percent": 100.0
         },
         "flags": {
-          "covered": 74,
+          "covered": 109,
           "total": 109,
-          "percent": 67.89
+          "percent": 100.0
         },
         "unique_flags": {
-          "covered": 56,
+          "covered": 77,
           "total": 77,
-          "percent": 72.73
+          "percent": 100.0
         },
         "hidden_flags": [],
-        "unexercised_flags": [
-          "global:--max-bytes-read",
-          "global:--max-height",
-          "global:--timeout-ms",
-          "apply-style:--dcp",
-          "apply-style:--distortion-center",
-          "apply-style:--focal",
-          "apply-style:--homography",
-          "apply-style:--out-format",
-          "apply-style:--output-size",
-          "apply-style:--scale",
-          "convert:--out-format",
-          "diff:--abs-tol",
-          "export:--allow-upscale",
-          "export:--embed-icc",
-          "export:--metadata",
-          "fit-style:--camera-profile",
-          "fit-style:--dcp",
-          "fit-style:--profile-format",
-          "geometry:--filter",
-          "geometry:--focal",
-          "geometry:--keystone-h",
-          "geometry:--offset",
-          "geometry:--out-format",
-          "geometry:--scale",
-          "preview:--inline-base64",
-          "preview:--out-format",
-          "probe:--bracket-ev",
-          "probe:--burst-gap-s",
-          "probe:--burst-hamming",
-          "probe:--cull-edge",
-          "probe:--no-cluster",
-          "probe:--no-cull",
-          "probe:--noise",
-          "probe:--previews",
-          "run:--out-format"
-        ],
+        "unexercised_flags": [],
         "per_subcommand": {
           "apply-style": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 26,
+              "covered": 33,
               "total": 33,
-              "percent": 78.79
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--dcp",
-              "--distortion-center",
-              "--focal",
-              "--homography",
-              "--out-format",
-              "--output-size",
-              "--scale"
-            ]
+            "unexercised_flags": []
           },
           "convert": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 0,
+              "covered": 1,
               "total": 1,
-              "percent": 0.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--out-format"
-            ]
+            "unexercised_flags": []
           },
           "diff": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 0,
+              "covered": 1,
               "total": 1,
-              "percent": 0.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--abs-tol"
-            ]
+            "unexercised_flags": []
           },
           "export": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 7,
+              "covered": 10,
               "total": 10,
-              "percent": 70.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--allow-upscale",
-              "--embed-icc",
-              "--metadata"
-            ]
+            "unexercised_flags": []
           },
           "fit-style": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 8,
+              "covered": 11,
               "total": 11,
-              "percent": 72.73
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--camera-profile",
-              "--dcp",
-              "--profile-format"
-            ]
+            "unexercised_flags": []
           },
           "geometry": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 13,
+              "covered": 19,
               "total": 19,
-              "percent": 68.42
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--filter",
-              "--focal",
-              "--keystone-h",
-              "--offset",
-              "--out-format",
-              "--scale"
-            ]
+            "unexercised_flags": []
           },
           "mcp": {
             "exercised": true,
@@ -2331,14 +2268,11 @@
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 2,
+              "covered": 4,
               "total": 4,
-              "percent": 50.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--inline-base64",
-              "--out-format"
-            ]
+            "unexercised_flags": []
           },
           "probe": {
             "exercised": true,
@@ -2347,72 +2281,56 @@
             ],
             "feature": null,
             "flags": {
-              "covered": 3,
+              "covered": 11,
               "total": 11,
-              "percent": 27.27
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--bracket-ev",
-              "--burst-gap-s",
-              "--burst-hamming",
-              "--cull-edge",
-              "--no-cluster",
-              "--no-cull",
-              "--noise",
-              "--previews"
-            ]
+            "unexercised_flags": []
           },
           "run": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 3,
+              "covered": 4,
               "total": 4,
-              "percent": 75.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--out-format"
-            ]
+            "unexercised_flags": []
           }
         },
         "output_modes": {
           "summary": {
-            "covered": 13,
+            "covered": 17,
             "total": 17,
-            "percent": 76.47
+            "percent": 100.0
           },
           "modes": {
             "human_non_tty": true,
             "human_tty_unit": true,
-            "human_tty_pty_e2e": false,
+            "human_tty_pty_e2e": true,
             "human_no_color_flag": true,
             "human_no_color_env": true,
-            "human_term_dumb_env": false,
+            "human_term_dumb_env": true,
             "agent_flag": true,
             "agent_env_img": true,
             "agent_env_legacy": true,
             "json_flag": true,
             "ndjson_flag": true,
             "format_flag_human": true,
-            "format_flag_json": false,
-            "format_flag_ndjson": false,
+            "format_flag_json": true,
+            "format_flag_ndjson": true,
             "format_env_img": true,
             "format_env_legacy": true,
             "mcp_stdio": true
           },
-          "unexercised": [
-            "format_flag_json",
-            "format_flag_ndjson",
-            "human_term_dumb_env",
-            "human_tty_pty_e2e"
-          ]
+          "unexercised": []
         },
         "env_vars": {
           "summary": {
-            "covered": 11,
+            "covered": 12,
             "total": 12,
-            "percent": 91.67
+            "percent": 100.0
           },
           "vars": {
             "IMG_AGENT": true,
@@ -2426,11 +2344,9 @@
             "IMG_MAX_HEIGHT": true,
             "IMG_TIMEOUT_MS": true,
             "NO_COLOR": true,
-            "TERM": false
+            "TERM": true
           },
-          "unexercised": [
-            "TERM"
-          ]
+          "unexercised": []
         },
         "mcp": {
           "tools": {
@@ -2452,49 +2368,21 @@
           ],
           "unexercised_tools": [],
           "input_schema_properties": {
-            "covered": 114,
+            "covered": 138,
             "total": 138,
-            "percent": 82.61
+            "percent": 100.0
           },
-          "unexercised_properties": [
-            "apply_style.camera_profile",
-            "apply_style.distortion_center",
-            "apply_style.homography",
-            "apply_style.k1",
-            "apply_style.k2",
-            "apply_style.keystone_h",
-            "apply_style.offset",
-            "apply_style.output_size",
-            "apply_style.scale",
-            "fit_style.camera_profile",
-            "fit_style.profile_format",
-            "geometry.distortion_center",
-            "geometry.homography",
-            "geometry.k1",
-            "geometry.k2",
-            "geometry.keystone_h",
-            "geometry.offset",
-            "geometry.output_size",
-            "geometry.scale",
-            "probe.exif",
-            "probe.icc",
-            "probe.no_cull",
-            "probe.previews",
-            "probe.xmp"
-          ]
+          "unexercised_properties": []
         }
       },
       "libimg_bench": {
-        "invocation_count": 24,
+        "invocation_count": 38,
         "subcommands": {
-          "covered": 10,
+          "covered": 12,
           "total": 12,
-          "percent": 83.33
+          "percent": 100.0
         },
-        "unexercised_subcommands": [
-          "simulate",
-          "sync"
-        ],
+        "unexercised_subcommands": [],
         "subcommand_aliases": {
           "covered": 0,
           "total": 0,
@@ -2506,81 +2394,30 @@
           "percent": 100.0
         },
         "flags": {
-          "covered": 48,
+          "covered": 96,
           "total": 96,
-          "percent": 50.0
+          "percent": 100.0
         },
         "unique_flags": {
-          "covered": 33,
+          "covered": 62,
           "total": 62,
-          "percent": 53.23
+          "percent": 100.0
         },
         "hidden_flags": [
           "worker:--exec-mem-trial"
         ],
-        "unexercised_flags": [
-          "ai:--seed",
-          "dashboard:--port",
-          "dashboard:--serve",
-          "doctor:--baselines",
-          "doctor:--bundle",
-          "doctor:--calibrate",
-          "doctor:--hosts",
-          "doctor:--out",
-          "doctor:--quick",
-          "ingest:--run-id",
-          "procure:--asset",
-          "procure:--baselines",
-          "procure:--build",
-          "procure:--emit-inputs",
-          "procure:--out",
-          "procure:--work-dir",
-          "report:--baseline",
-          "report:--comparison-mode",
-          "report:--host-id",
-          "report:--in",
-          "report:--out",
-          "report:--require-all-gates",
-          "report:--strict-single-stratum",
-          "report:--tier",
-          "run:--tier",
-          "simulate:--format",
-          "simulate:--height",
-          "simulate:--list-targets",
-          "simulate:--out",
-          "simulate:--target",
-          "simulate:--width",
-          "sota:--allow-missing",
-          "sota:--caps-out",
-          "sota:--cjxl",
-          "sota:--djxl",
-          "sota:--export-charts-dir",
-          "sota:--gpu-backend",
-          "sota:--host-env-json",
-          "sota:--mt-threads",
-          "sota:--notes",
-          "sync:--bundle",
-          "sync:--cache-dir",
-          "sync:--dry-run",
-          "sync:--hosts",
-          "sync:--manifest",
-          "sync:--remote-dir",
-          "sync:--slice",
-          "worker:--exec-mem-trial"
-        ],
+        "unexercised_flags": [],
         "per_subcommand": {
           "ai": {
             "exercised": true,
             "aliases": [],
             "feature": "ai",
             "flags": {
-              "covered": 8,
+              "covered": 9,
               "total": 9,
-              "percent": 88.89
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--seed"
-            ]
+            "unexercised_flags": []
           },
           "bench": {
             "exercised": true,
@@ -2598,167 +2435,110 @@
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 2,
+              "covered": 4,
               "total": 4,
-              "percent": 50.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--port",
-              "--serve"
-            ]
+            "unexercised_flags": []
           },
           "doctor": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 4,
+              "covered": 10,
               "total": 10,
-              "percent": 40.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--baselines",
-              "--bundle",
-              "--calibrate",
-              "--hosts",
-              "--out",
-              "--quick"
-            ]
+            "unexercised_flags": []
           },
           "ingest": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 2,
+              "covered": 3,
               "total": 3,
-              "percent": 66.67
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--run-id"
-            ]
+            "unexercised_flags": []
           },
           "procure": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 3,
+              "covered": 9,
               "total": 9,
-              "percent": 33.33
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--asset",
-              "--baselines",
-              "--build",
-              "--emit-inputs",
-              "--out",
-              "--work-dir"
-            ]
+            "unexercised_flags": []
           },
           "report": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 4,
+              "covered": 12,
               "total": 12,
-              "percent": 33.33
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--baseline",
-              "--comparison-mode",
-              "--host-id",
-              "--in",
-              "--out",
-              "--require-all-gates",
-              "--strict-single-stratum",
-              "--tier"
-            ]
+            "unexercised_flags": []
           },
           "run": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 12,
+              "covered": 13,
               "total": 13,
-              "percent": 92.31
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--tier"
-            ]
+            "unexercised_flags": []
           },
           "simulate": {
-            "exercised": false,
+            "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 0,
+              "covered": 6,
               "total": 6,
-              "percent": 0.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--format",
-              "--height",
-              "--list-targets",
-              "--out",
-              "--target",
-              "--width"
-            ]
+            "unexercised_flags": []
           },
           "sota": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 10,
+              "covered": 19,
               "total": 19,
-              "percent": 52.63
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--allow-missing",
-              "--caps-out",
-              "--cjxl",
-              "--djxl",
-              "--export-charts-dir",
-              "--gpu-backend",
-              "--host-env-json",
-              "--mt-threads",
-              "--notes"
-            ]
+            "unexercised_flags": []
           },
           "sync": {
-            "exercised": false,
+            "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 0,
+              "covered": 7,
               "total": 7,
-              "percent": 0.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--bundle",
-              "--cache-dir",
-              "--dry-run",
-              "--hosts",
-              "--manifest",
-              "--remote-dir",
-              "--slice"
-            ]
+            "unexercised_flags": []
           },
           "worker": {
             "exercised": true,
             "aliases": [],
             "feature": null,
             "flags": {
-              "covered": 3,
+              "covered": 4,
               "total": 4,
-              "percent": 75.0
+              "percent": 100.0
             },
-            "unexercised_flags": [
-              "--exec-mem-trial"
-            ]
+            "unexercised_flags": []
           }
         }
       },
@@ -2779,13 +2559,13 @@
           "step": "build_img",
           "command": "cargo +1.101.0 build --locked -p libimg-agent --bin img",
           "exit_code": 0,
-          "duration_s": 0.3
+          "duration_s": 52.2
         },
         {
           "step": "build_libimg_bench",
           "command": "cargo +1.101.0 build --locked -p libimg-bench --features ai --bin libimg-bench",
           "exit_code": 0,
-          "duration_s": 64.8
+          "duration_s": 28.4
         },
         {
           "step": "img_mcp_tools_list",
@@ -2798,7 +2578,7 @@
       "status": "pass",
       "mode": "live",
       "chrome": "Google Chrome 159.0.8154.112",
-      "duration_s": 198.0,
+      "duration_s": 161.9,
       "manifest": {
         "primary_routes": [
           "overview",
@@ -2934,19 +2714,19 @@
           },
           "wasm/libimg_wasm.js": {
             "bytes": {
-              "covered": 37067,
+              "covered": 39742,
               "total": 48544,
-              "percent": 76.36
+              "percent": 81.87
             },
             "blocks": {
-              "covered": 105,
-              "total": 197,
-              "percent": 53.3
+              "covered": 118,
+              "total": 213,
+              "percent": 55.4
             },
             "functions": {
-              "covered": 101,
+              "covered": 107,
               "total": 130,
-              "percent": 77.69
+              "percent": 82.31
             },
             "uncovered_named_functions": [
               "WasmDecodedRgba8Finalization",
@@ -2956,14 +2736,10 @@
               "WasmProbeReportFinalization",
               "WasmResourceBudgetFinalization",
               "__wbg___wbindgen_throw_4c88d8bf264fd984",
-              "__wbindgen_generic_0000000000000001",
               "cachedTextEncoder.encodeInto",
-              "develop_camera_raw_to_rgba8",
-              "develop_dng_to_rgba8",
               "expectedResponseType",
               "initSync",
               "register",
-              "takeFromExternrefTable0",
               "unregister"
             ]
           }
@@ -3046,62 +2822,40 @@
           "WasmResourceBudget"
         ],
         "repo_native_direct": {
-          "covered": 35,
+          "covered": 53,
           "total": 74,
-          "percent": 47.3
+          "percent": 71.62
         },
         "repo_native_or_raw": {
-          "covered": 56,
+          "covered": 74,
           "total": 74,
-          "percent": 75.68
+          "percent": 100.0
         },
         "repo_browser_tested": {
-          "covered": 6,
+          "covered": 74,
           "total": 74,
-          "percent": 8.11
+          "percent": 100.0
         },
         "repo_browser_exercised": [
-          "WasmDecodedRgba8.height",
-          "WasmDecodedRgba8.rgba",
-          "WasmDecodedRgba8.width",
-          "WasmEngine.decode_to_rgba8",
-          "WasmEngine.new",
-          "WasmEngine.probe_bytes"
-        ],
-        "unexercised_in_native_or_raw": [
-          "WasmDecodedRgba8.rgba",
-          "WasmEngine.profile_name",
-          "WasmEngine.supported_codecs_json",
-          "WasmImageFrame.rgba",
-          "WasmImageFrame.set_offset",
-          "WasmImageFrame.x_offset",
-          "WasmImageFrame.y_offset",
-          "WasmProbeReport.chunks_or_boxes_inspected",
-          "WasmProbeReport.frames",
-          "WasmProbeReport.metadata_bytes",
-          "WasmProbeReport.progressive_scans",
-          "WasmResourceBudget.max_bytes_read",
-          "WasmResourceBudget.max_decompressed_ratio",
-          "WasmResourceBudget.max_height",
-          "WasmResourceBudget.max_live_bytes",
-          "WasmResourceBudget.max_pixels",
-          "WasmResourceBudget.max_total_bytes",
-          "WasmResourceBudget.max_width"
-        ],
-        "unexercised_in_browser": [
           "WasmDecodedRgba8.color_primaries",
           "WasmDecodedRgba8.format",
           "WasmDecodedRgba8.has_exif",
           "WasmDecodedRgba8.has_gain_map",
           "WasmDecodedRgba8.has_icc_profile",
+          "WasmDecodedRgba8.height",
+          "WasmDecodedRgba8.rgba",
           "WasmDecodedRgba8.take_rgba",
           "WasmDecodedRgba8.transfer_function",
+          "WasmDecodedRgba8.width",
           "WasmEngine.apply_op_chain_rgba8",
           "WasmEngine.decode_frames",
+          "WasmEngine.decode_to_rgba8",
           "WasmEngine.develop_camera_raw_to_rgba8",
           "WasmEngine.develop_dng_to_rgba8",
           "WasmEngine.encode_frames",
           "WasmEngine.encode_from_rgba8",
+          "WasmEngine.new",
+          "WasmEngine.probe_bytes",
           "WasmEngine.profile_name",
           "WasmEngine.supported_codecs_json",
           "WasmImageFrame.blend",
@@ -3158,6 +2912,8 @@
           "probe_bytes",
           "supported_codecs_json"
         ],
+        "unexercised_in_native_or_raw": [],
+        "unexercised_in_browser": [],
         "live_browser": {
           "ok": true,
           "profile": "full_raw_hdr",
@@ -3169,16 +2925,11 @@
           },
           "missing_exports": [],
           "smoke_exercised": {
-            "covered": 70,
+            "covered": 74,
             "total": 74,
-            "percent": 94.59
+            "percent": 100.0
           },
-          "smoke_unexercised": [
-            "WasmEngine.develop_camera_raw_to_rgba8",
-            "WasmEngine.develop_dng_to_rgba8",
-            "develop_camera_raw_to_rgba8",
-            "develop_dng_to_rgba8"
-          ]
+          "smoke_unexercised": []
         }
       },
       "runtime_errors": {
@@ -3200,23 +2951,30 @@
           "step": "build_libimg_wasm",
           "command": "cargo +1.101.0 build --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features full_raw_hdr",
           "exit_code": 0,
-          "duration_s": 0.8
+          "duration_s": 25.9
         },
         {
           "step": "wasm_bindgen",
           "command": "wasm-bindgen <target>/libimg_wasm.wasm --out-dir <scratch>/_site/wasm --target web",
           "exit_code": 0
         }
-      ]
+      ],
+      "notes": "V8 precise coverage merges snapshots taken before each navigation; scripts that immediately execute window.location.replace() (api/redirect.js and the redirect branch of landing.js) tear down their V8 execution context before takePreciseCoverage runs, while both redirects are verified end-to-end in dom_surface.categories.routes. /api/libimg/index.html is a minimal redirect-target stub (rustdoc is built in CI/Pages)."
     },
     "fuzz": {
       "status": "pass",
       "mode": "live",
       "cargo_fuzz": null,
-      "target_count": 5,
-      "total_corpus_seeds": 207,
-      "total_corpus_bytes": 184154,
+      "target_count": 7,
+      "total_corpus_seeds": 246,
+      "total_corpus_bytes": 191202,
       "targets": [
+        {
+          "name": "fuzz_ai_and_ops",
+          "path": "fuzz/fuzz_targets/fuzz_ai_and_ops.rs",
+          "corpus_seeds": 20,
+          "corpus_bytes": 3153
+        },
         {
           "name": "fuzz_decode",
           "path": "fuzz/fuzz_targets/fuzz_decode.rs",
@@ -3236,6 +2994,12 @@
           "corpus_bytes": 38499
         },
         {
+          "name": "fuzz_lut_and_color",
+          "path": "fuzz/fuzz_targets/fuzz_lut_and_color.rs",
+          "corpus_seeds": 19,
+          "corpus_bytes": 3895
+        },
+        {
           "name": "fuzz_pipeline_and_agent",
           "path": "fuzz/fuzz_targets/fuzz_pipeline_and_agent.rs",
           "corpus_seeds": 10,
@@ -3250,6 +3014,8 @@
       ],
       "replay_targets": [
         "libimg-codec:fuzz_regressions",
+        "libimg-ops:fuzz_lut_regressions",
+        "libimg-ai:fuzz_ai_regressions",
         "libimg:fuzz_source_and_ops",
         "libimg-agent:fuzz_mcp_regressions"
       ],
@@ -3259,9 +3025,9 @@
         "libimg-store:fuzz_store"
       ],
       "boundaries": {
-        "covered": 5,
+        "covered": 8,
         "total": 17,
-        "percent": 29.41
+        "percent": 47.06
       },
       "boundary_ledger": [
         {
@@ -3308,25 +3074,25 @@
           "id": "ai_safetensors_and_manifest",
           "crate": "libimg-ai",
           "surface": "SafeTensorsFile::from_bytes, TensorView dequant, ModelManifest JSON",
-          "covered": false,
+          "covered": true,
           "issue": 3,
-          "notes": "Open GitHub Issue #3: header/expansion bombs under tight ResourceBudget."
+          "notes": "Covered by fuzz_ai_and_ops (GitHub Issue #3): header/expansion bombs under tight ResourceBudget."
         },
         {
           "id": "ai_clip_bpe_tokenizer",
           "crate": "libimg-ai",
           "surface": "ClipBpeTokenizer::from_json_vocab_and_merges_str, encode/decode",
-          "covered": false,
+          "covered": true,
           "issue": 3,
-          "notes": "Open GitHub Issue #3: BPE heap-threshold & UTF-8 boundaries."
+          "notes": "Covered by fuzz_ai_and_ops (GitHub Issue #3): BPE heap-threshold & UTF-8 boundaries."
         },
         {
           "id": "ops_lut_parsers",
           "crate": "libimg-ops",
           "surface": "parse_cube_lut, parse_cube_comments, parse_3dl_lut, parse_3dl_shaped_lut, parse_csp_lut",
-          "covered": false,
+          "covered": true,
           "issue": 3,
-          "notes": "Open GitHub Issue #3: .cube/.3dl/.csp shaper & dimension bombs."
+          "notes": "Covered by fuzz_lut_and_color (GitHub Issue #3): .cube/.3dl/.csp shaper & dimension bombs."
         },
         {
           "id": "ops_icc_profile",
@@ -3402,9 +3168,6 @@
         }
       ],
       "uncovered_boundaries": [
-        "ai_safetensors_and_manifest",
-        "ai_clip_bpe_tokenizer",
-        "ops_lut_parsers",
         "ops_icc_profile",
         "core_xmp_and_sidecar",
         "raw_dcp_and_opcodes",
@@ -3415,20 +3178,16 @@
         "ffi_c_abi",
         "py_pyo3_boundary"
       ],
-      "issue_3_open_boundaries": [
-        "ai_safetensors_and_manifest",
-        "ai_clip_bpe_tokenizer",
-        "ops_lut_parsers"
-      ],
+      "issue_3_open_boundaries": [],
       "errors": [],
       "receipts": [
         {
           "step": "fuzz_replay",
           "command": "./scripts/test-subset fuzz-replay",
           "exit_code": 0,
-          "duration_s": 26.0,
+          "duration_s": 56.0,
           "tests": {
-            "passed": 17,
+            "passed": 22,
             "failed": 0,
             "ignored": 0
           }
@@ -3437,7 +3196,7 @@
           "step": "in_crate_fuzz_smoke",
           "command": "cargo +1.101.0 test --locked -p libimg-codec --test adversarial_fuzz -p libimg-io --test fuzz_coalesce -p libimg-store --test fuzz_store",
           "exit_code": 0,
-          "duration_s": 37.5,
+          "duration_s": 22.8,
           "tests": {
             "passed": 11,
             "failed": 0,
@@ -3448,7 +3207,7 @@
           "step": "fuzz_cargo_check",
           "command": "cargo +1.101.0 check --locked --manifest-path fuzz/Cargo.toml --all-targets",
           "exit_code": 0,
-          "duration_s": 30.6
+          "duration_s": 33.2
         }
       ]
     },
@@ -3475,7 +3234,7 @@
           "package": "libimg-ai",
           "test": "vision_pre_post_and_vector",
           "proptest_blocks": 1,
-          "in_test_subset_prop": false
+          "in_test_subset_prop": true
         },
         {
           "id": "libimg-ops:op_matrix_and_proptest",
@@ -3565,12 +3324,10 @@
           "unreferenced": []
         },
         "proptest_registered": {
-          "covered": 5,
+          "covered": 6,
           "total": 6,
-          "percent": 83.33,
-          "unregistered": [
-            "libimg-ai:vision_pre_post_and_vector"
-          ]
+          "percent": 100.0,
+          "unregistered": []
         }
       },
       "planned_checks": [
@@ -3596,7 +3353,7 @@
         "libimg-wgpu:wgpu_graph_and_shaders"
       ],
       "proptest_cases": 64,
-      "duration_s": 265.8,
+      "duration_s": 352.1,
       "execution": {
         "summary": {
           "covered": 26,
@@ -3612,7 +3369,7 @@
             "kind": "proptest",
             "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg --test pipeline_proptest",
             "exit_code": 0,
-            "duration_s": 18.3,
+            "duration_s": 56.4,
             "tests": {
               "passed": 7,
               "failed": 0,
@@ -3625,7 +3382,7 @@
             "kind": "proptest",
             "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-agent --test tool_call_boundary",
             "exit_code": 0,
-            "duration_s": 4.3,
+            "duration_s": 10.3,
             "tests": {
               "passed": 9,
               "failed": 0,
@@ -3638,7 +3395,7 @@
             "kind": "proptest",
             "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-ai --test vision_pre_post_and_vector",
             "exit_code": 0,
-            "duration_s": 4.3,
+            "duration_s": 11.0,
             "tests": {
               "passed": 7,
               "failed": 0,
@@ -3651,7 +3408,7 @@
             "kind": "proptest",
             "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-ops --test op_matrix_and_proptest",
             "exit_code": 0,
-            "duration_s": 3.7,
+            "duration_s": 3.3,
             "tests": {
               "passed": 14,
               "failed": 0,
@@ -3664,7 +3421,7 @@
             "kind": "proptest",
             "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-simd --test simd_parity",
             "exit_code": 0,
-            "duration_s": 2.7,
+            "duration_s": 6.8,
             "tests": {
               "passed": 36,
               "failed": 0,
@@ -3677,7 +3434,7 @@
             "kind": "proptest",
             "command": "PROPTEST_CASES=64 cargo +1.101.0 test --locked -p libimg-store --test proxy_roi_invariants",
             "exit_code": 0,
-            "duration_s": 1.5,
+            "duration_s": 1.1,
             "tests": {
               "passed": 6,
               "failed": 0,
@@ -3690,7 +3447,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --no-default-features",
             "exit_code": 0,
-            "duration_s": 16.6,
+            "duration_s": 15.3,
             "status": "pass"
           },
           {
@@ -3698,7 +3455,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg",
             "exit_code": 0,
-            "duration_s": 9.7,
+            "duration_s": 10.6,
             "status": "pass"
           },
           {
@@ -3706,7 +3463,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --features ai",
             "exit_code": 0,
-            "duration_s": 2.9,
+            "duration_s": 3.3,
             "status": "pass"
           },
           {
@@ -3714,7 +3471,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --features wgpu",
             "exit_code": 0,
-            "duration_s": 17.9,
+            "duration_s": 26.7,
             "status": "pass"
           },
           {
@@ -3722,7 +3479,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg --all-features",
             "exit_code": 0,
-            "duration_s": 23.0,
+            "duration_s": 20.7,
             "status": "pass"
           },
           {
@@ -3730,7 +3487,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-ai --no-default-features",
             "exit_code": 0,
-            "duration_s": 1.9,
+            "duration_s": 2.2,
             "status": "pass"
           },
           {
@@ -3738,7 +3495,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-ai --all-features",
             "exit_code": 0,
-            "duration_s": 7.2,
+            "duration_s": 19.8,
             "status": "pass"
           },
           {
@@ -3770,7 +3527,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-bench --no-default-features",
             "exit_code": 0,
-            "duration_s": 40.2,
+            "duration_s": 36.0,
             "status": "pass"
           },
           {
@@ -3778,7 +3535,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-bench --all-features",
             "exit_code": 0,
-            "duration_s": 33.7,
+            "duration_s": 29.0,
             "status": "pass"
           },
           {
@@ -3786,7 +3543,7 @@
             "kind": "feature",
             "command": "cargo +1.101.0 check --locked -p libimg-py --features extension-module",
             "exit_code": 0,
-            "duration_s": 23.3,
+            "duration_s": 26.8,
             "status": "pass"
           },
           {
@@ -3794,7 +3551,7 @@
             "kind": "target",
             "command": "cargo +1.101.0 check --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features minimal",
             "exit_code": 0,
-            "duration_s": 8.7,
+            "duration_s": 10.3,
             "status": "pass"
           },
           {
@@ -3802,7 +3559,7 @@
             "kind": "target",
             "command": "cargo +1.101.0 check --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features web_default",
             "exit_code": 0,
-            "duration_s": 3.9,
+            "duration_s": 4.6,
             "status": "pass"
           },
           {
@@ -3810,7 +3567,7 @@
             "kind": "target",
             "command": "cargo +1.101.0 check --locked -p libimg-wasm --target wasm32-unknown-unknown --no-default-features --features full_raw_hdr",
             "exit_code": 0,
-            "duration_s": 9.7,
+            "duration_s": 13.6,
             "status": "pass"
           },
           {
@@ -3818,7 +3575,7 @@
             "kind": "isa",
             "command": "cargo +1.101.0 check --locked -p libimg-simd --target aarch64-unknown-linux-gnu",
             "exit_code": 0,
-            "duration_s": 2.4,
+            "duration_s": 3.3,
             "status": "pass"
           },
           {
@@ -3834,7 +3591,7 @@
             "kind": "matrix_test",
             "command": "cargo +1.101.0 test --locked -p libimg-codec --test format_edge_matrix",
             "exit_code": 0,
-            "duration_s": 6.9,
+            "duration_s": 10.7,
             "status": "pass",
             "tests": {
               "passed": 15,
@@ -3847,7 +3604,7 @@
             "kind": "isa_test",
             "command": "cargo +1.101.0 test --locked -p libimg-wgpu --test wgpu_graph_and_shaders",
             "exit_code": 0,
-            "duration_s": 19.2,
+            "duration_s": 26.5,
             "status": "pass",
             "tests": {
               "passed": 5,
@@ -3870,127 +3627,86 @@
       ],
       "cargo_mutants": "cargo-mutants 27.1.0",
       "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-      "duration_s": 145.0,
+      "duration_s": 109.7,
       "receipts": [
         {
           "step": "mutants_core_slice",
           "command": "cargo +1.101.0 mutants --config .config/mutants.toml --colors never --no-shuffle -j 16 -o <scratch>/mutants-out -p libimg-core --test-package libimg-core -f crates/libimg-core/src/budget.rs -f crates/libimg-core/src/error.rs -f crates/libimg-core/src/registry.rs -f crates/libimg-core/src/spec.rs",
           "exit_code": 2,
-          "duration_s": 145.0
+          "duration_s": 109.7
         }
       ],
       "notes": "kill_rate = caught / (caught + missed + timeout); unviable mutants excluded from denominator. core_slice runs --test-package libimg-core (crate-local tests; cross-crate tests in libimg are excluded from this slice).",
       "total": 499,
       "viable": 306,
-      "caught": 104,
-      "missed": 202,
+      "caught": 297,
+      "missed": 9,
       "timeout": 0,
       "unviable": 193,
       "kill_rate": {
-        "covered": 104,
+        "covered": 297,
         "total": 306,
-        "percent": 33.99
+        "percent": 97.06
       },
       "kill_rate_excl_timeout": {
-        "covered": 104,
+        "covered": 297,
         "total": 306,
-        "percent": 33.99
+        "percent": 97.06
       },
       "per_file": {
         "crates/libimg-core/src/budget.rs": {
-          "caught": 57,
-          "missed": 65,
+          "caught": 113,
+          "missed": 9,
           "timeout": 0,
           "unviable": 66,
           "viable": 122,
           "total": 188,
-          "kill_rate_pct": 46.72
+          "kill_rate_pct": 92.62
         },
         "crates/libimg-core/src/error.rs": {
-          "caught": 8,
-          "missed": 24,
+          "caught": 32,
+          "missed": 0,
           "timeout": 0,
           "unviable": 9,
           "viable": 32,
           "total": 41,
-          "kill_rate_pct": 25.0
+          "kill_rate_pct": 100.0
         },
         "crates/libimg-core/src/registry.rs": {
-          "caught": 17,
-          "missed": 53,
+          "caught": 70,
+          "missed": 0,
           "timeout": 0,
           "unviable": 34,
           "viable": 70,
           "total": 104,
-          "kill_rate_pct": 24.29
+          "kill_rate_pct": 100.0
         },
         "crates/libimg-core/src/spec.rs": {
-          "caught": 22,
-          "missed": 60,
+          "caught": 82,
+          "missed": 0,
           "timeout": 0,
           "unviable": 84,
           "viable": 82,
           "total": 166,
-          "kill_rate_pct": 26.83
+          "kill_rate_pct": 100.0
         }
       },
       "survived_sample": [
-        "crates/libimg-core/src/budget.rs:72 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:72 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:10 (): +",
-        "crates/libimg-core/src/budget.rs:11 (): +",
-        "crates/libimg-core/src/budget.rs:11 (): +",
-        "crates/libimg-core/src/budget.rs:10 (): /",
-        "crates/libimg-core/src/budget.rs:10 (): +",
-        "crates/libimg-core/src/budget.rs:10 (): /",
-        "crates/libimg-core/src/budget.rs:10 (): +",
-        "crates/libimg-core/src/budget.rs:11 (): /",
-        "crates/libimg-core/src/budget.rs:72 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:73 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:72 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:73 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:73 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:73 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:79 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:79 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:79 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:79 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:81 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:81 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:81 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:83 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:83 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:83 (ResourceBudget::strict): +",
-        "crates/libimg-core/src/budget.rs:81 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:83 (ResourceBudget::strict): /",
-        "crates/libimg-core/src/budget.rs:95 (ResourceBudget::clamped_for_wasm32): >=",
-        "crates/libimg-core/src/budget.rs:95 (ResourceBudget::clamped_for_wasm32): ==",
-        "crates/libimg-core/src/budget.rs:135 (ResourceBudget::validate): >=",
-        "crates/libimg-core/src/budget.rs:135 (ResourceBudget::validate): ==",
-        "crates/libimg-core/src/budget.rs:177 (ResourceBudget::check_dimensions): >=",
-        "crates/libimg-core/src/budget.rs:154 (ResourceBudget::check_dimensions): >=",
-        "crates/libimg-core/src/budget.rs:154 (ResourceBudget::check_dimensions): ==",
-        "crates/libimg-core/src/budget.rs:161 (ResourceBudget::check_dimensions): >=",
-        "crates/libimg-core/src/budget.rs:196 (ResourceBudget::check_alloc_bytes): ==",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): +",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): /",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): /",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): +",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): +",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): /",
-        "crates/libimg-core/src/budget.rs:204 (ResourceBudget::check_alloc_bytes): <",
-        "crates/libimg-core/src/budget.rs:234 (ResourceBudget::check_spec): <",
-        "crates/libimg-core/src/budget.rs:196 (ResourceBudget::check_alloc_bytes): >=",
-        "crates/libimg-core/src/budget.rs:234 (ResourceBudget::check_spec): ==",
-        "crates/libimg-core/src/budget.rs:234 (ResourceBudget::check_spec): >=",
-        "crates/libimg-core/src/budget.rs:272 (ResourceBudget::check_ifd_entries): >=",
-        "crates/libimg-core/src/budget.rs:284 (ResourceBudget::check_scans): >="
+        "crates/libimg-core/src/budget.rs:95: crates/libimg-core/src/budget.rs:95:32: replace > with >= in ResourceBudget::clamped_for_wasm32",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:37: replace * with / in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:37: replace * with + in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:18: replace >= with < in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:23: replace * with / in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:30: replace * with / in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:23: replace * with + in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:204: crates/libimg-core/src/budget.rs:204:30: replace * with + in ResourceBudget::check_alloc_bytes",
+        "crates/libimg-core/src/budget.rs:234: crates/libimg-core/src/budget.rs:234:23: replace > with >= in ResourceBudget::check_spec"
       ]
     }
   },
   "ratchet": {
     "checked": true,
-    "config": "configs/coverage-ratchet.toml",
+    "config": ".config/coverage-ratchet.toml",
     "failures": []
   }
 }

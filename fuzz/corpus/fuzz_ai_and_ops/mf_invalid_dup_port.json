@@ -1,0 +1,1 @@
+{"name":"dup","weights_sha256":"0000000000000000000000000000000000000000000000000000000000000000","color_encoding":"linear_bgr","inputs":[{"name":"x","shape":[1],"dtype":"F32"},{"name":"x","shape":[2],"dtype":"F32"}],"outputs":[{"name":"y","shape":[1],"dtype":"F32"}]}

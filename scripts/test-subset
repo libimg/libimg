@@ -31,12 +31,15 @@ DIFF_TARGETS=(
 PROP_TARGETS=(
   libimg-ops:op_matrix_and_proptest
   libimg-simd:simd_parity
+  libimg-ai:vision_pre_post_and_vector
   libimg:pipeline_proptest
   libimg-store:proxy_roi_invariants
   libimg-agent:tool_call_boundary
 )
 FUZZ_REPLAY_TARGETS=(
   libimg-codec:fuzz_regressions
+  libimg-ops:fuzz_lut_regressions
+  libimg-ai:fuzz_ai_regressions
   libimg:fuzz_source_and_ops
   libimg-agent:fuzz_mcp_regressions
 )

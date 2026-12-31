@@ -1264,3 +1264,69 @@ fn frames_decode_non_rgba8_rgb8_and_rgba16_enforces_step_budget() {
     assert_eq!(rt_16.frames_slice()[0].rgba_slice(), u8_f0.as_slice());
     assert_eq!(rt_16.frames_slice()[1].rgba_slice(), u8_f1.as_slice());
 }
+
+#[test]
+fn all_wasm_getters_and_browser_fixture_contracts() {
+    let budget = WasmResourceBudget::strict();
+    let expected = ResourceBudget::strict().clamped_for_wasm32();
+    assert_eq!(budget.max_width(), expected.max_width);
+    assert_eq!(budget.max_height(), expected.max_height);
+    assert_eq!(budget.max_pixels(), expected.max_pixels);
+    assert_eq!(budget.max_live_bytes(), expected.max_live_bytes);
+    assert_eq!(budget.max_total_bytes(), expected.max_total_bytes);
+    assert_eq!(
+        budget.max_decompressed_ratio(),
+        expected.max_decompressed_ratio
+    );
+    assert_eq!(budget.max_bytes_read(), expected.max_bytes_read);
+
+    let engine = WasmEngine::with_budget(budget).unwrap();
+    assert_eq!(engine.profile_name(), active_profile_name());
+    assert_eq!(engine.supported_codecs_json(), supported_codecs_json());
+
+    #[cfg(feature = "png")]
+    {
+        let rgba = sample_rgba8(3, 2);
+        let png = engine.encode_from_rgba8_raw(3, 2, &rgba, "png").unwrap();
+        let probe = engine.probe_bytes_raw(&png).unwrap();
+        assert_eq!(probe.frames(), 1);
+        assert_eq!(probe.progressive_scans(), 0);
+        let probe_json: serde_json::Value =
+            serde_json::from_str(&probe.to_json_string().unwrap()).unwrap();
+        assert_eq!(
+            probe.metadata_bytes(),
+            probe_json["metadata_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(probe.metadata_bytes(), 4); // sRGB cICP chunk
+        assert!(probe.chunks_or_boxes_inspected() >= 1);
+
+        let dec = engine.decode_to_rgba8_raw(&png, Some("png")).unwrap();
+        assert_eq!(dec.rgba(), rgba);
+    }
+
+    #[cfg(feature = "frames")]
+    {
+        let rgba = sample_rgba8(2, 2);
+        let mut frame = libimg_wasm::WasmImageFrame::new_raw(2, 2, &rgba, 40).unwrap();
+        assert_eq!((frame.x_offset(), frame.y_offset()), (0, 0));
+        frame.set_offset(5, 7);
+        assert_eq!(frame.x_offset(), 5);
+        assert_eq!(frame.y_offset(), 7);
+        assert_eq!(frame.rgba(), rgba);
+    }
+
+    #[cfg(feature = "dng")]
+    {
+        let dng = include_bytes!("../../../fuzz/corpus/fuzz_dng_parse/dng_uncomp_le.bin");
+        let profile = include_str!("../../../configs/cameras/dng_generic_bayer.toml");
+        let dev = engine.develop_dng_to_rgba8_raw(dng, Some(profile)).unwrap();
+        assert_eq!(dev.format(), "dng");
+        assert!(dev.width() > 0 && dev.height() > 0);
+        assert_eq!(dev.rgba().len(), (dev.width() * dev.height() * 4) as usize);
+        let dev_free = develop_dng_to_rgba8_raw(dng, None, None).unwrap();
+        assert_eq!(
+            (dev_free.width(), dev_free.height()),
+            (dev.width(), dev.height())
+        );
+    }
+}

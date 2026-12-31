@@ -159,6 +159,8 @@ fn ai_bench_cli_json_and_wgpu_smoke_leaves_repo_telemetry_untouched() {
             "0",
             "--mt-threads",
             "2",
+            "--seed",
+            "12345",
             "--format",
             "json",
             "--out",
@@ -171,6 +173,7 @@ fn ai_bench_cli_json_and_wgpu_smoke_leaves_repo_telemetry_untouched() {
     let raw = fs::read_to_string(&out_json).unwrap();
     let report: AiBenchReport = serde_json::from_str(&raw).unwrap();
     assert_eq!(report.schema, AI_BENCH_SCHEMA);
+    assert_eq!(report.seed, 12345);
     for row in &report.rows {
         if let Some(d) = row.max_abs_diff {
             assert!(

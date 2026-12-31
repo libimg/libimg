@@ -1172,3 +1172,224 @@ impl ImageStore {
         Ok(report)
     }
 }
+
+// Appended at EOF so non-test `wasm32` line numbers and codegen stay unchanged (`+0 B`).
+#[cfg(test)]
+mod deterministic_branch_tests {
+    use super::*;
+    use libimg_core::{BudgetKind, PixelFormat};
+    use std::sync::Barrier;
+
+    fn tiny_spec() -> ImageSpec {
+        ImageSpec::new(4, 4, PixelFormat::RGBA8).expect("valid 4x4 RGBA8 spec")
+    }
+
+    fn tiny_data(fill: u8) -> TileData {
+        TileData::U8(Arc::from(vec![fill; 4 * 4 * 4]))
+    }
+
+    fn adaptive_policy() -> IdleSyncPolicy {
+        IdleSyncPolicy::Adaptive {
+            quiet_window_ms: 0,
+            tile_quantum: 4,
+            max_pool_fraction: 1.0,
+        }
+    }
+
+    #[test]
+    fn store_accessors_errors_and_eviction_guards() {
+        let pool = StorePool::with_watermarks(512, 4096).unwrap();
+        assert!(StorePool::with_watermarks(0, 0).is_err());
+        assert!(pool.try_reserve_without_eviction(0, 10));
+        pool.reserve(0).unwrap();
+        pool.release(0);
+        assert!(matches!(
+            pool.reserve(4097),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::LiveBytes,
+                ..
+            })
+        ));
+        pool.reserve(16).unwrap();
+        assert!(!pool.try_reserve_without_eviction(u64::MAX, u64::MAX));
+        pool.release(16);
+
+        // Dropped target is pruned during eviction scan.
+        {
+            let ephemeral = ImageStore::with_pool(tiny_spec(), Arc::clone(&pool)).unwrap();
+            assert_eq!(ephemeral.spec().width, 4);
+            assert!(Arc::ptr_eq(ephemeral.pool(), &pool));
+            assert!(format!("{ephemeral:?}").contains("ImageStoreInner"));
+        }
+        pool.reserve(600).unwrap();
+        assert_eq!(pool.trim_to_soft_watermark(), 0);
+        pool.release(600);
+        assert!(pool.total_bytes_allocated() >= 616);
+        assert_eq!(pool.eviction_count(), 0);
+        assert_eq!(pool.bytes_evicted(), 0);
+
+        let store = ImageStore::with_pool(tiny_spec(), Arc::clone(&pool)).unwrap();
+        let c0 = TileCoord::new(0, 0);
+        assert!(store.read_tile(RepKind::Interleaved, c0).is_err());
+        assert!(
+            store
+                .seed_source_tile(RepKind::Pyramid, c0, tiny_data(1))
+                .is_err()
+        );
+        store
+            .seed_source_tile(RepKind::Interleaved, c0, tiny_data(7))
+            .unwrap();
+        assert!(
+            store
+                .seed_source_tile(RepKind::Interleaved, c0, tiny_data(8))
+                .is_err()
+        );
+        assert!(
+            store
+                .present_mask(c0)
+                .unwrap()
+                .contains(RepKind::Interleaved)
+        );
+
+        let bad_src = FnTileSource(|_| Ok((RepKind::Pyramid, tiny_data(2))));
+        assert_eq!(format!("{bad_src:?}"), "FnTileSource");
+        let bad_store =
+            ImageStore::with_source(tiny_spec(), Arc::clone(&pool), Arc::new(bad_src)).unwrap();
+        assert!(bad_store.read_tile(RepKind::Interleaved, c0).is_err());
+
+        // PoolTarget eviction guards: OOB, locked slot, empty slot, unbacked auth, wrong tier.
+        let inner = &store.inner;
+        assert_eq!(
+            inner.try_evict_entry(
+                99,
+                RepKind::Interleaved,
+                EvictionTier::CleanSecondaryReplica
+            ),
+            0
+        );
+        assert_eq!(
+            inner.try_evict_entry(0, RepKind::Planar, EvictionTier::CleanSecondaryReplica),
+            0
+        );
+        assert_eq!(
+            inner.try_evict_entry(
+                0,
+                RepKind::Interleaved,
+                EvictionTier::UnmodifiedSourceBacked
+            ),
+            0
+        );
+        {
+            let _held = inner.tiles[0].slots[RepKind::Interleaved.index()]
+                .lock()
+                .unwrap();
+            let mut cands = Vec::new();
+            inner.collect_eviction_candidates(&mut cands);
+            assert!(cands.is_empty());
+            assert_eq!(
+                inner.try_evict_entry(0, RepKind::Interleaved, EvictionTier::CleanSecondaryReplica),
+                0
+            );
+        }
+        inner.tiles[0].set_present(RepKind::Planar);
+        let mut cands = Vec::new();
+        inner.collect_eviction_candidates(&mut cands);
+        assert!(cands.is_empty());
+        inner.tiles[0].clear_present(RepKind::Planar);
+
+        let _ = store.read_tile(RepKind::Planar, c0).unwrap();
+        assert_eq!(
+            inner.try_evict_entry(0, RepKind::Planar, EvictionTier::StaleNonAuthoritative),
+            0
+        );
+        store.reset_telemetry();
+        assert_eq!(store.telemetry().cache_misses, 0);
+    }
+
+    #[test]
+    fn store_concurrent_read_and_idle_sync_race_branches_are_deterministic() {
+        let pool = StorePool::with_watermarks(4096, 16_384).unwrap();
+        let store = ImageStore::with_pool(tiny_spec(), Arc::clone(&pool)).unwrap();
+        let c0 = TileCoord::new(0, 0);
+        store
+            .seed_source_tile(RepKind::Interleaved, c0, tiny_data(42))
+            .unwrap();
+        let tile = &store.inner.tiles[0];
+        let p_idx = RepKind::Planar.index();
+
+        // Fast-path view_epoch match whose slot was concurrently cleared falls through cleanly.
+        tile.view_epoch[p_idx].store(1, Ordering::Release);
+        let planar = store.read_tile(RepKind::Planar, c0).unwrap();
+
+        // Slow-path read discovering an already-populated idle-unread slot at cur_auth_e
+        // reuses the existing payload, consumes the idle-unread mark, and releases its reserve.
+        let live_before = pool.live_bytes();
+        tile.view_epoch[p_idx].store(0, Ordering::Release);
+        tile.slot_idle_unread[p_idx].store(true, Ordering::Release);
+        let reused = store.read_tile(RepKind::Planar, c0).unwrap();
+        assert_eq!(reused, planar);
+        assert!(!tile.slot_idle_unread[p_idx].load(Ordering::Acquire));
+        assert_eq!(pool.live_bytes(), live_before);
+        // Repeat with slot_idle_unread == false to cover the already-consumed reuse branch.
+        let reused_again = store.read_tile(RepKind::Planar, c0).unwrap();
+        assert_eq!(reused_again, planar);
+        assert_eq!(pool.live_bytes(), live_before);
+        tile.view_epoch[p_idx].store(1, Ordering::Release);
+
+        // Idle sync deterministic abort paths: zero budget, locked dst slot, view_epoch CAS miss,
+        // stale src payload epoch, and missing src payload.
+        store.set_idle_policy(adaptive_policy()).unwrap();
+        store.hint_prepare(RepKind::Tiled).unwrap();
+        store.advance_idle_clock_ms(10);
+        let t_idx = RepKind::Tiled.index();
+        let zero = store.step_idle_sync(0).unwrap();
+        assert_eq!(zero.tiles_synced, 0);
+
+        {
+            let _dst = tile.slots[t_idx].lock().unwrap();
+            let rep = store.step_idle_sync(100_000).unwrap();
+            assert!(rep.pre_empted);
+            assert_eq!(rep.tiles_aborted_cas, 1);
+        }
+
+        let rep_cas = store
+            .step_idle_sync_with_hook(100_000, &|| {
+                tile.view_epoch[t_idx].store(1, Ordering::Release);
+            })
+            .unwrap();
+        assert_eq!(rep_cas.tiles_aborted_cas, 1);
+        assert_eq!(rep_cas.tiles_synced, 0);
+        tile.view_epoch[t_idx].store(0, Ordering::Release);
+
+        let src_idx = RepKind::Interleaved.index();
+        let saved = tile.slots[src_idx].lock().unwrap().take().unwrap();
+        let rep_none = store.step_idle_sync(100_000).unwrap();
+        assert_eq!(rep_none.tiles_synced, 0);
+
+        *tile.slots[src_idx].lock().unwrap() = Some(TilePayload {
+            epoch: 99,
+            data: saved.data.clone(),
+            bytes: saved.bytes,
+        });
+        let rep_stale = store.step_idle_sync(100_000).unwrap();
+        assert_eq!(rep_stale.tiles_aborted_cas, 1);
+        *tile.slots[src_idx].lock().unwrap() = Some(saved);
+
+        // Pool CAS contention across reserve, try_reserve_without_eviction, and release.
+        let cas_pool = StorePool::with_watermarks(1 << 20, 1 << 20).unwrap();
+        let barrier = Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..2_000 {
+                        cas_pool.reserve(8).unwrap();
+                        assert!(cas_pool.try_reserve_without_eviction(8, 1 << 20));
+                        cas_pool.release(16);
+                    }
+                });
+            }
+        });
+        assert_eq!(cas_pool.live_bytes(), 0);
+    }
+}

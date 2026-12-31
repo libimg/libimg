@@ -789,3 +789,360 @@ fn img_env_vars_precedence_and_libimg_fallback() {
         );
     }
 }
+
+#[test]
+fn remaining_cli_flags_format_modes_and_term_dumb_contracts() {
+    let dir = TempDir::new().unwrap();
+    let src_a = dir.path().join("a.png");
+    let src_b = dir.path().join("b.png");
+    write_png(&src_a, 16, 12, 10);
+    write_png(&src_b, 16, 12, 12);
+
+    // Global budget flags: --max-height, --max-bytes-read, --timeout-ms.
+    let ok_budget = img_cmd()
+        .args([
+            "--format",
+            "json",
+            "--max-height",
+            "12",
+            "--max-bytes-read",
+            "1M",
+            "--timeout-ms",
+            "5000",
+            "probe",
+            "--previews",
+            "--no-cull",
+            "--no-cluster",
+        ])
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(
+        ok_budget.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_budget.stderr)
+    );
+    let probe_json: Value = serde_json::from_slice(&ok_budget.stdout).unwrap();
+    assert_eq!(probe_json["width"], 16);
+    assert_eq!(probe_json["height"], 12);
+
+    let bad_h = img_cmd()
+        .args(["--format", "json", "--max-height", "8", "probe"])
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(!bad_h.status.success());
+    let bad_h_err: Value = serde_json::from_slice(&bad_h.stderr).unwrap();
+    assert_eq!(bad_h_err["code"], "BUDGET_EXCEEDED", "{bad_h_err}");
+
+    let bad_read = img_cmd()
+        .args(["--format", "json", "--max-bytes-read", "4", "probe"])
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(!bad_read.status.success());
+    let bad_read_err: Value = serde_json::from_slice(&bad_read.stderr).unwrap();
+    assert_eq!(bad_read_err["code"], "BUDGET_EXCEEDED", "{bad_read_err}");
+
+    let bad_timeout = img_cmd()
+        .args(["--format", "json", "--timeout-ms", "0", "probe"])
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(!bad_timeout.status.success());
+    let bad_to_err: Value = serde_json::from_slice(&bad_timeout.stderr).unwrap();
+    assert_eq!(bad_to_err["code"], "MALFORMED_CONTAINER", "{bad_to_err}");
+    assert!(
+        bad_to_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("WallMs")),
+        "{bad_to_err}"
+    );
+
+    // --format ndjson + probe culling/clustering/noise flags across two images.
+    let probe_ndjson = img_cmd()
+        .args([
+            "--agent",
+            "--format",
+            "ndjson",
+            "probe",
+            "--noise",
+            "--cull-edge",
+            "32",
+            "--burst-hamming",
+            "8",
+            "--burst-gap-s",
+            "2.5",
+            "--bracket-ev",
+            "0.5",
+        ])
+        .arg(&src_a)
+        .arg(&src_b)
+        .output()
+        .unwrap();
+    assert!(
+        probe_ndjson.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe_ndjson.stderr)
+    );
+    let nd_text = String::from_utf8(probe_ndjson.stdout).unwrap();
+    let nd_lines: Vec<Value> = nd_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(nd_lines.len(), 2, "{nd_text}");
+    assert_eq!(nd_lines[0]["v"], AGENT_PROBE_SCHEMA_VERSION, "{nd_text}");
+    assert_eq!(nd_lines[1]["v"], AGENT_PROBE_SCHEMA_VERSION, "{nd_text}");
+
+    // Also verify --agent probe --no-cull omits/clears cull metrics and --no-cluster runs cleanly.
+    let probe_nocull = img_cmd()
+        .args(["--agent", "probe", "--no-cull", "--no-cluster"])
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(
+        probe_nocull.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe_nocull.stderr)
+    );
+    let nc_rec: AgentProbeRecord = serde_json::from_slice(&probe_nocull.stdout).unwrap();
+    assert!(nc_rec.cull.is_none());
+
+    // TERM=dumb produces ANSI-free human output.
+    let dumb = img_cmd()
+        .env("TERM", "dumb")
+        .arg("probe")
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(
+        dumb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumb.stderr)
+    );
+    let dumb_out = String::from_utf8(dumb.stdout).unwrap();
+    assert!(!dumb_out.contains("\x1b["), "unexpected ANSI: {dumb_out:?}");
+    assert!(
+        dumb_out.contains("16") && dumb_out.contains("12"),
+        "{dumb_out}"
+    );
+
+    // convert --out-format (explicit format overriding generic .bin extension).
+    let conv_out = dir.path().join("converted.bin");
+    let conv = img_cmd()
+        .args(["--json", "convert", "--out-format", "png"])
+        .arg(&src_a)
+        .arg(&conv_out)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    assert!(
+        std::fs::read(&conv_out)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+
+    // preview --inline-base64 --out-format.
+    let prev = img_cmd()
+        .args([
+            "--json",
+            "preview",
+            "--max-edge",
+            "8",
+            "--out-format",
+            "png",
+            "--inline-base64",
+        ])
+        .arg(&src_a)
+        .output()
+        .unwrap();
+    assert!(
+        prev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prev.stderr)
+    );
+    let prev_json: Value = serde_json::from_slice(&prev.stdout).unwrap();
+    assert!(
+        prev_json["inline_base64"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("iVBOR")),
+        "expected PNG base64 in {prev_json}"
+    );
+
+    // diff --abs-tol (strict 0.0 reports mismatches, generous 0.05 reports 0).
+    let diff_strict = img_cmd()
+        .args(["--json", "diff", "--abs-tol", "0.0"])
+        .arg(&src_a)
+        .arg(&src_b)
+        .output()
+        .unwrap();
+    assert!(
+        diff_strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff_strict.stderr)
+    );
+    let ds_json: Value = serde_json::from_slice(&diff_strict.stdout).unwrap();
+    assert_eq!(ds_json["exact_match"], false, "{ds_json}");
+    assert!(
+        ds_json["mismatches"].as_u64().is_some_and(|n| n > 0),
+        "{ds_json}"
+    );
+
+    let diff_loose = img_cmd()
+        .args(["--json", "diff", "--abs-tol", "0.05"])
+        .arg(&src_a)
+        .arg(&src_b)
+        .output()
+        .unwrap();
+    assert!(
+        diff_loose.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff_loose.stderr)
+    );
+    let dl_json: Value = serde_json::from_slice(&diff_loose.stdout).unwrap();
+    assert_eq!(dl_json["abs_tol"], 0.05, "{dl_json}");
+    assert_eq!(dl_json["mismatches"], 0, "{dl_json}");
+
+    // run --out-format.
+    let dag_path = dir.path().join("pipe.json");
+    std::fs::write(
+        &dag_path,
+        serde_json::to_vec(&json!({
+            "version": DAG_SCHEMA_VERSION,
+            "nodes": [{ "id": "inv", "op": "invert" }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let run_out = dir.path().join("ran.bin");
+    let ran = img_cmd()
+        .args(["--json", "run"])
+        .arg(&dag_path)
+        .arg("--input")
+        .arg(&src_a)
+        .arg("-o")
+        .arg(&run_out)
+        .args(["--out-format", "png"])
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert!(
+        std::fs::read(&run_out)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+
+    // export --allow-upscale --embed-icc --metadata.
+    let exp_dir = dir.path().join("exp");
+    let exp = img_cmd()
+        .args(["--json", "export"])
+        .arg(&src_a)
+        .arg("--out-dir")
+        .arg(&exp_dir)
+        .args([
+            "--widths",
+            "32",
+            "--formats",
+            "png",
+            "--metadata",
+            "strip-all-except-color",
+            "--embed-icc",
+            "true",
+            "--allow-upscale",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let exp_json: Value = serde_json::from_slice(&exp.stdout).unwrap();
+    let entries = exp_json["outputs"].as_array().expect("export outputs");
+    assert_eq!(entries.len(), 1, "{exp_json}");
+    assert_eq!(
+        entries[0]["width"], 32,
+        "expected upscaled 32px: {exp_json}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn human_tty_pty_e2e_emits_ansi_and_respects_term_dumb() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("pty.png");
+    write_png(&src, 8, 6, 40);
+
+    let py_runner = r#"
+import os, pty, select, subprocess, sys
+master, slave = pty.openpty()
+env = os.environ.copy()
+for k in ("IMG_AGENT", "LIBIMG_AGENT", "IMG_FORMAT", "LIBIMG_FORMAT", "NO_COLOR", "CLICOLOR_FORCE"):
+    env.pop(k, None)
+env["TERM"] = sys.argv[1]
+proc = subprocess.Popen(sys.argv[2:], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+chunks = []
+try:
+    while True:
+        r, _, _ = select.select([master], [], [], 10.0)
+        if not r:
+            proc.kill()
+            break
+        try:
+            data = os.read(master, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+finally:
+    os.close(master)
+rc = proc.wait(timeout=10)
+sys.stdout.buffer.write(b"".join(chunks))
+sys.exit(rc)
+"#;
+
+    let run_pty = |term: &str| -> Output {
+        Command::new("python3")
+            .args(["-c", py_runner, term, env!("CARGO_BIN_EXE_img"), "probe"])
+            .arg(&src)
+            .output()
+            .expect("spawn python3 pty.openpty runner")
+    };
+
+    let color = run_pty("xterm-256color");
+    assert!(
+        color.status.success(),
+        "{}",
+        String::from_utf8_lossy(&color.stderr)
+    );
+    let color_out = String::from_utf8_lossy(&color.stdout);
+    assert!(
+        color_out.contains("\x1b["),
+        "expected ANSI escape sequences on real PTY, got: {color_out:?}"
+    );
+    assert!(color_out.contains("pty.png"), "{color_out}");
+
+    let dumb = run_pty("dumb");
+    assert!(
+        dumb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumb.stderr)
+    );
+    let dumb_out = String::from_utf8_lossy(&dumb.stdout);
+    assert!(
+        !dumb_out.contains("\x1b["),
+        "TERM=dumb must suppress ANSI escapes on real PTY, got: {dumb_out:?}"
+    );
+    assert!(dumb_out.contains("pty.png"), "{dumb_out}");
+}

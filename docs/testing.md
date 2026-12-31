@@ -60,8 +60,8 @@ test profiles:
 | `bench` | `libimg-bench-schema`, `libimg-bench` | JSON schema/SQLite views, CLI, dashboard, E2E transports, and backend/SIMD/H1–H11 gates. |
 | `fast` | `core` + `ops` + `codecs` + `raw` + `libimg-bench-schema` | Pure-Rust inner loop (13 crates) excluding `gpu`, `bindings`, and `libimg-bench`. |
 | `diff` | `libimg-codec:{diff_oracles,format_edge_matrix}`, `libimg-raw:raw_edge_and_diff` | Differential oracles (`image`, `zune-jpeg`, plus optional runtime-probed `magick`/`ffmpeg`) and 14-format + RAW/DNG edge suites. |
-| `prop` | `libimg-ops:op_matrix_and_proptest`, `libimg-simd:simd_parity`, `libimg:pipeline_proptest`, `libimg-store:proxy_roi_invariants`, `libimg-agent:tool_call_boundary` | `proptest` invariants, 30-op matrix, SIMD parity, store proxy/ROI, and agent tool-call boundary suites. |
-| `fuzz-replay` | `libimg-codec:fuzz_regressions`, `libimg:fuzz_source_and_ops`, `libimg-agent:fuzz_mcp_regressions` | Fast deterministic replay of all `fuzz/corpus/` seeds and crash regressions. (Standalone `adversarial_fuzz`, `fuzz_coalesce`, and `fuzz_store` run in `codecs`/`core`.) |
+| `prop` | `libimg-ops:op_matrix_and_proptest`, `libimg-simd:simd_parity`, `libimg-ai:vision_pre_post_and_vector`, `libimg:pipeline_proptest`, `libimg-store:proxy_roi_invariants`, `libimg-agent:tool_call_boundary` | `proptest` invariants, 30-op matrix, SIMD parity, AI vision pre/post & vector, store proxy/ROI, and agent tool-call boundary suites. |
+| `fuzz-replay` | `libimg-codec:fuzz_regressions`, `libimg-ops:fuzz_lut_regressions`, `libimg-ai:fuzz_ai_regressions`, `libimg:fuzz_source_and_ops`, `libimg-agent:fuzz_mcp_regressions` | Fast deterministic replay of all `fuzz/corpus/` seeds and crash regressions. (Standalone `adversarial_fuzz`, `fuzz_coalesce`, and `fuzz_store` run in `codecs`/`core`.) |
 | `all` | `--workspace` | Full workspace; Cargo feature unification also enables `libimg/{parallel,simd,wgpu}` and `libimg-hal/{parallel,simd}` via `libimg-bench`. |
 
 ## Modular Integration Test Targets
@@ -293,10 +293,12 @@ without `derive_arbitrary`.
 
 ### Targets
 
-All five targets run under strict `ResourceBudget` caps (`fuzz_budget`:
+All seven targets run under strict `ResourceBudget` caps (`fuzz_budget`:
 `<= 2048x2048`, `<= 512*512` pixels, `<= 16 MiB` live, `<= 256 KiB` metadata;
 `tight_fuzz_budget`: `<= 256x256`, `<= 512 KiB` live, `<= 1024 B` metadata;
-`pipeline_fuzz_budget`: `<= 128x128`, `<= 8 MiB` live):
+`pipeline_fuzz_budget`: `<= 128x128`, `<= 8 MiB` live;
+`parser_fuzz_budget`: `<= 256 KiB` live, `<= 64 KiB` metadata, plus
+`clamped_parser_budget`: `<= 16 KiB` live, `<= 8 KiB` metadata):
 
 | Target | Entrypoints & Invariants |
 |---|---|
@@ -305,6 +307,8 @@ All five targets run under strict `ResourceBudget` caps (`fuzz_budget`:
 | `fuzz_decode_source` | Chunked/interrupted non-seekable `StreamSource` (unknown, exact, and forged lengths), chunked seekable `ByteSource`, `ImgContext::decode_source`, `open_stream_decoder`, and `open_seekable_stream_decoder` parity against slice decode. |
 | `fuzz_dng_parse` | `looks_like_dng`, `preflight_dng_source`, `decode_dng_source`, `decode_dng_roi_source`, `looks_like_camera_raw`, `preflight_camera_raw_source`, `decode_camera_raw_source`, `develop_raw` (metadata, neutral, and extreme/fuzzed `DevelopParams`), `libimg_codec::{decode_dng,decode_camera_raw}`, `unpack_raw_bayer`, and `CameraProfile::from_toml_str`. |
 | `fuzz_pipeline_and_agent` | Structured `Arbitrary` `Pipeline` op chains (point, color, spatial, mask, compose), raw & structured `DagDocument` (JSON/TOML) validation/canonicalization/dry-run, and `libimg_agent::run_mcp_stdio` (with all file-path arguments for path-taking MCP tools rewritten into a per-call `tempfile::TempDir` sandbox so fuzzing never reads or writes arbitrary host paths). |
+| `fuzz_ai_and_ops` | `SafeTensorsFile::{from_bytes,from_bytes_verified}`, `TensorView::{to_f32_tensor,to_f32_tensor_dequant}`, `ModelManifest` JSON deserialization/validation/digest & I/O-shape checks, and `ClipBpeTokenizer::from_json_vocab_and_merges_str` + `encode`/`encode_batch`/`decode` (plus synthetic byte-level & `unk_token` tokenizers stressing UTF-8 and `> 64`-byte BPE heap-threshold tokens) under `parser_fuzz_budget` and `clamped_parser_budget`. |
+| `fuzz_lut_and_color` | `libimg_ops::lut::{parse_cube_lut,parse_cube_comments,parse_3dl_lut,parse_3dl_lut_with_options,parse_3dl_shaped_lut,parse_3dl_shaped_lut_with_options,parse_csp_lut}`; asserts `validate()`, `ResourceBudget` & `MAX_CSP_METADATA_BYTES` bounds, finite `eval_rgb` (tetrahedral & trilinear, incl. `NaN`/`±Inf` inputs), alpha preservation, and `ShapedLut::{to_cube_lut,try_into_cube_lut}`. |
 
 ### Running `fuzz/` Offline
 
@@ -357,6 +361,13 @@ Curated, 100% synthetic/clean-room seeds and minimized crash regressions
 - `crates/libimg-agent/tests/fuzz_mcp_regressions.rs` — pathological/mutated
   JSON & TOML `DagDocument` seeds, sandboxed `run_mcp_stdio` fuzz seeds, and
   replay of `fuzz/corpus/fuzz_pipeline_and_agent`.
+- `crates/libimg-ai/tests/fuzz_ai_regressions.rs` — SafeTensors header/widening
+  bombs, `ModelManifest` verification/rejection, CLIP BPE heap-threshold,
+  Unicode lowercasing, and special-token edge cases, deterministic byte
+  mutations, and replay of `fuzz/corpus/fuzz_ai_and_ops`.
+- `crates/libimg-ops/tests/fuzz_lut_regressions.rs` — `.cube`/`.3dl`/`.csp`
+  dimension, shaper-knot, `NaN`/`Inf`, NUL/UTF-8, and `BEGIN METADATA` bombs,
+  `mutate_bytes` sweeps, and replay of `fuzz/corpus/fuzz_lut_and_color`.
 
 When a fuzz run finds a bug, minimize the input, commit it as
 `fuzz/corpus/<target>/reg_<short_name>.<ext>`, and add a targeted assertion to

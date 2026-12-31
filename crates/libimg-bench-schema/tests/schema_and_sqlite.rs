@@ -926,3 +926,66 @@ fn m20_additive_migration_target_caps_quality_and_sota_results() {
     assert_eq!((um, p_cores, e_cores, is_apple), (1, 12, 4, 1));
     db.vacuum().unwrap();
 }
+
+#[test]
+fn bench_schema_cli_covers_all_subcommands_and_errors() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_libimg-bench-schema");
+    let tmp = tempfile::tempdir().unwrap();
+    let schema_dir = tmp.path().join("schemas");
+    let db_path = tmp.path().join("bench.sqlite");
+    let baseline = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs/bench/baselines/libimg_paired.toml");
+
+    let emit = Command::new(bin)
+        .args(["emit-schemas"])
+        .arg(&schema_dir)
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    assert!(String::from_utf8_lossy(&emit.stdout).contains("emitted JSON schemas to"));
+    assert!(std::fs::read_dir(&schema_dir).unwrap().count() > 0);
+
+    let init = Command::new(bin)
+        .args(["init-db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_out = String::from_utf8_lossy(&init.stdout);
+    assert!(init_out.contains("journal_mode=") && init_out.contains("foreign_keys=true"));
+    assert!(db_path.is_file());
+
+    let val = Command::new(bin)
+        .args(["validate-baselines"])
+        .arg(&baseline)
+        .output()
+        .unwrap();
+    assert!(
+        val.status.success(),
+        "{}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+    assert!(String::from_utf8_lossy(&val.stdout).contains("validated baseline manifest"));
+
+    let missing_arg = Command::new(bin)
+        .arg("validate-baselines")
+        .output()
+        .unwrap();
+    assert_eq!(missing_arg.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing_arg.stderr).contains("error: usage:"));
+
+    let bad_cmd = Command::new(bin).arg("unknown-subcmd").output().unwrap();
+    assert_eq!(bad_cmd.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_cmd.stderr).contains("emit-schemas"));
+}

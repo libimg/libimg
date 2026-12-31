@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Unified programmatic coverage, fuzz, mutation, and variants harness for libimg.
 # Measures and ratchets Library, CLI, UI/Browser, Fuzz, Mutants, and Variants
-# surfaces against configs/coverage-ratchet.toml (target = 100.0%).
+# surfaces against .config/coverage-ratchet.toml (target = 100.0%).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +25,7 @@ OUT_PATH=""
 SUMMARY_MD=""
 TARGET_DIR=""
 TOOLCHAIN=""
-RATCHET_PATH="configs/coverage-ratchet.toml"
+RATCHET_PATH=".config/coverage-ratchet.toml"
 BASELINE_PATH="baselines/coverage-baseline.json"
 MERGE_FILES=()
 
@@ -86,7 +86,7 @@ Pillars:
 
 Options:
   --json                Emit a single JSON object (libimg.coverage@v1) to stdout.
-  --check               Enforce floors in configs/coverage-ratchet.toml for all
+  --check               Enforce floors in .config/coverage-ratchet.toml for all
                         executed/merged pillars (fails closed on missing tools).
   --out PATH            Write the JSON report to PATH.
   --summary-md PATH     Write a Markdown summary table to PATH (also appends to
@@ -96,7 +96,7 @@ Options:
                         directory deleted automatically on exit.
   --toolchain TC        Optional rustup toolchain (e.g. 1.101.0).
   --mutants-jobs N      Parallel cargo-mutants jobs (default: min(4, nproc)).
-  --ratchet PATH        Ratchet TOML path (default: configs/coverage-ratchet.toml).
+  --ratchet PATH        Ratchet TOML path (default: .config/coverage-ratchet.toml).
   --baseline PATH       Baseline JSON path (default: baselines/coverage-baseline.json).
   --self-test           Run built-in unit tests for parsers, V8 merging, and
                         ratchet logic.
@@ -326,7 +326,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "SafeTensorsFile::from_bytes, TensorView dequant, ModelManifest JSON",
         "markers": ("SafeTensorsFile", "ModelManifest"),
         "issue": 3,
-        "notes": "Open GitHub Issue #3: header/expansion bombs under tight ResourceBudget.",
+        "notes": "Covered by fuzz_ai_and_ops (GitHub Issue #3): header/expansion bombs under tight ResourceBudget.",
     },
     {
         "id": "ai_clip_bpe_tokenizer",
@@ -334,7 +334,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "ClipBpeTokenizer::from_json_vocab_and_merges_str, encode/decode",
         "markers": ("ClipBpeTokenizer", "from_json_vocab_and_merges_str"),
         "issue": 3,
-        "notes": "Open GitHub Issue #3: BPE heap-threshold & UTF-8 boundaries.",
+        "notes": "Covered by fuzz_ai_and_ops (GitHub Issue #3): BPE heap-threshold & UTF-8 boundaries.",
     },
     {
         "id": "ops_lut_parsers",
@@ -342,7 +342,7 @@ FUZZ_BOUNDARIES: tuple[dict[str, Any], ...] = (
         "surface": "parse_cube_lut, parse_cube_comments, parse_3dl_lut, parse_3dl_shaped_lut, parse_csp_lut",
         "markers": ("parse_cube_lut", "parse_3dl_lut", "parse_csp_lut"),
         "issue": 3,
-        "notes": "Open GitHub Issue #3: .cube/.3dl/.csp shaper & dimension bombs.",
+        "notes": "Covered by fuzz_lut_and_color (GitHub Issue #3): .cube/.3dl/.csp shaper & dimension bombs.",
     },
     {
         "id": "ops_icc_profile",
@@ -998,6 +998,8 @@ def run_code_pillar(
     env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     env.setdefault("CARGO_INCREMENTAL", "0")
+    # Pin proptest RNG seed so coverage measurements stay reproducible across runs.
+    env.setdefault("PROPTEST_RNG_SEED", "42")
     cp = cargo_prefix(toolchain)
     receipts: list[dict[str, Any]] = []
     t0 = time.monotonic()
@@ -1036,6 +1038,17 @@ def run_code_pillar(
         if rc != 0:
             any_failed = True
             failures.append(f"{label} (rc={rc})")
+            out_lines = out.splitlines()
+            excerpt: list[str] = []
+            for idx, ln in enumerate(out_lines):
+                if "FAILED" in ln or "panicked at" in ln or (ln.startswith("---- ") and ln.endswith(" stdout ----")):
+                    excerpt.append(ln)
+                    if "panicked at" in ln and idx + 1 < len(out_lines):
+                        excerpt.append(out_lines[idx + 1])
+                    if len(excerpt) >= 40:
+                        break
+            if excerpt:
+                rec["failed_excerpt"] = sanitize_text("\n".join(excerpt), root, (scratch, target_dir))
             rec["tail"] = sanitize_text(tail_lines(out + "\n" + err, 30), root, (scratch, target_dir))
         receipts.append(rec)
 
@@ -2401,9 +2414,27 @@ class _QuietHTTPServer(http.server.ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def _write_wasm_smoke_assets(wasm_dir: pathlib.Path, bindings: list[dict[str, Any]]) -> None:
+def _write_wasm_smoke_assets(root: pathlib.Path, wasm_dir: pathlib.Path, bindings: list[dict[str, Any]]) -> None:
     expected_json = json.dumps(
         [{"id": b["id"], "class": b["class"], "name": b["name"], "kind": b["kind"]} for b in bindings]
+    )
+    shutil.copyfile(
+        root / "crates/libimg-wasm/tests/browser_bindings.mjs",
+        wasm_dir / "browser_bindings.mjs",
+    )
+    fix_dir = wasm_dir / "fixtures"
+    fix_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        root / "fuzz/corpus/fuzz_dng_parse/dng_uncomp_le.bin",
+        fix_dir / "dng_uncomp_le.bin",
+    )
+    shutil.copyfile(
+        root / "fuzz/corpus/fuzz_decode/raw_nef_packed12_be.bin",
+        fix_dir / "raw_nef_packed12_be.bin",
+    )
+    shutil.copyfile(
+        root / "configs/cameras/dng_generic_bayer.toml",
+        fix_dir / "dng_generic_bayer.toml",
     )
     (wasm_dir / "smoke.html").write_text(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" />"
@@ -2417,129 +2448,32 @@ def _write_wasm_smoke_assets(wasm_dir: pathlib.Path, bindings: list[dict[str, An
         f"const EXPECTED = {expected_json};\n"
         """
 import * as mod from "./libimg_wasm.js";
+import { runBrowserBindingsSuite } from "./browser_bindings.mjs";
+
+async function fetchBytes(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`fetch ${url}: ${resp.status}`);
+  return new Uint8Array(await resp.arrayBuffer());
+}
 
 async function main() {
-  const resp = await fetch("./libimg_wasm_bg.wasm");
-  if (!resp.ok) throw new Error(`wasm fetch ${resp.status}`);
-  await mod.default({ module_or_path: await resp.arrayBuffer() });
-
-  const present = [];
-  const missing = [];
-  for (const b of EXPECTED) {
-    let ok = false;
-    if (!b.class) {
-      ok = typeof mod[b.name] === "function";
-    } else {
-      const cls = mod[b.class];
-      if (typeof cls === "function") {
-        if (b.kind === "constructor") ok = true;
-        else if (b.kind === "static") ok = typeof cls[b.name] === "function";
-        else if (b.kind === "getter") {
-          const d = Object.getOwnPropertyDescriptor(cls.prototype, b.name);
-          ok = Boolean(d && typeof d.get === "function");
-        } else {
-          ok = typeof cls.prototype[b.name] === "function";
-        }
-      }
-    }
-    (ok ? present : missing).push(b.id);
-  }
-
-  const exercised = [];
-  const mark = (id) => { if (!exercised.includes(id)) exercised.push(id); };
-
-  const profile = mod.active_profile_name(); mark("active_profile_name");
-  const codecs = JSON.parse(mod.supported_codecs_json()); mark("supported_codecs_json");
-  const budget = new mod.WasmResourceBudget(); mark("WasmResourceBudget.new");
-  const bJson = budget.to_json(); mark("WasmResourceBudget.to_json");
-  const strict = mod.WasmResourceBudget.strict(); mark("WasmResourceBudget.strict");
-  const parsed = mod.WasmResourceBudget.from_json(bJson); mark("WasmResourceBudget.from_json");
-  if (budget.max_width <= 0 || budget.max_height <= 0) throw new Error("bad budget dims");
-  mark("WasmResourceBudget.max_width"); mark("WasmResourceBudget.max_height");
-  void budget.max_pixels; mark("WasmResourceBudget.max_pixels");
-  void budget.max_live_bytes; mark("WasmResourceBudget.max_live_bytes");
-  void budget.max_total_bytes; mark("WasmResourceBudget.max_total_bytes");
-  void budget.max_decompressed_ratio; mark("WasmResourceBudget.max_decompressed_ratio");
-  void budget.max_bytes_read; mark("WasmResourceBudget.max_bytes_read");
-  budget.free(); strict.free(); parsed.free();
-
-  const rgba = new Uint8Array([
-    255, 0, 0, 255,  0, 255, 0, 255,
-    0, 0, 255, 255,  255, 255, 255, 255,
+  const wasmBytes = await fetchBytes("./libimg_wasm_bg.wasm");
+  await mod.default({ module_or_path: wasmBytes });
+  const [dngBytes, rawBytes, profileResp] = await Promise.all([
+    fetchBytes("./fixtures/dng_uncomp_le.bin"),
+    fetchBytes("./fixtures/raw_nef_packed12_be.bin"),
+    fetch("./fixtures/dng_generic_bayer.toml"),
   ]);
-  const engine = new mod.WasmEngine(null); mark("WasmEngine.new");
-  if (engine.profile_name() !== profile) throw new Error("profile mismatch");
-  mark("WasmEngine.profile_name");
-  void engine.supported_codecs_json(); mark("WasmEngine.supported_codecs_json");
+  if (!profileResp.ok) throw new Error(`fetch profile: ${profileResp.status}`);
+  const profileToml = await profileResp.text();
 
-  const png = engine.encode_from_rgba8(2, 2, rgba, "png"); mark("WasmEngine.encode_from_rgba8");
-  const probe = engine.probe_bytes(png); mark("WasmEngine.probe_bytes");
-  if (probe.width !== 2 || probe.height !== 2) throw new Error("probe dims mismatch");
-  mark("WasmProbeReport.width"); mark("WasmProbeReport.height");
-  void probe.container; mark("WasmProbeReport.container");
-  void probe.estimated_live_bytes; mark("WasmProbeReport.estimated_live_bytes");
-  void probe.frames; mark("WasmProbeReport.frames");
-  void probe.progressive_scans; mark("WasmProbeReport.progressive_scans");
-  void probe.metadata_bytes; mark("WasmProbeReport.metadata_bytes");
-  void probe.chunks_or_boxes_inspected; mark("WasmProbeReport.chunks_or_boxes_inspected");
-  void probe.has_gain_map; mark("WasmProbeReport.has_gain_map");
-  void probe.to_json(); mark("WasmProbeReport.to_json");
-  probe.free();
-
-  const dec = engine.decode_to_rgba8(png, "png"); mark("WasmEngine.decode_to_rgba8");
-  if (dec.width !== 2 || dec.height !== 2) throw new Error("decode dims mismatch");
-  mark("WasmDecodedRgba8.width"); mark("WasmDecodedRgba8.height");
-  void dec.format; mark("WasmDecodedRgba8.format");
-  void dec.color_primaries; mark("WasmDecodedRgba8.color_primaries");
-  void dec.transfer_function; mark("WasmDecodedRgba8.transfer_function");
-  void dec.has_gain_map; mark("WasmDecodedRgba8.has_gain_map");
-  void dec.has_icc_profile; mark("WasmDecodedRgba8.has_icc_profile");
-  void dec.has_exif; mark("WasmDecodedRgba8.has_exif");
-  if (dec.rgba.length !== 16) throw new Error("rgba len mismatch");
-  mark("WasmDecodedRgba8.rgba");
-  if (dec.take_rgba().length !== 16) throw new Error("take_rgba len mismatch");
-  mark("WasmDecodedRgba8.take_rgba");
-
-  const opOut = engine.apply_op_chain_rgba8(2, 2, rgba, "[]", null); mark("WasmEngine.apply_op_chain_rgba8");
-  if (opOut.length !== 16) throw new Error("op chain len mismatch");
-
-  const frame = new mod.WasmImageFrame(2, 2, rgba, 50); mark("WasmImageFrame.new");
-  frame.set_offset(0, 0); mark("WasmImageFrame.set_offset");
-  frame.set_disposal(frame.disposal); mark("WasmImageFrame.disposal"); mark("WasmImageFrame.set_disposal");
-  frame.set_blend(frame.blend); mark("WasmImageFrame.blend"); mark("WasmImageFrame.set_blend");
-  void frame.width; mark("WasmImageFrame.width");
-  void frame.height; mark("WasmImageFrame.height");
-  void frame.delay_ms; mark("WasmImageFrame.delay_ms");
-  void frame.x_offset; mark("WasmImageFrame.x_offset");
-  void frame.y_offset; mark("WasmImageFrame.y_offset");
-  void frame.rgba; mark("WasmImageFrame.rgba");
-
-  const seq = new mod.WasmImageSequence(2, 2, 1); mark("WasmImageSequence.new");
-  seq.push_frame(frame, null); mark("WasmImageSequence.push_frame");
-  void frame.take_rgba(); mark("WasmImageFrame.take_rgba");
-  void seq.width; mark("WasmImageSequence.width");
-  void seq.height; mark("WasmImageSequence.height");
-  void seq.loop_count; mark("WasmImageSequence.loop_count");
-  void seq.len; mark("WasmImageSequence.len");
-  void seq.is_empty; mark("WasmImageSequence.is_empty");
-  void seq.total_rgba_bytes; mark("WasmImageSequence.total_rgba_bytes");
-  const f0 = seq.frame(0); mark("WasmImageSequence.frame");
-  if (f0) f0.free();
-  const gif = engine.encode_frames(seq, "gif"); mark("WasmEngine.encode_frames");
-  const decSeq = engine.decode_frames(gif); mark("WasmEngine.decode_frames");
-  decSeq.free();
-
-  const fp = mod.probe_bytes(png, null); mark("probe_bytes"); fp.free();
-  const fd = mod.decode_to_rgba8(png, null, null); mark("decode_to_rgba8"); fd.free();
-  const fe = mod.encode_from_rgba8(2, 2, rgba, "png", null); mark("encode_from_rgba8");
-  void fe;
-  void mod.apply_op_chain_rgba8(2, 2, rgba, "[]", null, null); mark("apply_op_chain_rgba8");
-  const fgif = mod.encode_frames(seq, "gif", null); mark("encode_frames");
-  const fseq = mod.decode_frames(fgif, null); mark("decode_frames"); fseq.free();
-  seq.free();
-  engine.free();
-
-  window.__WASM_SMOKE__ = { ok: true, profile, codec_count: codecs.length, present, missing, exercised };
+  window.__WASM_SMOKE__ = runBrowserBindingsSuite({
+    mod,
+    dngBytes,
+    rawBytes,
+    profileToml,
+    expected: EXPECTED,
+  });
   document.getElementById("status").textContent = "ok";
 }
 
@@ -2916,7 +2850,7 @@ def run_ui_pillar(
                 }
             )
             if rc_wb == 0:
-                _write_wasm_smoke_assets(wasm_dir, wasm_full["bindings"])
+                _write_wasm_smoke_assets(root, wasm_dir, wasm_full["bindings"])
                 wasm_built = True
             else:
                 wasm_skip_reason = f"wasm-bindgen failed (rc={rc_wb}): {sanitize_text(tail_lines(err_wb or out_wb, 5), root, (scratch, target_dir))}"
@@ -3410,7 +3344,7 @@ def run_fuzz_pillar(
             rec_s["tail"] = sanitize_text(tail_lines(out_s + "\n" + err_s, 20), root, (scratch, target_dir))
         receipts.append(rec_s)
 
-        # 3. Compile-check standalone fuzz workspace (all 5 libFuzzer targets).
+        # 3. Compile-check standalone fuzz workspace (all libFuzzer targets).
         fuzz_env = dict(env, CARGO_TARGET_DIR=str(target_dir / "fuzz-target"))
         chk_cmd = [*cp, "check", "--locked", "--manifest-path", "fuzz/Cargo.toml", "--all-targets"]
         log("fuzz: checking standalone fuzz/Cargo.toml targets")
@@ -3897,10 +3831,15 @@ def validate_ratchet_and_configs(
         except tomllib.TOMLDecodeError as exc:
             errors.append(f"invalid .config/mutants.toml: {exc}")
 
-    # 3. configs/coverage-ratchet.toml validity.
+    # 3. .config/coverage-ratchet.toml validity.
     if not ratchet_path.is_file():
         errors.append(f"missing ratchet config: {ratchet_path}")
         return None, errors
+    if ratchet_path.resolve().parent == (root / "configs").resolve():
+        errors.append(
+            "ratchet config must not live directly under configs/ "
+            "(AgentContext::load_config_dir parses every top-level TOML/JSON there); use .config/"
+        )
     try:
         ratchet = tomllib.loads(ratchet_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
@@ -3937,7 +3876,10 @@ def validate_ratchet_and_configs(
         for k in ("lines", "functions", "regions"):
             _chk_pct(f"code.{sec}.{k}", sval.get(k))
     pct_fields = {
-        "cli": ("img_subcommands", "img_flags", "img_output_modes", "img_env_vars", "img_mcp_tools", "bench_subcommands", "bench_flags"),
+        "cli": (
+            "img_subcommands", "img_flags", "img_output_modes", "img_env_vars",
+            "img_mcp_tools", "img_mcp_properties", "bench_subcommands", "bench_flags",
+        ),
         "ui": (
             "site_js_bytes", "site_js_blocks", "site_js_functions",
             "app_js_bytes", "app_js_functions",
@@ -4045,6 +3987,12 @@ def evaluate_ratchet(
         _floor("cli.img.output_modes", cli["img"]["output_modes"]["summary"], rc.get("img_output_modes"))
         _floor("cli.img.env_vars", cli["img"]["env_vars"]["summary"], rc.get("img_env_vars"))
         _floor("cli.img.mcp_tools", cli["img"]["mcp"]["tools"], rc.get("img_mcp_tools"))
+        if cli.get("mode") == "live" or "input_schema_properties" in cli["img"]["mcp"]:
+            _floor(
+                "cli.img.mcp_properties",
+                cli["img"]["mcp"].get("input_schema_properties") or {},
+                rc.get("img_mcp_properties"),
+            )
         _floor("cli.libimg_bench.subcommands", cli["libimg_bench"]["subcommands"], rc.get("bench_subcommands"))
         _floor("cli.libimg_bench.flags", cli["libimg_bench"]["flags"], rc.get("bench_flags"))
 
@@ -4375,6 +4323,54 @@ def run_self_test(root: pathlib.Path) -> int:
         {"mutants": {"status": "pass", "scope": "diff", "kill_rate": zero_m}},
         {"mutants": {"kill_rate_pct": 30.0}},
     ) == []
+    # Live CLI mode must fail closed on missing or empty MCP input_schema_properties; static skips.
+    ok_m = metric_obj(1, 1)
+    for mcp_extra in ({}, {"input_schema_properties": zero_m}):
+        mcp_fails = evaluate_ratchet(
+            {
+                "cli": {
+                    "status": "pass",
+                    "mode": "live",
+                    "img": {
+                        "subcommands": ok_m,
+                        "flags": ok_m,
+                        "output_modes": {"summary": ok_m},
+                        "env_vars": {"summary": ok_m},
+                        "mcp": {"tools": ok_m, **mcp_extra},
+                    },
+                    "libimg_bench": {"subcommands": ok_m, "flags": ok_m},
+                }
+            },
+            {"cli": {"img_mcp_properties": 100.0}},
+        )
+        assert len(mcp_fails) == 1 and "cli.img.mcp_properties: empty denominator" in mcp_fails[0], mcp_fails
+    assert evaluate_ratchet(
+        {
+            "cli": {
+                "status": "pass",
+                "mode": "static",
+                "img": {
+                    "subcommands": ok_m,
+                    "flags": ok_m,
+                    "output_modes": {"summary": ok_m},
+                    "env_vars": {"summary": ok_m},
+                    "mcp": {"tools": ok_m},
+                },
+                "libimg_bench": {"subcommands": ok_m, "flags": ok_m},
+            }
+        },
+        {"cli": {"img_mcp_properties": 100.0}},
+    ) == []
+    # Ratchet config placed directly under configs/ must be rejected.
+    with tempfile.TemporaryDirectory() as td:
+        fake_root = pathlib.Path(td)
+        bad_ratchet = fake_root / "configs" / "ratchet.toml"
+        bad_ratchet.parent.mkdir(parents=True)
+        bad_ratchet.write_text(f'schema = "{RATCHET_SCHEMA}"\ntarget = 100.0\n', encoding="utf-8")
+        _, cfg_errs = validate_ratchet_and_configs(
+            fake_root, bad_ratchet, fake_root / "missing.json", {}, require_baseline=False
+        )
+        assert any("must not live directly under configs/" in e for e in cfg_errs), cfg_errs
     md = render_summary_md(
         {
             "git_sha": "abcdef123456",

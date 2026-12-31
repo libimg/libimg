@@ -16,6 +16,7 @@ arbitrary = { version = "1.5", default-features = false }
 libfuzzer-sys = "0.4"
 libimg = { path = "../crates/libimg" }
 libimg-agent = { path = "../crates/libimg-agent" }
+libimg-ai = { path = "../crates/libimg-ai" }
 libimg-codec = { path = "../crates/libimg-codec" }
 libimg-core = { path = "../crates/libimg-core" }
 libimg-io = { path = "../crates/libimg-io" }
@@ -63,6 +64,20 @@ bench = false
 [[bin]]
 name = "fuzz_pipeline_and_agent"
 path = "fuzz_targets/fuzz_pipeline_and_agent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ai_and_ops"
+path = "fuzz_targets/fuzz_ai_and_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lut_and_color"
+path = "fuzz_targets/fuzz_lut_and_color.rs"
 test = false
 doc = false
 bench = false

@@ -74,6 +74,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -324,6 +330,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "libimg-ai"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "hex",
+ "libimg-core",
+ "libimg-hal",
+ "libimg-io",
+ "libimg-ir",
+ "libimg-ops",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "libimg-codec"
 version = "0.1.0"
 dependencies = [
@@ -351,6 +373,7 @@ dependencies = [
  "libfuzzer-sys",
  "libimg",
  "libimg-agent",
+ "libimg-ai",
  "libimg-codec",
  "libimg-core",
  "libimg-io",

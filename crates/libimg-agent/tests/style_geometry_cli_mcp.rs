@@ -1630,3 +1630,268 @@ fn mcp_subprocess_fit_apply_geometry_roundtrip() {
         r_fit["result"]["structuredContent"]["mean_de2000"]
     );
 }
+
+#[test]
+fn cli_and_mcp_remaining_style_geometry_and_probe_surface() {
+    let dir = TempDir::new().unwrap();
+    let r1 = dir.path().join("r1.dng");
+    let t1 = dir.path().join("t1.png");
+    write_raw_target_pair(&r1, &t1, CodecFormat::Png, (48, 36), 0.9);
+    let src_png = dir.path().join("src.png");
+    write_test_png(&src_png, 32, 24);
+
+    let cam_cfg = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs/cameras/dng_generic_bayer.toml");
+    let dcp_path = dir.path().join("synth.dcp");
+    let dcp_bytes = libimg_raw::DngCameraProfile::default()
+        .to_dcp_bytes()
+        .expect("serialize synthetic default DCP");
+    std::fs::write(&dcp_path, &dcp_bytes).unwrap();
+
+    // fit-style: --camera-profile, --profile-format, and --dcp.
+    let prof_json = dir.path().join("look.profile");
+    let fit_cam = assert_cli_ok(
+        &run_cli(&[
+            "--config",
+            cam_cfg.to_str().unwrap(),
+            "fit-style",
+            "--pair",
+            r1.to_str().unwrap(),
+            t1.to_str().unwrap(),
+            "--camera-profile",
+            "dng_generic_bayer",
+            "--profile-format",
+            "json",
+            "--lut-size",
+            "17",
+            "--no-spatial",
+            "-o",
+            prof_json.to_str().unwrap(),
+        ]),
+        "fit-style --camera-profile --profile-format json",
+    );
+    assert!(fit_cam["mean_de2000"].as_f64().is_some_and(f64::is_finite));
+    let parsed_prof: Value = serde_json::from_slice(&std::fs::read(&prof_json).unwrap()).unwrap();
+    assert!(parsed_prof.is_object());
+
+    let prof_dcp = dir.path().join("look_dcp.toml");
+    let fit_dcp = assert_cli_ok(
+        &run_cli(&[
+            "fit-style",
+            "--pair",
+            r1.to_str().unwrap(),
+            t1.to_str().unwrap(),
+            "--dcp",
+            dcp_path.to_str().unwrap(),
+            "--lut-size",
+            "17",
+            "--no-spatial",
+            "-o",
+            prof_dcp.to_str().unwrap(),
+        ]),
+        "fit-style --dcp",
+    );
+    assert!(fit_dcp["mean_de2000"].as_f64().is_some_and(f64::is_finite));
+
+    // apply-style: --dcp, --distortion-center, --focal, --out-format, --output-size, --scale,
+    // plus --homography.
+    let styled_bin = dir.path().join("styled.bin");
+    let ap = assert_cli_ok(
+        &run_cli(&[
+            "apply-style",
+            r1.to_str().unwrap(),
+            "--dcp",
+            dcp_path.to_str().unwrap(),
+            "--keystone-v",
+            "2.0",
+            "--focal",
+            "1.5",
+            "--scale",
+            "1.05",
+            "--k1",
+            "-0.02",
+            "--distortion-center",
+            "0.5,0.5",
+            "--output-size",
+            "24x18",
+            "--out-format",
+            "png",
+            "-o",
+            styled_bin.to_str().unwrap(),
+        ]),
+        "apply-style dcp + geometry flags",
+    );
+    assert_eq!(ap["output_width"], 24, "{ap}");
+    assert_eq!(ap["output_height"], 18, "{ap}");
+    assert!(
+        std::fs::read(&styled_bin)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+
+    let styled_h = dir.path().join("styled_h.png");
+    let ap_h = assert_cli_ok(
+        &run_cli(&[
+            "apply-style",
+            src_png.to_str().unwrap(),
+            "--homography",
+            "1,0,0,0,1,0,0,0,1",
+            "-o",
+            styled_h.to_str().unwrap(),
+        ]),
+        "apply-style --homography",
+    );
+    assert_eq!(ap_h["output_width"], 32, "{ap_h}");
+
+    // geometry: --filter, --focal, --keystone-h, --offset, --out-format, --scale.
+    let geom_bin = dir.path().join("geom.bin");
+    let gm = assert_cli_ok(
+        &run_cli(&[
+            "geometry",
+            src_png.to_str().unwrap(),
+            "--keystone-h",
+            "3.0",
+            "--focal",
+            "1.25",
+            "--scale",
+            "1.1",
+            "--aspect",
+            "1:1",
+            "--offset",
+            "0.05,-0.05",
+            "--filter",
+            "bilinear",
+            "--out-format",
+            "png",
+            "-o",
+            geom_bin.to_str().unwrap(),
+        ]),
+        "geometry remaining flags",
+    );
+    assert_eq!(gm["output_spec"]["width"], 24, "{gm}");
+    assert_eq!(gm["output_spec"]["height"], 24, "{gm}");
+    assert!(
+        std::fs::read(&geom_bin)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+
+    // MCP: exercise every remaining inputSchema property across probe, fit_style,
+    // apply_style, and geometry.
+    let mut ctx = AgentContext::new(ResourceBudget::default()).unwrap();
+    ctx.load_config_path(&cam_cfg).unwrap();
+
+    let mp = mcp_call(
+        &ctx,
+        "probe",
+        json!({
+            "path": src_png.to_str().unwrap(),
+            "exif": true,
+            "icc": true,
+            "xmp": true,
+            "previews": true,
+            "no_cull": true
+        }),
+    );
+    assert_ne!(mp["result"]["isError"], true, "{mp}");
+    assert_eq!(mp["result"]["structuredContent"]["width"], 32, "{mp}");
+
+    let mcp_prof = dir.path().join("mcp_fit.profile");
+    let mf = mcp_call(
+        &ctx,
+        "fit_style",
+        json!({
+            "pairs": [{ "raw": r1.to_str().unwrap(), "target": t1.to_str().unwrap() }],
+            "output": mcp_prof.to_str().unwrap(),
+            "camera_profile": "dng_generic_bayer",
+            "profile_format": "json",
+            "lut_size": 17,
+            "fit_spatial": false
+        }),
+    );
+    assert_ne!(mf["result"]["isError"], true, "{mf}");
+    assert!(mcp_prof.is_file());
+
+    let mcp_ap_out = dir.path().join("mcp_ap.png");
+    let ma = mcp_call(
+        &ctx,
+        "apply_style",
+        json!({
+            "input": r1.to_str().unwrap(),
+            "output": mcp_ap_out.to_str().unwrap(),
+            "camera_profile": "dng_generic_bayer",
+            "keystone_h": 2.0,
+            "scale": 1.05,
+            "k1": -0.01,
+            "k2": 0.005,
+            "distortion_center": [0.5, 0.5],
+            "output_size": [20, 16],
+            "aspect": "1:1",
+            "offset": [0.0, 0.0]
+        }),
+    );
+    assert_ne!(ma["result"]["isError"], true, "{ma}");
+    assert_eq!(
+        ma["result"]["structuredContent"]["output_width"], 16,
+        "{ma}"
+    );
+
+    let mcp_ap_h = dir.path().join("mcp_ap_h.png");
+    let mah = mcp_call(
+        &ctx,
+        "apply_style",
+        json!({
+            "input": src_png.to_str().unwrap(),
+            "output": mcp_ap_h.to_str().unwrap(),
+            "homography": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        }),
+    );
+    assert_ne!(mah["result"]["isError"], true, "{mah}");
+    assert_eq!(
+        mah["result"]["structuredContent"]["output_width"], 32,
+        "{mah}"
+    );
+
+    let mcp_g_out = dir.path().join("mcp_g.png");
+    let mg = mcp_call(
+        &ctx,
+        "geometry",
+        json!({
+            "input": src_png.to_str().unwrap(),
+            "output": mcp_g_out.to_str().unwrap(),
+            "keystone_h": -1.5,
+            "scale": 1.0,
+            "k1": 0.01,
+            "k2": -0.002,
+            "distortion_center": [0.5, 0.5],
+            "output_size": [24, 20],
+            "aspect": "1:1",
+            "offset": [0.0, 0.0]
+        }),
+    );
+    assert_ne!(mg["result"]["isError"], true, "{mg}");
+    assert_eq!(
+        mg["result"]["structuredContent"]["output_spec"]["width"], 20,
+        "{mg}"
+    );
+    assert_eq!(
+        mg["result"]["structuredContent"]["output_spec"]["height"], 20,
+        "{mg}"
+    );
+
+    let mcp_gh_out = dir.path().join("mcp_gh.png");
+    let mgh = mcp_call(
+        &ctx,
+        "geometry",
+        json!({
+            "input": src_png.to_str().unwrap(),
+            "output": mcp_gh_out.to_str().unwrap(),
+            "homography": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        }),
+    );
+    assert_ne!(mgh["result"]["isError"], true, "{mgh}");
+    assert_eq!(
+        mgh["result"]["structuredContent"]["output_spec"]["height"], 24,
+        "{mgh}"
+    );
+}

@@ -18,6 +18,12 @@ pub const MAX_STREAM_FUZZ_INPUT_BYTES: usize = 256 * 1024;
 /// Hard input cap for raw DAG / MCP text fuzzing.
 pub const MAX_AGENT_FUZZ_INPUT_BYTES: usize = 64 * 1024;
 
+/// Hard input cap for `libimg-ai` (SafeTensors, `ModelManifest`, CLIP BPE) fuzzing.
+pub const MAX_AI_FUZZ_INPUT_BYTES: usize = 64 * 1024;
+
+/// Hard input cap for `libimg-ops::lut` (`.cube`, `.3dl`, `.csp`) parser fuzzing.
+pub const MAX_LUT_FUZZ_INPUT_BYTES: usize = 128 * 1024;
+
 /// All 19 container-capable codec formats (including `CodecFormat::Raw` for vendor camera RAW
 /// containers; headerless Bayer bytes return `UnsupportedFeature` from `decode_bytes_as`).
 pub const CONTAINER_FORMATS: [CodecFormat; 19] = [
@@ -105,6 +111,45 @@ pub fn pipeline_fuzz_budget() -> ResourceBudget {
         max_range_requests: 1_024,
         max_metadata_bytes: 64 * 1024,
         max_tile_count: 64,
+    }
+}
+
+/// Bounded budget for `libimg-ai` and `libimg-ops::lut` parser fuzzing.
+pub fn parser_fuzz_budget() -> ResourceBudget {
+    ResourceBudget {
+        max_width: 256,
+        max_height: 256,
+        max_pixels: 16_384,
+        max_live_bytes: 256 * 1024,
+        max_total_bytes: 512 * 1024,
+        max_wall_ms: 1_000,
+        max_frames: 4,
+        max_ifd_entries: 32,
+        max_scans: 4,
+        max_decompressed_ratio: 16,
+        max_chunk_bytes: 128 * 1024,
+        max_recursion_depth: 8,
+        max_bytes_read: 128 * 1024,
+        max_range_requests: 256,
+        max_metadata_bytes: 64 * 1024,
+        max_tile_count: 16,
+    }
+}
+
+/// Derive a valid, tightly clamped [`ResourceBudget`] from leading fuzzer bytes so
+/// rejection boundaries are exercised without ever allowing large allocations.
+pub fn clamped_parser_budget(seed: &[u8]) -> ResourceBudget {
+    let b = |i: usize, default: u8| -> u64 { u64::from(seed.get(i).copied().unwrap_or(default)) };
+    let max_live_bytes = (b(0, 8) + 1) * 64; // 64 B ..= 16 KiB
+    let max_total_bytes = max_live_bytes.saturating_add(b(1, 8) * 64); // >= max_live_bytes, <= ~32 KiB
+    let max_metadata_bytes = (b(2, 4) + 1) * 32; // 32 B ..= 8 KiB
+    let max_bytes_read = (b(3, 16) + 1) * 64; // 64 B ..= 16 KiB
+    ResourceBudget {
+        max_live_bytes,
+        max_total_bytes,
+        max_metadata_bytes,
+        max_bytes_read,
+        ..tight_fuzz_budget()
     }
 }
 
