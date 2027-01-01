@@ -506,6 +506,8 @@ fn agent_probe_bytes_identifies_all_six_camera_raw_formats_and_profiles() {
         let rep = probe_bytes(bytes, &ctx).unwrap_or_else(|e| panic!("{lbl} probe failed: {e}"));
         assert_eq!(rep.container, want_container, "{lbl}");
         assert_eq!(rep.format_id.as_deref(), Some("raw"), "{lbl}");
+        let want_raw_fmt = if lbl.starts_with("raf") { "raf" } else { lbl };
+        assert_eq!(rep.raw_format.as_deref(), Some(want_raw_fmt), "{lbl}");
         assert_eq!(rep.width, Some(w), "{lbl}");
         assert_eq!(rep.height, Some(h), "{lbl}");
         assert_eq!(rep.capabilities.max_bit_depth, bits, "{lbl}");
@@ -516,4 +518,207 @@ fn agent_probe_bytes_identifies_all_six_camera_raw_formats_and_profiles() {
             "{lbl}"
         );
     }
+}
+
+#[test]
+fn agent_probe_sony_arw_subifd_beyond_64k_window() {
+    use libimg_agent::{DagDocument, dry_run, probe_source};
+    use libimg_core::{ImgError, ImgResult, ResourceBudget};
+    use libimg_io::ByteSource;
+
+    struct GuardedSource<'a> {
+        data: &'a [u8],
+        seekable: bool,
+        forbidden_from: u64,
+    }
+
+    impl ByteSource for GuardedSource<'_> {
+        fn len(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            self.seekable
+        }
+
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
+            let end = offset.saturating_add(dst.len() as u64);
+            assert!(
+                end <= self.forbidden_from,
+                "probe read [{offset}, {end}) crossed forbidden boundary {}",
+                self.forbidden_from
+            );
+            let off = usize::try_from(offset)
+                .map_err(|_| ImgError::malformed("offset overflow", Some(offset)))?;
+            if off >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - off).min(dst.len());
+            dst[..n].copy_from_slice(&self.data[off..off + n]);
+            Ok(n)
+        }
+    }
+
+    fn write_ifd_le(buf: &mut [u8], base: usize, entries: &[(u16, u16, u32, Vec<u8>)]) {
+        let mut sorted = entries.to_vec();
+        sorted.sort_by_key(|e| e.0);
+        buf[base..base + 2].copy_from_slice(&(sorted.len() as u16).to_le_bytes());
+        let mut extra_off = base + 2 + sorted.len() * 12 + 4;
+        for (i, (tag, ftype, count, val)) in sorted.into_iter().enumerate() {
+            let p = base + 2 + i * 12;
+            buf[p..p + 2].copy_from_slice(&tag.to_le_bytes());
+            buf[p + 2..p + 4].copy_from_slice(&ftype.to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&count.to_le_bytes());
+            if val.len() <= 4 {
+                buf[p + 8..p + 8 + val.len()].copy_from_slice(&val);
+            } else {
+                buf[p + 8..p + 12].copy_from_slice(&(extra_off as u32).to_le_bytes());
+                buf[extra_off..extra_off + val.len()].copy_from_slice(&val);
+                extra_off += val.len();
+            }
+        }
+    }
+
+    let u16v = |v: u16| v.to_le_bytes().to_vec();
+    let u32v = |v: u32| v.to_le_bytes().to_vec();
+    let u32pair = |a: u32, b: u32| {
+        let mut v = a.to_le_bytes().to_vec();
+        v.extend_from_slice(&b.to_le_bytes());
+        v
+    };
+
+    let sub_off = 0x23752usize; // 145,234 B (> 64 KiB, matching Sony ILCE-1M2 layout)
+    let strip_off = 0x40000usize; // 256 KiB
+    let (w, h) = (64u32, 32u32);
+    let strip_len = w * h; // ARW2: 1 byte/px
+    let mut arw = vec![0u8; 512 * 1024];
+    arw[0..4].copy_from_slice(b"II*\0");
+    arw[4..8].copy_from_slice(&8u32.to_le_bytes());
+    // IFD0 has no ImageWidth/ImageLength and no Sony RAW tags, only Make/Model + SubIFD.
+    write_ifd_le(
+        &mut arw,
+        8,
+        &[
+            (254, 4, 1, u32v(1)),
+            (259, 3, 1, u16v(6)),
+            (271, 2, 5, b"SONY\0".to_vec()),
+            (272, 2, 9, b"ILCE-1M2\0".to_vec()),
+            (0x014a, 4, 1, u32v(sub_off as u32)),
+        ],
+    );
+    write_ifd_le(
+        &mut arw,
+        sub_off,
+        &[
+            (254, 4, 1, u32v(0)),
+            (256, 3, 1, u16v(w as u16)),
+            (257, 3, 1, u16v(h as u16)),
+            (258, 3, 1, u16v(14)),
+            (259, 3, 1, u16v(32767)),
+            (262, 3, 1, u16v(32803)),
+            (273, 4, 1, u32v(strip_off as u32)),
+            (278, 3, 1, u16v(h as u16)),
+            (279, 4, 1, u32v(strip_len)),
+            (0x7000, 3, 1, u16v(2)),
+            (0xc61f, 4, 2, u32pair(12, 12)),
+            (0xc620, 4, 2, u32pair(40, 8)),
+        ],
+    );
+
+    // 1. Seekable probe follows SubIFD > 64 KiB without touching the pixel strip.
+    let ctx = AgentContext::new(ResourceBudget::default()).unwrap();
+    let seekable = GuardedSource {
+        data: &arw,
+        seekable: true,
+        forbidden_from: strip_off as u64,
+    };
+    let rep = probe_source(&seekable, &ctx).unwrap();
+    assert_eq!(rep.container, "tiff");
+    assert_eq!(rep.format_id.as_deref(), Some("raw"));
+    assert_eq!(rep.raw_format.as_deref(), Some("arw"));
+    assert_eq!(rep.width, Some(w));
+    assert_eq!(rep.height, Some(h));
+    assert_eq!(rep.default_crop, Some([12, 12, 40, 8]));
+    assert_eq!(rep.capabilities.max_bit_depth, 14);
+    assert_eq!(rep.camera_profile_id.as_deref(), Some("sony_ilce_1m2"));
+    assert!(rep.bytes_read < 70 * 1024, "bytes_read={}", rep.bytes_read);
+    assert!(
+        !rep.streaming_traps
+            .iter()
+            .any(|t| t.kind == "header_beyond_64k_window"),
+        "unexpected trap: {:?}",
+        rep.streaming_traps
+    );
+
+    // 2. Non-seekable probe stays strictly <= 64 KiB and degrades cleanly.
+    let non_seekable = GuardedSource {
+        data: &arw,
+        seekable: false,
+        forbidden_from: 64 * 1024,
+    };
+    let ns_rep = probe_source(&non_seekable, &ctx).unwrap();
+    assert!(ns_rep.bytes_read <= 64 * 1024);
+    assert_eq!(ns_rep.width, None);
+    assert!(
+        ns_rep
+            .streaming_traps
+            .iter()
+            .any(|t| t.kind == "header_beyond_64k_window")
+    );
+
+    // 3. Tight max_bytes_read == 64 KiB in dry_run never reads past 64 KiB.
+    let dag = DagDocument::from_json_str(r#"{"version":"libimg.dag@v1","nodes":[]}"#).unwrap();
+    let tight_dag = DagDocument::from_json_str(
+        r#"{"version":"libimg.dag@v1","source":{"width":64,"height":32},"nodes":[]}"#,
+    )
+    .unwrap();
+    let tight_read_ctx = AgentContext::new(ResourceBudget {
+        max_bytes_read: 64 * 1024,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let capped_seekable = GuardedSource {
+        data: &arw,
+        seekable: true,
+        forbidden_from: 64 * 1024,
+    };
+    let tight_plan = dry_run(&tight_dag, Some(&capped_seekable), &tight_read_ctx).unwrap();
+    let tight_probe = tight_plan.input_probe.unwrap();
+    assert!(tight_probe.bytes_read <= 64 * 1024);
+    assert_eq!(tight_probe.width, None);
+
+    // 4. Dimension violation in SubIFD > 64 KiB propagates on probe and fails dry_run.
+    let small_w_ctx = AgentContext::new(ResourceBudget {
+        max_width: 32,
+        ..ResourceBudget::default()
+    })
+    .unwrap();
+    let err = probe_source(&seekable, &small_w_ctx).unwrap_err();
+    assert_eq!(err.code.as_ref(), "BUDGET_EXCEEDED", "got {err:?}");
+    let fail_plan = dry_run(&dag, Some(&seekable), &small_w_ctx).unwrap();
+    assert!(!fail_plan.verdict.is_pass());
+    assert_eq!(fail_plan.input_probe.unwrap().width, Some(w));
+
+    // 5. Plain non-RAW TIFF with trailing IFD past 64 KiB is not misclassified as RAW.
+    let mut plain = vec![0u8; 128 * 1024];
+    let ifd_off = 80 * 1024usize;
+    plain[0..4].copy_from_slice(b"II*\0");
+    plain[4..8].copy_from_slice(&(ifd_off as u32).to_le_bytes());
+    write_ifd_le(
+        &mut plain,
+        ifd_off,
+        &[
+            (256, 3, 1, u16v(4)),
+            (257, 3, 1, u16v(4)),
+            (258, 3, 1, u16v(8)),
+            (259, 3, 1, u16v(1)),
+            (262, 3, 1, u16v(1)),
+            (273, 4, 1, u32v(16)),
+            (278, 3, 1, u16v(4)),
+            (279, 4, 1, u32v(16)),
+        ],
+    );
+    let plain_rep = probe_bytes(&plain, &ctx).unwrap();
+    assert_eq!(plain_rep.format_id.as_deref(), Some("tiff"));
+    assert_eq!(plain_rep.raw_format, None);
 }

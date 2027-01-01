@@ -365,6 +365,14 @@ fn plural(n: usize, singular: &str, plural_word: &str) -> String {
 
 fn format_label(report: &ProbeReport) -> String {
     let container = sanitize(&report.container);
+    if let Some(rf) = report.raw_format.as_deref().filter(|s| !s.is_empty()) {
+        return match report.format_id.as_deref() {
+            Some(fid) if !fid.is_empty() && !fid.eq_ignore_ascii_case(&report.container) => {
+                format!("{} ({}/{container})", sanitize(rf), sanitize(fid))
+            }
+            _ => format!("{} ({container})", sanitize(rf)),
+        };
+    }
     match report.format_id.as_deref() {
         Some(fid) if !fid.is_empty() && !fid.eq_ignore_ascii_case(&report.container) => {
             format!("{} ({container})", sanitize(fid))
@@ -786,7 +794,16 @@ pub(crate) fn format_probe_single(
     lines.push(st.row("Format", &fmt_parts.join(&sep)));
 
     let dims_str = match (report.width, report.height) {
-        (Some(w), Some(h)) => format_dims_summary(w, h, st),
+        (Some(w), Some(h)) => {
+            let mut summary = format_dims_summary(w, h, st);
+            if let Some([cx, cy, cw, ch]) = report.default_crop
+                && (cw, ch) != (w, h)
+            {
+                summary.push_str(&sep);
+                summary.push_str(&format!("crop {cw}×{ch} @ ({cx}, {cy})"));
+            }
+            summary
+        }
         _ => st.dim("unknown"),
     };
     lines.push(st.row("Dimensions", &dims_str));
@@ -2001,9 +2018,11 @@ mod tests {
         ProbeReport {
             container: "tiff".to_owned(),
             format_id: Some("dng".to_owned()),
+            raw_format: None,
             mime_type: Some("image/x-adobe-dng".to_owned()),
             width: Some(6000),
             height: Some(4000),
+            default_crop: None,
             estimated_live_bytes: 192 * 1024 * 1024,
             frames: 1,
             progressive_scans: 0,
@@ -2166,6 +2185,28 @@ mod tests {
         assert!(plain.contains("1600×1066"));
         assert!(plain.contains("0x00004000"));
         assert!(plain.contains("✓ 192.0 MiB / 2.0 GiB"));
+
+        let mut arw_report = report.clone();
+        arw_report.format_id = Some("raw".to_owned());
+        arw_report.raw_format = Some("arw".to_owned());
+        arw_report.mime_type = Some("image/x-raw".to_owned());
+        arw_report.width = Some(8672);
+        arw_report.height = Some(5784);
+        arw_report.default_crop = Some([12, 12, 8640, 5760]);
+        arw_report.camera_profile_id = Some("sony_ilce_1m2".to_owned());
+        let arw_plain = format_probe_single(
+            Path::new("shot.ARW"),
+            &arw_report,
+            opts,
+            &budget,
+            Style::new(false),
+        );
+        assert!(arw_plain.contains("arw (raw/tiff)"), "{arw_plain}");
+        assert!(arw_plain.contains("profile sony_ilce_1m2"), "{arw_plain}");
+        assert!(
+            arw_plain.contains("8672×5784") && arw_plain.contains("crop 8640×5760 @ (12, 12)"),
+            "{arw_plain}"
+        );
 
         let colored = format_probe_single(
             Path::new("shot.dng"),

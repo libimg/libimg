@@ -31,11 +31,11 @@ pub use dcp::{
     xy_to_camera_neutral, xy_to_cct_kelvin,
 };
 pub use demosaic::{
-    DemosaicAlgorithm, DevelopParams, camera_wb_to_linear_srgb, demosaic_bayer,
-    demosaic_bayer_with_simd, demosaic_cfa, demosaic_xtrans, demosaic_xtrans_with_bands,
-    develop_raw, develop_raw_default, develop_raw_default_with_simd, develop_raw_pixels,
-    develop_raw_pixels_with_simd, develop_raw_with_simd, normalize_mosaic_f32,
-    normalize_mosaic_rect_f32_into,
+    DemosaicAlgorithm, DevelopParams, apply_default_raw_tone_curve_rgba_f32_bytes,
+    camera_wb_to_linear_srgb, demosaic_bayer, demosaic_bayer_with_simd, demosaic_cfa,
+    demosaic_xtrans, demosaic_xtrans_with_bands, develop_raw, develop_raw_default,
+    develop_raw_default_with_simd, develop_raw_pixels, develop_raw_pixels_with_simd,
+    develop_raw_with_simd, normalize_mosaic_f32, normalize_mosaic_rect_f32_into,
 };
 pub use dng::{
     DngAnyImage, DngBandExecutors, DngCompression, DngEndianness, DngFloatMosaic, DngImage,
@@ -58,10 +58,10 @@ pub use dng_opcodes::{
 pub use formats::{
     CameraRawFormat, CameraRawImage, CameraRawMetadata, CameraRawPreflight, MAX_RAW_PREVIEWS,
     RawBandExecutor, RawBandTask, RawF32BandExecutor, RawF32BandTask, RawPreview,
-    RawPreviewContainer, RawPreviewEntry, RawPreviewKind, RawPreviewSelection, arw_to_dng,
-    arw_to_dng_with_options, cr2_to_dng, cr2_to_dng_with_options, cr3_to_dng,
-    cr3_to_dng_with_options, decode_camera_raw, decode_camera_raw_roi_source,
-    decode_camera_raw_source, decode_camera_raw_source_with_bands,
+    RawPreviewContainer, RawPreviewEntry, RawPreviewKind, RawPreviewSelection,
+    SONY_DISPLAY_CURVE_LUT_LEN, arw_to_dng, arw_to_dng_with_options, cr2_to_dng,
+    cr2_to_dng_with_options, cr3_to_dng, cr3_to_dng_with_options, decode_camera_raw,
+    decode_camera_raw_roi_source, decode_camera_raw_source, decode_camera_raw_source_with_bands,
     decode_camera_raw_source_with_simd, decode_camera_raw_with_simd, decode_cr3_frame_source,
     erf_to_dng, erf_to_dng_with_options, extract_raw_preview, extract_raw_preview_entry,
     extract_raw_preview_with, has_non_tiff_camera_raw_magic, list_raw_previews,

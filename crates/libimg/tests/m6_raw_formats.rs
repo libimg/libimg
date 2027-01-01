@@ -8110,3 +8110,243 @@ fn m19_orf_rw2_v8_raf_lossy_arw_sr2_roi_parallel_and_to_dng() {
         assert!(decode_camera_raw(&mk_arw(bad_entry), &budget).is_err());
     }
 }
+
+#[test]
+fn arw_ilce_1m2_creative_look_matrix_white_level_and_display_curve() {
+    let budget = ResourceBudget::default();
+    let t_slongs = |id: u16, vals: &[i32]| Tag {
+        id,
+        ftype: 9, // SLONG
+        count: vals.len() as u32,
+        bytes: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    };
+    // 16-bit uncompressed 14-bit RGGB mosaic (8x8) with uniform WB-normalized color.
+    let build_ilce_1m2 = |r_wb: f32,
+                          g_wb: f32,
+                          b_wb: f32,
+                          sub_white: Option<u16>,
+                          extra_sub: &[Tag],
+                          sr2_tags: &[Tag]|
+     -> Vec<u8> {
+        let (w, h) = (8u32, 8u32);
+        let blk = 512.0f32;
+        let span = 15360.0f32 - blk;
+        // WB_RGGB = [1920, 1024, 1024, 1844]
+        let to_dn = |wb_v: f32, gain: f32| -> u16 {
+            (blk + (wb_v / gain) * span).round().clamp(0.0, 16383.0) as u16
+        };
+        let r_dn = to_dn(r_wb, 1920.0 / 1024.0);
+        let g_dn = to_dn(g_wb, 1.0);
+        let b_dn = to_dn(b_wb, 1844.0 / 1024.0);
+        let mut payload = Vec::with_capacity((w * h * 2) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let dn = match (y & 1, x & 1) {
+                    (0, 0) => r_dn,
+                    (1, 1) => b_dn,
+                    _ => g_dn,
+                };
+                payload.extend_from_slice(&dn.to_le_bytes());
+            }
+        }
+        let mut buf = new_tiff_header(false, 42);
+        let strip_off = buf.len() as u32;
+        buf.extend_from_slice(&payload);
+        let key = 0x4433_2211u32;
+        let (sr2_off, sr2_len) = append_encrypted_sr2_ifd(&mut buf, sr2_tags, Some(key), false);
+        let (priv_off, _) = append_ifd(
+            &mut buf,
+            &[
+                t_long(0x7200, sr2_off, false),
+                t_long(0x7201, sr2_len, false),
+                t_undef(0x7221, &key.to_le_bytes()),
+            ],
+            false,
+            0,
+        );
+        let mut sub = vec![
+            t_long(254, 0, false),
+            t_long(256, w, false),
+            t_long(257, h, false),
+            t_short(258, 14, false),
+            t_short(259, 1, false),
+            t_short(262, 32803, false),
+            t_long(273, strip_off, false),
+            t_long(278, h, false),
+            t_long(279, payload.len() as u32, false),
+            t_shorts(0x7310, &[512, 512, 512, 512], false),
+            t_sshorts(0x7313, &[1920, 1024, 1024, 1844], false),
+        ];
+        if let Some(sw) = sub_white {
+            sub.push(t_short(50717, sw, false));
+        }
+        sub.extend_from_slice(extra_sub);
+        let (sub_off, _) = append_ifd(&mut buf, &sub, false, 0);
+        let (ifd0_off, _) = append_ifd(
+            &mut buf,
+            &[
+                t_ascii(271, "SONY"),
+                t_ascii(272, "ILCE-1M2"),
+                t_long(330, sub_off, false),
+                t_bytes(0xC634, &priv_off.to_le_bytes()),
+            ],
+            false,
+            0,
+        );
+        set_u32(&mut buf, 4, ifd0_off, false);
+        buf
+    };
+
+    // Synthetic Sony-style 0x7805/0x7806 display tone curve (x in 0..2^21, y sRGB in 0..261892):
+    // gentle toe, ~+1.3 EV midtone lift at 0.125 (0.5886 sRGB -> ~0.30 lin), smooth shoulder at 0.75.
+    let curve_x = [
+        0, 16_384, 65_536, 131_072, 393_216, 786_432, 1_048_576, 2_097_120,
+    ];
+    let curve_y = [
+        0, 33_364, 101_400, 154_162, 230_828, 256_360, 261_892, 261_892,
+    ];
+    let std_sr2 = vec![
+        t_ascii(0x7770, "Standard"),
+        // Creative-Look RGB matrix (must NOT be promoted to DNG XYZ->cam ColorMatrix1).
+        t_sshorts(
+            0x7800,
+            &[1080, -32, -24, 137, 990, -103, 189, -32, 867],
+            false,
+        ),
+        t_shorts(0x787F, &[15360, 15360, 15360], false),
+        t_slongs(0x7805, &curve_x),
+        t_slongs(0x7806, &curve_y),
+    ];
+
+    // 1. Midtone neutral: 0x7800 suppressed, 0x787F overrides 16383 ceiling, curve lifts ~+1.3 EV.
+    let mid_arw = build_ilce_1m2(0.125, 0.125, 0.125, Some(16383), &[], &std_sr2);
+    let mid_raw = decode_camera_raw(&mid_arw, &budget).unwrap();
+    assert_eq!(mid_raw.metadata.color_matrix_1, None);
+    assert_eq!(mid_raw.metadata.white_level, Some([15360.0; 4]));
+    let lut = mid_raw.metadata.contrast_curve.as_ref().unwrap();
+    assert_eq!(lut.len(), libimg::raw::SONY_DISPLAY_CURVE_LUT_LEN);
+    assert_eq!(lut[0], 0);
+    assert_eq!(lut[1024], 65535);
+    assert!(lut.windows(2).all(|w| w[0] <= w[1]));
+    let mid_px = facade_decode_camera_raw(&mid_arw, &budget)
+        .unwrap()
+        .to_rgba_f32()
+        .unwrap()[4 * 8 + 4];
+    assert!(
+        mid_px[1] > 0.27 && mid_px[1] < 0.34,
+        "expected ~0.30 lifted midtone, got {mid_px:?}"
+    );
+    assert!((mid_px[0] - mid_px[1]).abs() < 0.005 && (mid_px[2] - mid_px[1]).abs() < 0.005);
+    assert_facade_parity(
+        "arw_ilce_1m2_mid",
+        &mid_arw,
+        ContainerKind::Tiff,
+        8,
+        8,
+        &budget,
+    );
+
+    // 2. Highlight neutral (0.75) stays smoothly unclipped (< 0.98) instead of clipping to 1.0.
+    let hi_arw = build_ilce_1m2(0.75, 0.75, 0.75, Some(16383), &[], &std_sr2);
+    let hi_px = facade_decode_camera_raw(&hi_arw, &budget)
+        .unwrap()
+        .to_rgba_f32()
+        .unwrap()[4 * 8 + 4];
+    assert!(
+        hi_px[1] > 0.90 && hi_px[1] < 0.98,
+        "expected smooth unclipped highlight shoulder, got {hi_px:?}"
+    );
+
+    // 3. Color fidelity: orange-red keeps positive green (not crushed crimson),
+    //    and navy stays blue (B well above G, R not crushed to 0).
+    let orange_arw = build_ilce_1m2(0.30, 0.08, 0.04, Some(16383), &[], &std_sr2);
+    let orange_px = facade_decode_camera_raw(&orange_arw, &budget)
+        .unwrap()
+        .to_rgba_f32()
+        .unwrap()[4 * 8 + 4];
+    assert!(
+        orange_px[0] > orange_px[1] && orange_px[1] > 0.08 && orange_px[1] > orange_px[2],
+        "orange-red should retain green channel, got {orange_px:?}"
+    );
+    let navy_arw = build_ilce_1m2(0.05, 0.06, 0.10, Some(16383), &[], &std_sr2);
+    let navy_px = facade_decode_camera_raw(&navy_arw, &budget)
+        .unwrap()
+        .to_rgba_f32()
+        .unwrap()[4 * 8 + 4];
+    assert!(
+        navy_px[2] > navy_px[1] * 2.0 && navy_px[0] > 0.04,
+        "navy should stay blue rather than shifting teal, got {navy_px:?}"
+    );
+
+    // 4. Explicit DNG ColorMatrix1 (50721) still wins over Creative-Look suppression.
+    let explicit_cm = t_srationals(
+        50721,
+        &[
+            (1, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+        ],
+        false,
+    );
+    let cm_arw = build_ilce_1m2(0.1, 0.1, 0.1, Some(16383), &[explicit_cm], &std_sr2);
+    assert_eq!(
+        decode_camera_raw(&cm_arw, &budget)
+            .unwrap()
+            .metadata
+            .color_matrix_1,
+        Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    );
+
+    // 5. WhiteLevel precedence: non-ceiling 50717 wins; invalid 0x787F <= black_level ignored.
+    let custom_wl = build_ilce_1m2(0.1, 0.1, 0.1, Some(14000), &[], &std_sr2);
+    assert_eq!(
+        decode_camera_raw(&custom_wl, &budget)
+            .unwrap()
+            .metadata
+            .white_level,
+        Some([14000.0; 4])
+    );
+    let bad_wl = build_ilce_1m2(
+        0.1,
+        0.1,
+        0.1,
+        Some(16383),
+        &[],
+        &[t_shorts(0x787F, &[256, 256, 256], false)],
+    );
+    assert_eq!(
+        decode_camera_raw(&bad_wl, &budget)
+            .unwrap()
+            .metadata
+            .white_level,
+        Some([16383.0; 4])
+    );
+
+    // 6. Malformed 0x7805/0x7806 curves are ignored cleanly without failing decode.
+    let bad_curves: [(&[i32], &[i32]); 6] = [
+        (&[0, 1_048_576], &[0, 100, 200]), // mismatched count
+        (&[0, 500_000, 500_000, 1_048_576], &[0, 1, 2, 3]), // non-strict x
+        (&[0, 500_000, 1_048_576], &[0, 200, 100]), // decreasing y
+        (&[0, 1_048_576], &[0, 0]),        // y_max == 0
+        (&[0, 524_288], &[0, 261_892]),    // x_last < 2^20
+        (&[0, 1_048_576, 2_097_152], &[0, 100, 1000]), // y_at_unit < 0.5 * y_max
+    ];
+    for (bx, by) in bad_curves {
+        let bad = build_ilce_1m2(
+            0.1,
+            0.1,
+            0.1,
+            Some(16383),
+            &[],
+            &[t_slongs(0x7805, bx), t_slongs(0x7806, by)],
+        );
+        let dec = decode_camera_raw(&bad, &budget).unwrap();
+        assert!(dec.metadata.contrast_curve.is_none(), "bx={bx:?} by={by:?}");
+    }
+}

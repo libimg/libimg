@@ -86,8 +86,9 @@ fn decode_camera_raw_with_resolver_preflighted<'a>(
     let raw = libimg_raw::decode_camera_raw_with_simd(src, budget, simd_enabled)?;
     let fallback = resolve(&raw.metadata);
     let params = DevelopParams::from_camera_raw_metadata(&raw.metadata, fallback)?;
-    let (mut spec, caps, data) =
+    let (mut spec, caps, mut data) =
         libimg_raw::develop_raw_default_with_simd(&raw.mosaic, &params, budget, simd_enabled)?;
+    libimg_raw::apply_default_raw_tone_curve_rgba_f32_bytes(&raw.metadata, &mut data);
     attach_raw_exif(src, report.container, &raw.metadata, &mut spec, budget)?;
     DecodedImage::new(spec, caps, data)
 }

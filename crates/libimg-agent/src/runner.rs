@@ -7,7 +7,7 @@ use libimg_codec::{CodecFormat, DecodedImage};
 use libimg_core::ChannelLayout;
 use libimg_core::{
     AlphaMode, BitDepth, ColorInfo, DecodeCapabilities, ImageSpec, ImgError, PixelFormat,
-    ResourceBudget, SampleType,
+    Primaries, ResourceBudget, SampleType, TransferFn,
 };
 use libimg_hal::{CpuBackend, ExecutionStats};
 use libimg_io::{ByteSource, FileSource, IoSnapshot};
@@ -15,6 +15,7 @@ use libimg_ir::{
     AlphaPrecision, ImageViewF32, ImageViewF32Mut, Mask, OpChain, convolve, gaussian_blur, unsharp,
 };
 use libimg_ops::SpatialOp;
+use libimg_ops::color::linear_to_srgb_span_inplace;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -692,7 +693,7 @@ pub fn convert_path(
     check_wall_timeout(started, ctx.budget())?;
 
     let target_fmt = resolve_output_format(format_override, None, Some(output), CodecFormat::Png)?;
-    let ready = adapt_for_encode(&decoded, target_fmt, ctx.budget())?;
+    let ready = adapt_for_encode_inner(&decoded, target_fmt, ctx.budget(), true)?;
     let encoded = ctx
         .img()
         .encode_bytes(&ready, target_fmt)
@@ -754,10 +755,10 @@ pub fn preview_path(
     let mut preview_img = if (pw, ph) == (decoded.spec.width, decoded.spec.height) {
         decoded.clone()
     } else {
-        resize_decoded(&decoded, pw, ph, ctx.budget())?
+        resize_decoded(&decoded, pw, ph, target_fmt, ctx.budget())?
     };
 
-    let mut ready = adapt_for_encode(&preview_img, target_fmt, ctx.budget())?;
+    let mut ready = adapt_for_encode_inner(&preview_img, target_fmt, ctx.budget(), true)?;
     let mut encoded = ctx
         .img()
         .encode_bytes(&ready, target_fmt)
@@ -782,8 +783,8 @@ pub fn preview_path(
             let shrunk_edge = (max_edge / 2).clamp(1, 64);
             let (sw, sh) = scaled_dims(decoded.spec.width, decoded.spec.height, shrunk_edge);
             if (sw, sh) != (preview_img.spec.width, preview_img.spec.height) {
-                preview_img = resize_decoded(&decoded, sw, sh, ctx.budget())?;
-                ready = adapt_for_encode(&preview_img, target_fmt, ctx.budget())?;
+                preview_img = resize_decoded(&decoded, sw, sh, target_fmt, ctx.budget())?;
+                ready = adapt_for_encode_inner(&preview_img, target_fmt, ctx.budget(), true)?;
                 encoded = ctx
                     .img()
                     .encode_bytes(&ready, target_fmt)
@@ -917,6 +918,29 @@ pub(crate) fn adapt_for_encode(
     target: CodecFormat,
     budget: &ResourceBudget,
 ) -> AgentResult<DecodedImage> {
+    adapt_for_encode_inner(img, target, budget, false)
+}
+
+fn should_encode_linear_to_srgb(
+    src: &ImageSpec,
+    target_fmt: PixelFormat,
+    target: CodecFormat,
+) -> bool {
+    matches!(src.format.sample_type, SampleType::F16 | SampleType::F32)
+        && target_fmt.sample_type == SampleType::U8
+        && !matches!(target, CodecFormat::Exr | CodecFormat::Hdr)
+        && src.color.primaries == Primaries::Srgb
+        && src.color.transfer == TransferFn::Linear
+        && src.color.icc_profile.is_none()
+        && src.color.cicp.is_none()
+}
+
+fn adapt_for_encode_inner(
+    img: &DecodedImage,
+    target: CodecFormat,
+    budget: &ResourceBudget,
+    encode_linear_to_srgb: bool,
+) -> AgentResult<DecodedImage> {
     let policy = target.as_descriptor().encode_policy;
     let needs_convert = !policy.accepts(img.spec.format);
 
@@ -987,7 +1011,11 @@ pub(crate) fn adapt_for_encode(
         )
         .map_err(AgentError::from)?;
 
-    let rgba = img.to_rgba_f32().map_err(AgentError::from)?;
+    let mut rgba = img.to_rgba_f32().map_err(AgentError::from)?;
+    if encode_linear_to_srgb && should_encode_linear_to_srgb(&img.spec, target_fmt, target) {
+        linear_to_srgb_span_inplace(&mut rgba);
+        target_spec.color.transfer = TransferFn::Srgb;
+    }
     DecodedImage::from_rgba_f32(target_spec, DecodeCapabilities::default(), &rgba)
         .map_err(AgentError::from)
 }
@@ -1006,6 +1034,7 @@ fn resize_decoded(
     decoded: &DecodedImage,
     dst_w: u32,
     dst_h: u32,
+    target: CodecFormat,
     budget: &ResourceBudget,
 ) -> AgentResult<DecodedImage> {
     let src_px = u64::from(decoded.spec.width)
@@ -1042,13 +1071,17 @@ fn resize_decoded(
         .map_err(AgentError::from)?;
 
     let rgba = decoded.to_rgba_f32().map_err(AgentError::from)?;
-    let (rw, rh, resized) = sp
+    let (rw, rh, mut resized) = sp
         .apply_rgba_f32(decoded.spec.width, decoded.spec.height, &rgba)
         .map_err(AgentError::from)?;
     drop(rgba);
     if (rw, rh) != (dst_w, dst_h) {
         spec.width = rw;
         spec.height = rh;
+    }
+    if should_encode_linear_to_srgb(&decoded.spec, PixelFormat::RGBA8, target) {
+        linear_to_srgb_span_inplace(&mut resized);
+        spec.color.transfer = TransferFn::Srgb;
     }
     DecodedImage::from_rgba_f32(spec, DecodeCapabilities::default(), &resized)
         .map_err(AgentError::from)
@@ -1105,7 +1138,7 @@ mod tests {
             max_live_bytes: 90_000,
             ..ResourceBudget::default()
         };
-        let err = resize_decoded(&img, 4096, 1, &budget).unwrap_err();
+        let err = resize_decoded(&img, 4096, 1, CodecFormat::Png, &budget).unwrap_err();
         assert_eq!(err.code.as_ref(), "BUDGET_EXCEEDED", "got {err:?}");
     }
 
@@ -1155,5 +1188,76 @@ mod tests {
             let jpg = libimg_codec::encode_format(&adapted, CodecFormat::Jpeg).unwrap();
             assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
         }
+    }
+
+    #[test]
+    fn convert_adapt_encodes_untagged_linear_f32_to_srgb_u8_only() {
+        let budget = ResourceBudget::default();
+        let mut spec = ImageSpec::new(2, 1, PixelFormat::RGBA_F32).unwrap();
+        spec.color = ColorInfo {
+            primaries: Primaries::Srgb,
+            transfer: TransferFn::Linear,
+            alpha: AlphaMode::Opaque,
+            cicp: None,
+            icc_profile: None,
+        };
+        let px = [[0.18f32, 0.18, 0.18, 1.0], [0.0, 0.5, 1.0, 1.0]];
+        let img =
+            DecodedImage::from_rgba_f32(spec.clone(), DecodeCapabilities::default(), &px).unwrap();
+
+        // convert/preview path encodes untagged linear sRGB float -> sRGB U8 (~117, not 46).
+        let srgb_jpg = adapt_for_encode_inner(&img, CodecFormat::Jpeg, &budget, true).unwrap();
+        assert_eq!(srgb_jpg.spec.format, PixelFormat::RGB8);
+        assert_eq!(srgb_jpg.spec.color.transfer, TransferFn::Srgb);
+        assert!(
+            (i32::from(srgb_jpg.data[0]) - 117).abs() <= 1,
+            "got {}",
+            srgb_jpg.data[0]
+        );
+        assert_eq!(srgb_jpg.data[3], 0);
+        assert!(
+            (i32::from(srgb_jpg.data[4]) - 188).abs() <= 1,
+            "got {}",
+            srgb_jpg.data[4]
+        );
+        assert_eq!(srgb_jpg.data[5], 255);
+
+        // Raw adapt_for_encode (run_dag / ExportColorSpace::Source) stays unchanged.
+        let raw_jpg = adapt_for_encode(&img, CodecFormat::Jpeg, &budget).unwrap();
+        assert_eq!(raw_jpg.spec.color.transfer, TransferFn::Linear);
+        assert_eq!(raw_jpg.data[0], 46);
+
+        // EXR stays linear RGBA_F32.
+        let exr = adapt_for_encode_inner(&img, CodecFormat::Exr, &budget, true).unwrap();
+        assert_eq!(exr.spec.format, PixelFormat::RGBA_F32);
+        assert_eq!(exr.spec.color.transfer, TransferFn::Linear);
+
+        // ICC-tagged and CICP-tagged linear inputs are not silently re-encoded.
+        let mut icc_spec = spec.clone();
+        icc_spec.color.icc_profile = Some(vec![0u8; 16].into());
+        let icc_img =
+            DecodedImage::from_rgba_f32(icc_spec, DecodeCapabilities::default(), &px).unwrap();
+        let icc_out = adapt_for_encode_inner(&icc_img, CodecFormat::Jpeg, &budget, true).unwrap();
+        assert_eq!(icc_out.spec.color.transfer, TransferFn::Linear);
+        assert_eq!(icc_out.data[0], 46);
+
+        let mut cicp_spec = spec;
+        cicp_spec.color.cicp = Some(libimg_core::Cicp {
+            color_primaries: 1,
+            transfer_characteristics: 8,
+            matrix_coefficients: 0,
+            full_range: true,
+        });
+        let cicp_img =
+            DecodedImage::from_rgba_f32(cicp_spec, DecodeCapabilities::default(), &px).unwrap();
+        let cicp_out = adapt_for_encode_inner(&cicp_img, CodecFormat::Jpeg, &budget, true).unwrap();
+        assert_eq!(cicp_out.spec.color.transfer, TransferFn::Linear);
+        assert_eq!(cicp_out.data[0], 46);
+
+        // resize_decoded encodes to sRGB for JPEG preview, stays linear for EXR preview.
+        let prev_jpg = resize_decoded(&img, 1, 1, CodecFormat::Jpeg, &budget).unwrap();
+        assert_eq!(prev_jpg.spec.color.transfer, TransferFn::Srgb);
+        let prev_exr = resize_decoded(&img, 1, 1, CodecFormat::Exr, &budget).unwrap();
+        assert_eq!(prev_exr.spec.color.transfer, TransferFn::Linear);
     }
 }

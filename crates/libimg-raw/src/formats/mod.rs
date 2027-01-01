@@ -99,11 +99,20 @@ pub(super) const TAG_SONY_SR2_SUBIFD_LENGTH: u16 = 0x7201;
 pub(super) const TAG_SONY_SR2_SUBIFD_KEY: u16 = 0x7221;
 pub(super) const TAG_SONY_BLACK_LEVEL: u16 = 0x7310;
 pub(super) const TAG_SONY_WB_RGGB: u16 = 0x7313;
+pub(super) const TAG_SONY_SR2_DATA_IFD: u16 = 0x74C0;
 pub(super) const TAG_SONY_CROP_TOP_LEFT: u16 = 0x74C7;
 pub(super) const TAG_SONY_CROP_SIZE: u16 = 0x74C8;
+pub(super) const TAG_SONY_COLOR_MODE: u16 = 0x7770;
 pub(super) const TAG_SONY_COLOR_MATRIX: u16 = 0x7800;
+pub(super) const TAG_SONY_DISPLAY_CURVE_X: u16 = 0x7805;
+pub(super) const TAG_SONY_DISPLAY_CURVE_Y: u16 = 0x7806;
 pub(super) const TAG_SONY_WHITE_LEVEL: u16 = 0x787F;
 pub(super) const TAG_SONY_SR2_PRIVATE: u16 = 0xC634;
+
+/// Uniform entry count (`0..=1024` over `[0.0, 1.0]`) of a resampled Sony
+/// `SR2SubIFD` `0x7805`/`0x7806` linear-to-linear display tone curve stored in
+/// [`CameraRawMetadata::contrast_curve`].
+pub const SONY_DISPLAY_CURVE_LUT_LEN: usize = 1025;
 pub(super) const TAG_EXIF_CFA_PATTERN: u16 = 0xA302;
 pub(super) const TAG_LEAF_DATA: u16 = 0x8606;
 
@@ -261,7 +270,9 @@ pub struct CameraRawMetadata {
     /// (DNG `LensInfo` convention; e.g. Nikon `0x0084`, Fuji `0x1404..=0x1407`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens_info: Option<[f32; 4]>,
-    /// Optional bounded vendor contrast/tone curve samples (e.g. Nikon MakerNote `0x008C`).
+    /// Optional bounded vendor contrast/tone curve samples (e.g. Nikon MakerNote `0x008C`,
+    /// or Sony `SR2SubIFD` `0x7805`/`0x7806` resampled to a [`SONY_DISPLAY_CURVE_LUT_LEN`]-entry
+    /// uniform linear-to-linear `0..=65535` LUT over `[0.0, 1.0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contrast_curve: Option<Vec<u16>>,
     /// Optional vendor dynamic-range value (e.g. Fuji `0x1403`/`0x140B` percent or `0x1400` mode).

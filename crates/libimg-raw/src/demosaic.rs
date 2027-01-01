@@ -14,7 +14,9 @@ use crate::dng_opcodes::{
     DngOpcodeLists, MAX_OPCODE_SAMPLE, OpcodeImage, apply_opcode_list_rgba_f32_with_simd,
     apply_opcode_list_with_simd,
 };
-use crate::formats::{CameraRawMetadata, RawF32BandExecutor};
+use crate::formats::{
+    CameraRawFormat, CameraRawMetadata, RawF32BandExecutor, SONY_DISPLAY_CURVE_LUT_LEN,
+};
 use crate::smartraw::{
     SmartRawOptions, SmartRawPreset, defringe_rgba_f32, denoise_cfa_plane, denoise_rgba_f32,
     recover_highlights_rgba_f32_with_budget, suppress_hot_pixels_cfa,
@@ -794,6 +796,61 @@ pub fn develop_raw_default(
     budget: &ResourceBudget,
 ) -> ImgResult<(ImageSpec, DecodeCapabilities, Vec<u8>)> {
     develop_raw_default_with_simd(mosaic, params, budget, false)
+}
+
+/// Apply a camera RAW container's embedded default linear-to-linear display
+/// tone curve (currently Sony `.ARW` `SR2SubIFD` `0x7805`/`0x7806`, resampled
+/// to [`SONY_DISPLAY_CURVE_LUT_LEN`] entries in
+/// [`CameraRawMetadata::contrast_curve`]) in place to native-endian linear
+/// `RGBA_F32` bytes.
+///
+/// Allocates no heap memory, preserves alpha and exact `R == G == B`
+/// neutrality, clamps `NaN`/negative inputs to `lut[0]` and `>= 1.0` to
+/// `lut[1024]`, and is a no-op for other formats (e.g. Nikon `0x008C`) or when
+/// no valid curve is present.
+pub fn apply_default_raw_tone_curve_rgba_f32_bytes(
+    meta: &CameraRawMetadata,
+    rgba_bytes: &mut [u8],
+) {
+    if meta.format != CameraRawFormat::Arw {
+        return;
+    }
+    let Some(curve) = meta
+        .contrast_curve
+        .as_deref()
+        .filter(|c| c.len() == SONY_DISPLAY_CURVE_LUT_LEN)
+    else {
+        return;
+    };
+    const INV_U16: f32 = 1.0 / 65_535.0;
+    let mut lut = [0.0f32; SONY_DISPLAY_CURVE_LUT_LEN];
+    for (dst, &src) in lut.iter_mut().zip(curve) {
+        *dst = f32::from(src) * INV_U16;
+    }
+    let (pixels, _) = rgba_bytes.as_chunks_mut::<16>();
+    for px in pixels {
+        let (chans, _) = px.as_chunks_mut::<4>();
+        for ch in &mut chans[..3] {
+            let v = f32::from_ne_bytes(*ch);
+            *ch = eval_unit_lut_1025(&lut, v).to_ne_bytes();
+        }
+    }
+}
+
+#[inline]
+fn eval_unit_lut_1025(lut: &[f32; SONY_DISPLAY_CURVE_LUT_LEN], v: f32) -> f32 {
+    const STEPS: usize = SONY_DISPLAY_CURVE_LUT_LEN - 1;
+    if v.is_nan() || v <= 0.0 {
+        return lut[0];
+    }
+    if v >= 1.0 {
+        return lut[STEPS];
+    }
+    let scaled = v * (STEPS as f32);
+    let idx = (scaled as usize).min(STEPS - 1);
+    let frac = scaled - (idx as f32);
+    let lo = lut[idx];
+    lo + (lut[idx + 1] - lo) * frac
 }
 
 fn develop_raw_with_simd_inner<const FULL: bool>(

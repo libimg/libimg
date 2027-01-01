@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libimg_codec::{
     ContainerKind, ExifGps, ExifSummary, GainMapParams, JpegScale, JpegScaledDecodeOptions,
@@ -9,8 +10,8 @@ use libimg_codec::{
     probe_container_metadata_bytes,
 };
 use libimg_core::{
-    BudgetKind, Cicp, CodecInfo, DecodeCapabilities, ImgError, Primaries, ResourceBudget, SeekTier,
-    TransferFn,
+    BudgetKind, Cicp, CodecInfo, DecodeCapabilities, ImgError, Orientation, Primaries,
+    ResourceBudget, SeekTier, TransferFn,
 };
 use libimg_io::{ByteSource, FileSource, MeteredSource, SliceSource};
 use libimg_ops::{
@@ -19,8 +20,8 @@ use libimg_ops::{
 };
 use libimg_raw::{
     CameraRawMetadata, DngMetadata, RawPreviewEntry, RawPreviewKind, extract_raw_preview_entry,
-    list_raw_previews, looks_like_camera_raw, looks_like_dng, preflight_camera_raw_source,
-    preflight_dng_source,
+    list_raw_previews, looks_like_camera_raw, looks_like_dng, may_be_camera_raw_prefix,
+    preflight_camera_raw_source, preflight_dng_source, sniff_camera_raw,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,11 +42,17 @@ pub const DEFAULT_BURST_MAX_HAMMING: u32 = 10;
 pub const DEFAULT_BURST_MAX_GAP_S: f64 = 5.0;
 /// Default minimum EV span (stops) within a burst cluster to flag an exposure bracket.
 pub const DEFAULT_BRACKET_MIN_EV_SPAN: f64 = 0.3;
+/// Maximum extra metadata bytes read beyond [`PREFLIGHT_HEADER_WINDOW`] when
+/// following seekable camera RAW IFD/SubIFD pointers (e.g. Sony `.ARW` SubIFD
+/// `0x014a` past 64 KiB), always clamped to remaining `budget.max_bytes_read`.
+pub const RAW_PROBE_EXTRA_READ_CAP: u64 = 256 * 1024;
 
 /// Optional metadata extensions requested for [`probe_source_with_options`].
 ///
-/// When all fields are `false` (default), probing stays strictly within the
-/// `<= 64 KiB` [`PREFLIGHT_HEADER_WINDOW`].
+/// When all fields are `false` (default), non-seekable and non-RAW probing stays
+/// strictly within the `<= 64 KiB` [`PREFLIGHT_HEADER_WINDOW`]; seekable RAW
+/// candidates whose SubIFD/metadata extends past 64 KiB may issue bounded
+/// metadata-only range reads up to [`RAW_PROBE_EXTRA_READ_CAP`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct ProbeOptions {
     /// Extract structured EXIF capture metadata.
@@ -375,15 +382,23 @@ pub struct StreamingTrap {
     pub remediation: Option<String>,
 }
 
-/// Zero-pixel header inspection report (`<= 64 KiB` header read when optional
-/// metadata flags are omitted).
+/// Zero-pixel header inspection report (`<= 64 KiB` initial header read, plus
+/// up to [`RAW_PROBE_EXTRA_READ_CAP`] of bounded metadata-only range reads for
+/// seekable camera RAW candidates with SubIFDs past 64 KiB).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProbeReport {
     pub container: String,
     pub format_id: Option<String>,
+    /// Canonical vendor camera RAW sub-format (e.g. `"arw"`, `"cr2"`, `"nef"`)
+    /// when `format_id` is `"raw"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_format: Option<String>,
     pub mime_type: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Optional validated RAW/DNG default crop rectangle `[x, y, width, height]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_crop: Option<[u32; 4]>,
     pub estimated_live_bytes: u64,
     pub frames: u32,
     pub progressive_scans: u32,
@@ -451,7 +466,9 @@ pub(crate) struct DetailedProbe {
     pub is_raw_or_dng: bool,
 }
 
-/// Zero-pixel probe of a local file path, reading at most `64 KiB` (`PREFLIGHT_HEADER_WINDOW`).
+/// Zero-pixel probe of a local file path, reading at most `64 KiB`
+/// (`PREFLIGHT_HEADER_WINDOW`) plus up to [`RAW_PROBE_EXTRA_READ_CAP`] of
+/// bounded metadata-only range reads for seekable camera RAW candidates.
 pub fn probe_path(path: &Path, ctx: &AgentContext) -> AgentResult<ProbeReport> {
     let source = FileSource::open(path).map_err(|e| {
         AgentError::io(
@@ -462,14 +479,19 @@ pub fn probe_path(path: &Path, ctx: &AgentContext) -> AgentResult<ProbeReport> {
     probe_source(&source, ctx)
 }
 
-/// Zero-pixel probe of a byte slice, inspecting at most `64 KiB` (`PREFLIGHT_HEADER_WINDOW`).
+/// Zero-pixel probe of a byte slice, inspecting at most `64 KiB`
+/// (`PREFLIGHT_HEADER_WINDOW`) plus up to [`RAW_PROBE_EXTRA_READ_CAP`] of
+/// bounded metadata-only range reads for camera RAW candidates.
 pub fn probe_bytes(bytes: &[u8], ctx: &AgentContext) -> AgentResult<ProbeReport> {
     let source = SliceSource::new(bytes);
     probe_source(&source, ctx)
 }
 
-/// Zero-pixel probe of any [`ByteSource`] via [`MeteredSource`], reading strictly
-/// `<= 64 KiB` (`PREFLIGHT_HEADER_WINDOW`, clamped to `budget.max_bytes_read`).
+/// Zero-pixel probe of any [`ByteSource`] via [`MeteredSource`], reading at most
+/// `64 KiB` (`PREFLIGHT_HEADER_WINDOW`, clamped to `budget.max_bytes_read`),
+/// plus up to [`RAW_PROBE_EXTRA_READ_CAP`] of bounded metadata-only range reads
+/// (also clamped to `budget.max_bytes_read`) when a seekable camera RAW
+/// candidate references IFD/SubIFD metadata past 64 KiB.
 pub fn probe_source<S: ByteSource + ?Sized>(
     source: &S,
     ctx: &AgentContext,
@@ -504,8 +526,8 @@ pub fn probe_bytes_with_options(
 
 /// Zero-pixel probe of any [`ByteSource`] with optional EXIF/ICC/XMP/preview extraction.
 ///
-/// When `opts` has no flags enabled, delegates directly to [`probe_source`]
-/// (strictly `<= 64 KiB`). When any flag is enabled, `budget.max_bytes_read` is
+/// When `opts` has no flags enabled, delegates directly to [`probe_source`].
+/// When any flag is enabled, `budget.max_bytes_read` is
 /// enforced strictly against actual bytes read via [`MeteredSource`] so large
 /// RAW/TIFF files can be inspected without reading pixel strips or mosaics.
 pub fn probe_source_with_options<S: ByteSource + ?Sized>(
@@ -586,37 +608,63 @@ fn probe_source_extended<'a, S: ByteSource + ?Sized>(
     let io_snap = metered.meter().snapshot();
 
     let mut preflight_violation: Option<AgentError> = None;
-    let preflight = match check_container_prefix_preflight(&head, is_complete, budget) {
+    let mut preflight = match check_container_prefix_preflight(&head, is_complete, budget) {
         Ok(report) => report,
         Err(err @ ImgError::BudgetExceeded { .. }) if inspect_budget_failures => {
             preflight_violation = Some(AgentError::from(err.clone()));
             // Re-run prefix preflight with an unconstrained inspection budget so `dry_run()` can
             // still surface analytical `peak_live_bytes` and `BudgetVerdict::Fail` remediations,
             // while still enforcing all structural cycle/malformed checks.
-            let inspect_budget = ResourceBudget {
-                max_width: u32::MAX,
-                max_height: u32::MAX,
-                max_pixels: u64::MAX,
-                max_live_bytes: u64::MAX,
-                max_total_bytes: u64::MAX,
-                max_bytes_read: u64::MAX,
-                max_tile_count: u64::MAX,
-                ..budget.clone()
-            };
+            let inspect_budget = unconstrained_inspect_budget(budget);
             check_container_prefix_preflight(&head, is_complete, &inspect_budget)
                 .map_err(|_| AgentError::from(err))?
         }
         Err(err) => return Err(err.into()),
     };
 
-    let matched_codec = resolve_codec(&head, &preflight, ctx);
-    let is_camera_raw = preflight.container == ContainerKind::Raw
+    let mut matched_codec = resolve_codec(&head, &preflight, ctx);
+    let mut is_camera_raw = preflight.container == ContainerKind::Raw
         || (preflight.container == ContainerKind::Tiff && looks_like_camera_raw(&head));
-    let raw_metadata = if is_camera_raw {
+    let mut raw_metadata = if is_camera_raw {
         preflight_camera_raw_source(&SliceSource::new(&head), budget).ok()
     } else {
         None
     };
+    let may_follow_raw_subifd = !is_complete
+        && source.is_seekable()
+        && raw_metadata.is_none()
+        && (is_camera_raw
+            || (preflight.container == ContainerKind::Tiff
+                && !looks_like_dng(&head)
+                && may_be_camera_raw_prefix(&head)));
+    if may_follow_raw_subifd {
+        let extra_cap = budget
+            .max_bytes_read
+            .saturating_sub(io_snap.bytes_read)
+            .min(RAW_PROBE_EXTRA_READ_CAP);
+        let cached = HeadCachedSource::new(&head, &metered, extra_cap);
+        match preflight_camera_raw_source(&cached, budget) {
+            Ok(meta) => raw_metadata = Some(meta),
+            Err(ImgError::BudgetExceeded {
+                kind: BudgetKind::BytesRead,
+                ..
+            }) => {}
+            Err(err @ ImgError::BudgetExceeded { .. }) if inspect_budget_failures => {
+                preflight_violation.get_or_insert_with(|| AgentError::from(err));
+                let inspect_budget = unconstrained_inspect_budget(budget);
+                raw_metadata = preflight_camera_raw_source(&cached, &inspect_budget).ok();
+            }
+            Err(err @ ImgError::BudgetExceeded { .. }) => return Err(err.into()),
+            Err(_) => {}
+        }
+        if let Some(ref meta) = raw_metadata {
+            is_camera_raw = true;
+            if let Some(raw_codec) = ctx.codecs().get("raw") {
+                matched_codec = Some(raw_codec);
+            }
+            merge_raw_metadata_into_preflight(&mut preflight, meta);
+        }
+    }
     let is_dng =
         !is_camera_raw && preflight.container == ContainerKind::Tiff && looks_like_dng(&head);
     let is_raw_or_dng = is_camera_raw
@@ -627,6 +675,15 @@ fn probe_source_extended<'a, S: ByteSource + ?Sized>(
     } else {
         None
     };
+    let raw_format = raw_metadata
+        .as_ref()
+        .map(|m| m.format)
+        .or_else(|| is_camera_raw.then(|| sniff_camera_raw(&head)).flatten())
+        .map(|fmt| fmt.as_str().to_owned());
+    let default_crop = raw_metadata
+        .as_ref()
+        .and_then(|m| m.default_crop)
+        .or_else(|| dng_metadata.as_ref().and_then(|m| m.default_crop));
 
     let capabilities = refine_capabilities(
         &preflight,
@@ -713,18 +770,16 @@ fn probe_source_extended<'a, S: ByteSource + ?Sized>(
         }
     }
 
-    let final_snap = if opts.any() {
-        metered.meter().snapshot()
-    } else {
-        io_snap
-    };
+    let final_snap = metered.meter().snapshot();
 
     let report = ProbeReport {
         container: container_str(preflight.container).to_owned(),
         format_id: matched_codec.map(|c| c.id.clone()),
+        raw_format,
         mime_type: matched_codec.map(|c| c.probe.mime_type.clone()),
         width: preflight.width,
         height: preflight.height,
+        default_crop,
         estimated_live_bytes: preflight.estimated_live_bytes,
         frames: preflight.frames,
         progressive_scans: preflight.progressive_scans,
@@ -959,6 +1014,34 @@ const fn container_str(c: ContainerKind) -> &'static str {
     }
 }
 
+fn unconstrained_inspect_budget(budget: &ResourceBudget) -> ResourceBudget {
+    ResourceBudget {
+        max_width: u32::MAX,
+        max_height: u32::MAX,
+        max_pixels: u64::MAX,
+        max_live_bytes: u64::MAX,
+        max_total_bytes: u64::MAX,
+        max_bytes_read: u64::MAX,
+        max_tile_count: u64::MAX,
+        ..budget.clone()
+    }
+}
+
+fn merge_raw_metadata_into_preflight(preflight: &mut PreflightReport, meta: &CameraRawMetadata) {
+    preflight.width = Some(meta.width);
+    preflight.height = Some(meta.height);
+    preflight.estimated_live_bytes = preflight
+        .estimated_live_bytes
+        .max(meta.estimated_live_bytes);
+    preflight.metadata_bytes = preflight.metadata_bytes.max(meta.metadata_bytes);
+    preflight.chunks_or_boxes_inspected = preflight
+        .chunks_or_boxes_inspected
+        .max(u64::from(meta.chunks_inspected));
+    if preflight.orientation.is_none() {
+        preflight.orientation = meta.orientation.and_then(Orientation::from_exif);
+    }
+}
+
 struct BorrowSource<'a, S: ?Sized>(&'a S);
 
 impl<S: ByteSource + ?Sized> ByteSource for BorrowSource<'_, S> {
@@ -980,6 +1063,58 @@ impl<S: ByteSource + ?Sized> ByteSource for BorrowSource<'_, S> {
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> libimg_core::ImgResult<usize> {
         self.0.read_at(offset, dst)
+    }
+}
+
+/// Serves `[0, head.len())` from the already-fetched probe prefix and caps
+/// additional range reads from `inner` at `extra_cap` bytes (returning EOF `0`
+/// once the probe-only cap is exhausted so callers degrade cleanly).
+struct HeadCachedSource<'a, S: ?Sized> {
+    head: &'a [u8],
+    inner: &'a S,
+    extra_cap: u64,
+    extra_read: AtomicU64,
+}
+
+impl<'a, S: ?Sized> HeadCachedSource<'a, S> {
+    const fn new(head: &'a [u8], inner: &'a S, extra_cap: u64) -> Self {
+        Self {
+            head,
+            inner,
+            extra_cap,
+            extra_read: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<S: ByteSource + ?Sized> ByteSource for HeadCachedSource<'_, S> {
+    fn len(&self) -> Option<u64> {
+        self.inner.len()
+    }
+
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> libimg_core::ImgResult<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if offset < self.head.len() as u64 {
+            let avail = &self.head[offset as usize..];
+            let n = avail.len().min(dst.len());
+            dst[..n].copy_from_slice(&avail[..n]);
+            return Ok(n);
+        }
+        let used = self.extra_read.load(Ordering::Relaxed);
+        let rem = self.extra_cap.saturating_sub(used);
+        if rem == 0 {
+            return Ok(0);
+        }
+        let allow = dst.len().min(usize::try_from(rem).unwrap_or(usize::MAX));
+        let n = self.inner.read_at(offset, &mut dst[..allow])?;
+        self.extra_read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
     }
 }
 

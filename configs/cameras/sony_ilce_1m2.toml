@@ -1,0 +1,17 @@
+id = "sony_ilce_1m2"
+make = "SONY"
+model = "ILCE-1M2"
+unique_camera_model = "SONY ILCE-1M2"
+cfa_pattern = "rggb"
+bit_depth = 14
+black_level = [512.0, 512.0, 512.0, 512.0]
+white_level = [15360.0, 15360.0, 15360.0, 15360.0]
+as_shot_neutral = [0.5333, 1.0, 0.5553]
+calibration_illuminant1 = 21
+# Clean-room D65 CIE XYZ -> camera matrix independently fitted from first-party
+# SONY ILCE-1M2 ARW/sRGB reference pairs (paired with SR2SubIFD 0x7805/0x7806).
+color_matrix_1 = [
+    [1.0942, -0.3273, -0.1646],
+    [-0.6107, 1.4561, 0.1142],
+    [-0.1448, 0.2240, 0.4305],
+]

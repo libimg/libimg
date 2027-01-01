@@ -1908,7 +1908,7 @@ mod m6_rcd_xtrans_and_cameras {
         let mut from_disk = CameraRegistry::new();
         let loaded = from_disk.load_dir(&dir).unwrap();
         assert_eq!(loaded, builtin.len());
-        assert_eq!(builtin.len(), 18);
+        assert_eq!(builtin.len(), 19);
 
         let expected_ids = [
             "dng_generic_bayer",
@@ -1917,6 +1917,7 @@ mod m6_rcd_xtrans_and_cameras {
             "cr3_generic_bayer",
             "nef_generic_bayer",
             "arw_generic_bayer",
+            "sony_ilce_1m2",
             "orf_generic_bayer",
             "rw2_generic_bayer",
             "raf_generic_bayer",
@@ -2042,5 +2043,107 @@ mod m6_rcd_xtrans_and_cameras {
             builtin.lookup_for_raw(&exact_mm).unwrap().id,
             "synthetic_xtrans_14bit"
         );
+
+        // SONY ILCE-1M2 resolves to its calibrated profile while other Sony
+        // bodies still fall back to arw_generic_bayer.
+        let ilce_1m2 = mk_meta(
+            CameraRawFormat::Arw,
+            CfaPattern::Rggb,
+            Some("SONY"),
+            Some("ILCE-1M2"),
+            None,
+        );
+        let prof = builtin.lookup_exact_for_raw(&ilce_1m2).unwrap();
+        assert_eq!(prof.id, "sony_ilce_1m2");
+        assert_eq!(prof.black_level, [512.0; 4]);
+        assert_eq!(prof.white_level, [15360.0; 4]);
+        let ilce_mat =
+            camera_wb_to_linear_srgb(&prof.color_matrix_1, prof.as_shot_neutral).unwrap();
+        // Negative G-from-B prevents navy->teal shift; restrained G-from-R preserves orange-reds.
+        assert!(
+            ilce_mat[1][2] < -0.1,
+            "expected negative G<-B, got {ilce_mat:?}"
+        );
+        assert!(
+            ilce_mat[1][0] > -0.25,
+            "expected mild G<-R, got {ilce_mat:?}"
+        );
+        assert!(
+            ilce_mat[0][0] > 1.2 && ilce_mat[0][0] < 1.8,
+            "got {ilce_mat:?}"
+        );
+        assert!(
+            ilce_mat[2][2] > 1.2 && ilce_mat[2][2] < 1.8,
+            "got {ilce_mat:?}"
+        );
+        let other_sony = mk_meta(
+            CameraRawFormat::Arw,
+            CfaPattern::Rggb,
+            Some("SONY"),
+            Some("ILCE-7M3"),
+            None,
+        );
+        assert_eq!(
+            builtin.lookup_for_raw(&other_sony).unwrap().id,
+            "arw_generic_bayer"
+        );
+
+        // apply_default_raw_tone_curve_rgba_f32_bytes: NaN/OOB safety, alpha & neutral
+        // preservation, and strict no-op for non-ARW (e.g. Nikon) or wrong-length curves.
+        let mut arw_meta = ilce_1m2;
+        let curve: Vec<u16> = (0..libimg_raw::SONY_DISPLAY_CURVE_LUT_LEN)
+            .map(|i| {
+                let x = (i as f32) / 1024.0;
+                (x.sqrt() * 65_535.0).round() as u16
+            })
+            .collect();
+        arw_meta.contrast_curve = Some(curve.clone());
+        let pack = |pxs: &[[f32; 4]]| -> Vec<u8> {
+            pxs.iter()
+                .flat_map(|p| p.iter().flat_map(|v| v.to_ne_bytes()))
+                .collect()
+        };
+        let unpack = |b: &[u8]| -> Vec<[f32; 4]> {
+            b.as_chunks::<16>()
+                .0
+                .iter()
+                .map(|p| {
+                    let c = p.as_chunks::<4>().0;
+                    [
+                        f32::from_ne_bytes(c[0]),
+                        f32::from_ne_bytes(c[1]),
+                        f32::from_ne_bytes(c[2]),
+                        f32::from_ne_bytes(c[3]),
+                    ]
+                })
+                .collect()
+        };
+        let mut bytes = pack(&[
+            [0.25, 0.25, 0.25, 0.42],
+            [f32::NAN, -0.5, 1.5, 0.75],
+            [f32::NEG_INFINITY, f32::INFINITY, 0.125, 1.0],
+        ]);
+        let orig = bytes.clone();
+        libimg_raw::apply_default_raw_tone_curve_rgba_f32_bytes(&arw_meta, &mut bytes);
+        let got = unpack(&bytes);
+        assert_eq!(got[0][0], got[0][1]);
+        assert_eq!(got[0][1], got[0][2]);
+        assert!((got[0][0] - 0.5).abs() < 1e-4);
+        assert_eq!(got[0][3], 0.42);
+        assert_eq!(got[1], [0.0, 0.0, 1.0, 0.75]);
+        assert_eq!(got[2][0], 0.0);
+        assert_eq!(got[2][1], 1.0);
+        assert!((got[2][2] - 0.125f32.sqrt()).abs() < 1e-4);
+
+        let mut nef_meta = mk_meta(CameraRawFormat::Nef, CfaPattern::Rggb, None, None, None);
+        nef_meta.contrast_curve = Some(curve);
+        let mut nef_bytes = orig.clone();
+        libimg_raw::apply_default_raw_tone_curve_rgba_f32_bytes(&nef_meta, &mut nef_bytes);
+        assert_eq!(nef_bytes, orig);
+
+        arw_meta.contrast_curve = Some(vec![0, 32768, 65535]);
+        let mut short_bytes = orig.clone();
+        libimg_raw::apply_default_raw_tone_curve_rgba_f32_bytes(&arw_meta, &mut short_bytes);
+        assert_eq!(short_bytes, orig);
     }
 }

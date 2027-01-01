@@ -19,13 +19,18 @@
 //!   discovered via `SR2Private` (`0xC634`), `ExifIFD` (`0x8769`), Sony Alpha `MakerNote`
 //!   (`0x927C`, `SONY DSC ` / `SONY CAM `), raw IFD, or IFD0, recovering `0x7000`
 //!   (`SonyRawFileType` `0..=5`), `0x7010` (`SonyToneCurve`), `0x7310` (`BlackLevel`),
-//!   `0x7313` (`WB_RGGBLevels`), `0x7800` (`ColorMatrix`, scaled by `1/1024`), `0x787F`
-//!   (`WhiteLevel`), `ActiveArea` (`50829`), and `DefaultCrop` (`50719`/`50720` or
-//!   Sony `0x74C7`/`0x74C8`).
+//!   `0x7313` (`WB_RGGBLevels`), `0x7800` (`ColorMatrix`, scaled by `1/1024`, suppressed
+//!   when Creative Look metadata `0x7770`/`0x74C0` or `0x7805`/`0x7806` is present because
+//!   Sony Alpha stores a per-look RGB-to-RGB matrix there rather than DNG `XYZ -> camera`),
+//!   `0x7805`/`0x7806` (display tone+shoulder curve resampled into a 1025-entry uniform
+//!   linear-to-linear `contrast_curve` LUT), `0x787F` (`WhiteLevel`, preferred over a
+//!   nominal full-scale `50717` ceiling), `ActiveArea` (`50829`), and `DefaultCrop`
+//!   (`50719`/`50720` or Sony `0x74C7`/`0x74C8`).
 //! - `Compression` 32766 and `SonyRawFileType == 6` (ARW6) return `UnsupportedFeature`.
 
 use libimg_core::{CfaPattern, ImgError, ImgResult, ResourceBudget, SeekTier};
 use libimg_io::ByteSource;
+use libimg_ops::color::srgb_to_linear_channel;
 
 use crate::dng::{
     ParsedIfd, RawTagEntry, TiffReaderCtx, read_chunk_bytes, read_u16_from, read_u32_from,
@@ -35,19 +40,20 @@ use crate::unpack::{RawMosaicBuffer, RawPackFormat, bayer_channel_at, shift_baye
 use super::{
     COMPRESSION_JPEG, COMPRESSION_PACKED_RAW, COMPRESSION_SONY_ARW, COMPRESSION_SONY_ARW_V2_ALT,
     COMPRESSION_UNCOMPRESSED, CameraRawFormat, CameraRawMetadata, DecodeCtx, PartialCrop, RawExec,
-    RawPlan, RawPlanKind, Region, StripChunk, StripSpan, TAG_BITS_PER_SAMPLE, TAG_COMPRESSION,
-    TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKER_NOTE, TAG_SONY_BLACK_LEVEL, TAG_SONY_COLOR_MATRIX,
-    TAG_SONY_CROP_SIZE, TAG_SONY_CROP_TOP_LEFT, TAG_SONY_RAW_FILE_TYPE, TAG_SONY_SR2_PRIVATE,
-    TAG_SONY_SR2_SUBIFD_KEY, TAG_SONY_SR2_SUBIFD_LENGTH, TAG_SONY_SR2_SUBIFD_OFFSET,
-    TAG_SONY_TONE_CURVE, TAG_SONY_WB_RGGB, TAG_SONY_WHITE_LEVEL, TAG_TILE_OFFSETS, TYPE_BYTE,
-    TYPE_IFD, TYPE_LONG, TYPE_SHORT, TYPE_SLONG, TYPE_SSHORT, TYPE_UNDEFINED, TiffWalk, TileChunk,
-    TileGrid, TileSlice, alloc_px_count, apply_curve, build_mosaic, check_mosaic_bytes,
-    collect_strips, collect_tiles, decode_ljpeg_strips_region, decode_packed_strips_region,
-    decode_tiles_region, intersecting_strips, read_active_area_ifd, read_cfa_pattern,
-    read_common_meta, read_exif_ifd, read_linearization_table, read_partial_crop_ifd,
-    read_u32_pair_tag, required_u32, select_pack_format, select_raw_ifd, split_row_bands,
-    tile_grid_from, validate_active_area, validate_bit_depth, validate_default_crop,
-    wb_rgb_gains_to_neutral,
+    RawPlan, RawPlanKind, Region, SONY_DISPLAY_CURVE_LUT_LEN, StripChunk, StripSpan,
+    TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKER_NOTE,
+    TAG_SONY_BLACK_LEVEL, TAG_SONY_COLOR_MATRIX, TAG_SONY_COLOR_MODE, TAG_SONY_CROP_SIZE,
+    TAG_SONY_CROP_TOP_LEFT, TAG_SONY_DISPLAY_CURVE_X, TAG_SONY_DISPLAY_CURVE_Y,
+    TAG_SONY_RAW_FILE_TYPE, TAG_SONY_SR2_DATA_IFD, TAG_SONY_SR2_PRIVATE, TAG_SONY_SR2_SUBIFD_KEY,
+    TAG_SONY_SR2_SUBIFD_LENGTH, TAG_SONY_SR2_SUBIFD_OFFSET, TAG_SONY_TONE_CURVE, TAG_SONY_WB_RGGB,
+    TAG_SONY_WHITE_LEVEL, TAG_TILE_OFFSETS, TYPE_BYTE, TYPE_IFD, TYPE_LONG, TYPE_SHORT, TYPE_SLONG,
+    TYPE_SSHORT, TYPE_UNDEFINED, TiffWalk, TileChunk, TileGrid, TileSlice, alloc_px_count,
+    apply_curve, build_mosaic, check_mosaic_bytes, collect_strips, collect_tiles,
+    decode_ljpeg_strips_region, decode_packed_strips_region, decode_tiles_region,
+    intersecting_strips, read_active_area_ifd, read_cfa_pattern, read_common_meta, read_exif_ifd,
+    read_linearization_table, read_partial_crop_ifd, read_u32_pair_tag, required_u32,
+    select_pack_format, select_raw_ifd, split_row_bands, tile_grid_from, validate_active_area,
+    validate_bit_depth, validate_default_crop, wb_rgb_gains_to_neutral,
 };
 
 const MIN_CLASSIC_IFD_BYTES: u64 = 6;
@@ -57,6 +63,8 @@ const SONY_MN_DSC: &[u8; SONY_MN_HEADER_LEN] = b"SONY DSC \0\0\0";
 const SONY_MN_CAM: &[u8; SONY_MN_HEADER_LEN] = b"SONY CAM \0\0\0";
 const SR2_LCG_MUL: u32 = 48_828_125; // 5^11
 const ARW2_MIN_ROWS_PER_PARALLEL_BAND: usize = 16;
+const SONY_DISPLAY_CURVE_X_UNIT: i64 = 1 << 20;
+const MAX_SONY_DISPLAY_CURVE_POINTS: u64 = 1024;
 
 pub(super) struct ArwPlan {
     encoding: ArwEncoding,
@@ -396,6 +404,18 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         "SonyCrop",
     )?;
 
+    let black_level = common.black_level.or(top.black_level);
+    let white_level =
+        resolve_sony_white_level(common.white_level, top.white_level, black_level, out_bps);
+    // Sony Alpha SR2SubIFDs carrying Creative Look tags store a per-look RGB-to-RGB
+    // matrix in 0x7800, not a DNG CIE XYZ -> camera ColorMatrix1. Leave
+    // color_matrix_1 to an explicit DNG 50721 tag or the CameraRegistry profile.
+    let sony_color_matrix = if top.has_creative_look {
+        None
+    } else {
+        top.color_matrix_1
+    };
+
     let metadata = CameraRawMetadata {
         format: CameraRawFormat::Arw,
         width,
@@ -408,17 +428,17 @@ pub(super) fn inspect_walked<S: ByteSource + ?Sized>(
         model: common.model,
         unique_camera_model: common.unique_camera_model,
         orientation: common.orientation,
-        black_level: common.black_level.or(top.black_level),
-        white_level: common.white_level.or(top.white_level),
+        black_level,
+        white_level,
         as_shot_neutral: common.as_shot_neutral.or(top.as_shot_neutral),
-        color_matrix_1: common.color_matrix_1.or(top.color_matrix_1),
+        color_matrix_1: common.color_matrix_1.or(sony_color_matrix),
         calibration_illuminant1: common.calibration_illuminant1,
         active_area,
         default_crop,
         serial_number: None,
         color_space: None,
         lens_info: None,
-        contrast_curve: None,
+        contrast_curve: top.display_curve,
         dynamic_range: None,
         estimated_live_bytes: raw_bytes,
         metadata_bytes: walk.metadata_bytes,
@@ -513,6 +533,8 @@ struct SonyExtraMeta {
     white_level: Option<[f32; 4]>,
     as_shot_neutral: Option<[f32; 3]>,
     color_matrix_1: Option<[[f32; 3]; 3]>,
+    display_curve: Option<Vec<u16>>,
+    has_creative_look: bool,
     active_area: Option<[u32; 4]>,
     dng_crop: Option<PartialCrop>,
     sony_crop: Option<[u32; 4]>,
@@ -543,6 +565,15 @@ impl SonyExtraMeta {
         if self.color_matrix_1.is_none() {
             self.color_matrix_1 = read_sony_color_matrix_ifd(ctx, ifd)?;
         }
+        if self.display_curve.is_none() {
+            self.display_curve = read_sony_display_curve_ifd(ctx, ifd)?;
+        }
+        if ifd.raw_tags.contains_key(&TAG_SONY_COLOR_MODE)
+            || ifd.raw_tags.contains_key(&TAG_SONY_SR2_DATA_IFD)
+            || self.display_curve.is_some()
+        {
+            self.has_creative_look = true;
+        }
         if self.active_area.is_none() {
             self.active_area = read_active_area_ifd(ctx, ifd, "Sony ARW")?;
         }
@@ -568,6 +599,8 @@ impl SonyExtraMeta {
         self.white_level = self.white_level.or(other.white_level);
         self.as_shot_neutral = self.as_shot_neutral.or(other.as_shot_neutral);
         self.color_matrix_1 = self.color_matrix_1.or(other.color_matrix_1);
+        self.display_curve = self.display_curve.take().or(other.display_curve);
+        self.has_creative_look |= other.has_creative_look;
         self.active_area = self.active_area.or(other.active_area);
         self.dng_crop = self.dng_crop.or(other.dng_crop);
         self.sony_crop = self.sony_crop.or(other.sony_crop);
@@ -1129,6 +1162,130 @@ fn read_sony_color_matrix_ifd<S: ByteSource + ?Sized>(
         [s(vals[3]), s(vals[4]), s(vals[5])],
         [s(vals[6]), s(vals[7]), s(vals[8])],
     ]))
+}
+
+/// Prefer Sony's calibrated `SR2SubIFD` `0x787F` white level (e.g. `15360`)
+/// when the standard SubIFD `50717` tag only records the nominal full-scale
+/// bit-depth ceiling (e.g. `16383`) and every `0x787F` lane is valid.
+fn resolve_sony_white_level(
+    common: Option<[f32; 4]>,
+    sony: Option<[f32; 4]>,
+    black: Option<[f32; 4]>,
+    out_bps: u64,
+) -> Option<[f32; 4]> {
+    let (Some(cw), Some(sw)) = (common, sony) else {
+        return common.or(sony);
+    };
+    let ceiling = ((1u32 << out_bps.min(16)) - 1) as f32;
+    let blk = black.unwrap_or([0.0; 4]);
+    let common_is_ceiling = cw.iter().all(|&v| v == ceiling);
+    let sony_valid = sw
+        .iter()
+        .zip(blk)
+        .all(|(&w, b)| w.is_finite() && b.is_finite() && w > b && w <= ceiling);
+    if common_is_ceiling && sony_valid {
+        Some(sw)
+    } else {
+        Some(cw)
+    }
+}
+
+fn read_curve_axis_i64<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    tag: &RawTagEntry,
+) -> ImgResult<Option<Vec<i64>>> {
+    if !matches!(tag.field_type, TYPE_LONG | TYPE_SLONG)
+        || !(2..=MAX_SONY_DISPLAY_CURVE_POINTS).contains(&tag.count)
+    {
+        return Ok(None);
+    }
+    ctx.budget.check_metadata_bytes(tag.payload_bytes)?;
+    let raw = ctx.read_tag_bytes(tag)?;
+    let (words, _) = raw.as_chunks::<4>();
+    let expected = tag.count as usize;
+    if words.len() < expected {
+        return Ok(None);
+    }
+    let signed = tag.field_type == TYPE_SLONG;
+    let mut out = Vec::with_capacity(expected);
+    for w in &words[..expected] {
+        let u = read_u32_from(w, ctx.big_endian);
+        out.push(if signed {
+            i64::from(u as i32)
+        } else {
+            i64::from(u)
+        });
+    }
+    Ok(Some(out))
+}
+
+/// Extract Sony's `SR2SubIFD` `0x7805`/`0x7806` piecewise-linear display tone
+/// curve (linear input scaled to `2^20`, sRGB-encoded output scaled to `y_max`)
+/// and resample it into a uniform [`SONY_DISPLAY_CURVE_LUT_LEN`]-entry
+/// linear-to-linear `0..=65535` LUT over `[0.0, 1.0]`.
+///
+/// Unrecognized, mismatched, or non-monotonic vendor curves are ignored
+/// (`Ok(None)`) rather than failing RAW decode.
+fn read_sony_display_curve_ifd<S: ByteSource + ?Sized>(
+    ctx: &TiffReaderCtx<'_, S>,
+    ifd: &ParsedIfd,
+) -> ImgResult<Option<Vec<u16>>> {
+    let (Some(x_tag), Some(y_tag)) = (
+        ifd.raw_tags.get(&TAG_SONY_DISPLAY_CURVE_X),
+        ifd.raw_tags.get(&TAG_SONY_DISPLAY_CURVE_Y),
+    ) else {
+        return Ok(None);
+    };
+    if x_tag.count != y_tag.count {
+        return Ok(None);
+    }
+    let (Some(xs), Some(ys)) = (
+        read_curve_axis_i64(ctx, x_tag)?,
+        read_curve_axis_i64(ctx, y_tag)?,
+    ) else {
+        return Ok(None);
+    };
+    let (Some(&x_last), Some(&y_max)) = (xs.last(), ys.last()) else {
+        return Ok(None);
+    };
+    if xs[0] != 0
+        || x_last < SONY_DISPLAY_CURVE_X_UNIT
+        || ys[0] < 0
+        || y_max <= 0
+        || !xs.windows(2).all(|w| w[0] < w[1])
+        || !ys.windows(2).all(|w| w[0] <= w[1])
+    {
+        return Ok(None);
+    }
+
+    const STEPS: usize = SONY_DISPLAY_CURVE_LUT_LEN - 1;
+    const X_STEP: i64 = SONY_DISPLAY_CURVE_X_UNIT / (STEPS as i64);
+    let y_max_f = y_max as f64;
+    let mut lut = Vec::with_capacity(SONY_DISPLAY_CURVE_LUT_LEN);
+    let mut seg = 0usize;
+    let mut y_at_unit = 0.0f64;
+    for i in 0..=STEPS {
+        let xv = (i as i64) * X_STEP;
+        while seg + 2 < xs.len() && xs[seg + 1] < xv {
+            seg += 1;
+        }
+        let x0 = xs[seg];
+        let x1 = xs[seg + 1];
+        let y0 = ys[seg] as f64;
+        let y1 = ys[seg + 1] as f64;
+        let t = ((xv - x0) as f64) / ((x1 - x0) as f64);
+        let y_interp = y0 + (y1 - y0) * t;
+        if i == STEPS {
+            y_at_unit = y_interp;
+        }
+        let y_srgb = (y_interp / y_max_f).clamp(0.0, 1.0) as f32;
+        let y_lin = srgb_to_linear_channel(y_srgb).clamp(0.0, 1.0);
+        lut.push((y_lin * 65_535.0).round() as u16);
+    }
+    if y_at_unit < 0.5 * y_max_f {
+        return Ok(None);
+    }
+    Ok(Some(lut))
 }
 
 struct Arw2Map {
