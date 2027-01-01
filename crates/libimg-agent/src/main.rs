@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod human;
+mod upgrade;
 
 use std::env::VarError;
 use std::ffi::OsString;
@@ -31,6 +32,11 @@ use libimg_core::BudgetKind;
 use libimg_ops::DEFAULT_FIT_LUT_SIZE;
 use serde::Serialize;
 
+pub(crate) const CLI_VERSION: &str = match option_env!("LIBIMG_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 const ROOT_HELP_TEMPLATE: &str = "\
 {name} {version} — {about}
 
@@ -56,6 +62,9 @@ Pipeline & Agent:
   run           Execute a libimg.dag@v1 pipeline under ResourceBudget
   mcp           Run the JSON-RPC 2.0 MCP server over stdio
 
+Maintenance:
+  upgrade       Check, install, or roll back the img CLI
+
 Options:
 {options}
 
@@ -77,7 +86,7 @@ Run `img <command> --help` for command-specific options.
 #[derive(Debug, Parser)]
 #[command(
     name = "img",
-    version,
+    version = CLI_VERSION,
     about = "Fast, deterministic, budget-enforced image CLI & MCP server",
     help_template = ROOT_HELP_TEMPLATE
 )]
@@ -172,19 +181,19 @@ struct Cli {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum CliFormat {
+pub(crate) enum CliFormat {
     Human,
     Json,
     Ndjson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutputMode {
-    format: CliFormat,
+pub(crate) struct OutputMode {
+    pub(crate) format: CliFormat,
     agent: bool,
     compact: bool,
-    stdout_style: Style,
-    stderr_style: Style,
+    pub(crate) stdout_style: Style,
+    pub(crate) stderr_style: Style,
 }
 
 #[derive(Debug, Subcommand)]
@@ -343,6 +352,63 @@ enum Commands {
     Geometry(Box<GeometryCmdArgs>),
     /// Run JSON-RPC 2.0 MCP stdio server exposing probe, ops, plan, run, convert, preview, diff, fit_style, apply_style, and geometry
     Mcp,
+    /// Check for updates, upgrade from GitHub Releases or git HEAD, inspect status, or roll back `img`
+    Upgrade(Box<UpgradeArgs>),
+}
+
+const UPGRADE_EXAMPLES: &str = "\
+Examples:
+  img upgrade --check
+  img upgrade --release
+  img upgrade --version v0.1.202
+  img upgrade --head
+  img upgrade --status --json
+  img upgrade --rollback
+  curl -fsSL https://raw.githubusercontent.com/libimg/libimg/main/install.sh | sh";
+
+#[derive(Debug, Clone, Default, Args)]
+#[command(after_help = UPGRADE_EXAMPLES)]
+pub(crate) struct UpgradeArgs {
+    /// Upgrade from GitHub Releases (libimg/libimg; default when no channel is recorded)
+    #[arg(long, conflicts_with = "head")]
+    pub(crate) release: bool,
+    /// Upgrade from source (git clone/fast-forward + cargo build --locked --release -p libimg-agent --bin img)
+    #[arg(long, conflicts_with = "release")]
+    pub(crate) head: bool,
+    /// Install a specific release tag (e.g. v0.1.202 or 0.1.202) or "latest"
+    #[arg(
+        long,
+        value_name = "TAG",
+        conflicts_with_all = ["head", "check", "status", "rollback"]
+    )]
+    pub(crate) version: Option<String>,
+    /// Check whether an update is available without downloading or building
+    #[arg(long, conflicts_with_all = ["rollback", "status"])]
+    pub(crate) check: bool,
+    /// Show active binary, install receipt (install.json), LKG backup, and source dir
+    #[arg(long, conflicts_with_all = ["check", "rollback"])]
+    pub(crate) status: bool,
+    /// Restore .img.lkg backup atomically onto the active img binary
+    #[arg(long, conflicts_with_all = ["check", "status"])]
+    pub(crate) rollback: bool,
+    /// Preview planned upgrade or rollback actions without modifying files
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Reinstall or rebuild even when already on the target version or commit
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// Override install directory for the img binary (defaults to current executable dir or ~/.local/bin)
+    #[arg(long = "dir", alias = "install-dir", value_name = "PATH")]
+    pub(crate) dir: Option<PathBuf>,
+    /// Override managed git checkout directory for --head (defaults to $XDG_STATE_HOME/libimg/src)
+    #[arg(long = "src-dir", value_name = "PATH")]
+    pub(crate) src_dir: Option<PathBuf>,
+    /// Override GitHub Releases base URL (or $LIBIMG_RELEASE_BASE_URL)
+    #[arg(long = "release-base-url", value_name = "URL")]
+    pub(crate) release_base_url: Option<String>,
+    /// Override git remote URL for --head (or $LIBIMG_GIT_URL)
+    #[arg(long = "git-url", value_name = "URL")]
+    pub(crate) git_url: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -939,6 +1005,10 @@ fn input_file_len(path: &Path, mode: OutputMode) -> Option<u64> {
 }
 
 fn run_cli(cli: Cli, out_fmt: OutputMode) -> AgentResult<u8> {
+    if let Commands::Upgrade(args) = &cli.command {
+        upgrade::cmd_upgrade(args, out_fmt)?;
+        return Ok(0);
+    }
     let overrides = BudgetOverrides {
         max_mem: match cli.max_mem.as_deref() {
             Some(raw) => Some(parse_byte_size(raw)?),
@@ -1316,6 +1386,7 @@ fn run_cli(cli: Cli, out_fmt: OutputMode) -> AgentResult<u8> {
             run_mcp_stdio(&ctx, stdin.lock(), stdout.lock())?;
             Ok(0)
         }
+        Commands::Upgrade(_) => unreachable!("dispatched before loading AgentContext"),
     }
 }
 
@@ -1401,7 +1472,7 @@ fn write_manifest_file(
         .map_err(|e| AgentError::io(format!("failed to write `{}`: {e}", path.display()), false))
 }
 
-fn emit_report<T: Serialize>(
+pub(crate) fn emit_report<T: Serialize>(
     report: &T,
     mode: OutputMode,
     human_fn: impl FnOnce() -> String,
@@ -1454,6 +1525,7 @@ mod tests {
             "Transform:",
             "Style:",
             "Pipeline & Agent:",
+            "Maintenance:",
             "Options:",
             "Examples:",
             "Environment:",

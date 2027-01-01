@@ -21,9 +21,14 @@ for reading, writing, and transforming images (Rust 2024, MSRV `1.90`):
 
 ## Getting started
 
-**CLI (`img`)** — build the CLI and stdio MCP server from source:
+**CLI (`img`)** — install the latest SHA-256-verified release binary (Linux
+`x86_64`/`aarch64`, macOS `arm64`/`x86_64`), or build from source:
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/libimg/libimg/main/install.sh | sh
+img --version
+
+# Or build from source:
 cargo build --release --locked -p libimg-agent --bin img
 ./target/release/img --help
 ```
@@ -96,6 +101,13 @@ on TTYs and disabled by `--no-color`, `NO_COLOR`, or `TERM=dumb`).
   deterministic, ANSI-free JSON/NDJSON output and structured stderr errors
   (also `--json` and `--ndjson` for explicit structured output).
 - `img mcp` — run the JSON-RPC 2.0 MCP server over stdio.
+
+### Maintenance
+
+- `img upgrade` — check for updates (`--check`), install a SHA-256-verified
+  GitHub Release (`--release`, `--version <TAG>`), build from git `main`
+  (`--head`), inspect the install receipt (`--status`), or restore the previous
+  `.img.lkg` binary (`--rollback`).
 
 ### Examples
 

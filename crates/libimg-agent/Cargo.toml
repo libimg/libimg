@@ -18,6 +18,8 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 libimg.workspace = true
@@ -32,13 +34,15 @@ schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
 libimg-test.workspace = true
 proptest.workspace = true
-tempfile.workspace = true
+tiny_http.workspace = true
 
 [lints]
 workspace = true

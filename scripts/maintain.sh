@@ -217,6 +217,7 @@ REQUIRED_WORKFLOWS = (
     "CI",
     "Coverage & Assurance",
     "Deploy Docs and Benchmark Dashboard to GitHub Pages",
+    "Release",
 )
 CI_BRANCH_EVENTS = frozenset({"push", "workflow_dispatch", "schedule"})
 GH_TIMEOUT_SECS = 30
@@ -878,6 +879,11 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         databaseId=3,
         workflowName="Deploy Docs and Benchmark Dashboard to GitHub Pages",
     )
+    rel_ok = dict(
+        ci_ok,
+        databaseId=5,
+        workflowName="Release",
+    )
     pr_fail = dict(
         ci_ok,
         databaseId=9,
@@ -885,15 +891,17 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         createdAt="2026-12-30T08:00:00Z",
         event="pull_request",
     )
-    st, pend, _, _ = classify_ci_runs([ci_ok, cov_ok, pages_ok, pr_fail])
+    st, pend, _, _ = classify_ci_runs([ci_ok, cov_ok, pages_ok, rel_ok, pr_fail])
     assert (st, pend) == ("pass", False), (st, pend)
     st, pend, _, _ = classify_ci_runs(
-        [dict(ci_ok, status="in_progress", conclusion=None), cov_ok, pages_ok]
+        [dict(ci_ok, status="in_progress", conclusion=None), cov_ok, pages_ok, rel_ok]
     )
     assert (st, pend) == ("warn", True), (st, pend)
-    st, pend, _, _ = classify_ci_runs([dict(ci_ok, conclusion="failure"), cov_ok, pages_ok])
+    st, pend, _, _ = classify_ci_runs(
+        [dict(ci_ok, conclusion="failure"), cov_ok, pages_ok, rel_ok]
+    )
     assert (st, pend) == ("fail", False), (st, pend)
-    st, pend, _, _ = classify_ci_runs([ci_ok, pages_ok])
+    st, pend, _, _ = classify_ci_runs([ci_ok, cov_ok, pages_ok])
     assert (st, pend) == ("fail", False), (st, pend)
 
     # 3. WASM cap evaluator (incl. strict < 900,000 B ratchet on 1.101.0).

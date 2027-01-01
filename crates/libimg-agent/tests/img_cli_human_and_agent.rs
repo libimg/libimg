@@ -108,6 +108,7 @@ fn binary_name_grouped_help_and_info_alias() {
         "Transform:",
         "Style:",
         "Pipeline & Agent:",
+        "Maintenance:",
         "Examples:",
         "Environment:",
     ] {

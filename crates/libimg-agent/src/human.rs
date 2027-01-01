@@ -43,11 +43,11 @@ impl Style {
         }
     }
 
-    fn bold(self, text: &str) -> String {
+    pub(crate) fn bold(self, text: &str) -> String {
         self.wrap("1", text)
     }
 
-    fn dim(self, text: &str) -> String {
+    pub(crate) fn dim(self, text: &str) -> String {
         self.wrap("2", text)
     }
 
@@ -59,7 +59,7 @@ impl Style {
         self.wrap("1;32", text)
     }
 
-    fn amber(self, text: &str) -> String {
+    pub(crate) fn amber(self, text: &str) -> String {
         self.wrap("33", text)
     }
 
@@ -71,11 +71,11 @@ impl Style {
         self.wrap("1;31", text)
     }
 
-    fn ok_mark(self) -> String {
+    pub(crate) fn ok_mark(self) -> String {
         self.green("✓")
     }
 
-    fn warn_mark(self) -> String {
+    pub(crate) fn warn_mark(self) -> String {
         self.amber("⚠")
     }
 
@@ -87,16 +87,16 @@ impl Style {
         self.dim(" · ")
     }
 
-    fn arrow(self) -> String {
+    pub(crate) fn arrow(self) -> String {
         self.dim("→")
     }
 
-    fn row(self, key: &str, value: &str) -> String {
+    pub(crate) fn row(self, key: &str, value: &str) -> String {
         let padded = pad_right(key, KEY_WIDTH);
         format!("  {} {value}", self.dim(&padded))
     }
 
-    fn hint_line(self, indent: &str, text: &str) -> String {
+    pub(crate) fn hint_line(self, indent: &str, text: &str) -> String {
         format!("{indent}{} {}", self.dim("hint:"), sanitize(text))
     }
 }

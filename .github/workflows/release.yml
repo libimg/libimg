@@ -1,0 +1,351 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.202; defaults to v0.1.<commit-count>)'
+        type: string
+        required: false
+        default: ''
+      draft:
+        description: 'Create the GitHub Release as a draft'
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease'
+        type: boolean
+        required: false
+        default: false
+      allow_major_minor:
+        description: 'Allow non-0.1.x release version (manual major/minor override)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Validate Tag & Verifiers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      draft: ${{ steps.tag.outputs.draft }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      skip_release: ${{ steps.tag.outputs.skip_release }}
+    steps:
+      - name: Checkout repository (full history for monotonic tag)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and validate release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_ALLOW_MAJOR_MINOR: ${{ inputs.allow_major_minor }}
+        run: |
+          set -euo pipefail
+          ws_version="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"].strip())')"
+          if [[ ! "${ws_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([+-][0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid Cargo.toml workspace.package.version '${ws_version}'" >&2
+            exit 1
+          fi
+          ws_maj_min="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+
+          allow_major_minor="false"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_ALLOW_MAJOR_MINOR:-false}" == "true" ]]; then
+            allow_major_minor="true"
+          fi
+
+          raw_tag="${INPUT_TAG}"
+          is_manual_tag="false"
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            raw_tag="${REF_NAME}"
+            is_manual_tag="true"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${raw_tag}" ]]; then
+            is_manual_tag="true"
+          else
+            if [[ "${allow_major_minor}" != "true" && "${ws_maj_min}" != "0.1" ]]; then
+              echo "Refusing automatic release: Cargo.toml workspace.package.version is '${ws_version}' (expected 0.1.x). Automatic releases bump patch only (v0.1.<commit-count>); use workflow_dispatch with allow_major_minor=true or an explicit manual tag to override." >&2
+              exit 1
+            fi
+            rev_count="$(git rev-list --count HEAD)"
+            raw_tag="v${ws_maj_min}.${rev_count}"
+          fi
+          if [[ ! "${raw_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][0-9A-Za-z._-]+)?$ ]] || [[ "${raw_tag}" == *..* ]]; then
+            echo "Invalid release tag '${raw_tag}'" >&2
+            exit 1
+          fi
+          if [[ "${is_manual_tag}" != "true" && "${allow_major_minor}" != "true" && ! "${raw_tag}" =~ ^v0\.1\.[0-9]+$ ]]; then
+            echo "Refusing automatic non-0.1.x release tag '${raw_tag}' without allow_major_minor=true" >&2
+            exit 1
+          fi
+
+          existing_sha="$(git rev-list -n 1 "refs/tags/${raw_tag}" 2>/dev/null || true)"
+          if [[ -n "${existing_sha}" && "${existing_sha}" != "${TARGET_SHA}" ]]; then
+            echo "Tag ${raw_tag} already points to ${existing_sha}, expected ${TARGET_SHA}" >&2
+            exit 1
+          fi
+
+          skip_release="false"
+          if gh release view "${raw_tag}" --json isDraft,assets >"${RUNNER_TEMP}/existing_release.json" 2>/dev/null; then
+            already_complete="$(python3 - "${RUNNER_TEMP}/existing_release.json" "${raw_tag}" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          tag = sys.argv[2]
+          if data.get("isDraft"):
+              print("false")
+              sys.exit(0)
+          names = {a.get("name") for a in data.get("assets", [])}
+          required = {
+              f"img-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+              f"img-{tag}-x86_64-unknown-linux-gnu.tar.gz.sha256",
+              f"img-{tag}-aarch64-unknown-linux-gnu.tar.gz",
+              f"img-{tag}-aarch64-unknown-linux-gnu.tar.gz.sha256",
+              f"img-{tag}-x86_64-apple-darwin.tar.gz",
+              f"img-{tag}-x86_64-apple-darwin.tar.gz.sha256",
+              f"img-{tag}-aarch64-apple-darwin.tar.gz",
+              f"img-{tag}-aarch64-apple-darwin.tar.gz.sha256",
+              "SHA256SUMS",
+              "install.sh",
+          }
+          print("true" if required.issubset(names) else "false")
+          PY
+          )"
+            if [[ "${already_complete}" == "true" ]]; then
+              echo "Published release ${raw_tag} already exists for ${TARGET_SHA} with all required assets; skipping duplicate build/publish."
+              skip_release="true"
+            fi
+          fi
+
+          draft="false"
+          prerelease="false"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            draft="${INPUT_DRAFT:-false}"
+            prerelease="${INPUT_PRERELEASE:-false}"
+          fi
+          {
+            printf 'tag=%s\n' "${raw_tag}"
+            printf 'draft=%s\n' "${draft}"
+            printf 'prerelease=%s\n' "${prerelease}"
+            printf 'skip_release=%s\n' "${skip_release}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Run clean-room, fast coverage & installer syntax checks
+        run: |
+          set -euo pipefail
+          ./scripts/check-cleanroom --self-test
+          ./scripts/check-cleanroom
+          ./scripts/test-subset --check
+          ./scripts/coverage.sh --self-test
+          ./scripts/coverage.sh --fast --check
+          sh -n install.sh
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.skip_release != 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-apple-darwin
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.os }}-${{ matrix.target }}
+
+      - name: Build img binary
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: LIBIMG_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --target "${{ matrix.target }}" -p libimg-agent --bin img
+
+      - name: Package tarball & SHA-256 checksum
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg="img-${RELEASE_TAG}-${TARGET}"
+          stage="${RUNNER_TEMP}/stage/${pkg}"
+          dist="${RUNNER_TEMP}/dist"
+          src_bin="target/${TARGET}/release/img"
+          rm -rf "${stage}" "${dist}"
+          mkdir -p "${stage}/bin" "${dist}"
+          install -m 0755 "${src_bin}" "${stage}/bin/img"
+          if [[ "${TARGET}" == *-apple-darwin ]]; then
+            strip -x "${stage}/bin/img"
+            codesign --force --sign - --timestamp=none "${stage}/bin/img"
+          else
+            strip --strip-all "${stage}/bin/img"
+          fi
+          staged_ver="$(cd "${stage}" && ./bin/img --version)"
+          if [[ "${staged_ver}" != "img ${RELEASE_TAG#v}" ]]; then
+            echo "Unexpected staged ./bin/img --version '${staged_ver}' (expected 'img ${RELEASE_TAG#v}')" >&2
+            exit 1
+          fi
+          cp README.md LICENSE-MIT LICENSE-APACHE "${stage}/"
+          (
+            cd "${RUNNER_TEMP}/stage"
+            if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+              tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner -czf "${dist}/${pkg}.tar.gz" "${pkg}"
+            else
+              COPYFILE_DISABLE=1 tar --format=ustar --uid 0 --gid 0 --uname "" --gname "" -czf "${dist}/${pkg}.tar.gz" "${pkg}"
+            fi
+          )
+          (
+            cd "${dist}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+              sha256sum -c "${pkg}.tar.gz.sha256"
+            else
+              shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+              shasum -a 256 -c "${pkg}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Smoke-test install.sh against packaged archive
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg="img-${RELEASE_TAG}-${TARGET}"
+          dist="${RUNNER_TEMP}/dist"
+          smoke="${RUNNER_TEMP}/smoke"
+          mock="${smoke}/releases"
+          rm -rf "${smoke}"
+          mkdir -p "${mock}/download/${RELEASE_TAG}" "${mock}/latest/download" "${smoke}/home" "${smoke}/xdg" "${smoke}/bin"
+          cp "${dist}/${pkg}.tar.gz" "${dist}/${pkg}.tar.gz.sha256" "${mock}/download/${RELEASE_TAG}/"
+          cp "${dist}/${pkg}.tar.gz.sha256" "${mock}/latest/download/SHA256SUMS"
+          HOME="${smoke}/home" XDG_STATE_HOME="${smoke}/xdg" \
+            sh ./install.sh --release-base-url "file://${mock}" --dir "${smoke}/bin" --no-modify-path --yes
+          test -f "${smoke}/xdg/libimg/install.json"
+          ver_out="$("${smoke}/bin/img" --version)"
+          printf '%s\n' "${ver_out}"
+          if [[ "${ver_out}" != "img ${RELEASE_TAG#v}" ]]; then
+            echo "Unexpected img --version '${ver_out}' (expected 'img ${RELEASE_TAG#v}')" >&2
+            exit 1
+          fi
+          HOME="${smoke}/home" XDG_STATE_HOME="${smoke}/xdg" \
+            "${smoke}/bin/img" upgrade --status --json
+
+      - name: Upload release target artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/dist/img-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz
+            ${{ runner.temp }}/dist/img-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Assemble SHA256SUMS & Publish Release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.skip_release != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout install.sh
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download built target artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+
+      - name: Verify checksums & build consolidated SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/dist"
+          install -m 0755 ./install.sh "${dist}/install.sh"
+          cd "${dist}"
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+          )
+          archives=()
+          for target in "${targets[@]}"; do
+            archive="img-${RELEASE_TAG}-${target}.tar.gz"
+            if [[ ! -f "${archive}" || ! -f "${archive}.sha256" ]]; then
+              echo "Missing release artifact: ${archive}" >&2
+              exit 1
+            fi
+            sha256sum -c "${archive}.sha256"
+            archives+=("${archive}")
+          done
+          LC_ALL=C sha256sum "${archives[@]}" install.sh > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: libimg ${{ needs.prepare.outputs.tag }}
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.draft != 'true' && needs.prepare.outputs.prerelease != 'true' }}
+          generate_release_notes: true
+          files: |
+            ${{ runner.temp }}/dist/img-${{ needs.prepare.outputs.tag }}-*.tar.gz
+            ${{ runner.temp }}/dist/img-${{ needs.prepare.outputs.tag }}-*.tar.gz.sha256
+            ${{ runner.temp }}/dist/SHA256SUMS
+            ${{ runner.temp }}/dist/install.sh

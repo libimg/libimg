@@ -532,6 +532,8 @@ IMG_ENV_VARS = (
     "IMG_MAX_WIDTH",
     "IMG_MAX_HEIGHT",
     "IMG_TIMEOUT_MS",
+    "LIBIMG_RELEASE_BASE_URL",
+    "LIBIMG_GIT_URL",
     "NO_COLOR",
     "TERM",
 )
@@ -1274,11 +1276,12 @@ def parse_mcp_tools_static(src: str) -> list[str]:
     return sorted(set(re.findall(r'ToolDescriptor\s*\{\s*name:\s*"([^"]+)"', body)))
 
 
-def parse_help_flags(help_text: str) -> set[str]:
+def parse_help_flags(help_text: str, *, keep_version: bool = False) -> set[str]:
     flags: set[str] = set()
+    ignored = ("--help",) if keep_version else ("--help", "--version")
     for line in help_text.splitlines():
         m = re.match(r"^\s{2,}(?:-[A-Za-z0-9],\s+)?(--[a-z0-9][a-z0-9-]*)\b", line)
-        if m and m.group(1) not in ("--help", "--version"):
+        if m and m.group(1) not in ignored:
             flags.add(m.group(1))
     return flags
 
@@ -1286,7 +1289,7 @@ def parse_help_flags(help_text: str) -> set[str]:
 def parse_help_subcommands(help_text: str, is_img_root: bool = False) -> set[str]:
     cmds: set[str] = set()
     in_section = False
-    img_sections = {"Inspect:", "Transform:", "Style:", "Pipeline & Agent:"}
+    img_sections = {"Inspect:", "Transform:", "Style:", "Pipeline & Agent:", "Maintenance:"}
     for line in help_text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -1830,7 +1833,7 @@ def run_cli_pillar(
                 if rc_s != 0:
                     parity_errors.append(f"img {cname} --help failed (rc={rc_s})")
                     continue
-                live_sf = parse_help_flags(out_s) - static_g
+                live_sf = parse_help_flags(out_s, keep_version=True) - static_g
                 static_sf = {f["long"] for f in info["flags"] if not f["hidden"]}
                 if live_sf != static_sf:
                     parity_errors.append(
